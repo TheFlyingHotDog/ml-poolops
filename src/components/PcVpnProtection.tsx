@@ -1,12 +1,9 @@
 import {
   AlertCircle,
   CheckCircle2,
-  Cpu,
   Download,
   Laptop,
-  Play,
   Power,
-  RefreshCw,
   Shield,
   Wifi,
 } from 'lucide-react';
@@ -14,13 +11,9 @@ import { useEffect, useState } from 'react';
 import { api, downloadTextFile } from '../lib/api';
 import type { OrchestratorState, WalletRpcAuthMode } from '../shared/types';
 import { ConfigSyncCard } from './ConfigSyncCard';
-import { FullStackUpdateCard, type UpdateDrillType } from './FullStackUpdateCard';
+import { FullStackUpdateCard } from './FullStackUpdateCard';
 import { NoviceTerm } from './NoviceTerm';
-import {
-  PcResourceGuardCard,
-  type ResourceGuardDrillType,
-} from './PcResourceGuardCard';
-import { SmokeTestRunnerCard } from './SmokeTestRunnerCard';
+import { PcResourceGuardCard } from './PcResourceGuardCard';
 import { StartupControllerCard } from './StartupControllerCard';
 import { StakingSafeguardsCard } from './StakingSafeguardsCard';
 import { WindowsDesktopCard } from './WindowsDesktopCard';
@@ -30,32 +23,16 @@ interface PcVpnProtectionProps {
   noviceMode: boolean;
   onStateChange: (next: OrchestratorState) => void;
   onUpdateWatchdog: (partial: Partial<OrchestratorState['watchdogConfig']>) => Promise<void>;
-  onTriggerDrill: (drill: 'windows_reboot' | 'vpn_drop' | 'expressvpn_drop') => Promise<void>;
   onRedetectConfigSync: () => Promise<void>;
-  onCheckCoreUpdates: () => Promise<void>;
-  onSetCoreAutoUpdate: (enabled: boolean) => Promise<void>;
-  onApplyCoreUpdate: () => Promise<void>;
-  onSimulateConfigSync: (
-    scenario: 'port_conflict' | 'indexer_failover' | 'routine_update' | 'mandatory_hard_fork'
-  ) => Promise<void>;
-  onRetryBinaryDownload: () => Promise<void>;
-  onGracefulRestart: () => Promise<void>;
   onSetAuthMode: (mode: WalletRpcAuthMode) => Promise<void>;
-  onSimulateHashMismatch: () => Promise<void>;
-  onSimulateNodeCrash: () => Promise<void>;
   onUpdateFullStackSettings: (partial: {
     autoInstallEnabled?: boolean;
     autoRollbackOnFailure?: boolean;
   }) => Promise<void>;
   onCheckAndApplyUpdatesNow: () => Promise<void>;
-  onApplyCoreSwap: () => Promise<void>;
-  onApplyAppSelfUpdate: () => Promise<void>;
-  onRollbackCoreNow: () => Promise<void>;
-  onTriggerUpdateDrill: (drill: UpdateDrillType) => Promise<void>;
   onUpdateResourceGuard: (
     partial: Partial<OrchestratorState['resourceGuard']['config']>
   ) => Promise<void>;
-  onTriggerResourceGuardDrill: (drill: ResourceGuardDrillType) => Promise<void>;
 }
 
 interface ArtifactItem {
@@ -71,32 +48,16 @@ export function PcVpnProtection({
   noviceMode,
   onStateChange,
   onUpdateWatchdog,
-  onTriggerDrill,
   onRedetectConfigSync,
-  onCheckCoreUpdates,
-  onSetCoreAutoUpdate,
-  onApplyCoreUpdate,
-  onSimulateConfigSync,
-  onRetryBinaryDownload,
-  onGracefulRestart,
   onSetAuthMode,
-  onSimulateHashMismatch,
-  onSimulateNodeCrash,
   onUpdateFullStackSettings,
   onCheckAndApplyUpdatesNow,
-  onApplyCoreSwap,
-  onApplyAppSelfUpdate,
-  onRollbackCoreNow,
-  onTriggerUpdateDrill,
   onUpdateResourceGuard,
-  onTriggerResourceGuardDrill,
 }: PcVpnProtectionProps) {
   const cfg = state.watchdogConfig;
   const status = state.watchdogStatus;
-  const core = state.configSync.coreUpdater;
   const [artifacts, setArtifacts] = useState<ArtifactItem[]>([]);
   const [activePreviewId, setActivePreviewId] = useState<string | null>(null);
-  const [checkingUpdates, setCheckingUpdates] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -144,15 +105,6 @@ export function PcVpnProtection({
     });
   };
 
-  const handleCheckUpdates = async () => {
-    setCheckingUpdates(true);
-    try {
-      await onCheckAndApplyUpdatesNow();
-    } finally {
-      setCheckingUpdates(false);
-    }
-  };
-
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
@@ -164,41 +116,23 @@ export function PcVpnProtection({
             Windows 11 uptime guards, vendor-neutral VPN loopback resilience, and GitHub release compatibility monitoring for Mintlayer Core and ML-PoolOps.
           </p>
         </div>
-
-        {/* Live Check Releases Button */}
-        <button
-          type="button"
-          data-help="check_releases_now"
-          disabled={checkingUpdates || core.status === 'downloading_verifying'}
-          onClick={handleCheckUpdates}
-          className="inline-flex shrink-0 items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white whitespace-nowrap hover:bg-emerald-500 disabled:opacity-50"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdates ? 'animate-spin' : ''}`} />
-          <span>{checkingUpdates ? 'Checking Releases…' : 'Check Releases Now'}</span>
-        </button>
       </div>
-
-      {/* 1-Click Pre-Flight & Automated Smoke-Test Runner */}
-      <SmokeTestRunnerCard state={state} onStateChange={onStateChange} />
 
       {/* PC Resource Guard — Live RAM/CPU/SSD Gauges, Safe Throttling, 3D Eco Mode & 5 GB Low-Disk Emergency Brake */}
       <PcResourceGuardCard
         guard={state.resourceGuard}
         isMainnet={state.mode === 'mainnet'}
         onUpdateConfig={onUpdateResourceGuard}
-        onTriggerDrill={onTriggerResourceGuardDrill}
       />
 
-      {/* 24/7 Production Staking Safeguards — UTXO Consolidation, Peer & Firewall Check, 6h Clock Drift Guard & Tax CSV */}
+      {/* 24/7 Production Staking Safeguards — UTXO Consolidation, Peer & Firewall Check, 6h Clock Drift Guard */}
       <StakingSafeguardsCard state={state} onStateChange={onStateChange} />
 
-      {/* Windows 11 Native Desktop App, Custom Icon, System Tray & Installer */}
+      {/* Windows 11 Native Desktop App, System Tray & Maintenance Notifications */}
       <WindowsDesktopCard
         minimizeToTrayOnClose={cfg.minimizeToTrayOnClose}
         keepPcAwakeWhileStaking={cfg.keepPcAwakeWhileStaking}
         autoResumeAfterReboot={cfg.autoResumeAfterReboot}
-        nodeRpcBind={state.sharedNodeDaemon.rpcBindAddress}
-        walletRpcBind={state.sharedNodeDaemon.walletRpcBindAddress}
       />
 
       {/* Mintlayer Core & ML-PoolOps Update Monitor (GitHub Releases, Compatibility Gate & Script Preferences) */}
@@ -207,21 +141,13 @@ export function PcVpnProtection({
         isMainnet={state.mode === 'mainnet'}
         onUpdateSettings={onUpdateFullStackSettings}
         onCheckAndApplyNow={onCheckAndApplyUpdatesNow}
-        onApplyCoreSwap={onApplyCoreSwap}
-        onApplyAppSelfUpdate={onApplyAppSelfUpdate}
-        onRollbackNow={onRollbackCoreNow}
-        onTriggerDrill={onTriggerUpdateDrill}
       />
 
       {/* Sync-Order Startup Monitor & Watchdog Script Config */}
       <StartupControllerCard
         controller={state.startupController}
         isMainnet={state.mode === 'mainnet'}
-        onRetryDownload={onRetryBinaryDownload}
-        onGracefulRestart={onGracefulRestart}
         onSetAuthMode={onSetAuthMode}
-        onSimulateHashMismatch={onSimulateHashMismatch}
-        onSimulateNodeCrash={onSimulateNodeCrash}
       />
 
       {/* Plain-English "Connection & Config Sync" Status Card (Full View) */}
@@ -229,84 +155,7 @@ export function PcVpnProtection({
         configSync={state.configSync}
         isMainnet={state.mode === 'mainnet'}
         onRedetectAndSync={onRedetectConfigSync}
-        onApplyCoreUpdate={onApplyCoreUpdate}
       />
-
-      {/* Interactive Resilience & Update Safety Drills (Simulation Mode Only) */}
-      <section className="rounded-xl border border-slate-800 bg-[#111827] p-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-xs font-semibold text-white">
-              Interactive Failover &amp; Update Safety Drills (Simulation Mode Only)
-            </h2>
-            <p className="text-[11px] text-slate-400">
-              Safely model recovery and update safety gates in Simulation Mode without modifying live config files or disk binaries.
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={state.mode === 'mainnet'}
-              title={state.mode === 'mainnet' ? 'Simulation drills are locked while Live Mainnet is active' : undefined}
-              onClick={() => onTriggerDrill('windows_reboot')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200 whitespace-nowrap hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <Play className="h-3 w-3" />
-              <span>Windows Reboot</span>
-            </button>
-            <button
-              type="button"
-              disabled={state.mode === 'mainnet'}
-              title={state.mode === 'mainnet' ? 'Simulation drills are locked while Live Mainnet is active' : undefined}
-              onClick={() => onTriggerDrill('vpn_drop')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 whitespace-nowrap hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <Play className="h-3 w-3" />
-              <span>VPN Drop (Any VPN)</span>
-            </button>
-            <button
-              type="button"
-              disabled={state.mode === 'mainnet'}
-              title={state.mode === 'mainnet' ? 'Simulation drills are locked while Live Mainnet is active' : undefined}
-              onClick={() => onSimulateConfigSync('port_conflict')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 whitespace-nowrap hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <Play className="h-3 w-3" />
-              <span>Port Conflict Rebind</span>
-            </button>
-            <button
-              type="button"
-              disabled={state.mode === 'mainnet'}
-              title={state.mode === 'mainnet' ? 'Simulation drills are locked while Live Mainnet is active' : undefined}
-              onClick={() => onSimulateConfigSync('indexer_failover')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 whitespace-nowrap hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <Play className="h-3 w-3" />
-              <span>Indexer Failover</span>
-            </button>
-            <button
-              type="button"
-              disabled={state.mode === 'mainnet'}
-              title={state.mode === 'mainnet' ? 'Simulation drills are locked while Live Mainnet is active' : undefined}
-              onClick={() => onSimulateConfigSync('routine_update')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300 whitespace-nowrap hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <Play className="h-3 w-3" />
-              <span>Simulate Patch Update</span>
-            </button>
-            <button
-              type="button"
-              disabled={state.mode === 'mainnet'}
-              title={state.mode === 'mainnet' ? 'Simulation drills are locked while Live Mainnet is active' : undefined}
-              onClick={() => onSimulateConfigSync('mandatory_hard_fork')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 whitespace-nowrap hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <Play className="h-3 w-3" />
-              <span>Hard-Fork Alert</span>
-            </button>
-          </div>
-        </div>
-      </section>
 
       {/* Live Protection Status Readout */}
       <section className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -379,59 +228,22 @@ export function PcVpnProtection({
 
       {/* Main 2-Column Layout: Novice Toggles + 1-Minute VPN Checkup Card (Any VPN) */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* Left: 4 Core Plain-English Toggles (including Auto-Update Mintlayer Node Software) */}
+        {/* Left: 3 Core Plain-English Windows & VPN Uptime Toggles */}
         <section className="space-y-4 rounded-xl border border-slate-800 bg-[#111827] p-5 lg:col-span-7">
           <div className="border-b border-slate-800 pb-3">
             <h2 className="font-display text-base font-semibold text-white">
-              Windows 11, VPN &amp; Scripted Core Patch Safeguards
+              Windows 11 &amp; VPN Uptime Safeguards
             </h2>
             <p className="text-xs text-slate-400">
-              Windows sleep, tray, and VPN protections run automatically; Core binary swaps run only via the exported PowerShell updater script or manual installation.
+              Automatic sleep prevention, tray persistence, reboot logon recovery, and vendor-neutral VPN loopback protection.
             </p>
           </div>
 
           <div className="divide-y divide-slate-800/80">
-            {/* Toggle 1: Scripted Core Patch Updates (Compatible v1.5.x Range Only) */}
-            <div
-              data-help="auto_install_updates"
-              className="flex items-start justify-between gap-4 py-4 first:pt-1"
-            >
-              <div className="min-w-0 space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Cpu className="h-4 w-4 shrink-0 text-emerald-400" />
-                  <h3 className="text-sm font-semibold text-white">
-                    Scripted Core Patch Updates (v1.5.x Range Only)
-                  </h3>
-                </div>
-                <p className="text-xs leading-relaxed text-slate-300">
-                  In-app checks poll Mintlayer Core and ML-PoolOps GitHub Releases every 6 hours for notifications only. Enabling this configures the optional <span className="font-mono text-slate-200">ml-poolops-autoupdater.ps1</span> script to SHA-256 verify and swap compatible v1.5.x patches — breaking Core minor, major, and hard-fork releases and community ML-PoolOps builds are never auto-installed.
-                </p>
-                <p className="font-mono text-[11px] text-slate-500">
-                  Installed: {core.installedVersion} · Latest: {core.latestVersion} · Source:{' '}
-                  {core.source === 'github_live' ? 'GitHub Releases API (Live)' : 'Cached Release Metadata'}
-                </p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={core.autoUpdateEnabled}
-                onClick={() => void onSetCoreAutoUpdate(!core.autoUpdateEnabled)}
-                className={`relative mt-1 inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
-                  core.autoUpdateEnabled ? 'bg-emerald-600' : 'bg-slate-700'
-                }`}
-              >
-                <span
-                  className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                    core.autoUpdateEnabled ? 'translate-x-6' : 'translate-x-1'
-                  }`}
-                />
-              </button>
-            </div>
-
-            {/* Toggle 2: Auto-Resume After Windows Update / Reboot */}
+            {/* Toggle 1: Auto-Resume After Windows Update / Reboot */}
             <div
               data-help="auto_resume_reboot"
-              className="flex items-start justify-between gap-4 py-4"
+              className="flex items-start justify-between gap-4 py-4 first:pt-1"
             >
               <div className="space-y-1">
                 <div className="flex items-center gap-2">

@@ -4,7 +4,6 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { validateMintlayerAddress } from './src/shared/bech32.ts';
 import { generateWindows11Artifacts } from './src/server/mintlayerRpc.ts';
 import {
   buildColdDecommissionDeepLink,
@@ -890,13 +889,6 @@ async function startServer() {
   );
 
   // 6. Wallets, Bech32 Validation & Cryptographic Vault
-  app.post('/api/validate-address', (req, res) => {
-    const address = String(req.body?.address || '');
-    const allowedHrps: Array<'mtc' | 'tmt'> =
-      engine.getState().mode === 'mainnet' ? ['mtc'] : ['mtc', 'tmt'];
-    res.json(validateMintlayerAddress(address, allowedHrps));
-  });
-
   app.post('/api/vault/addresses', (req, res) => {
     const mainAddr = String(req.body?.mainWalletDepositAddress || '');
     const coldAddr = String(req.body?.coldDecommissionAddress || '');
@@ -1304,11 +1296,6 @@ async function startServer() {
     res.json(engine.getState());
   });
 
-  app.post('/api/privacy/scan-shareable', (_req, res) => {
-    const report = engine.runShareabilityCheck();
-    res.json({ report, state: engine.getState() });
-  });
-
   // 6b. 1-Click Tax & Accounting CSV Export + 24/7 Production Safeguards (persisted atomically under isolated user-data dir)
   const maintenanceWindow = engine.userDataStore.loadMaintenanceWindow() ?? {
     enabled: false,
@@ -1659,26 +1646,6 @@ async function startServer() {
   );
 
   app.post(
-    '/api/config-sync/check-updates',
-    asyncHandler(async (_req, res) => {
-      await engine.configUpdateEngine.checkOfficialCoreReleases(true);
-      res.json(engine.getState());
-    })
-  );
-
-  app.post('/api/config-sync/auto-update', (req, res) => {
-    const enabled = Boolean(req.body?.enabled);
-    engine.configUpdateEngine.setAutoUpdateEnabled(enabled);
-    res.json(engine.getState());
-  });
-
-  app.post('/api/config-sync/apply-update', (_req, res) => {
-    if (rejectDrillIfMainnet(res)) return;
-    engine.configUpdateEngine.applyPendingCoreUpdate();
-    res.json(engine.getState());
-  });
-
-  app.post(
     '/api/config-sync/simulate',
     asyncHandler(async (req, res) => {
       if (rejectDrillIfMainnet(res)) return;
@@ -1736,46 +1703,6 @@ async function startServer() {
   });
 
   // 10. Autonomous Full-Stack Update Engine Routes (Core Binary Swap, Auto-Rollback & App Self-Update)
-  app.post('/api/updates/stage-and-verify', (req, res) => {
-    if (rejectDrillIfMainnet(res)) return;
-    const body = req.body || {};
-    const componentId = typeof body.componentId === 'string' ? body.componentId : '';
-    const version = typeof body.version === 'string' ? body.version : '';
-    const expectedSha256 = typeof body.expectedSha256 === 'string' ? body.expectedSha256 : '';
-    const artifactContent = typeof body.artifactContent === 'string' ? body.artifactContent : '';
-    if (!componentId || !version || !expectedSha256) {
-      res
-        .status(400)
-        .json({ ok: false, error: 'componentId, version, and expectedSha256 are required.' });
-      return;
-    }
-    const result = engine.fullStackUpdateEngine.componentRegistry.stageAndVerifyArtifact({
-      componentId,
-      version,
-      artifactContent,
-      expectedSha256,
-    });
-    res.status(result.ok ? 200 : 422).json({
-      ...result,
-      components: engine.fullStackUpdateEngine.getComponentRegistrySnapshot(),
-    });
-  });
-
-  app.get('/api/updates/components', (_req, res) => {
-    try {
-      const components = engine.fullStackUpdateEngine.getComponentRegistrySnapshot();
-      res.json({
-        ok: true,
-        components,
-      });
-    } catch (err) {
-      res.status(500).json({
-        ok: false,
-        error: err instanceof Error ? err.message : 'Unable to read component update status.',
-      });
-    }
-  });
-
   app.post('/api/updates/settings', (req, res) => {
     const body = req.body || {};
     const partial: { autoInstallEnabled?: boolean; autoRollbackOnFailure?: boolean } = {};
@@ -1850,23 +1777,6 @@ async function startServer() {
     res.json(engine.getState());
   });
 
-  // 10b. 1-Click Automated Pre-Flight & Smoke-Test Runner (Simulation Mode ONLY)
-  app.post(
-    '/api/smoke-test/run',
-    asyncHandler(async (_req, res) => {
-      const result = await engine.runAutomatedSmokeTest();
-      if (!result.ok || !result.report) {
-        res.status(result.statusCode || 409).json({
-          error: result.error || 'Smoke test could not run.',
-          state: engine.getState(),
-        });
-        return;
-      }
-
-      res.json({ report: result.report, state: engine.getState() });
-    })
-  );
-
   let server: http.Server | null = null;
   let shutdownInitiated = false;
 
@@ -1915,6 +1825,11 @@ async function startServer() {
       timersDisposed: shutdown.timersDisposed,
       verifiedCleanFlush: shutdown.verifiedCleanFlush,
     });
+  });
+
+  // Fail closed on unknown or removed /api/* routes so they never fall through to the SPA catch-all without CSP
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
   });
 
   // Mount Vite dev middleware or serve static build (used by Electron packaged desktop app)

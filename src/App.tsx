@@ -21,11 +21,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AuditLogs } from './components/AuditLogs';
 import { CommandCenter } from './components/CommandCenter';
 import { FleetTopology3D } from './components/FleetTopology3D';
-import type { UpdateDrillType } from './components/FullStackUpdateCard';
 import { useHoverHelp } from './components/HoverHelpProvider';
 import { OnboardingModal, type HudTabId } from './components/OnboardingModal';
 import { OversaturationRules } from './components/OversaturationRules';
-import type { ResourceGuardDrillType } from './components/PcResourceGuardCard';
 import { PcVpnProtection } from './components/PcVpnProtection';
 import { ProfitOptimizer } from './components/ProfitOptimizer';
 import { TopSummaryRibbon } from './components/TopSummaryRibbon';
@@ -417,16 +415,6 @@ export default function App() {
     }
   };
 
-  const handleTriggerDrill = async (drill: 'windows_reboot' | 'vpn_drop' | 'expressvpn_drop') => {
-    pollEpochRef.current += 1;
-    try {
-      const next = await api.triggerDrill(drill);
-      applyMutationState(next);
-    } catch (err) {
-      showError(err);
-    }
-  };
-
   const handleRedetectConfigSync = async () => {
     pollEpochRef.current += 1;
     try {
@@ -437,92 +425,10 @@ export default function App() {
     }
   };
 
-  const handleCheckCoreUpdates = async () => {
-    pollEpochRef.current += 1;
-    try {
-      const next = await api.checkCoreUpdates();
-      applyMutationState(next);
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const handleSetCoreAutoUpdate = async (enabled: boolean) => {
-    pollEpochRef.current += 1;
-    try {
-      const next = await api.setFullStackUpdateSettings({ autoInstallEnabled: enabled });
-      applyMutationState(next);
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const handleApplyCoreUpdate = async () => {
-    pollEpochRef.current += 1;
-    try {
-      const next = await api.applyCoreBinarySwap();
-      applyMutationState(next);
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const handleSimulateConfigSync = async (
-    scenario: 'port_conflict' | 'indexer_failover' | 'routine_update' | 'mandatory_hard_fork'
-  ) => {
-    pollEpochRef.current += 1;
-    try {
-      const next = await api.simulateConfigSync(scenario);
-      applyMutationState(next);
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const handleRetryBinaryDownload = async () => {
-    pollEpochRef.current += 1;
-    try {
-      const next = await api.retryBinaryDownload();
-      applyMutationState(next);
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const handleGracefulRestart = async () => {
-    pollEpochRef.current += 1;
-    try {
-      const next = await api.gracefulRestartDaemons();
-      applyMutationState(next);
-    } catch (err) {
-      showError(err);
-    }
-  };
-
   const handleSetAuthMode = async (mode: WalletRpcAuthMode) => {
     pollEpochRef.current += 1;
     try {
       const next = await api.setWalletAuthMode(mode);
-      applyMutationState(next);
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const handleSimulateHashMismatch = async () => {
-    pollEpochRef.current += 1;
-    try {
-      const next = await api.simulateHashMismatch();
-      applyMutationState(next);
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const handleSimulateNodeCrash = async () => {
-    pollEpochRef.current += 1;
-    try {
-      const next = await api.simulateNodeCrash();
       applyMutationState(next);
     } catch (err) {
       showError(err);
@@ -552,62 +458,12 @@ export default function App() {
     }
   };
 
-  const handleApplyCoreSwap = async () => {
-    pollEpochRef.current += 1;
-    try {
-      const next = await api.applyCoreBinarySwap();
-      applyMutationState(next);
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const handleApplyAppSelfUpdate = async () => {
-    pollEpochRef.current += 1;
-    try {
-      const next = await api.applyAppSelfUpdate();
-      applyMutationState(next);
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const handleRollbackCoreNow = async () => {
-    pollEpochRef.current += 1;
-    try {
-      const next = await api.rollbackCoreNow();
-      applyMutationState(next);
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const handleTriggerUpdateDrill = async (drill: UpdateDrillType) => {
-    pollEpochRef.current += 1;
-    try {
-      const next = await api.triggerUpdateDrill(drill);
-      applyMutationState(next);
-    } catch (err) {
-      showError(err);
-    }
-  };
-
   const handleUpdateResourceGuard = async (
     partial: Partial<OrchestratorState['resourceGuard']['config']>
   ) => {
     pollEpochRef.current += 1;
     try {
       const next = await api.updateResourceGuardConfig(partial);
-      applyMutationState(next);
-    } catch (err) {
-      showError(err);
-    }
-  };
-
-  const handleTriggerResourceGuardDrill = async (drill: ResourceGuardDrillType) => {
-    pollEpochRef.current += 1;
-    try {
-      const next = await api.triggerResourceGuardDrill(drill);
       applyMutationState(next);
     } catch (err) {
       showError(err);
@@ -968,15 +824,6 @@ export default function App() {
                   </p>
                 </div>
               </div>
-              {state.mode !== 'mainnet' && (
-                <button
-                  type="button"
-                  onClick={handleRetryBinaryDownload}
-                  className="shrink-0 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
-                >
-                  Simulate Retry Download
-                </button>
-              )}
             </div>
           </div>
         )}
@@ -1020,15 +867,6 @@ export default function App() {
                 >
                   View Instructions
                 </button>
-                {state.mode !== 'mainnet' && (
-                  <button
-                    type="button"
-                    onClick={handleApplyCoreSwap}
-                    className="rounded-lg border border-rose-400/50 bg-rose-500/20 px-3.5 py-1.5 text-xs font-semibold text-rose-100 whitespace-nowrap hover:bg-rose-500/30"
-                  >
-                    Simulate Hard-Fork Swap
-                  </button>
-                )}
               </div>
             </div>
           </div>
@@ -1253,7 +1091,7 @@ export default function App() {
                   onClick={() => setActiveTab('vault')}
                   className="rounded-lg bg-sky-600 px-3 py-1 text-xs font-semibold text-white whitespace-nowrap hover:bg-sky-500"
                 >
-                  Configure Wallets &amp; Privacy Check
+                  Configure Wallets
                 </button>
               </div>
             </div>
@@ -1307,14 +1145,6 @@ export default function App() {
               onSetPoolCount={(count) => handleUpdateConfig({ targetPoolCount: count })}
               onCreateMainnetPoolConfirmed={handleCreateMainnetPoolConfirmed}
               onPoolAction={handlePoolAction}
-              onRedetectConfigSync={handleRedetectConfigSync}
-              onApplyCoreUpdate={handleApplyCoreUpdate}
-              onOpenProtectionTab={() => setActiveTab('protection')}
-              onRetryBinaryDownload={handleRetryBinaryDownload}
-              onGracefulRestart={handleGracefulRestart}
-              onSetAuthMode={handleSetAuthMode}
-              onSimulateHashMismatch={handleSimulateHashMismatch}
-              onSimulateNodeCrash={handleSimulateNodeCrash}
               onToggleEcoMode={(enabled) => handleUpdateResourceGuard({ ecoModeEnabled: enabled })}
             />
           )}
@@ -1353,25 +1183,11 @@ export default function App() {
               noviceMode={noviceMode}
               onStateChange={(next) => applyMutationState(next)}
               onUpdateWatchdog={handleUpdateWatchdog}
-              onTriggerDrill={handleTriggerDrill}
               onRedetectConfigSync={handleRedetectConfigSync}
-              onCheckCoreUpdates={handleCheckCoreUpdates}
-              onSetCoreAutoUpdate={handleSetCoreAutoUpdate}
-              onApplyCoreUpdate={handleApplyCoreSwap}
-              onSimulateConfigSync={handleSimulateConfigSync}
-              onRetryBinaryDownload={handleRetryBinaryDownload}
-              onGracefulRestart={handleGracefulRestart}
               onSetAuthMode={handleSetAuthMode}
-              onSimulateHashMismatch={handleSimulateHashMismatch}
-              onSimulateNodeCrash={handleSimulateNodeCrash}
               onUpdateFullStackSettings={handleUpdateFullStackSettings}
               onCheckAndApplyUpdatesNow={handleCheckAndApplyUpdatesNow}
-              onApplyCoreSwap={handleApplyCoreSwap}
-              onApplyAppSelfUpdate={handleApplyAppSelfUpdate}
-              onRollbackCoreNow={handleRollbackCoreNow}
-              onTriggerUpdateDrill={handleTriggerUpdateDrill}
               onUpdateResourceGuard={handleUpdateResourceGuard}
-              onTriggerResourceGuardDrill={handleTriggerResourceGuardDrill}
             />
           )}
 

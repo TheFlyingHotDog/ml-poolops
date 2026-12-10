@@ -18,7 +18,6 @@ interface ConfigSyncCardProps {
   compact?: boolean;
   isMainnet?: boolean;
   onRedetectAndSync: () => Promise<void>;
-  onApplyCoreUpdate: () => Promise<void>;
   onOpenProtectionTab?: () => void;
 }
 
@@ -27,11 +26,9 @@ export function ConfigSyncCard({
   compact = false,
   isMainnet = false,
   onRedetectAndSync,
-  onApplyCoreUpdate,
   onOpenProtectionTab,
 }: ConfigSyncCardProps) {
   const [syncing, setSyncing] = useState(false);
-  const [applyingCore, setApplyingCore] = useState(false);
 
   const handleRedetect = async () => {
     setSyncing(true);
@@ -279,56 +276,30 @@ export function ConfigSyncCard({
             )}
           {(configSync.coreUpdater.status === 'routine_available' ||
             configSync.coreUpdater.status === 'mandatory_hard_fork' ||
-            configSync.coreUpdater.status === 'unsupported_newer_core') &&
-            (isMainnet ? (
-              <a
-                href={
-                  configSync.coreUpdater.status === 'routine_available'
-                    ? configSync.coreUpdater.releaseUrl ||
-                      'https://github.com/mintlayer/mintlayer-core/releases'
-                    : ML_POOLOPS_RELEASES_URL
-                }
-                target="_blank"
-                rel="noopener noreferrer"
-                className={`mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded px-2.5 py-1 text-[11px] font-semibold text-white ${
-                  configSync.coreUpdater.status === 'routine_available'
-                    ? 'bg-emerald-600 hover:bg-emerald-500'
-                    : 'bg-rose-600 hover:bg-rose-500'
-                }`}
-              >
-                <span className="truncate">
-                  {configSync.coreUpdater.status === 'routine_available'
-                    ? `View Core ${configSync.coreUpdater.latestVersion} Release`
-                    : 'Check ML-PoolOps Releases'}
-                </span>
-                <ExternalLink className="h-3 w-3 shrink-0" />
-              </a>
-            ) : (
-              configSync.coreUpdater.status !== 'unsupported_newer_core' && (
-                <button
-                  type="button"
-                  disabled={applyingCore}
-                  onClick={async () => {
-                    if (applyingCore) return;
-                    setApplyingCore(true);
-                    try {
-                      await onApplyCoreUpdate();
-                    } finally {
-                      setApplyingCore(false);
-                    }
-                  }}
-                  className={`mt-2 w-full rounded px-2.5 py-1 text-[11px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-45 ${
-                    configSync.coreUpdater.status === 'mandatory_hard_fork'
-                      ? 'bg-rose-600 hover:bg-rose-500'
-                      : 'bg-emerald-600 hover:bg-emerald-500'
-                  }`}
-                >
-                  {applyingCore
-                    ? 'Simulating…'
-                    : `Simulate Core Swap (${configSync.coreUpdater.latestVersion})`}
-                </button>
-              )
-            ))}
+            configSync.coreUpdater.status === 'unsupported_newer_core') && (
+            <a
+              href={
+                configSync.coreUpdater.status === 'routine_available'
+                  ? configSync.coreUpdater.releaseUrl ||
+                    'https://github.com/mintlayer/mintlayer-core/releases'
+                  : ML_POOLOPS_RELEASES_URL
+              }
+              target="_blank"
+              rel="noopener noreferrer"
+              className={`mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded px-2.5 py-1 text-[11px] font-semibold text-white ${
+                configSync.coreUpdater.status === 'routine_available'
+                  ? 'bg-emerald-600 hover:bg-emerald-500'
+                  : 'bg-rose-600 hover:bg-rose-500'
+              }`}
+            >
+              <span className="truncate">
+                {configSync.coreUpdater.status === 'routine_available'
+                  ? `View Core ${configSync.coreUpdater.latestVersion} Release`
+                  : 'Check ML-PoolOps Releases'}
+              </span>
+              <ExternalLink className="h-3 w-3 shrink-0" />
+            </a>
+          )}
         </div>
       </div>
 

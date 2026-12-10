@@ -39,7 +39,7 @@ export const BABBAGE_TESTNET_DATADIR_NOTE =
  * (forwarded by Electron main for packaged builds) before reading `package.json` or fallback.
  */
 export function readPoolOpsPackageVersion(): string {
-  const fallback = '1.4.5';
+  const fallback = '1.4.6';
   const envVer = (process.env.ML_POOLOPS_APP_VERSION || '').trim().replace(/^v/i, '');
   if (/^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?$/.test(envVer)) {
     return envVer;
@@ -3129,91 +3129,6 @@ Invoke-SafeMintlayerCoreUpdate -RequestedCurrentVersion $CurrentVersion
       description:
         'Vendor-neutral 127.0.0.1 IPC binding and exponential indexer backoff policy compatible with any Windows 11 VPN client or split-tunnel setup.',
       content: vpnLoopbackGuard,
-    },
-    {
-      id: 'electron-win-installer',
-      filename: 'electron-builder.yml',
-      title: 'Windows 11 NSIS Installer & Start Menu Build Config',
-      description:
-        'Electron desktop packaging config for ML-PoolOps (x64 NSIS installer, Start menu shortcut under Mintlayer, custom build/icon.ico, system tray, and local 127.0.0.1 daemon bridge). Build via: npm run dist:win',
-      content: `appId: org.mintlayer.poolops
-productName: ML-PoolOps
-copyright: Copyright © 2026 ML-PoolOps
-
-directories:
-  buildResources: build
-  output: release
-
-asar: true
-asarUnpack:
-  - "dist-server/**/*"
-
-files:
-  - "dist/**/*"
-  - "dist-server/**/*"
-  - "dist-electron/**/*"
-  - "build/icon.ico"
-  - "build/icon.png"
-  - "build/tray-icon.png"
-  - "package.json"
-  - "!node_modules/electron/**/*"
-  - "!node_modules/electron-builder/**/*"
-  - "!node_modules/sharp/**/*"
-  - "!**/*.mlvault"
-  - "!**/.env"
-  - "!**/.env.*"
-  - "!**/.env*"
-  - "!**/user-data/**"
-  - "!**/*.dat"
-  - "!**/*.db"
-  - "!**/*.sqlite"
-  - "!**/*.sqlite3"
-  - "!**/*.sqlite*"
-  - "!**/*-rpc-cookie"
-  - "!**/companion-interop.json"
-  - "!**/companion-tls.json"
-  - "!**/*.key"
-  - "!**/*.pem"
-  - "!**/*.crt"
-  - "!**/*.p12"
-  - "!**/*.jks"
-  - "!**/RECOVERY_INSTRUCTIONS.txt"
-
-extraMetadata:
-  main: dist-electron/main.cjs
-
-win:
-  icon: build/icon.ico
-  target:
-    - target: nsis
-      arch:
-        - x64
-  artifactName: "\${productName}-Setup-\${version}-\${arch}.\${ext}"
-  requestedExecutionLevel: asInvoker
-  verifyUpdateCodeSignature: true
-
-nsis:
-  oneClick: false
-  perMachine: false
-  allowElevation: true
-  allowToChangeInstallationDirectory: true
-  createDesktopShortcut: true
-  createStartMenuShortcut: true
-  shortcutName: ML-PoolOps
-  menuCategory: Mintlayer
-  installerIcon: build/icon.ico
-  uninstallerIcon: build/icon.ico
-  installerHeaderIcon: build/icon.ico
-  runAfterFinish: true
-  deleteAppDataOnUninstall: false
-  # Registers scoped Windows Firewall allow rules for node-daemon.exe (TCP 3031) & Companion HTTPS (TCP 3001)
-  include: build/installer.nsh
-
-portable:
-  artifactName: "\${productName}-Portable-\${version}-\${arch}.\${ext}"
-
-# Personal user-data always stays isolated in %LOCALAPPDATA%\\ML-PoolOps\\user-data\\
-# Build on Windows 11: npm install && npm run dist:win`,
     },
   ];
 }

@@ -7,7 +7,6 @@ import {
   Leaf,
   Lock,
   MemoryStick,
-  Play,
   ShieldAlert,
   Sliders,
 } from 'lucide-react';
@@ -19,19 +18,10 @@ import {
   type ResourceHealthLevel,
 } from '../shared/types';
 
-export type ResourceGuardDrillType =
-  | 'normal'
-  | 'high_ram_warning'
-  | 'low_disk_warning'
-  | 'low_disk_emergency_brake'
-  | 'heavy_initial_sync'
-  | 'simulate_8gb_pc';
-
 interface PcResourceGuardCardProps {
   guard: PcResourceGuardState;
   isMainnet?: boolean;
   onUpdateConfig: (partial: Partial<PcResourceGuardState['config']>) => Promise<void>;
-  onTriggerDrill: (drill: ResourceGuardDrillType) => Promise<void>;
 }
 
 function getBarTone(level: ResourceHealthLevel): {
@@ -125,7 +115,6 @@ export function PcResourceGuardCard({
   guard,
   isMainnet = false,
   onUpdateConfig,
-  onTriggerDrill,
 }: PcResourceGuardCardProps) {
   const { metrics, hardwareLimit, cpuThrottling, lowDiskBrake, config, warnings } = guard;
   const [confirmUnrestrictedOpen, setConfirmUnrestrictedOpen] = useState(false);
@@ -240,15 +229,6 @@ export function PcResourceGuardCard({
               </p>
             </div>
           </div>
-          {metrics.telemetrySource === 'drill_override' && (
-            <button
-              type="button"
-              onClick={() => void onTriggerDrill('normal')}
-              className="rounded-md bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
-            >
-              Reset to Live OS
-            </button>
-          )}
         </div>
       )}
 
@@ -679,41 +659,6 @@ export function PcResourceGuardCard({
         </div>
       </div>
 
-      {/* Interactive PC Resource Guard Verification Drills */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-[#0b1120] px-4 py-3">
-        <div className="text-[11px] text-slate-400">
-          <span className="font-semibold text-slate-200">Test PC Resource Guard Safeguards:</span>{' '}
-          Safely preview how alerts, Below-Normal CPU priority, RAM caps, and the 5 GB brake respond.
-        </div>
-        <div className="flex flex-wrap gap-1.5">
-          {(
-            [
-              ['normal', 'Live OS Telemetry', 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'],
-              ['high_ram_warning', 'RAM > 85% Warn', 'border-amber-500/40 bg-amber-500/10 text-amber-200'],
-              ['low_disk_warning', 'SSD < 15 GB Warn', 'border-amber-500/40 bg-amber-500/10 text-amber-200'],
-              ['low_disk_emergency_brake', 'SSD < 5 GB Brake', 'border-rose-500/45 bg-rose-500/15 text-rose-300'],
-              ['heavy_initial_sync', 'Heavy Sync Throttle', 'border-sky-500/40 bg-sky-500/10 text-sky-200'],
-              ['simulate_8gb_pc', '8 GB / 4T PC Drill', 'border-slate-700 bg-slate-800 text-slate-200'],
-            ] as Array<[ResourceGuardDrillType, string, string]>
-          ).map(([id, label, tone]) => (
-            <button
-              key={id}
-              type="button"
-              disabled={isMainnet && id !== 'normal'}
-              title={
-                isMainnet && id !== 'normal'
-                  ? 'Simulation drills are locked while Live Mainnet is active'
-                  : undefined
-              }
-              onClick={() => void onTriggerDrill(id)}
-              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40 ${tone}`}
-            >
-              <Play className="h-2.5 w-2.5" />
-              <span>{label}</span>
-            </button>
-          ))}
-        </div>
-      </div>
       {/* Confirmation Modal: Unrestricted PC Safety Tier */}
       {confirmUnrestrictedOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">

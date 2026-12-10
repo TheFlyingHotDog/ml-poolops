@@ -1,17 +1,12 @@
-import { hudFetch } from '../lib/api';
 import { writeClipboardTextSafe } from '../lib/clipboard';
-import { StageAndVerifyPanel } from './StageAndVerifyPanel';
-import React from 'react';
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
   Copy,
   Cpu,
-  Download,
   ExternalLink,
   Lock,
-  Play,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -22,13 +17,6 @@ import type { CoreSwapPhase, FullStackUpdateState } from '../shared/types';
 const ML_POOLOPS_RELEASES_URL = 'https://github.com/TheFlyingHotDog/ml-poolops/releases';
 const MINTLAYER_CORE_RELEASES_URL = 'https://github.com/mintlayer/mintlayer-core/releases';
 
-export type UpdateDrillType =
-  | 'routine_core_swap'
-  | 'failed_health_rollback'
-  | 'hard_fork_pause'
-  | 'app_self_update'
-  | 'staged_sha_mismatch';
-
 interface FullStackUpdateCardProps {
   updater: FullStackUpdateState;
   isMainnet?: boolean;
@@ -37,10 +25,6 @@ interface FullStackUpdateCardProps {
     autoRollbackOnFailure?: boolean;
   }) => Promise<void>;
   onCheckAndApplyNow: () => Promise<void>;
-  onApplyCoreSwap: () => Promise<void>;
-  onApplyAppSelfUpdate: () => Promise<void>;
-  onRollbackNow: () => Promise<void>;
-  onTriggerDrill: (drill: UpdateDrillType) => Promise<void>;
 }
 
 const SWAP_PIPELINE_STEPS: Array<{
@@ -95,131 +79,11 @@ const SWAP_PIPELINE_STEPS: Array<{
   },
 ];
 
-interface PlainEnglishComponentCard {
-  id: string;
-  friendlyName: string;
-  currentVersion: string;
-  latestVersion: string;
-  status: string;
-  requiresRestart: boolean;
-  plainEnglishNotice: string;
-}
-
-function formatFriendlyUpdateBadge(status: string): string {
-  switch (status) {
-    case 'up_to_date':
-      return 'Up to Date';
-    case 'waiting_for_safe_window':
-      return 'Waiting for Safe Moment';
-    case 'ready_to_apply':
-      return 'Update Notice';
-    case 'applied':
-      return 'Updated';
-    case 'blocked_safety_check':
-      return 'Safety Check Blocked';
-    case 'rolled_back':
-      return 'Restored';
-    default:
-      return 'Monitored';
-  }
-}
-
-function formatComponentDeliveryNote(card: PlainEnglishComponentCard): string {
-  switch (card.id) {
-    case 'protocol_config':
-      return 'Local settings only';
-    case 'mintlayer_core_binaries':
-      return 'PowerShell patch script or manual ZIP';
-    case 'app_bundle':
-      return 'GitHub Releases installer';
-    case 'electron_shell':
-      return 'GitHub Releases installer';
-    default:
-      return card.requiresRestart ? 'Manual install / restart' : 'Local configuration';
-  }
-}
-
-function getComponentBadgeTone(status: string): string {
-  switch (status) {
-    case 'blocked_safety_check':
-      return 'border-rose-500/40 bg-rose-500/15 text-rose-300';
-    case 'waiting_for_safe_window':
-    case 'ready_to_apply':
-    case 'rolled_back':
-      return 'border-amber-500/40 bg-amber-500/15 text-amber-200';
-    default:
-      return 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300';
-  }
-}
-
-function ComponentUpdateCardsSection() {
-  const [cards, setCards] = React.useState<PlainEnglishComponentCard[]>([]);
-
-  React.useEffect(() => {
-    let active = true;
-    const loadCards = async () => {
-      try {
-        const res = await hudFetch('/api/updates/components');
-        if (!res.ok) return;
-        const data = await res.json();
-        if (active && data?.ok && Array.isArray(data.components)) {
-          setCards(data.components);
-        }
-      } catch {
-        // Non-fatal while server starts up
-      }
-    };
-    void loadCards();
-    const timer = window.setInterval(() => {
-      void loadCards();
-    }, 10_000);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, []);
-
-  if (cards.length === 0) return null;
-
-  return (
-    <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
-      {cards.map((card) => (
-        <div
-          key={card.id}
-          className="rounded-xl border border-slate-700/70 bg-slate-900/60 p-4 shadow-sm"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <h4 className="min-w-0 truncate text-sm font-semibold text-slate-100">
-              {card.friendlyName}
-            </h4>
-            <span
-              className={`shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${getComponentBadgeTone(card.status)}`}
-            >
-              {formatFriendlyUpdateBadge(card.status)}
-            </span>
-          </div>
-          <p className="mt-1.5 text-xs text-slate-300 leading-relaxed">
-            {card.plainEnglishNotice}
-          </p>
-          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-            <span className="font-mono">Current: {card.currentVersion}</span>
-            <span className="text-right">{formatComponentDeliveryNote(card)}</span>
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
-
 export function FullStackUpdateCard({
   updater,
   isMainnet = false,
   onUpdateSettings,
   onCheckAndApplyNow,
-  onApplyCoreSwap,
-  onApplyAppSelfUpdate,
-  onRollbackNow,
-  onTriggerDrill,
 }: FullStackUpdateCardProps) {
   const [checking, setChecking] = useState(false);
   const [copiedVerifyCmd, setCopiedVerifyCmd] = useState(false);
@@ -494,16 +358,6 @@ export function FullStackUpdateCard({
                 <span>Mintlayer Core Releases</span>
                 <ExternalLink className="h-3.5 w-3.5" />
               </a>
-              {!isMainnet && (
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => void onApplyCoreSwap()}
-                  className="shrink-0 rounded-lg border border-rose-400/50 bg-rose-500/20 px-3.5 py-2 text-xs font-semibold text-rose-100 whitespace-nowrap hover:bg-rose-500/30 disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  Simulate Hard-Fork Swap Drill ({core.latestVersion})
-                </button>
-              )}
             </div>
           </div>
         </div>
@@ -593,18 +447,6 @@ export function FullStackUpdateCard({
                   : `Tracked ${core.installedVersion} (not verified on disk)`}
               </div>
             </div>
-            {core.previousVersion && !isMainnet && (
-              <button
-                type="button"
-                data-help="auto_rollback_lock"
-                disabled={isBusy}
-                onClick={() => void onRollbackNow()}
-                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#0b1120] px-2.5 py-1 text-[11px] font-medium text-slate-300 whitespace-nowrap hover:border-amber-500/50 hover:text-amber-200 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <RotateCcw className="h-3 w-3" />
-                <span>Simulate Rollback to {core.previousVersion}</span>
-              </button>
-            )}
           </div>
 
           {/* 5-Stage Swap Pipeline Bar (Only shows completed green stages when a drill/swap actually ran) */}
@@ -714,7 +556,7 @@ export function FullStackUpdateCard({
                       : 'Verify via Updater Script or Get-FileHash'
                     : core.sha256Verified
                       ? `Simulated Pass (${core.stagedArchiveSha256?.slice(0, 12).toUpperCase() || 'OK'})`
-                      : 'Run Simulation Drill or Verify Externally'}
+                      : 'Verify via Updater Script or Get-FileHash'}
               </span>
             </div>
           </div>
@@ -748,17 +590,6 @@ export function FullStackUpdateCard({
                 <span>Open GitHub Releases</span>
                 <ExternalLink className="h-3 w-3" />
               </a>
-              {!isMainnet && (
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => void onApplyAppSelfUpdate()}
-                  className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-[#0b1120] px-2.5 py-1 text-[11px] font-medium text-slate-300 whitespace-nowrap hover:border-sky-500/50 hover:text-sky-200 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  <Download className="h-3 w-3" />
-                  <span>Simulate App Drill</span>
-                </button>
-              )}
             </div>
           </div>
 
@@ -839,56 +670,6 @@ export function FullStackUpdateCard({
           </div>
         </div>
       </div>
-
-      {/* Interactive Simulation-Only Update & Rollback Safety Drills */}
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-800 pt-3.5">
-        <span className="text-[11px] text-slate-400">
-          {isMainnet
-            ? 'Simulation update drills are locked while Live Mainnet is active (no disk binaries or app files are modified):'
-            : 'Simulation-only update safety drills (models swap, hard-fork pause, rollback & SHA-256 reject without modifying disk binaries):'}
-        </span>
-        <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            disabled={isBusy || isMainnet}
-            onClick={() => void onTriggerDrill('routine_core_swap')}
-            className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 whitespace-nowrap hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <Play className="h-3 w-3" />
-            <span>Simulate Core Swap</span>
-          </button>
-          <button
-            type="button"
-            disabled={isBusy || isMainnet}
-            onClick={() => void onTriggerDrill('failed_health_rollback')}
-            className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200 whitespace-nowrap hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <Play className="h-3 w-3" />
-            <span>Simulate Failed-Health Rollback</span>
-          </button>
-          <button
-            type="button"
-            disabled={isBusy || isMainnet}
-            onClick={() => void onTriggerDrill('hard_fork_pause')}
-            className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 whitespace-nowrap hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <Play className="h-3 w-3" />
-            <span>Simulate Hard-Fork Pause</span>
-          </button>
-          <button
-            type="button"
-            disabled={isBusy || isMainnet}
-            onClick={() => void onTriggerDrill('staged_sha_mismatch')}
-            className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 whitespace-nowrap hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <Play className="h-3 w-3" />
-            <span>Simulate SHA-256 Reject</span>
-          </button>
-        </div>
-      </div>
-
-      <ComponentUpdateCardsSection />
-      {!isMainnet && <StageAndVerifyPanel isMainnet={isMainnet} />}
     </section>
   );
 }

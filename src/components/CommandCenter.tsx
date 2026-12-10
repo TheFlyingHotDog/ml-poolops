@@ -1087,35 +1087,6 @@ export function CommandCenter({
 
             {openAccordion === 'reward_mode' && (
               <div className="space-y-4 border-t border-slate-800 px-4 py-4 text-xs">
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    disabled={strategyBusy}
-                    data-help="strategy_sweep"
-                    onClick={() => void runStrategyModeSwitch('sweep_to_wallet')}
-                    className={`rounded-lg border px-3 py-2 text-xs font-semibold transition-colors disabled:opacity-50 ${
-                      rs.mode === 'sweep_to_wallet'
-                        ? 'border-sky-500/60 bg-sky-500/15 text-sky-300'
-                        : 'border-slate-700 bg-[#0b1120] text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    Sweep Mode
-                  </button>
-                  <button
-                    type="button"
-                    disabled={strategyBusy}
-                    data-help="strategy_hold_grow"
-                    onClick={() => void runStrategyModeSwitch('hold_and_accumulate')}
-                    className={`rounded-lg border px-3 py-2 text-xs font-semibold transition-colors disabled:opacity-50 ${
-                      rs.mode === 'hold_and_accumulate'
-                        ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
-                        : 'border-slate-700 bg-[#0b1120] text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    Hold &amp; Accumulate
-                  </button>
-                </div>
-
                 {/* Auto-Adjust Thresholds with ML Price + Live/Cached Price & Sim Price Multiplier */}
                 <div className="space-y-2.5 rounded-lg border border-slate-800 bg-[#0b1120] p-3">
                   <div
@@ -2297,7 +2268,7 @@ export function CommandCenter({
                   onClick={() => onNavigateTab('protection')}
                   className="inline-flex items-center gap-1 text-xs font-medium text-sky-400 hover:text-sky-300"
                 >
-                  <span>Open full PC Resource Guard &amp; Auto-Updater</span>
+                  <span>Open full PC Resource Guard &amp; Update Monitor</span>
                   <ArrowRight className="h-3.5 w-3.5" />
                 </button>
               </div>

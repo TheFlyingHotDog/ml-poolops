@@ -1,9 +1,7 @@
 import {
   AlertTriangle,
   CheckCircle2,
-  Download,
   RefreshCw,
-  RotateCcw,
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
@@ -13,22 +11,14 @@ interface StartupControllerCardProps {
   controller: StartupControllerState;
   isMainnet?: boolean;
   compact?: boolean;
-  onRetryDownload: () => Promise<void>;
-  onGracefulRestart: () => Promise<void>;
   onSetAuthMode: (mode: WalletRpcAuthMode) => Promise<void>;
-  onSimulateHashMismatch: () => Promise<void>;
-  onSimulateNodeCrash: () => Promise<void>;
 }
 
 export function StartupControllerCard({
   controller,
   isMainnet = false,
   compact = false,
-  onRetryDownload,
-  onGracefulRestart,
   onSetAuthMode,
-  onSimulateHashMismatch,
-  onSimulateNodeCrash,
 }: StartupControllerCardProps) {
   const isError = controller.phase === 'error_hash_mismatch';
   const isBusy =
@@ -92,41 +82,9 @@ export function StartupControllerCard({
           </div>
           <p className="text-xs leading-relaxed text-slate-400">{controller.statusHeadline}</p>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {isError && !isMainnet ? (
-            <button
-              type="button"
-              onClick={() => void onRetryDownload()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>Simulate Retry Download</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={isBusy || isMainnet}
-              title={
-                isMainnet
-                  ? 'Live daemon restarts are managed externally by ml-poolops-watchdog.ps1 or manually (wallet-rpc-daemon first, then node-daemon) so the app never interrupts live block signing unexpectedly.'
-                  : 'Run a Simulation Mode drill stopping wallet-rpc-daemon first, then node-daemon, and relaunching in sync order'
-              }
-              onClick={() => void onGracefulRestart()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0b1120] px-3 py-1.5 text-xs font-medium text-slate-200 whitespace-nowrap hover:border-slate-500 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <RotateCcw className={`h-3.5 w-3.5 ${isBusy ? 'animate-spin' : ''}`} />
-              <span>
-                {isMainnet
-                  ? 'Graceful Restart (Disabled on Mainnet)'
-                  : 'Simulate Graceful Restart (Wallet -> Node)'}
-              </span>
-            </button>
-          )}
-        </div>
       </div>
 
-      {/* Plain-English SHA-256 Hash Mismatch Error Banner with Retry Download */}
+      {/* Plain-English SHA-256 Hash Mismatch Error Banner */}
       {isError && controller.binaryInstaller.errorMessage && (
         <div className="mt-4 flex flex-wrap items-start justify-between gap-4 rounded-lg border border-rose-500/40 bg-rose-950/35 p-4 text-xs text-rose-100">
           <div className="flex items-start gap-2.5">
@@ -146,15 +104,6 @@ export function StartupControllerCard({
               )}
             </div>
           </div>
-          {!isMainnet && (
-            <button
-              type="button"
-              onClick={() => void onRetryDownload()}
-              className="shrink-0 rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
-            >
-              Simulate Retry Download
-            </button>
-          )}
         </div>
       )}
 
@@ -280,7 +229,7 @@ export function StartupControllerCard({
             <div className="break-all text-sky-300">{controller.walletPhase.cliPreview}</div>
           </div>
 
-          {/* Graceful Shutdown Order & Crash/Hash-Failure Verification Drills */}
+          {/* Graceful Shutdown Order Rule */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <div className="text-[11px] text-slate-400">
               Shutdown Order Rule:{' '}
@@ -293,27 +242,6 @@ export function StartupControllerCard({
                   {new Date(controller.lastShutdownOrder.nodeStoppedSecondAt).toLocaleTimeString()})
                 </span>
               )}
-            </div>
-
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={isMainnet}
-                title={isMainnet ? 'Simulation drills are locked while Live Mainnet is active' : undefined}
-                onClick={() => void onSimulateNodeCrash()}
-                className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200 whitespace-nowrap hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                Simulate Node Crash Recovery
-              </button>
-              <button
-                type="button"
-                disabled={isMainnet}
-                title={isMainnet ? 'Simulation drills are locked while Live Mainnet is active' : undefined}
-                onClick={() => void onSimulateHashMismatch()}
-                className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 whitespace-nowrap hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                Simulate SHA-256 Hash Abort
-              </button>
             </div>
           </div>
         </div>

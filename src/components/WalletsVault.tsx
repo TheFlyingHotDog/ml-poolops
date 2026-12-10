@@ -9,6 +9,7 @@ import {
   EyeOff,
   FileCheck2,
   FolderLock,
+  FolderOpen,
   KeyRound,
   Lock,
   Radio,
@@ -885,7 +886,6 @@ export function WalletsVault({ state, noviceMode, onStateChange }: WalletsVaultP
     text: string;
   } | null>(null);
 
-  const [scanningShareable, setScanningShareable] = useState(false);
   const [regeneratingVault, setRegeneratingVault] = useState(false);
 
   const mainTrimmed = mainAddr.trim();
@@ -1411,23 +1411,6 @@ export function WalletsVault({ state, noviceMode, onStateChange }: WalletsVaultP
       }
     };
   }, []);
-
-  const handleRunShareabilityScan = () =>
-    runVaultMutation('shareability_scan', async () => {
-      setScanningShareable(true);
-      setVaultActionMsg(null);
-      try {
-        const res = await api.runShareabilityScan();
-        onStateChange(res.state);
-      } catch (err) {
-        setVaultActionMsg({
-          type: 'err',
-          text: err instanceof Error ? err.message : 'Shareability scan failed.',
-        });
-      } finally {
-        setScanningShareable(false);
-      }
-    });
 
   const handleRunVaultIntegrityCheck = () =>
     runVaultMutation('vault_integrity_check', async () => {
@@ -3863,53 +3846,47 @@ export function WalletsVault({ state, noviceMode, onStateChange }: WalletsVaultP
         </div>
       </div>
 
-      {/* Section 4: Zero-Personal-Data Privacy & Shareability Check */}
+      {/* Section 4: Local Data & Vault Storage */}
       <section className="space-y-4 rounded-xl border border-slate-800 bg-[#111827] p-5">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
           <div className="flex items-center gap-2">
             <FolderLock className="h-4 w-4 text-emerald-400" />
             <div>
               <h2 className="font-display text-base font-semibold text-white">
-                Privacy &amp; Shareability Check (Multi-User Safe Packaging)
+                Local Data &amp; Vault Storage
               </h2>
               <p className="text-xs text-slate-400">
-                Confirms zero personal wallets, keys, registry records, or secrets exist inside the app directory so you can safely share the project folder or Windows 11 installer.
+                Your encrypted vaults, pool registries, profile settings, and RPC cookies stay isolated under %LOCALAPPDATA%\ML-PoolOps\user-data\ — completely outside the application folder.
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setConfirmRegenerateLocalVault(true)}
-              disabled={regeneratingVault || anyVaultMutationBusy || state.mode === 'mainnet'}
-              title={
-                state.mode === 'mainnet'
-                  ? 'Disabled in Live Mainnet mode'
-                  : 'Overwrite local simulation .mlvault keys with fresh entropy'
-              }
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 whitespace-nowrap hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <KeyRound className="h-3.5 w-3.5 text-sky-400" />
-              <span>
-                {regeneratingVault ? 'Generating…' : 'Generate Fresh Local Keys'}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              data-help="privacy_shareability_check"
-              onClick={() => void handleRunShareabilityScan()}
-              disabled={scanningShareable || anyVaultMutationBusy}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white whitespace-nowrap hover:bg-emerald-500 disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${scanningShareable ? 'animate-spin' : ''}`} />
-              <span>
-                {scanningShareable
-                  ? 'Scanning App Folder…'
-                  : 'Verify Clean Shareable Package'}
-              </span>
-            </button>
+            {typeof window !== 'undefined' &&
+              typeof window.mlDesktop?.openUserDataFolder === 'function' && (
+                <button
+                  type="button"
+                  onClick={() => void window.mlDesktop?.openUserDataFolder?.()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs font-semibold text-emerald-200 whitespace-nowrap hover:bg-emerald-500/25"
+                >
+                  <FolderOpen className="h-3.5 w-3.5 text-emerald-300" />
+                  <span>Open Folder</span>
+                </button>
+              )}
+            {state.mode !== 'mainnet' && (
+              <button
+                type="button"
+                onClick={() => setConfirmRegenerateLocalVault(true)}
+                disabled={regeneratingVault || anyVaultMutationBusy}
+                title="Overwrite local simulation .mlvault keys with fresh entropy"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 whitespace-nowrap hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <KeyRound className="h-3.5 w-3.5 text-sky-400" />
+                <span>
+                  {regeneratingVault ? 'Generating…' : 'Generate Fresh Local Keys'}
+                </span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -3963,62 +3940,6 @@ export function WalletsVault({ state, noviceMode, onStateChange }: WalletsVaultP
             ))}
           </div>
         </div>
-
-        {/* Scan Result Checklist */}
-        {state.lastShareabilityScan && (
-          <div className="space-y-3">
-            <div
-              className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-4 py-3 text-xs ${
-                state.lastShareabilityScan.clean
-                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
-                  : 'border-rose-500/45 bg-rose-500/10 text-rose-200'
-              }`}
-            >
-              <div className="flex items-center gap-2 font-semibold">
-                {state.lastShareabilityScan.clean ? (
-                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-                ) : (
-                  <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
-                )}
-                <span>{state.lastShareabilityScan.summaryBanner}</span>
-              </div>
-              <span className="font-mono text-[11px] text-slate-300">
-                {state.lastShareabilityScan.scannedFileCount} files scanned ·{' '}
-                {new Date(state.lastShareabilityScan.scannedAt).toLocaleTimeString()}
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-              {state.lastShareabilityScan.checks.map((chk) => (
-                <div
-                  key={chk.id}
-                  className={`rounded-lg border px-3.5 py-2.5 text-xs ${
-                    chk.passed
-                      ? 'border-slate-800 bg-[#0b1120]'
-                      : 'border-rose-500/45 bg-rose-950/20'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-white">{chk.label}</span>
-                    <span
-                      className={`shrink-0 font-mono text-[11px] font-semibold ${
-                        chk.passed ? 'text-emerald-400' : 'text-rose-400'
-                      }`}
-                    >
-                      {chk.passed ? 'PASS' : 'ACTION NEEDED'}
-                    </span>
-                  </div>
-                  <p className="mt-1 text-[11px] leading-relaxed text-slate-400">{chk.detail}</p>
-                  {chk.offendingPaths.length > 0 && (
-                    <div className="mt-1.5 rounded bg-rose-950/50 px-2 py-1 font-mono text-[11px] text-rose-300 break-all">
-                      {chk.offendingPaths.join(' · ')}
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
       </section>
 
       {/* Confirmation Modal: Broadcast Signed Mainnet Transaction */}

@@ -31,11 +31,8 @@ import {
   type OrchestratorState,
   type SimSpeed,
   type StakingPool,
-  type WalletRpcAuthMode,
 } from '../shared/types';
-import { ConfigSyncCard } from './ConfigSyncCard';
 import { NoviceTerm } from './NoviceTerm';
-import { StartupControllerCard } from './StartupControllerCard';
 
 type CameraPreset = 'overview' | 'core' | 'selected' | 'top';
 type LayoutMode = 'rings' | 'grid';
@@ -88,14 +85,6 @@ interface FleetTopology3DProps {
       | 'simulate_surge'
       | 'simulate_outflow'
   ) => Promise<boolean | void> | void;
-  onRedetectConfigSync: () => Promise<void>;
-  onApplyCoreUpdate: () => Promise<void>;
-  onOpenProtectionTab: () => void;
-  onRetryBinaryDownload: () => Promise<void>;
-  onGracefulRestart: () => Promise<void>;
-  onSetAuthMode: (mode: WalletRpcAuthMode) => Promise<void>;
-  onSimulateHashMismatch: () => Promise<void>;
-  onSimulateNodeCrash: () => Promise<void>;
   onToggleEcoMode: (enabled: boolean) => Promise<void>;
 }
 
@@ -692,14 +681,6 @@ export function FleetTopology3D({
   onSetPoolCount,
   onCreateMainnetPoolConfirmed,
   onPoolAction,
-  onRedetectConfigSync,
-  onApplyCoreUpdate,
-  onOpenProtectionTab,
-  onRetryBinaryDownload,
-  onGracefulRestart,
-  onSetAuthMode,
-  onSimulateHashMismatch,
-  onSimulateNodeCrash,
   onToggleEcoMode,
 }: FleetTopology3DProps) {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
@@ -2821,28 +2802,6 @@ export function FleetTopology3D({
           )}
         </div>
       </section>
-
-      {/* 4-Step Zero-CLI Binary Verification & Sync-Order Startup Progress */}
-      <StartupControllerCard
-        controller={state.startupController}
-        isMainnet={state.mode === 'mainnet'}
-        compact
-        onRetryDownload={onRetryBinaryDownload}
-        onGracefulRestart={onGracefulRestart}
-        onSetAuthMode={onSetAuthMode}
-        onSimulateHashMismatch={onSimulateHashMismatch}
-        onSimulateNodeCrash={onSimulateNodeCrash}
-      />
-
-      {/* Plain-English Connection & Config Sync Status Card right in the main HUD */}
-      <ConfigSyncCard
-        configSync={state.configSync}
-        isMainnet={state.mode === 'mainnet'}
-        compact
-        onRedetectAndSync={onRedetectConfigSync}
-        onApplyCoreUpdate={onApplyCoreUpdate}
-        onOpenProtectionTab={onOpenProtectionTab}
-      />
 
       {/* Explicit Confirmation Modal: Live Mainnet Pool RPC Action (Harvest / Pause / Resume) */}
       {confirmLivePoolAction && (

@@ -232,7 +232,12 @@ export function runShareabilityScan(userDataStore: LocalUserDataStore): Shareabi
       }
 
       // Check 3: wallet DBs, RPC cookie files, plaintext recovery sheets
-      if (isWalletDbOrCookieFile(entry.name)) {
+      // Narrowly exempt Chromium's standard top-level ICU data table (icudtl.dat)
+      // in packaged Electron installs — never exempt wallet.dat, nested */icudtl.dat,
+      // or non-packaged repo files.
+      const isElectronBundledIcuData =
+        isPackagedScan && relPath.toLowerCase() === 'icudtl.dat';
+      if (!isElectronBundledIcuData && isWalletDbOrCookieFile(entry.name)) {
         walletDbAndUserDataPaths.push(relPath);
       }
 

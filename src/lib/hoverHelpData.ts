@@ -10,7 +10,7 @@ export const HOVER_HELP_CATALOG = {
   mode_simulation: {
     title: 'Simulation Mode (Practice)',
     whatItIs: 'A safe practice sandbox using simulated simML balances instead of real Mainnet funds.',
-    whyItMatters: 'Lets you test pool creation, reward strategies, oversaturation timers, and safety drills with zero risk to live ML.',
+    whyItMatters: 'Lets you test pool creation, reward strategies, fees, and oversaturation hold timers with zero risk to live ML.',
     recommended: 'Start here until you are comfortable with every workflow, then switch to Live Mainnet.',
   },
   mode_mainnet: {
@@ -297,16 +297,10 @@ export const HOVER_HELP_CATALOG = {
     whyItMatters: 'Guarantees you actually wrote down your backup phrase instead of skipping past it during setup.',
     recommended: 'Complete this once with your offline written backup—never store your recovery phrase in plain text online.',
   },
-  privacy_shareability_check: {
-    title: 'Verify Clean Shareable Package (Privacy Scan)',
-    whatItIs: 'Scans the entire application folder to confirm zero .mlvault key files, zero .env secrets, zero wallet DBs/cookies, and zero personal mtc1... addresses exist inside.',
-    whyItMatters: 'Gives you instant peace of mind before zipping the project folder or sharing the Windows 11 installer with friends or community members.',
-    recommended: 'Run this quick check right before sharing the app folder or building a distributable Windows installer.',
-  },
   local_appdata_isolation: {
     title: 'Isolated %LOCALAPPDATA%\\ML-PoolOps\\user-data\\ Storage',
     whatItIs: 'Stores all personal wallet addresses, encrypted .mlvault keys, local RPC cookies, and pool logs inside your private Windows user profile—strictly outside the app folder.',
-    whyItMatters: 'Because personal data never lives in the install or source directory, sharing the app or installer can never expose your keys, balances, or addresses.',
+    whyItMatters: 'Keeps your private keys, wallet metadata, and settings completely separate from the application installation folder and safely preserved across ML-PoolOps installer upgrades.',
     recommended: 'Keep default user-profile isolation active and back up your encrypted .mlvault file to offline storage.',
   },
 
@@ -364,12 +358,6 @@ export const HOVER_HELP_CATALOG = {
     recommended: 'Keep ON on desktop PCs (your monitor can still turn off to save power while staking stays live).',
   },
   vpn_drop_guard: {
-    title: 'VPN Drop Guard (Any VPN)',
-    whatItIs: 'Works seamlessly with any Windows 11 VPN (ExpressVPN, NordVPN, Proton VPN, Surfshark, Mullvad, WireGuard, OpenVPN, etc.) or split-tunnel setup—keeping local RPC strictly on 127.0.0.1 loopback and automatically re-seeding Mintlayer peers after tunnel reconnects.',
-    whyItMatters: 'Prevents VPN kill switches or server hops from severing communication between this HUD and your local node/wallet daemons, and recovers peer connections automatically.',
-    recommended: 'Keep ON whether you use any VPN client or a direct connection; 127.0.0.1 loopback routing and peer re-seeding protect uptime without requiring any specific VPN brand.',
-  },
-  expressvpn_drop_guard: {
     title: 'VPN Drop Guard (Any VPN)',
     whatItIs: 'Works seamlessly with any Windows 11 VPN (ExpressVPN, NordVPN, Proton VPN, Surfshark, Mullvad, WireGuard, OpenVPN, etc.) or split-tunnel setup—keeping local RPC strictly on 127.0.0.1 loopback and automatically re-seeding Mintlayer peers after tunnel reconnects.',
     whyItMatters: 'Prevents VPN kill switches or server hops from severing communication between this HUD and your local node/wallet daemons, and recovers peer connections automatically.',
@@ -446,29 +434,6 @@ export const HOVER_HELP_CATALOG = {
     whatItIs: 'Tests any downloaded .mlvault backup file against your backup passphrase using scrypt + AES-256-GCM to confirm it decrypts cleanly and matches your active vault.',
     whyItMatters: 'Proves your offline USB backup file actually works and wasn’t mistyped or corrupted—without printing your secret words.',
     recommended: 'Test every new .mlvault backup file immediately after downloading it.',
-  },
-  smoke_test_runner: {
-    title: '1-Click Automated Pre-Flight & Smoke-Test Runner',
-    whatItIs: 'Runs all 8 end-to-end safety, privacy, vault integrity, failover, update rollback, safeguard, and Mainnet readiness checks automatically in Simulation Mode and restores clean defaults afterward.',
-    whyItMatters: 'Replaces tedious manual drill clicking with a repeatable, timed verification checklist—and refuses to run in Live Mainnet mode so live staking funds are never disturbed.',
-    recommended: 'Run this checklist after any update or before switching from Simulation Mode to Live Mainnet.',
-  },
-  stage_verify_panel: {
-    title: 'Simulation Sandbox: Test SHA-256 Artifact Verification',
-    whatItIs: 'A Simulation-Mode-only test panel that writes a small synthetic payload (<= 256 KB) into your local staging folder and checks its SHA-256 fingerprint — it never installs or alters real Mintlayer Core binaries or ML-PoolOps app files.',
-    whyItMatters: 'Lets you verify that corrupted or mismatched payloads are rejected and deleted before touching anything live.',
-    recommended: 'Use in Simulation Mode to test SHA-256 pass/fail handling; hidden automatically in Live Mainnet.',
-  },
-  stage_compute_sha256: {
-    title: 'Compute SHA-256 from Test Payload',
-    whatItIs: 'Calculates the 64-character SHA-256 hex checksum of the current synthetic test payload right inside your browser.',
-    whyItMatters: 'Lets you quickly generate a matching checksum for a passing sandbox test, or alter one character afterward to test mismatch rejection.',
-    recommended: 'Click once to populate a matching checksum during Simulation testing.',
-  },
-  stage_verify_submit: {
-    title: 'Run Simulation SHA-256 Test',
-    whatItIs: 'Submits the test component, version, synthetic payload, and expected SHA-256 checksum to the local Simulation verifier (disabled on Live Mainnet).',
-    whyItMatters: 'Confirms matching hashes pass verification and mismatched hashes are immediately rejected and deleted without touching real binaries.',
   },
   maintenance_window_panel: {
     title: 'Scheduled Maintenance Window',

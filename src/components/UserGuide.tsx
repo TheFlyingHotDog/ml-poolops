@@ -247,7 +247,7 @@ const GUIDE_SECTIONS: GuideSection[] = [
     stepsTitle: 'ESSENTIAL UPTIME SAFEGUARDS TO ENABLE',
     steps: [
       'Turn on Auto-Resume After Windows Update / Reboot (includes close-to-tray protection), Keep PC Awake While Staking (SetThreadExecutionState), and VPN Drop Guard (Any VPN — works with ExpressVPN, NordVPN, Proton VPN, Mullvad, Surfshark, WireGuard, etc.).',
-      'Complete the 3-step 1-Minute VPN Checkup Card (auto-connect on startup, pin one nearby city, match split-tunneling rules) and run a Simulation Mode recovery drill to preview peer reconnection.',
+      'Complete the 3-step 1-Minute VPN Checkup Card (auto-connect on startup, pin one nearby city, match split-tunneling rules) so your node stays connected across Windows updates and VPN reconnects.',
       'Monitor the System Clock Drift Guard (flags drift over ±2.0s; if Windows Time sync requires Administrator rights, click Sync now in Windows Date & Time) and the 5 GB Low-Disk Emergency Brake (alerts below 15 GB and halts safely below 5 GB free SSD space).',
       'Choose your PC Safety Scaling Tier inside PC Resource Guard: Conservative (default daily-driver headroom, up to 50), Balanced (mixed-use staking PC, up to 120), High Capacity (dedicated shared-daemon staking PC, up to 250), or Unrestricted Custom Override (with live 95% RAM pressure & 5 GB SSD brakes).',
       'Enable 3D Eco Mode (especially above 50 pools) for near-zero GPU usage while leaving ML-PoolOps running 24/7 in the background or system tray.',
@@ -304,8 +304,8 @@ const GUIDE_SECTIONS: GuideSection[] = [
     stepNumber: 12,
     category: 'tax_troubleshooting',
     categoryLabel: 'Tax & Troubleshooting',
-    title: 'Step 12 — Troubleshooting, 12- vs 24-Word Seed FAQ & Privacy Scanner',
-    subtitle: 'Quick answers to common setup issues and pre-share privacy verification',
+    title: 'Step 12 — Troubleshooting & 12- vs 24-Word Seed FAQ',
+    subtitle: 'Quick answers to common setup, sync, and seed recovery questions',
     overview:
       'Most operational issues trace back to one of five quick checks: locked hot wallet, offline local daemon, insufficient spendable ML fee buffer, unsynced Windows clock, or a Mintlayer Core release outside the tested compatibility range.',
     stepsTitle: 'QUICK DIAGNOSTICS & FAQ',
@@ -315,12 +315,11 @@ const GUIDE_SECTIONS: GuideSection[] = [
       'Banner says Core Outside Tested Range or ML-PoolOps Update Available: Open PC & VPN Protection -> Mintlayer Core & ML-PoolOps Update Monitor, download the latest installer and SHA256SUMS.txt from github.com/TheFlyingHotDog/ml-poolops/releases, verify the SHA-256 hash, and install the update before upgrading Mintlayer Core.',
       'Why is my PC Hot Wallet 24 words while Mintlayer AIO / Mojito default to 12 words? Mintlayer Core wallet-rpc-daemon generates 24-word (256-bit) BIP-39 seeds by default, while Mintlayer AIO defaults to 12 words (128-bit). Both Mintlayer AIO and Mintlayer Core restore either 12-word or 24-word phrases seamlessly.',
       'Pool did not auto-launch: Verify Autopilot: ON, mode is Live Mainnet, active pools < Max Pool Cap, launch behavior is Auto-Launch, and confirmed Account 0 balance >= pledge + self-delegation + 25 ML fee buffer.',
-      'Run Privacy & Shareability Check -> Verify Clean Shareable Package in Wallets & Keys Vault anytime to confirm zero personal addresses, wallet DBs, or secrets exist inside the app directory.',
     ],
     keyNote:
       'Need a quick guided refresh? Click Launch 5-Step Setup Wizard at the top of this page or toggle Hover Help: ON in the header bar for live tooltips on every control.',
     targetTab: 'vault',
-    actionLabel: 'Open Wallets & Privacy Check',
+    actionLabel: 'Open Wallets & Keys Vault',
   },
 ];
 

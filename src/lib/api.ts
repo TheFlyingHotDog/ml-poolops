@@ -399,29 +399,10 @@ export const api = {
     requestJson<OrchestratorState>('/api/vault/generate-fresh', {
       method: 'POST',
     }),
-  runShareabilityScan: () =>
-    requestJson<{
-      report: NonNullable<OrchestratorState['lastShareabilityScan']>;
-      state: OrchestratorState;
-    }>('/api/privacy/scan-shareable', {
-      method: 'POST',
-    }),
-  runAutomatedSmokeTest: () =>
-    requestJson<{
-      report: NonNullable<OrchestratorState['lastSmokeTestReport']>;
-      state: OrchestratorState;
-    }>('/api/smoke-test/run', {
-      method: 'POST',
-    }),
   updateWatchdog: (partial: Partial<OrchestratorState['watchdogConfig']>) =>
     requestJson<OrchestratorState>('/api/watchdog/config', {
       method: 'POST',
       body: JSON.stringify(partial),
-    }),
-  triggerDrill: (drill: 'windows_reboot' | 'vpn_drop' | 'expressvpn_drop') =>
-    requestJson<OrchestratorState>('/api/watchdog/drill', {
-      method: 'POST',
-      body: JSON.stringify({ drill }),
     }),
   getWindowsArtifacts: () =>
     requestJson<{
@@ -435,35 +416,11 @@ export const api = {
     }>('/api/windows-artifacts'),
   redetectConfigSync: () =>
     requestJson<OrchestratorState>('/api/config-sync/redetect', { method: 'POST' }),
-  checkCoreUpdates: () =>
-    requestJson<OrchestratorState>('/api/config-sync/check-updates', { method: 'POST' }),
-  setCoreAutoUpdate: (enabled: boolean) =>
-    requestJson<OrchestratorState>('/api/config-sync/auto-update', {
-      method: 'POST',
-      body: JSON.stringify({ enabled }),
-    }),
-  applyCoreUpdate: () =>
-    requestJson<OrchestratorState>('/api/config-sync/apply-update', { method: 'POST' }),
-  simulateConfigSync: (
-    scenario: 'port_conflict' | 'indexer_failover' | 'routine_update' | 'mandatory_hard_fork'
-  ) =>
-    requestJson<OrchestratorState>('/api/config-sync/simulate', {
-      method: 'POST',
-      body: JSON.stringify({ scenario }),
-    }),
-  retryBinaryDownload: () =>
-    requestJson<OrchestratorState>('/api/startup/retry-download', { method: 'POST' }),
-  gracefulRestartDaemons: () =>
-    requestJson<OrchestratorState>('/api/startup/graceful-restart', { method: 'POST' }),
   setWalletAuthMode: (authMode: 'cookie_file' | 'user_pass') =>
     requestJson<OrchestratorState>('/api/startup/auth-mode', {
       method: 'POST',
       body: JSON.stringify({ authMode }),
     }),
-  simulateHashMismatch: () =>
-    requestJson<OrchestratorState>('/api/startup/simulate-hash-mismatch', { method: 'POST' }),
-  simulateNodeCrash: () =>
-    requestJson<OrchestratorState>('/api/startup/simulate-node-crash', { method: 'POST' }),
   setFullStackUpdateSettings: (partial: {
     autoInstallEnabled?: boolean;
     autoRollbackOnFailure?: boolean;
@@ -474,43 +431,12 @@ export const api = {
     }),
   checkAndApplyUpdatesNow: () =>
     requestJson<OrchestratorState>('/api/updates/check-and-apply', { method: 'POST' }),
-  applyCoreBinarySwap: () =>
-    requestJson<OrchestratorState>('/api/updates/apply-core', { method: 'POST' }),
-  applyAppSelfUpdate: () =>
-    requestJson<OrchestratorState>('/api/updates/apply-app', { method: 'POST' }),
-  rollbackCoreNow: () =>
-    requestJson<OrchestratorState>('/api/updates/rollback-now', { method: 'POST' }),
-  triggerUpdateDrill: (
-    drill:
-      | 'routine_core_swap'
-      | 'failed_health_rollback'
-      | 'hard_fork_pause'
-      | 'app_self_update'
-      | 'staged_sha_mismatch'
-  ) =>
-    requestJson<OrchestratorState>('/api/updates/drill', {
-      method: 'POST',
-      body: JSON.stringify({ drill }),
-    }),
   updateResourceGuardConfig: (
     partial: Partial<OrchestratorState['resourceGuard']['config']>
   ) =>
     requestJson<OrchestratorState>('/api/resource-guard/config', {
       method: 'POST',
       body: JSON.stringify(partial),
-    }),
-  triggerResourceGuardDrill: (
-    drill:
-      | 'normal'
-      | 'high_ram_warning'
-      | 'low_disk_warning'
-      | 'low_disk_emergency_brake'
-      | 'heavy_initial_sync'
-      | 'simulate_8gb_pc'
-  ) =>
-    requestJson<OrchestratorState>('/api/resource-guard/drill', {
-      method: 'POST',
-      body: JSON.stringify({ drill }),
     }),
   updateSafeguardsConfig: (partial: {
     autoConsolidateEnabled?: boolean;
@@ -538,11 +464,6 @@ export const api = {
   verifyPeerFirewallNow: () =>
     requestJson<OrchestratorState>('/api/safeguards/firewall-check', {
       method: 'POST',
-    }),
-  triggerSafeguardDrill: (drill: 'fragmented_utxos' | 'low_peers' | 'clock_drift') =>
-    requestJson<OrchestratorState>('/api/safeguards/drill', {
-      method: 'POST',
-      body: JSON.stringify({ drill }),
     }),
   downloadTaxCsv: async () => {
     const res = await hudFetch('/api/tax-export/csv');

@@ -2,14 +2,13 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
-  FileSpreadsheet,
   Layers,
   Network,
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
 import { useState } from 'react';
-import { api, formatUsd } from '../lib/api';
+import { api } from '../lib/api';
 import type { OrchestratorState } from '../shared/types';
 
 interface StakingSafeguardsCardProps {
@@ -22,7 +21,6 @@ export function StakingSafeguardsCard({ state, onStateChange }: StakingSafeguard
   const uc = sg.utxoConsolidation;
   const pf = sg.peerFirewall;
   const cd = sg.clockDrift;
-  const tax = sg.taxLedgerSummary;
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -72,33 +70,10 @@ export function StakingSafeguardsCard({ state, onStateChange }: StakingSafeguard
               24/7 Production Staking Safeguards
             </h2>
             <p className="text-xs text-slate-400">
-              Background UTXO consolidation, Windows Firewall &amp; peer monitoring, 6-hour PoS clock drift protection, and 1-click Tax CSV export.
+              Background UTXO consolidation, Windows Firewall &amp; peer monitoring, and 6-hour PoS clock drift protection.
             </p>
           </div>
         </div>
-
-        <button
-          type="button"
-          data-help="tax_csv_export"
-          disabled={busyAction !== null}
-          onClick={() =>
-            void runAction('tax_csv', async () => {
-              await api.downloadTaxCsv();
-              setFeedback({
-                type: 'ok',
-                text: `Exported ${tax.totalEvents} tax & reward records with historical USD values and tx hashes.`,
-              });
-            })
-          }
-          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap hover:bg-emerald-500 disabled:opacity-50"
-        >
-          <FileSpreadsheet className="h-3.5 w-3.5" />
-          <span>
-            {busyAction === 'tax_csv'
-              ? 'Exporting CSV…'
-              : `Export Tax & Reward CSV (${tax.totalEvents})`}
-          </span>
-        </button>
       </div>
 
       {feedback && (
@@ -196,20 +171,6 @@ export function StakingSafeguardsCard({ state, onStateChange }: StakingSafeguard
             >
               {busyAction === 'utxo_now' ? 'Consolidating…' : 'Consolidate Now'}
             </button>
-            <button
-              type="button"
-              disabled={busyAction !== null || state.mode === 'mainnet'}
-              title={state.mode === 'mainnet' ? 'Simulation drills are locked while Live Mainnet is active' : undefined}
-              onClick={() =>
-                void runAction('utxo_drill', async () => {
-                  const next = await api.triggerSafeguardDrill('fragmented_utxos');
-                  onStateChange(next);
-                })
-              }
-              className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 whitespace-nowrap hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              Test Fragmentation
-            </button>
           </div>
         </div>
 
@@ -288,20 +249,6 @@ export function StakingSafeguardsCard({ state, onStateChange }: StakingSafeguard
               className="flex-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-200 whitespace-nowrap hover:bg-emerald-500/25 disabled:opacity-50"
             >
               Verify Firewall &amp; Peers
-            </button>
-            <button
-              type="button"
-              disabled={busyAction !== null || state.mode === 'mainnet'}
-              title={state.mode === 'mainnet' ? 'Simulation drills are locked while Live Mainnet is active' : undefined}
-              onClick={() =>
-                void runAction('low_peer_drill', async () => {
-                  const next = await api.triggerSafeguardDrill('low_peers');
-                  onStateChange(next);
-                })
-              }
-              className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 whitespace-nowrap hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              Test &lt;4 Peers
             </button>
           </div>
         </div>
@@ -404,41 +351,8 @@ export function StakingSafeguardsCard({ state, onStateChange }: StakingSafeguard
             >
               Check Now
             </button>
-            <button
-              type="button"
-              disabled={busyAction !== null || state.mode === 'mainnet'}
-              title={state.mode === 'mainnet' ? 'Simulation drills are locked while Live Mainnet is active' : undefined}
-              onClick={() =>
-                void runAction('clock_drill', async () => {
-                  const next = await api.triggerSafeguardDrill('clock_drift');
-                  onStateChange(next);
-                })
-              }
-              className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 whitespace-nowrap hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              Test &gt;2s Drift
-            </button>
           </div>
         </div>
-      </div>
-
-      {/* Compact Tax & Accounting Readiness Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-[#0b1120] px-4 py-2.5 text-xs">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-300">
-          <span className="font-semibold text-white">Tax &amp; Accounting Ledger:</span>
-          <span className="font-mono text-[11px] text-emerald-300">
-            {tax.harvestCount} harvests ({tax.totalTaxableRewardsMl.toLocaleString()}{' '}
-            {state.mode === 'simulation' ? 'simML' : 'ML'} /{' '}
-            {formatUsd(tax.totalTaxableRewardsUsd)} historical USD)
-          </span>
-          <span className="font-mono text-[11px] text-slate-400">
-            {tax.sweepCount} sweeps · {tax.poolCreationCount} pool launches ·{' '}
-            {tax.decommissionCount} decommissions
-          </span>
-        </div>
-        <span className="font-mono text-[11px] text-slate-500">
-          Includes UTC timestamps, historical USD &amp; tx hashes
-        </span>
       </div>
 
       {/* Explicit Confirmation Modal: Live Mainnet UTXO Consolidation RPC */}

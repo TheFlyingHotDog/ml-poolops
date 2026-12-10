@@ -67,7 +67,7 @@ function loadCompiledElectronMainWithMock(repoRoot: string): CompiledElectronMai
       quit: () => {},
       on: () => {},
       whenReady: () => Promise.resolve(),
-      getVersion: () => '1.4.5',
+      getVersion: () => '1.4.6',
       getPath: () => os.tmpdir(),
       getAppPath: () => repoRoot,
     },
@@ -354,11 +354,17 @@ async function runWave3UiElectronSuite(): Promise<void> {
         'StakingSafeguardsCard.tsx must require explicit confirmation before live Mainnet UTXO consolidation'
       );
 
-      // StartupControllerCard disables Mainnet Graceful Restart button
-      assert.ok(
-        startupCardTsx.includes('disabled={isBusy || isMainnet}') &&
-          startupCardTsx.includes('Graceful Restart (Disabled on Mainnet)'),
-        'StartupControllerCard.tsx must disable Graceful Restart in Live Mainnet mode'
+      // StartupControllerCard removes simulated Graceful Restart & fault-injection drill buttons in v1.4.6
+      assert.equal(
+        startupCardTsx.includes('Graceful Restart'),
+        false,
+        'StartupControllerCard.tsx must not render any simulated Graceful Restart button'
+      );
+      assert.equal(
+        startupCardTsx.includes('Simulate Node Crash') ||
+          startupCardTsx.includes('Simulate SHA-256 Hash Abort'),
+        false,
+        'StartupControllerCard.tsx must not render simulation fault-injection drill buttons'
       );
 
       // WalletsVault in-flight action locks
@@ -427,7 +433,7 @@ async function runWave3UiElectronSuite(): Promise<void> {
       results.push({
         suite: 'P2-5 & P2-9 Live RPC Confirmation Modals, WYSIWYS, Locks & Anti-Clipper',
         detail:
-          'Verified live Mainnet confirmation modals across CommandCenter/FleetTopology3D/StakingSafeguardsCard, writeClipboardTextSafe routing, reviewed pool deploy payload, Cold Decommission SCALE WYSIWYS decoder, vault locks, and Mainnet Graceful Restart disabling.',
+          'Verified live Mainnet confirmation modals across CommandCenter/FleetTopology3D/StakingSafeguardsCard, writeClipboardTextSafe routing, reviewed pool deploy payload, Cold Decommission SCALE WYSIWYS decoder, vault locks, and removal of simulated StartupControllerCard drill buttons.',
       });
     }
 
@@ -590,6 +596,18 @@ async function runWave3UiElectronSuite(): Promise<void> {
         undefined,
         'Unused @google/genai must not exist in package.json devDependencies'
       );
+      for (const unusedPkg of ['motion', 'autoprefixer']) {
+        assert.equal(
+          pkgJson.dependencies?.[unusedPkg],
+          undefined,
+          `Unused package "${unusedPkg}" must not exist in package.json dependencies`
+        );
+        assert.equal(
+          pkgJson.devDependencies?.[unusedPkg],
+          undefined,
+          `Unused package "${unusedPkg}" must not exist in package.json devDependencies`
+        );
+      }
 
       const buildOnlyPkgs = [
         'vite',

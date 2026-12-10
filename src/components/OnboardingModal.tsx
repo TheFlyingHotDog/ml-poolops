@@ -1,4 +1,4 @@
-import { ArrowRight, CheckCircle2, KeyRound, ShieldCheck, Wallet, X } from 'lucide-react';
+import { ArrowRight, CheckCircle2, ShieldCheck, Wallet, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import { readClipboardSafe } from '../lib/clipboard';
@@ -64,7 +64,7 @@ const STEPS: Array<{
     num: 4,
     title: 'Complete Windows 11 Watchdog & 1-Minute VPN Checkup',
     subtitle: 'Prevent missed blocks from overnight Windows updates or VPN reconnects (works with any VPN)',
-    body: 'Enable Auto-Resume After Windows Update / Reboot, Keep PC Awake While Staking, and VPN Drop Guard (strict 127.0.0.1 loopback binding for any VPN client), then complete the 3-step VPN Checkup Card and run a Simulation Mode recovery drill. ML-PoolOps also monitors Mintlayer Core and ML-PoolOps GitHub Releases — community app updates and breaking Core minor, major, or hard-fork upgrades always require your review and a verified download from github.com/TheFlyingHotDog/ml-poolops/releases.',
+    body: 'Enable Auto-Resume After Windows Update / Reboot, Keep PC Awake While Staking, and VPN Drop Guard (strict 127.0.0.1 loopback binding for any VPN client), then complete the 3-step VPN Checkup Card. ML-PoolOps also monitors Mintlayer Core and ML-PoolOps GitHub Releases — community app updates and breaking Core minor, major, or hard-fork upgrades always require your review and a verified download from github.com/TheFlyingHotDog/ml-poolops/releases.',
     checklistKey: 'pcAndVpnCheckupDone',
     targetTab: 'protection',
     actionLabel: 'Open PC & VPN Protection',
@@ -93,9 +93,6 @@ export function OnboardingModal({
   const [pastedField, setPastedField] = useState<'main' | 'cold' | null>(null);
   const [addrStatus, setAddrStatus] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [savingAddrs, setSavingAddrs] = useState(false);
-  const [generatingKeys, setGeneratingKeys] = useState(false);
-  const [confirmFreshKeys, setConfirmFreshKeys] = useState(false);
-  const [keysStatus, setKeysStatus] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   useEffect(() => {
     setMainAddr(state.vault.mainWalletDepositAddress);
@@ -177,35 +174,6 @@ export function OnboardingModal({
     }
   };
 
-  const handleGenerateFreshKeys = async () => {
-    if (state.mode === 'mainnet') {
-      setKeysStatus({
-        type: 'err',
-        text: 'Local simulation .mlvault key regeneration is disabled in Live Mainnet mode.',
-      });
-      setConfirmFreshKeys(false);
-      return;
-    }
-    setGeneratingKeys(true);
-    setKeysStatus(null);
-    try {
-      const next = await api.generateFreshLocalVault();
-      onStateChange(next);
-      setConfirmFreshKeys(false);
-      setKeysStatus({
-        type: 'ok',
-        text: `Generated fresh local keys (Checksum ${next.vault.vaultChecksumSha256.slice(0, 12).toUpperCase()}…). Export a new .mlvault backup before enabling Mainnet.`,
-      });
-    } catch (err) {
-      setKeysStatus({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Failed to generate fresh local vault keys.',
-      });
-    } finally {
-      setGeneratingKeys(false);
-    }
-  };
-
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
       <div className="w-full max-w-xl rounded-xl border border-slate-700 bg-[#111827] shadow-2xl">
@@ -257,72 +225,18 @@ export function OnboardingModal({
           <p className="text-xs font-medium text-sky-300">{step.subtitle}</p>
           <p className="text-sm leading-relaxed text-slate-300">{step.body}</p>
 
-          {/* Interactive Local Key Generation inside Step 2 */}
+          {/* Local Vault Storage Summary inside Step 2 */}
           {step.num === 2 && (
-            <div className="space-y-2.5 rounded-lg border border-slate-800 bg-[#0b1120] p-3.5 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-slate-200">
-                  <ShieldCheck className="h-4 w-4 text-emerald-400" />
-                  <span>
-                    Local Vault Checksum:{' '}
-                    <strong className="font-mono text-emerald-300">
-                      {state.vault.vaultChecksumSha256.slice(0, 12).toUpperCase()}…
-                    </strong>
-                  </span>
-                </div>
-                {!confirmFreshKeys ? (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmFreshKeys(true)}
-                    disabled={generatingKeys || state.mode === 'mainnet'}
-                    title={
-                      state.mode === 'mainnet'
-                        ? 'Disabled in Live Mainnet mode'
-                        : 'Overwrite local simulation .mlvault keys with fresh entropy'
-                    }
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-300 hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <KeyRound className="h-3.5 w-3.5" />
-                    <span>{generatingKeys ? 'Generating…' : 'Generate Fresh Local Keys'}</span>
-                  </button>
-                ) : (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => void handleGenerateFreshKeys()}
-                      disabled={generatingKeys}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
-                    >
-                      <KeyRound className="h-3.5 w-3.5" />
-                      <span>{generatingKeys ? 'Generating…' : 'Confirm Overwrite Local Keys'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={generatingKeys}
-                      onClick={() => setConfirmFreshKeys(false)}
-                      className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-700 disabled:opacity-50"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                )}
+            <div className="space-y-2 rounded-lg border border-slate-800 bg-[#0b1120] p-3.5 text-xs">
+              <div className="flex items-center gap-2 text-slate-200">
+                <ShieldCheck className="h-4 w-4 text-emerald-400" />
+                <span>
+                  Local Vault Checksum:{' '}
+                  <strong className="font-mono text-emerald-300">
+                    {state.vault.vaultChecksumSha256.slice(0, 12).toUpperCase()}…
+                  </strong>
+                </span>
               </div>
-              {confirmFreshKeys && (
-                <div className="rounded-md border border-amber-500/40 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200">
-                  Overwriting the local simulation vault replaces unexported <code>.mlvault</code> keys and resets your 2-word spot-check gate. Live <code>wallet-rpc-daemon</code> hot keys are not affected.
-                </div>
-              )}
-              {keysStatus && (
-                <div
-                  className={
-                    keysStatus.type === 'ok'
-                      ? 'text-emerald-300'
-                      : 'rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-rose-300'
-                  }
-                >
-                  {keysStatus.text}
-                </div>
-              )}
               <div className="text-[11px] text-slate-400">
                 Stored privately in{' '}
                 <span className="font-mono text-slate-300">

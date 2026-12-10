@@ -58,7 +58,7 @@ function loadCompiledElectronMainWithMock(repoRoot: string): CompiledElectronMai
       quit: () => {},
       on: () => {},
       whenReady: () => Promise.resolve(),
-      getVersion: () => '1.4.5',
+      getVersion: () => '1.4.6',
       getPath: () => os.tmpdir(),
       getAppPath: () => repoRoot,
     },
@@ -549,6 +549,184 @@ async function runWave2ElectronHardeningSuite(): Promise<void> {
       results.push({
         suite: '.gitignore build/* Tracking & Zero-Leak Repo Shareability',
         detail: `Confirmed build/installer.nsh is tracked by Git and shareability scan clean (${scan.scannedFileCount} files).`,
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // SUITE 6: v1.4.6 Packaged Electron `icudtl.dat` Exemption & WalletsVault UI Cleanup
+    // -------------------------------------------------------------------------
+    {
+      const prevPackaged = process.env.ML_POOLOPS_PACKAGED;
+      const prevInstallRoot = process.env.ML_POOLOPS_INSTALL_ROOT;
+      const prevSuiteUserData = process.env.ML_POOLOPS_USER_DATA_DIR;
+      const isolatedUserData = path.join(tempRoot, 'v146-isolated-user-data');
+
+      const createPackagedDir = (name: string): string => {
+        const dir = path.join(tempRoot, name);
+        fs.mkdirSync(path.join(dir, 'resources'), { recursive: true });
+        fs.writeFileSync(path.join(dir, 'resources', 'app.asar'), 'asar-placeholder', 'utf8');
+        fs.writeFileSync(path.join(dir, 'icudtl.dat'), 'chromium-icu-data-placeholder', 'utf8');
+        return dir;
+      };
+
+      const createNonPackagedRepoDir = (name: string): string => {
+        const dir = path.join(tempRoot, name);
+        fs.mkdirSync(path.join(dir, 'build'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, '.gitignore'),
+          '*.mlvault\nuser-data/\n.env\n*-rpc-cookie\n*.dat\nbuild/*\n!build/installer.nsh\n',
+          'utf8'
+        );
+        fs.writeFileSync(
+          path.join(dir, 'electron-builder.yml'),
+          'files:\n  - "!**/*.mlvault"\n  - "!**/.env"\n  - "!**/user-data/**"\n',
+          'utf8'
+        );
+        fs.writeFileSync(path.join(dir, 'build', 'installer.nsh'), '; clean installer nsh\n', 'utf8');
+        fs.writeFileSync(path.join(dir, 'icudtl.dat'), 'unexpected-repo-dat-file', 'utf8');
+        return dir;
+      };
+
+      try {
+        // 6a. Packaged Electron dir with top-level icudtl.dat -> clean: true
+        const packagedCleanDir = createPackagedDir('v146-packaged-clean');
+        process.env.ML_POOLOPS_USER_DATA_DIR = isolatedUserData;
+        process.env.ML_POOLOPS_INSTALL_ROOT = packagedCleanDir;
+        process.env.ML_POOLOPS_PACKAGED = '1';
+        const packagedCleanScan = runShareabilityScan(new LocalUserDataStore(packagedCleanDir));
+        assert.equal(
+          packagedCleanScan.clean,
+          true,
+          `Packaged Electron directory with top-level icudtl.dat must return clean: true (got: ${packagedCleanScan.summaryBanner})`
+        );
+
+        // 6b. Packaged Electron dir with wallet.dat -> MUST still return clean: false
+        const packagedWalletDatDir = createPackagedDir('v146-packaged-wallet-dat');
+        fs.writeFileSync(path.join(packagedWalletDatDir, 'wallet.dat'), 'secret-wallet-db', 'utf8');
+        process.env.ML_POOLOPS_INSTALL_ROOT = packagedWalletDatDir;
+        process.env.ML_POOLOPS_PACKAGED = '1';
+        const walletDatScan = runShareabilityScan(new LocalUserDataStore(packagedWalletDatDir));
+        assert.equal(walletDatScan.clean, false, 'Packaged directory with wallet.dat must return clean: false');
+        const walletDbChk = walletDatScan.checks.find((c) => c.id === 'zero-user-data-and-dbs');
+        assert.equal(walletDbChk?.passed, false, 'wallet.dat must fail zero-user-data-and-dbs check');
+        assert.ok(
+          (walletDbChk?.offendingPaths || []).includes('wallet.dat'),
+          `Expected wallet.dat in offendingPaths, got: ${JSON.stringify(walletDbChk?.offendingPaths)}`
+        );
+
+        // 6c. Packaged Electron dir with nested sub/icudtl.dat -> MUST still return clean: false
+        const packagedNestedIcuDir = createPackagedDir('v146-packaged-nested-icu');
+        fs.mkdirSync(path.join(packagedNestedIcuDir, 'sub'), { recursive: true });
+        fs.writeFileSync(path.join(packagedNestedIcuDir, 'sub', 'icudtl.dat'), 'nested-dat', 'utf8');
+        process.env.ML_POOLOPS_INSTALL_ROOT = packagedNestedIcuDir;
+        process.env.ML_POOLOPS_PACKAGED = '1';
+        const nestedIcuScan = runShareabilityScan(new LocalUserDataStore(packagedNestedIcuDir));
+        assert.equal(
+          nestedIcuScan.clean,
+          false,
+          'Packaged directory with nested sub/icudtl.dat must return clean: false'
+        );
+        const nestedChk = nestedIcuScan.checks.find((c) => c.id === 'zero-user-data-and-dbs');
+        assert.equal(nestedChk?.passed, false, 'nested sub/icudtl.dat must fail zero-user-data-and-dbs check');
+        assert.ok(
+          (nestedChk?.offendingPaths || []).includes('sub/icudtl.dat'),
+          `Expected sub/icudtl.dat in offendingPaths, got: ${JSON.stringify(nestedChk?.offendingPaths)}`
+        );
+
+        // 6d. Non-packaged repo dir with top-level icudtl.dat -> MUST still return clean: false
+        const nonPackagedIcuDir = createNonPackagedRepoDir('v146-repo-icudtl');
+        delete process.env.ML_POOLOPS_PACKAGED;
+        process.env.ML_POOLOPS_INSTALL_ROOT = nonPackagedIcuDir;
+        const repoIcuScan = runShareabilityScan(new LocalUserDataStore(nonPackagedIcuDir));
+        assert.equal(
+          repoIcuScan.clean,
+          false,
+          'Non-packaged repository directory containing icudtl.dat must return clean: false'
+        );
+        const repoIcuChk = repoIcuScan.checks.find((c) => c.id === 'zero-user-data-and-dbs');
+        assert.equal(repoIcuChk?.passed, false, 'Non-packaged repo icudtl.dat must fail zero-user-data-and-dbs check');
+        assert.ok(
+          (repoIcuChk?.offendingPaths || []).includes('icudtl.dat'),
+          `Expected icudtl.dat in offendingPaths, got: ${JSON.stringify(repoIcuChk?.offendingPaths)}`
+        );
+      } finally {
+        if (prevPackaged === undefined) delete process.env.ML_POOLOPS_PACKAGED;
+        else process.env.ML_POOLOPS_PACKAGED = prevPackaged;
+        if (prevInstallRoot === undefined) delete process.env.ML_POOLOPS_INSTALL_ROOT;
+        else process.env.ML_POOLOPS_INSTALL_ROOT = prevInstallRoot;
+        if (prevSuiteUserData === undefined) delete process.env.ML_POOLOPS_USER_DATA_DIR;
+        else process.env.ML_POOLOPS_USER_DATA_DIR = prevSuiteUserData;
+      }
+
+      // 6e. Zero developer shareability warning/button UI strings & Tier 1-3 cleanup regressions
+      const walletsVaultSrc = fs.readFileSync(
+        path.join(repoRoot, 'src', 'components', 'WalletsVault.tsx'),
+        'utf8'
+      );
+      assert.equal(
+        walletsVaultSrc.includes('Verify Clean Shareable Package'),
+        false,
+        'WalletsVault.tsx must not contain "Verify Clean Shareable Package" UI string'
+      );
+      assert.equal(
+        walletsVaultSrc.includes('Action Needed Before Sharing'),
+        false,
+        'WalletsVault.tsx must not contain "Action Needed Before Sharing" UI string'
+      );
+      assert.equal(
+        walletsVaultSrc.includes('privacy_shareability_check'),
+        false,
+        'WalletsVault.tsx must not reference removed privacy_shareability_check help key'
+      );
+      assert.ok(
+        walletsVaultSrc.includes('openUserDataFolder'),
+        'WalletsVault.tsx must wire window.mlDesktop?.openUserDataFolder to the Open Folder button'
+      );
+
+      // 6f. Removed dev UI components, dead scripts, bun.lock, and unused npm deps
+      const removedPaths = [
+        'src/components/StageAndVerifyPanel.tsx',
+        'src/components/SmokeTestRunnerCard.tsx',
+        'bun.lock',
+        'scripts/add-component-cards.mjs',
+        'scripts/build-server.mjs',
+        'scripts/expose-update-components.mjs',
+        'scripts/fix-engine-category.mjs',
+        'scripts/fix-main-notice.mjs',
+        'scripts/wire-electron-updater.mjs',
+        'scripts/wire-registry-engine.mjs',
+        'scripts/write-registry.mjs',
+      ];
+      for (const rel of removedPaths) {
+        assert.equal(
+          fs.existsSync(path.join(repoRoot, rel)),
+          false,
+          `Removed v1.4.6 bloat file must not exist: ${rel}`
+        );
+      }
+      const pkgDepsCheck = JSON.parse(
+        fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')
+      ) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      for (const unusedDep of ['motion', 'autoprefixer']) {
+        assert.equal(
+          pkgDepsCheck.dependencies?.[unusedDep],
+          undefined,
+          `Unused dependency "${unusedDep}" must be removed from package.json dependencies`
+        );
+        assert.equal(
+          pkgDepsCheck.devDependencies?.[unusedDep],
+          undefined,
+          `Unused dependency "${unusedDep}" must be removed from package.json devDependencies`
+        );
+      }
+
+      results.push({
+        suite: 'v1.4.6 Packaged Electron icudtl.dat Exemption & Tier 1-3 Cleanup Regressions',
+        detail:
+          'Verified packaged top-level icudtl.dat clean=true, wallet.dat/sub/icudtl.dat/non-packaged icudtl.dat clean=false, WalletsVault openUserDataFolder wiring + zero dev shareability UI, removed dev cards/scripts/bun.lock, and absent motion/autoprefixer deps.',
       });
     }
 
