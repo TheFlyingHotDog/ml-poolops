@@ -16,6 +16,7 @@
         "electron:dev": "npm run build:electron && electron .",
         "predist:win": "npm run build:icons && npm run build:server && npm run build:electron",
         "dist:win": "npm run predist:win && vite build && electron-builder --win --config electron-builder.yml",
+        "release:prep": "node scripts/release-prep.mjs",
         "preview": "vite preview",
         "clean": "node scripts/clean.mjs",
         "lint": "tsc --noEmit"

@@ -666,12 +666,56 @@ async function runWave3UiElectronSuite(): Promise<void> {
         'tsconfig.json must enable "strict": true'
       );
 
+      // Verify frontend code-splitting keeps initial entry bundle lean (<500 KB) by lazy-loading FleetTopology3D
+      const appTsx = fs.readFileSync(path.join(repoRoot, 'src', 'App.tsx'), 'utf8');
+      assert.equal(
+        /^\s*import\s+\{\s*FleetTopology3D\s*\}\s+from\s+['"]\.\/components\/FleetTopology3D['"]/m.test(appTsx),
+        false,
+        'App.tsx must not eagerly import FleetTopology3D (Three.js must be lazy-loaded)'
+      );
+      assert.ok(
+        /lazy\(\s*\(\)\s*=>\s*import\(\s*['"]\.\/components\/FleetTopology3D['"]\s*\)/.test(appTsx),
+        'App.tsx must lazy-load FleetTopology3D via React.lazy'
+      );
+      assert.ok(appTsx.includes('<Suspense'), 'App.tsx must wrap lazy tabs in <Suspense>');
+
+      const distAssetsDir = path.join(repoRoot, 'dist', 'assets');
+      if (fs.existsSync(distAssetsDir)) {
+        const jsFiles = fs.readdirSync(distAssetsDir).filter((f) => f.endsWith('.js'));
+        const entryJs = jsFiles.find((f) => /^index-.*\.js$/.test(f));
+        assert.ok(entryJs, 'dist/assets must contain Vite entry index-*.js chunk');
+        const entrySizeBytes = fs.statSync(path.join(distAssetsDir, entryJs)).size;
+        assert.ok(
+          entrySizeBytes < 500 * 1024,
+          `Initial entry bundle ${entryJs} must stay under 500 KB after code-splitting (got ${(entrySizeBytes / 1024).toFixed(1)} KB)`
+        );
+        const hasThreeOrTopologySplit = jsFiles.some(
+          (f) => f !== entryJs && /FleetTopology3D|three/i.test(f)
+        );
+        assert.ok(
+          hasThreeOrTopologySplit,
+          `dist/assets must emit a separate async chunk for FleetTopology3D/three (found: ${jsFiles.join(', ')})`
+        );
+      }
+
+      // Verify one-command release:prep script wiring
+      assert.equal(
+        pkgJson.scripts?.['release:prep'],
+        'node scripts/release-prep.mjs',
+        'package.json must expose "release:prep": "node scripts/release-prep.mjs"'
+      );
+      assert.ok(
+        fs.existsSync(path.join(repoRoot, 'scripts', 'release-prep.mjs')),
+        'scripts/release-prep.mjs must exist'
+      );
+
       // Verify LF line endings & UTF-8 without BOM on all Wave 3 UI/Electron files
       const ownedFiles = [
         'index.html',
         'src/index.css',
         'electron/main.ts',
         'electron/preload.ts',
+        'src/App.tsx',
         'src/components/FleetTopology3D.tsx',
         'src/components/CommandCenter.tsx',
         'src/components/StakingSafeguardsCard.tsx',
@@ -682,6 +726,7 @@ async function runWave3UiElectronSuite(): Promise<void> {
         'package.json',
         'electron-builder.yml',
         'tsconfig.json',
+        'scripts/release-prep.mjs',
         'scripts/verify-wave3-ui-electron.ts',
       ];
       for (const rel of ownedFiles) {

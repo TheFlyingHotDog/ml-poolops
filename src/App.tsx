@@ -18,19 +18,37 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { AuditLogs } from './components/AuditLogs';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { CommandCenter } from './components/CommandCenter';
-import { FleetTopology3D } from './components/FleetTopology3D';
 import { useHoverHelp } from './components/HoverHelpProvider';
-import { OnboardingModal, type HudTabId } from './components/OnboardingModal';
-import { OversaturationRules } from './components/OversaturationRules';
-import { PcVpnProtection } from './components/PcVpnProtection';
-import { ProfitOptimizer } from './components/ProfitOptimizer';
+import type { HudTabId } from './components/OnboardingModal';
 import { TopSummaryRibbon } from './components/TopSummaryRibbon';
-import { UserGuide } from './components/UserGuide';
-import { WalletsVault } from './components/WalletsVault';
 import { api } from './lib/api';
+
+const FleetTopology3D = lazy(() =>
+  import('./components/FleetTopology3D').then((m) => ({ default: m.FleetTopology3D }))
+);
+const ProfitOptimizer = lazy(() =>
+  import('./components/ProfitOptimizer').then((m) => ({ default: m.ProfitOptimizer }))
+);
+const OversaturationRules = lazy(() =>
+  import('./components/OversaturationRules').then((m) => ({ default: m.OversaturationRules }))
+);
+const WalletsVault = lazy(() =>
+  import('./components/WalletsVault').then((m) => ({ default: m.WalletsVault }))
+);
+const PcVpnProtection = lazy(() =>
+  import('./components/PcVpnProtection').then((m) => ({ default: m.PcVpnProtection }))
+);
+const AuditLogs = lazy(() =>
+  import('./components/AuditLogs').then((m) => ({ default: m.AuditLogs }))
+);
+const UserGuide = lazy(() =>
+  import('./components/UserGuide').then((m) => ({ default: m.UserGuide }))
+);
+const OnboardingModal = lazy(() =>
+  import('./components/OnboardingModal').then((m) => ({ default: m.OnboardingModal }))
+);
 import { detectSecretClipboardPayload, formatAddressPreviewEnds } from './shared/clipboardSecurity';
 import type {
   HarvestThresholdPreset,
@@ -1163,81 +1181,93 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'topology' && (
-            <FleetTopology3D
-              state={state}
-              noviceMode={noviceMode}
-              onSetSimSpeed={handleSimSpeed}
-              onSetPoolCount={(count) => handleUpdateConfig({ targetPoolCount: count })}
-              onCreateMainnetPoolConfirmed={handleCreateMainnetPoolConfirmed}
-              onPoolAction={handlePoolAction}
-              onToggleEcoMode={(enabled) => handleUpdateResourceGuard({ ecoModeEnabled: enabled })}
-            />
-          )}
+          <Suspense
+            fallback={
+              <div className="flex min-h-[320px] items-center justify-center rounded-xl border border-slate-800/80 bg-[#0d1424]/70 text-xs text-slate-400">
+                Loading view…
+              </div>
+            }
+          >
+            {activeTab === 'topology' && (
+              <FleetTopology3D
+                state={state}
+                noviceMode={noviceMode}
+                onSetSimSpeed={handleSimSpeed}
+                onSetPoolCount={(count) => handleUpdateConfig({ targetPoolCount: count })}
+                onCreateMainnetPoolConfirmed={handleCreateMainnetPoolConfirmed}
+                onPoolAction={handlePoolAction}
+                onToggleEcoMode={(enabled) => handleUpdateResourceGuard({ ecoModeEnabled: enabled })}
+              />
+            )}
 
-          {activeTab === 'optimizer' && (
-            <ProfitOptimizer
-              state={state}
-              noviceMode={noviceMode}
-              onUpdateConfig={handleUpdateConfig}
-              onApplyOptimal={handleApplyOptimal}
-              onRefreshIndexer={handleRefreshIndexer}
-            />
-          )}
+            {activeTab === 'optimizer' && (
+              <ProfitOptimizer
+                state={state}
+                noviceMode={noviceMode}
+                onUpdateConfig={handleUpdateConfig}
+                onApplyOptimal={handleApplyOptimal}
+                onRefreshIndexer={handleRefreshIndexer}
+              />
+            )}
 
-          {activeTab === 'oversaturation' && (
-            <OversaturationRules
-              state={state}
-              noviceMode={noviceMode}
-              onUpdateGlobalConfig={handleUpdateConfig}
-              onUpdatePoolPolicy={handleUpdatePoolPolicy}
-              onPoolAction={handlePoolAction}
-            />
-          )}
+            {activeTab === 'oversaturation' && (
+              <OversaturationRules
+                state={state}
+                noviceMode={noviceMode}
+                onUpdateGlobalConfig={handleUpdateConfig}
+                onUpdatePoolPolicy={handleUpdatePoolPolicy}
+                onPoolAction={handlePoolAction}
+              />
+            )}
 
-          {activeTab === 'vault' && (
-            <WalletsVault
-              state={state}
-              noviceMode={noviceMode}
-              onStateChange={(next) => applyMutationState(next)}
-            />
-          )}
+            {activeTab === 'vault' && (
+              <WalletsVault
+                state={state}
+                noviceMode={noviceMode}
+                onStateChange={(next) => applyMutationState(next)}
+              />
+            )}
 
-          {activeTab === 'protection' && (
-            <PcVpnProtection
-              state={state}
-              noviceMode={noviceMode}
-              onStateChange={(next) => applyMutationState(next)}
-              onUpdateWatchdog={handleUpdateWatchdog}
-              onRedetectConfigSync={handleRedetectConfigSync}
-              onSetAuthMode={handleSetAuthMode}
-              onUpdateFullStackSettings={handleUpdateFullStackSettings}
-              onCheckAndApplyUpdatesNow={handleCheckAndApplyUpdatesNow}
-              onUpdateResourceGuard={handleUpdateResourceGuard}
-            />
-          )}
+            {activeTab === 'protection' && (
+              <PcVpnProtection
+                state={state}
+                noviceMode={noviceMode}
+                onStateChange={(next) => applyMutationState(next)}
+                onUpdateWatchdog={handleUpdateWatchdog}
+                onRedetectConfigSync={handleRedetectConfigSync}
+                onSetAuthMode={handleSetAuthMode}
+                onUpdateFullStackSettings={handleUpdateFullStackSettings}
+                onCheckAndApplyUpdatesNow={handleCheckAndApplyUpdatesNow}
+                onUpdateResourceGuard={handleUpdateResourceGuard}
+              />
+            )}
 
-          {activeTab === 'audit' && <AuditLogs state={state} noviceMode={noviceMode} />}
+            {activeTab === 'audit' && <AuditLogs state={state} noviceMode={noviceMode} />}
 
-          {activeTab === 'guide' && (
-            <UserGuide
-              state={state}
-              noviceMode={noviceMode}
-              onNavigateTab={(tab) => setActiveTab(tab)}
-              onOpenWizard={() => setOnboardingOpen(true)}
-            />
-          )}
+            {activeTab === 'guide' && (
+              <UserGuide
+                state={state}
+                noviceMode={noviceMode}
+                onNavigateTab={(tab) => setActiveTab(tab)}
+                onOpenWizard={() => setOnboardingOpen(true)}
+              />
+            )}
+          </Suspense>
         </main>
       </div>
 
       {/* Step-by-Step First-Time User Setup Wizard */}
-      <OnboardingModal
-        open={onboardingOpen}
-        state={state}
-        onClose={() => setOnboardingOpen(false)}
-        onNavigateTab={(tab) => setActiveTab(tab)}
-        onStateChange={(next) => applyMutationState(next)}
-      />
+      {onboardingOpen && (
+        <Suspense fallback={null}>
+          <OnboardingModal
+            open={onboardingOpen}
+            state={state}
+            onClose={() => setOnboardingOpen(false)}
+            onNavigateTab={(tab) => setActiveTab(tab)}
+            onStateChange={(next) => applyMutationState(next)}
+          />
+        </Suspense>
+      )}
 
       {/* Explicit Confirmation Modal: Switch Simulation -> Live Mainnet */}
       {confirmMainnetModalOpen && (
