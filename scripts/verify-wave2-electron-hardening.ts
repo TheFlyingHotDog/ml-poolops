@@ -254,12 +254,31 @@ async function runWave2ElectronHardeningSuite(): Promise<void> {
       assert.equal(mainMod.resolveDesktopBindHost(true, '::'), '127.0.0.1');
       assert.equal(mainMod.resolveDesktopBindHost(false, '0.0.0.0'), '127.0.0.1');
 
+      assert.ok(
+        /perMachine:\s*true\b/.test(builderYml),
+        'electron-builder.yml must set nsis.perMachine: true so NSIS elevates automatically and applies firewall rules without silent non-elevated failure'
+      );
+      assert.ok(
+        /requestedExecutionLevel:\s*asInvoker\b/.test(builderYml),
+        'electron-builder.yml must keep win.requestedExecutionLevel: asInvoker so ML-PoolOps.exe runs unprivileged as normal user'
+      );
+      assert.ok(
+        /SetShellVarContext\s+current\b/.test(installerNsh) &&
+          /SetShellVarContext\s+all\b/.test(installerNsh) &&
+          /StrCpy\s+\$R1\s+"\$LOCALAPPDATA\\ML-PoolOps\\bin\\node-daemon\.exe"/i.test(installerNsh),
+        'installer.nsh must resolve $LOCALAPPDATA\\ML-PoolOps\\bin\\node-daemon.exe under SetShellVarContext current before restoring SetShellVarContext all'
+      );
+
       const addRuleLines = installerNsh
         .split(/\r?\n/)
         .map((l) => l.trim())
-        .filter((l) => /netsh\s+advfirewall\s+firewall\s+add\s+rule/i.test(l));
-      assert.ok(addRuleLines.length >= 1, 'installer.nsh must define scoped inbound firewall rules');
+        .filter((l) => /netsh(?:\.exe)?"?\s+advfirewall\s+firewall\s+add\s+rule/i.test(l));
+      assert.ok(addRuleLines.length >= 3, 'installer.nsh must define all 3 scoped inbound firewall rules (TCP 3031, TCP 3001, UDP 41235)');
       for (const line of addRuleLines) {
+        assert.ok(
+          /"\$SYSDIR\\netsh\.exe"/i.test(line),
+          `Elevated installer.nsh must invoke absolute "$SYSDIR\\netsh.exe": ${line}`
+        );
         assert.ok(
           !/name="ML-PoolOps"\s/i.test(line),
           `Blanket all-ports "ML-PoolOps" firewall rule must be removed: ${line}`
@@ -273,6 +292,10 @@ async function runWave2ElectronHardeningSuite(): Promise<void> {
         assert.ok(
           /program="[^"]+"/i.test(line),
           `Firewall rule must scope program= path: ${line}`
+        );
+        assert.ok(
+          !/program="\$LOCALAPPDATA\\/i.test(line),
+          `Elevated perMachine installer must use $R1 (resolved under SetShellVarContext current), not raw $LOCALAPPDATA: ${line}`
         );
         assert.ok(
           /profile=private,domain\b/i.test(line) && !/profile=[^\s]*public/i.test(line),
@@ -293,9 +316,9 @@ async function runWave2ElectronHardeningSuite(): Promise<void> {
       );
 
       results.push({
-        suite: 'P1-9 Hardcoded 127.0.0.1 Bind & Scoped NSIS Firewall Rules',
+        suite: 'P1-9 Hardcoded 127.0.0.1 Bind & Scoped Elevated NSIS Firewall Rules',
         detail:
-          'Confirmed packaged HUD unconditionally binds 127.0.0.1 and installer.nsh restricts inbound rules strictly to TCP 3031/3001 and UDP 41235 on private,domain.',
+          'Confirmed packaged HUD unconditionally binds 127.0.0.1, perMachine:true elevates NSIS while app stays asInvoker, and installer.nsh uses "$SYSDIR\\netsh.exe" + SetShellVarContext current for TCP 3031/3001 and UDP 41235 on private,domain.',
       });
     }
 

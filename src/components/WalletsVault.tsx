@@ -3234,6 +3234,10 @@ export function WalletsVault({ state, noviceMode, onStateChange }: WalletsVaultP
                       )}
                       <span>HUD &amp; Vault: <strong className="text-emerald-300">127.0.0.1 only</strong></span>
                     </div>
+                    <p className="text-[11px] leading-relaxed text-slate-400">
+                      <strong className="text-slate-300">Home Wi-Fi tip:</strong> Keep your Windows Wi-Fi network profile set to{' '}
+                      <strong className="text-slate-200">Private</strong> (Windows Settings &rarr; Network &amp; internet &rarr; Wi-Fi) so Windows Firewall allows local phone discovery and pairing.
+                    </p>
                   </div>
                 </div>
               </div>

@@ -16,7 +16,7 @@ Ready-to-run Windows installers are published on the [**Releases**](https://gith
    ```powershell
    Get-FileHash .\ML-PoolOps-Setup-1.4.7-x64.exe -Algorithm SHA256
    ```
-4. Run the installer. *(Note: Because this is a free, community open-source installer without a paid commercial code-signing certificate, Windows SmartScreen may show an "Unknown publisher" notice. Always verify the SHA-256 hash above—or build directly from this source code—before proceeding.)*
+4. Run the installer and approve the Windows UAC prompt so the installer can register scoped `Private/Domain` Windows Firewall rules (`TCP 3031` for `node-daemon.exe`, plus `TCP 3001` HTTPS and `UDP 41235` LAN discovery for Mobile Companion). The `ML-PoolOps.exe` app itself always runs unprivileged as your normal Windows user, and automatically upgrades any earlier per-user installation while preserving `%LOCALAPPDATA%\ML-PoolOps\user-data\`. *(Note: Because this is a free, community open-source installer without a paid commercial code-signing certificate, Windows SmartScreen may show an "Unknown publisher" notice. Always verify the SHA-256 hash above—or build directly from this source code—before proceeding.)*
 
 ---
 
