@@ -17,7 +17,7 @@
 Always download Windows installers from the **Releases** section of this GitHub repository and verify the SHA-256 hash against the `SHA256SUMS.txt` attached to the release before running it:
 
 ```powershell
-Get-FileHash .\ML-PoolOps-Setup-1.4.7-x64.exe -Algorithm SHA256
+Get-FileHash .\ML-PoolOps-Setup-1.4.8-x64.exe -Algorithm SHA256
 ```
 
 ## Reporting a Vulnerability

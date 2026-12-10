@@ -83,7 +83,7 @@ export function WindowsDesktopCard({
                 }`}
               >
                 {isElectron
-                  ? `Desktop Active · v${desktopStatus?.appVersion || '1.4.7'}`
+                  ? `Desktop Active · v${desktopStatus?.appVersion || '1.4.8'}`
                   : 'Windows x64 NSIS Installer'}
               </span>
               <span className="text-slate-600" aria-hidden="true">·</span>

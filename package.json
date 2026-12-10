@@ -1,7 +1,7 @@
 {
     "name": "ml-poolops",
     "private": true,
-    "version": "1.4.7",
+    "version": "1.4.8",
     "description": "Mintlayer Autonomous Pool & Delegator Orchestrator (Windows 11 Desktop App)",
     "main": "dist-electron/main.cjs",
     "type": "module",
