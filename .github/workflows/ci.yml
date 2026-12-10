@@ -1,0 +1,64 @@
+name: ML-PoolOps CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ml-poolops-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Type-check, Build & Security/Regression Suites
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript type-check
+        run: npm run lint
+
+      - name: Build icons, server & Electron bundles
+        run: npm run predist:win
+
+      - name: Build Vite frontend bundle
+        run: npm run build
+
+      - name: Run Mintlayer Core v1.5.0 compatibility suite
+        run: npx tsx scripts/verify-core-v150-compat.ts
+
+      - name: Run Wave 1 companion & server security suite
+        run: npx tsx scripts/verify-wave1-companion-security.ts
+
+      - name: Run Wave 1 orchestrator regression suite
+        run: npx tsx scripts/verify-wave1-orchestrator.ts
+
+      - name: Run Wave 2 Electron hardening suite
+        run: npx tsx scripts/verify-wave2-electron-hardening.ts
+
+      - name: Run Wave 3 server hardening suite
+        run: npx tsx scripts/verify-wave3-hardening.ts
+
+      - name: Run Wave 3 UI & Electron hardening suite
+        run: npx tsx scripts/verify-wave3-ui-electron.ts
+
+      - name: Run security audit penetration suite
+        run: npx tsx scripts/verify-security-audit.ts
+
+      - name: Run functional & protocol bug-audit suite
+        run: npx tsx scripts/verify-bug-audit.ts
