@@ -18,6 +18,9 @@ jobs:
     name: Type-check, Build & Security/Regression Suites
     runs-on: windows-latest
     steps:
+      - name: Preserve LF line endings on Windows checkout
+        run: git config --global core.autocrlf false
+
       - name: Checkout repository
         uses: actions/checkout@v4
 

@@ -608,8 +608,19 @@ async function runWave3HardeningSuite(): Promise<void> {
       process.env.MINTLAYER_NODE_RPC_URL = `http://127.0.0.1:${nodeRpcPort}`;
       process.env.MINTLAYER_WALLET_RPC_URL = `http://127.0.0.1:${walletRpcPort}`;
 
-      const engine = new OrchestratorEngine();
+      // Keep Suite 4 strictly isolated from live public indexer/GitHub calls when running online (e.g. GitHub Actions)
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(rawUrl)) {
+          return origFetch(input, init);
+        }
+        throw new TypeError(`Offline mock in verify-wave3-hardening Suite 4 blocked external fetch: ${rawUrl}`);
+      }) as typeof fetch;
+
+      let engine: OrchestratorEngine | null = null;
       try {
+        engine = new OrchestratorEngine();
         unlockMainnetGates(engine, mainAddr, coldAddr);
         const modeRes = engine.setMode('mainnet');
         assert.equal(modeRes.ok, true, `setMode mainnet failed: ${modeRes.error}`);
@@ -754,7 +765,8 @@ async function runWave3HardeningSuite(): Promise<void> {
           'StartupController must refuse simulated crash recovery timers in Live Mainnet mode'
         );
       } finally {
-        engine.dispose();
+        engine?.dispose();
+        globalThis.fetch = origFetch;
         await new Promise<void>((resolve) => mockNodeRpcServer.close(() => resolve()));
         await new Promise<void>((resolve) => mockWalletRpcServer.close(() => resolve()));
       }

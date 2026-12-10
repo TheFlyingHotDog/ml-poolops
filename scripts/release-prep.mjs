@@ -61,7 +61,12 @@ async function main() {
     runStep(`Verify ${script}`, 'npx', ['tsx', script]);
   }
 
-  runStep('Build Windows NSIS Installer (dist:win)', 'npm', ['run', 'dist:win']);
+  runStep('Package Windows NSIS Installer (electron-builder)', 'npx', [
+    'electron-builder',
+    '--win',
+    '--config',
+    'electron-builder.yml',
+  ]);
 
   const installerName = `ML-PoolOps-Setup-${version}-x64.exe`;
   const installerPath = path.join(repoRoot, 'release', installerName);

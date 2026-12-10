@@ -1045,8 +1045,14 @@ async function runCoreV150CompatAudit(): Promise<void> {
 
       process.env.ML_POOLOPS_DATA_ROOT = path.join(tempRoot, 'orch-app-rel-root');
       process.env.ML_POOLOPS_USER_DATA_DIR = path.join(tempRoot, 'orch-app-rel-root', 'user-data');
-      const appRelEngine = new OrchestratorEngine();
+      const origFetchS8 = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL): Promise<Response> => {
+        const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        throw new TypeError(`Offline guard in verify-core-v150-compat Suite 8 blocked external fetch: ${rawUrl}`);
+      }) as typeof fetch;
+      let appRelEngine: OrchestratorEngine | null = null;
       try {
+        appRelEngine = new OrchestratorEngine();
         await appRelEngine.fullStackUpdateEngine.checkAppGitHubReleases(true, {
           fetchImpl: mockFetch,
         });
@@ -1088,7 +1094,8 @@ async function runCoreV150CompatAudit(): Promise<void> {
           'Redirect to non-allowlisted host for SHA256SUMS.txt must be blocked'
         );
       } finally {
-        appRelEngine.dispose();
+        appRelEngine?.dispose();
+        globalThis.fetch = origFetchS8;
       }
 
       // Verify ZERO references to placeholder releases.mintlayer-poolops.org anywhere in src/, server.ts, or electron/

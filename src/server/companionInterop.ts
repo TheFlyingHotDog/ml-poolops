@@ -1693,7 +1693,19 @@ export class PoolOpsCompanionService {
       { requireHttpsNonLoopback: true }
     );
 
-    const includeSelfSignedPin = isDedicatedListener || !isTsHost;
+    const isTailscaleCaHost = (() => {
+      try {
+        const parsed = new URL(resolvedBase);
+        return (
+          parsed.protocol === 'https:' &&
+          TAILSCALE_DNS_RE.test(parsed.hostname.toLowerCase()) &&
+          (!parsed.port || parsed.port === '443')
+        );
+      } catch {
+        return false;
+      }
+    })();
+    const includeSelfSignedPin = !isTailscaleCaHost;
     const certFp = includeSelfSignedPin ? this.getCertFingerprintSha256() : '';
 
     res.json({

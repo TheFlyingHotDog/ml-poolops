@@ -721,6 +721,7 @@ async function runWave3UiElectronSuite(): Promise<void> {
         'src/components/StakingSafeguardsCard.tsx',
         'src/components/StartupControllerCard.tsx',
         'src/components/WalletsVault.tsx',
+        'src/components/ProfitOptimizer.tsx',
         'src/components/AuditLogs.tsx',
         'src/components/MaintenanceWindowPanel.tsx',
         'package.json',
@@ -745,7 +746,7 @@ async function runWave3UiElectronSuite(): Promise<void> {
       results.push({
         suite: 'P2-10, P3-1, P3-5 Packaging Deduplication, Bundle Slimming, Strict TS & LF/BOM',
         detail:
-          'Verified single electron-builder.yml config, removed @google/genai, moved 5 build-only packages to devDependencies, enabled strict TypeScript, and confirmed pure LF/no-BOM across all 15 files.',
+          `Verified single electron-builder.yml config, removed @google/genai, moved 5 build-only packages to devDependencies, enabled strict TypeScript, verified frontend code-splitting + release:prep, and confirmed pure LF/no-BOM across all ${ownedFiles.length} files.`,
       });
     }
 
