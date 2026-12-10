@@ -60,9 +60,25 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
     !state.resourceGuard.lowDiskBrake.emergencyBrakeActive &&
     state.resourceGuard.metrics.ramUsedPct < 85 &&
     !state.resourceGuard.lowDiskBrake.warningActive;
+  const coreUpdater = state.configSync.coreUpdater;
+  const fullUpdater = state.fullStackUpdater;
   const hardForkBlocked =
-    state.configSync.coreUpdater.status === 'mandatory_hard_fork' ||
-    state.fullStackUpdater.coreBinaryUpdate.hardForkPausedAutoSwap;
+    coreUpdater.status === 'mandatory_hard_fork' ||
+    fullUpdater.coreBinaryUpdate.hardForkPausedAutoSwap;
+  const unsupportedCore =
+    coreUpdater.status === 'unsupported_newer_core' ||
+    fullUpdater.coreBinaryUpdate.phase === 'unsupported_newer_core' ||
+    Boolean(coreUpdater.coreCompatibility?.requiresPoolOpsUpdate);
+  const daemonSkewCritical = Boolean(coreUpdater.daemonVersionSkewCritical);
+  const v150Critical =
+    isMainnet &&
+    Boolean(coreUpdater.v150UpgradeReadiness?.upgradeRequired) &&
+    coreUpdater.v150UpgradeReadiness?.severity === 'critical';
+  const v150Warning =
+    isMainnet &&
+    Boolean(coreUpdater.v150UpgradeReadiness?.upgradeRequired) &&
+    !v150Critical;
+  const appUpdateAvailable = Boolean(fullUpdater.appSelfUpdate?.updateAvailable);
 
   const mainnetDaemonDown = isMainnet && (!liveNodeReachable || !liveWalletReachable);
   const mainnetWalletBlocked = isMainnet && liveWalletReachable && (!liveWalletOpen || liveWalletLocked);
@@ -70,13 +86,22 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
   const healthSeverity: 'green' | 'amber' | 'red' =
     state.resourceGuard.lowDiskBrake.emergencyBrakeActive ||
     state.startupController.phase === 'error_hash_mismatch' ||
+    daemonSkewCritical ||
+    unsupportedCore ||
     hardForkBlocked ||
+    v150Critical ||
     clockDriftAlert ||
     mainnetDaemonDown ||
     (isMainnet && liveWalletOpen && liveWalletLocked) ||
     activePeers === 0
       ? 'red'
-      : !nodeSynced || mainnetWalletBlocked || !vpnStable || !pcGuardHealthy || lowPeers
+      : !nodeSynced ||
+          mainnetWalletBlocked ||
+          !vpnStable ||
+          !pcGuardHealthy ||
+          lowPeers ||
+          v150Warning ||
+          appUpdateAvailable
         ? 'amber'
         : 'green';
 
@@ -90,23 +115,33 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
             ? 'Wallet Daemon Offline — Start Local wallet-rpc-daemon'
             : isMainnet && liveWalletOpen && liveWalletLocked
               ? `Wallet Locked — Unlock Hot Wallet to Sign Blocks · ${activePeers} Peers`
-              : clockDriftAlert
-                ? `Clock Drift Alert (${state.safeguards.clockDrift.driftMs >= 0 ? '+' : ''}${(state.safeguards.clockDrift.driftMs / 1000).toFixed(2)}s > 2s) · ${activePeers} Peers`
-                : hardForkBlocked
-                  ? `Action Needed: Hard-Fork Update · ${activePeers} Peers`
-                  : activePeers === 0
-                    ? 'Disconnected: 0 Peers — Check Firewall / VPN'
-                    : `Action Needed: Binary Check Failed · ${activePeers} Peers`
+              : daemonSkewCritical
+                ? `Daemon Version Mismatch (<1.5.0 / >=1.5.0) · ${activePeers} Peers`
+                : unsupportedCore
+                  ? `Core ${coreUpdater.latestVersion} Unsupported — Check ML-PoolOps Releases`
+                  : clockDriftAlert
+                    ? `Clock Drift Alert (${state.safeguards.clockDrift.driftMs >= 0 ? '+' : ''}${(state.safeguards.clockDrift.driftMs / 1000).toFixed(2)}s > 2s) · ${activePeers} Peers`
+                    : hardForkBlocked
+                      ? `Hard-Fork Notice — Check ML-PoolOps Releases · ${activePeers} Peers`
+                      : v150Critical
+                        ? `Core v1.5.0 Upgrade Needed (Block #806,500) · ${activePeers} Peers`
+                        : activePeers === 0
+                          ? 'Disconnected: 0 Peers — Check Firewall / VPN'
+                          : `Action Needed: Binary Check Failed · ${activePeers} Peers`
       : healthSeverity === 'amber'
         ? isMainnet && !liveWalletOpen
           ? `No Mainnet Hot Wallet Loaded — Open or Create in Vault · ${activePeers} Peers`
-          : lowPeers
-            ? `Low Peers (${activePeers}/4 min) — Check Firewall / VPN`
-            : !vpnStable
-              ? `Attention: VPN Reconnecting · ${activePeers} Peers`
-              : !nodeSynced
-                ? `Syncing Node (${state.sharedNodeDaemon.syncProgressPct.toFixed(0)}%) · ${activePeers} Peers`
-                : `Attention: High RAM or Low SSD · ${activePeers} Peers`
+          : v150Warning
+            ? `Attention: Core v1.5.0 Upgrade Upcoming · ${activePeers} Peers`
+            : lowPeers
+              ? `Low Peers (${activePeers}/4 min) — Check Firewall / VPN`
+              : !vpnStable
+                ? `Attention: VPN Reconnecting · ${activePeers} Peers`
+                : !nodeSynced
+                  ? `Syncing Node (${state.sharedNodeDaemon.syncProgressPct.toFixed(0)}%) · ${activePeers} Peers`
+                  : !pcGuardHealthy
+                    ? `Attention: High RAM or Low SSD · ${activePeers} Peers`
+                    : `ML-PoolOps ${fullUpdater.appSelfUpdate.latestAppVersion} Available on GitHub · ${activePeers} Peers`
         : `All Green: Node Synced · ${activePeers} Peers · VPN Stable · PC Guard ON`;
 
   const healthTargetTab: HudTabId =
@@ -173,7 +208,7 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
           type="button"
           onClick={() => onNavigateTab(healthTargetTab)}
           data-help="ribbon_system_health"
-          className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
+          className={`inline-flex max-w-full items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
             healthSeverity === 'green'
               ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
               : healthSeverity === 'amber'
@@ -188,8 +223,8 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
           ) : (
             <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-rose-400" />
           )}
-          <span>{healthHeadline}</span>
-          <ArrowUpRight className="h-3 w-3 opacity-70" />
+          <span className="truncate">{healthHeadline}</span>
+          <ArrowUpRight className="h-3 w-3 shrink-0 opacity-70" />
         </button>
       </div>
 
@@ -309,12 +344,22 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
               {healthSeverity === 'green'
                 ? 'Healthy & Protected'
                 : healthSeverity === 'amber'
-                  ? 'Attention Needed'
+                  ? appUpdateAvailable &&
+                    nodeSynced &&
+                    !mainnetWalletBlocked &&
+                    vpnStable &&
+                    pcGuardHealthy &&
+                    !lowPeers &&
+                    !v150Warning
+                    ? 'App Update on GitHub'
+                    : 'Attention Needed'
                   : mainnetDaemonDown
                     ? 'Daemon Offline'
                     : isMainnet && liveWalletOpen && liveWalletLocked
                       ? 'Wallet Locked'
-                      : 'Emergency Guard'}
+                      : daemonSkewCritical || unsupportedCore || hardForkBlocked || v150Critical
+                        ? 'Update Required'
+                        : 'Emergency Guard'}
             </span>
           </div>
           <div className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums">

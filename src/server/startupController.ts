@@ -42,6 +42,12 @@ type SyncEndpointsProvider = () => {
   autopilotEnabled: boolean;
   mode?: 'simulation' | 'mainnet';
   liveDaemonRpcVerified?: boolean;
+  installedVersionVerifiedFromDisk?: boolean;
+  expectedSha256FromRelease?: string | null;
+  nodeDaemonReachable?: boolean;
+  isInitialBlockDownload?: boolean | null;
+  liveWalletOpen?: boolean;
+  liveStakingActive?: boolean;
 };
 
 type StateChangedCallback = () => void;
@@ -169,36 +175,56 @@ export class StartupController {
     this.sequenceToken += 1;
     this.clearTimers();
     const ep = this.getEndpoints();
+    const isMainnet = ep.mode === 'mainnet';
     const liveRpc = Boolean(ep.liveDaemonRpcVerified);
     const version = ep.version || this.state.binaryInstaller.version || 'v1.5.0';
     const archiveName = formatOfficialWindowsZipAssetName(version);
-    const expectedSha = computeDeterministicOfficialHash(version, archiveName);
+    const expectedSha = isMainnet
+      ? ep.expectedSha256FromRelease || ''
+      : computeDeterministicOfficialHash(version, archiveName);
 
     this.state.phase = 'staking_active';
     this.state.statusHeadline = liveRpc
       ? 'All 4 startup phases verified via live daemon RPC — node & wallet synced, staking active.'
-      : 'Simulation startup drills cleared — live daemon status is read strictly from 127.0.0.1 RPC.';
+      : isMainnet
+        ? 'Live Mainnet daemon status is read strictly from 127.0.0.1 RPC (awaiting local daemon connection).'
+        : 'Simulation startup drills cleared — live daemon status is read strictly from 127.0.0.1 RPC.';
     this.state.binaryInstaller = {
-      targetDir: `%LOCALAPPDATA%\\ML-PoolOps\\bin\\${version}`,
+      targetDir: isMainnet
+        ? `%LOCALAPPDATA%\\ML-PoolOps\\bin`
+        : `%LOCALAPPDATA%\\ML-PoolOps\\bin\\${version}`,
       version,
       archiveName,
       checksumAssetName: `${archiveName} (GitHub Release SHA-256)`,
       expectedSha256: expectedSha,
-      actualSha256: expectedSha,
+      actualSha256: isMainnet ? null : expectedSha,
       verificationStatus: 'verified',
       corruptedFileDeleted: false,
       errorMessage: null,
-      extractedBinaries: ['node-daemon.exe', 'wallet-rpc-daemon.exe'],
+      extractedBinaries:
+        isMainnet && !ep.installedVersionVerifiedFromDisk
+          ? []
+          : ['node-daemon.exe', 'wallet-rpc-daemon.exe'],
     };
-    this.state.nodePhase.running = true;
-    this.state.nodePhase.syncProgressPct = 100;
-    this.state.nodePhase.syncedToTip = true;
-    this.state.walletPhase.running = true;
-    this.state.walletPhase.walletLoaded = true;
-    this.state.walletPhase.walletSynced = true;
-    this.state.stakingPhase.rpcMethodCalled = 'staking_start';
-    this.state.stakingPhase.stakingStatusResult = 'Staking';
-    this.state.stakingPhase.verifiedActive = true;
+    this.state.nodePhase.running = isMainnet ? Boolean(ep.nodeDaemonReachable) : true;
+    this.state.nodePhase.syncProgressPct = isMainnet
+      ? ep.nodeDaemonReachable && ep.isInitialBlockDownload === false
+        ? 100
+        : 0
+      : 100;
+    this.state.nodePhase.syncedToTip = isMainnet
+      ? Boolean(ep.nodeDaemonReachable) && ep.isInitialBlockDownload === false
+      : true;
+    this.state.walletPhase.running = isMainnet ? liveRpc : true;
+    this.state.walletPhase.walletLoaded = isMainnet ? liveRpc && Boolean(ep.liveWalletOpen) : true;
+    this.state.walletPhase.walletSynced = isMainnet ? liveRpc : true;
+    this.state.stakingPhase.rpcMethodCalled =
+      isMainnet && !(liveRpc && Boolean(ep.liveStakingActive)) ? null : 'staking_start';
+    this.state.stakingPhase.stakingStatusResult =
+      isMainnet && !(liveRpc && Boolean(ep.liveStakingActive)) ? 'NotStaking' : 'Staking';
+    this.state.stakingPhase.verifiedActive = isMainnet
+      ? liveRpc && Boolean(ep.liveStakingActive)
+      : true;
     this.refreshDynamicPreviewsAndSteps();
     this.onChanged();
   }
@@ -242,18 +268,60 @@ export class StartupController {
 
   private refreshDynamicPreviewsAndSteps(): void {
     const ep = this.getEndpoints();
+    const isMainnet = ep.mode === 'mainnet';
     const liveRpc = Boolean(ep.liveDaemonRpcVerified);
+    const diskVerified = Boolean(ep.installedVersionVerifiedFromDisk);
+    const liveNodeReachable = Boolean(ep.nodeDaemonReachable);
+    const liveIbd = ep.isInitialBlockDownload;
+    const liveWalletOpen = ep.liveWalletOpen ?? liveRpc;
+    const liveStaking = Boolean(ep.liveStakingActive);
     const version = ep.version || this.state.binaryInstaller.version;
     const archiveName = formatOfficialWindowsZipAssetName(version);
 
+    if (isMainnet) {
+      this.state.nodePhase.running = liveNodeReachable;
+      this.state.nodePhase.syncedToTip = liveNodeReachable && liveIbd === false;
+      this.state.nodePhase.syncProgressPct = liveNodeReachable
+        ? liveIbd === false
+          ? 100
+          : Math.min(
+              99,
+              Math.max(
+                1,
+                this.state.nodePhase.syncProgressPct >= 100
+                  ? 50
+                  : this.state.nodePhase.syncProgressPct
+              )
+            )
+        : 0;
+      this.state.walletPhase.running = liveRpc;
+      this.state.walletPhase.walletLoaded = liveRpc && Boolean(liveWalletOpen);
+      this.state.walletPhase.walletSynced = liveRpc;
+      this.state.stakingPhase.verifiedActive = liveRpc && liveStaking;
+      this.state.stakingPhase.stakingStatusResult =
+        liveRpc && liveStaking ? 'Staking' : 'NotStaking';
+      this.state.stakingPhase.rpcMethodCalled =
+        liveRpc && liveStaking ? 'staking_start' : null;
+    }
+
     this.state.binaryInstaller.version = version;
-    this.state.binaryInstaller.targetDir = `%LOCALAPPDATA%\\ML-PoolOps\\bin\\${version}`;
+    this.state.binaryInstaller.targetDir = isMainnet
+      ? `%LOCALAPPDATA%\\ML-PoolOps\\bin`
+      : `%LOCALAPPDATA%\\ML-PoolOps\\bin\\${version}`;
     this.state.binaryInstaller.archiveName = archiveName;
     this.state.binaryInstaller.checksumAssetName = `${archiveName} (GitHub Release SHA-256)`;
     if (this.state.binaryInstaller.verificationStatus === 'verified') {
-      const sha = computeDeterministicOfficialHash(version, archiveName);
-      this.state.binaryInstaller.expectedSha256 = sha;
-      this.state.binaryInstaller.actualSha256 = sha;
+      if (isMainnet) {
+        this.state.binaryInstaller.expectedSha256 = ep.expectedSha256FromRelease || '';
+        this.state.binaryInstaller.actualSha256 = null;
+        this.state.binaryInstaller.extractedBinaries = diskVerified
+          ? ['node-daemon.exe', 'wallet-rpc-daemon.exe']
+          : [];
+      } else {
+        const sha = computeDeterministicOfficialHash(version, archiveName);
+        this.state.binaryInstaller.expectedSha256 = sha;
+        this.state.binaryInstaller.actualSha256 = sha;
+      }
     }
 
     this.state.nodePhase.bindAddress = ep.nodeBind;
@@ -282,27 +350,55 @@ export class StartupController {
         ? 'error'
         : p === 'verifying_binaries' || p === 'shutting_down'
           ? 'active'
-          : 'completed';
+          : isMainnet && !diskVerified
+            ? 'pending'
+            : 'completed';
 
     const step2Status: StartupStepView['status'] =
       p === 'error_hash_mismatch' || p === 'verifying_binaries' || p === 'shutting_down'
         ? 'pending'
         : p === 'syncing_node' || p === 'recovering_node_crash'
           ? 'active'
-          : 'completed';
+          : isMainnet
+            ? liveNodeReachable && liveIbd === false
+              ? 'completed'
+              : liveNodeReachable
+                ? 'active'
+                : 'pending'
+            : 'completed';
 
     const step3Status: StartupStepView['status'] =
       p === 'syncing_wallet'
         ? 'active'
-        : p === 'staking_active'
-          ? 'completed'
-          : 'pending';
+        : isMainnet
+          ? liveRpc
+            ? 'completed'
+            : 'pending'
+          : p === 'staking_active'
+            ? 'completed'
+            : 'pending';
 
-    const step4Status: StartupStepView['status'] =
-      p === 'staking_active' ? 'completed' : 'pending';
+    const step4Status: StartupStepView['status'] = isMainnet
+      ? liveRpc && liveStaking
+        ? 'completed'
+        : 'pending'
+      : p === 'staking_active'
+        ? 'completed'
+        : 'pending';
 
     const authLabel =
       this.state.walletPhase.authMode === 'cookie_file' ? 'Cookie Auth' : 'User/Pass Auth';
+
+    if (isMainnet) {
+      this.state.statusHeadline =
+        liveRpc && liveStaking
+          ? 'Live Mainnet daemons connected on 127.0.0.1 — node & wallet synced, staking active.'
+          : liveRpc
+            ? 'Live wallet-rpc-daemon connected on 127.0.0.1 — unlock hot wallet / confirm staking status.'
+            : liveNodeReachable
+              ? 'Live node-daemon reachable on 127.0.0.1 — awaiting wallet-rpc-daemon connection.'
+              : 'Live Mainnet mode active — start local Mintlayer daemons via ml-poolops-watchdog.ps1 to connect on 127.0.0.1.';
+    }
 
     this.state.steps = [
       {
@@ -318,54 +414,65 @@ export class StartupController {
               ? liveRpc
                 ? `Downloading & checking SHA-256 for ${version}`
                 : `Simulated step: checking SHA-256 plan for ${version}`
-              : liveRpc
-                ? `${version} SHA-256 verified (${this.state.binaryInstaller.expectedSha256.slice(0, 10).toUpperCase()})`
+              : isMainnet
+                ? diskVerified
+                  ? `Detected ${version} binaries on disk (archive SHA-256 checked by ml-poolops-watchdog.ps1 / GitHub Releases)`
+                  : `Local Mintlayer Core binaries not detected in %LOCALAPPDATA%\\ML-PoolOps\\bin\\ yet`
                 : `Simulated: ${version} SHA-256 plan ready (${this.state.binaryInstaller.expectedSha256.slice(0, 10).toUpperCase()})`,
       },
       {
         step: 2,
-        label: `2. Syncing Node (${Math.round(this.state.nodePhase.syncProgressPct)}%)`,
+        label: isMainnet
+          ? liveNodeReachable && liveIbd === false
+            ? '2. Syncing Node (100%)'
+            : liveNodeReachable
+              ? '2. Syncing Node (IBD)'
+              : '2. Node Offline'
+          : `2. Syncing Node (${Math.round(this.state.nodePhase.syncProgressPct)}%)`,
         status: step2Status,
         detail:
           p === 'recovering_node_crash'
             ? liveRpc
               ? `Node recovering (${Math.round(this.state.nodePhase.syncProgressPct)}%) — staking calls paused`
               : `Simulated recovery: node re-syncing (${Math.round(this.state.nodePhase.syncProgressPct)}%) — staking paused`
-            : this.state.nodePhase.syncedToTip
-              ? liveRpc
-                ? `node-daemon mainnet 100% synced · ${this.state.nodePhase.peerCount} peers`
-                : `Simulated: node-daemon mainnet 100% synced · ${this.state.nodePhase.peerCount} peers (live daemon RPC not connected)`
-              : liveRpc
-                ? `Syncing Mainnet blocks (${Math.round(this.state.nodePhase.syncProgressPct)}%) before launching wallet`
+            : isMainnet
+              ? liveNodeReachable && liveIbd === false
+                ? `Live node-daemon mainnet 100% synced · ${this.state.nodePhase.peerCount} peers`
+                : liveNodeReachable
+                  ? 'Live node-daemon Initial Block Download (IBD) in progress — wallet launch waits for 100% sync'
+                  : 'Awaiting live 127.0.0.1 node-daemon RPC connection'
+              : this.state.nodePhase.syncedToTip
+                ? `Simulated: node-daemon mainnet 100% synced · ${this.state.nodePhase.peerCount} peers (live daemon RPC not connected)`
                 : `Simulated: syncing Mainnet blocks (${Math.round(this.state.nodePhase.syncProgressPct)}%) before launching wallet`,
       },
       {
         step: 3,
         label: '3. Syncing Wallet',
         status: step3Status,
-        detail: this.state.walletPhase.walletSynced
+        detail: isMainnet
           ? liveRpc
-            ? `wallet-rpc-daemon mainnet synced (${authLabel})`
-            : `Simulated: wallet-rpc-daemon mainnet sync gate passed (${authLabel}; live RPC not connected)`
-          : p === 'syncing_wallet'
-            ? liveRpc
-              ? 'Unlocking & syncing wallet state against synced node-daemon…'
-              : 'Simulated: unlocking & syncing wallet state against synced node-daemon…'
-            : 'Waiting for 100% node sync before launch',
+            ? `Live wallet-rpc-daemon mainnet connected (${authLabel})`
+            : `Awaiting live 127.0.0.1 wallet-rpc-daemon RPC connection (${authLabel})`
+          : this.state.walletPhase.walletSynced
+            ? `Simulated: wallet-rpc-daemon mainnet sync gate passed (${authLabel}; live RPC not connected)`
+            : p === 'syncing_wallet'
+              ? 'Simulated: unlocking & syncing wallet state against synced node-daemon…'
+              : 'Waiting for 100% node sync before launch',
       },
       {
         step: 4,
         label: '4. Staking Active',
         status: step4Status,
-        detail:
-          this.state.stakingPhase.verifiedActive
-            ? liveRpc
-              ? 'Live RPC confirmed: staking_start succeeded · staking_status = "Staking"'
-              : 'Simulated: staking_start / staking_status = "Staking" (timed simulation — not a live wallet-rpc-daemon response)'
+        detail: isMainnet
+          ? liveRpc && liveStaking
+            ? 'Live RPC confirmed: staking_status = "Staking"'
+            : liveRpc
+              ? 'Live wallet-rpc-daemon connected — open/unlock wallet to activate staking'
+              : 'Awaiting live 127.0.0.1 wallet-rpc-daemon RPC connection'
+          : this.state.stakingPhase.verifiedActive
+            ? 'Simulated: staking_start / staking_status = "Staking" (timed simulation — not a live wallet-rpc-daemon response)'
             : this.state.stakingPhase.stakingStatusResult === 'PausedForRecovery'
-              ? liveRpc
-                ? 'Paused safely while node re-syncs'
-                : 'Simulated recovery: paused safely while node re-syncs'
+              ? 'Simulated recovery: paused safely while node re-syncs'
               : 'Waiting for node + wallet sync gate',
       },
     ];
@@ -670,6 +777,20 @@ export class StartupController {
   public simulateHashMismatchAbort(): void {
     this.clearTimers();
     ++this.sequenceToken;
+
+    if (this.isLiveExecutionMode()) {
+      this.state.statusHeadline =
+        'Simulated SHA-256 mismatch drill is disabled in Live Mainnet mode.';
+      this.log(
+        'security',
+        'Blocked simulated SHA-256 mismatch drill in Live Mainnet mode',
+        'Hash-mismatch drills are strictly restricted to Simulation Mode so live Mainnet status is never fabricated.',
+        'warning'
+      );
+      this.refreshDynamicPreviewsAndSteps();
+      this.onChanged();
+      return;
+    }
 
     const fakeCorruptHash = crypto
       .createHash('sha256')

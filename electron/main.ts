@@ -935,6 +935,7 @@ async function startEmbeddedBackendServer(): Promise<string | null> {
       ML_DESKTOP_BIND_HOST: bindHost,
       ML_DESKTOP_DIST_DIR: distDir,
       ML_DESKTOP_RUNTIME: 'electron',
+      ML_POOLOPS_APP_VERSION: app.getVersion(),
       ML_POOLOPS_PACKAGED: app.isPackaged ? '1' : '0',
       ...(app.isPackaged && execPath ? { ML_POOLOPS_INSTALL_ROOT: path.dirname(execPath) } : {}),
       ML_DESKTOP_SESSION_TOKEN: desktopSessionToken,
@@ -1238,7 +1239,7 @@ function rebuildTrayMenu(): void {
     },
     { type: 'separator' },
     {
-      label: 'Check & Apply Official Updates Now',
+      label: 'Check Official Releases Now',
       click: () => {
         void postLocalApi('/api/updates/check-and-apply');
         showMainWindow();

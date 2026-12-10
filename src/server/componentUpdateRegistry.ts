@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { readPoolOpsPackageVersion, SUPPORTED_CORE_RANGE_LABEL } from './mintlayerRpc.ts';
 import { hardenWindowsDirectoryAcl, isPathInside } from './userDataStore.ts';
 
 export type UpdateTier = 'hot_config' | 'versioned_binary' | 'asar_bundle' | 'full_installer';
@@ -60,7 +61,10 @@ export class ComponentUpdateRegistry {
   private readonly backupConfigPath: string;
   private components: Map<string, ComponentDescriptor>;
 
-  constructor(initialAppVersion = 'v1.4.4', initialCoreVersion = 'v1.5.0') {
+  constructor(
+    initialAppVersion = `v${readPoolOpsPackageVersion()}`,
+    initialCoreVersion = 'v1.5.0'
+  ) {
     const dataRoot = resolveDataRoot();
     this.configDir = path.join(dataRoot, 'config');
     this.activeConfigPath = path.join(this.configDir, 'manifest.active.json');
@@ -81,7 +85,7 @@ export class ComponentUpdateRegistry {
           status: 'up_to_date',
           requiresRestart: false,
           plainEnglishNotice:
-            'Your network and staking settings are up to date and apply automatically without interrupting anything.',
+            'Local 127.0.0.1 RPC discovery, cookie sync, and official indexer failover settings are synchronized automatically.',
           lastCheckedAt: now,
           lastUpdatedAt: null,
         },
@@ -96,7 +100,7 @@ export class ComponentUpdateRegistry {
           latestVersion: normCore,
           status: 'up_to_date',
           requiresRestart: true,
-          plainEnglishNotice: 'Your Mintlayer Core node and wallet software are up to date.',
+          plainEnglishNotice: `Monitored against Mintlayer Core GitHub Releases (tested compatible range ${SUPPORTED_CORE_RANGE_LABEL}). Live swaps run via ml-poolops-autoupdater.ps1 or manual verified extraction.`,
           lastCheckedAt: now,
           lastUpdatedAt: null,
         },
@@ -111,7 +115,8 @@ export class ComponentUpdateRegistry {
           latestVersion: normApp,
           status: 'up_to_date',
           requiresRestart: true,
-          plainEnglishNotice: 'Your ML-PoolOps dashboard and helper tools are up to date.',
+          plainEnglishNotice:
+            'Monitored against TheFlyingHotDog/ml-poolops GitHub Releases. Unsigned community builds do not auto-install; download new releases and verify SHA256SUMS.txt manually.',
           lastCheckedAt: now,
           lastUpdatedAt: null,
         },
@@ -126,7 +131,8 @@ export class ComponentUpdateRegistry {
           latestVersion: process.versions.electron ? `v${process.versions.electron}` : 'v45.4.1',
           status: 'up_to_date',
           requiresRestart: true,
-          plainEnglishNotice: 'Your Windows 11 desktop runtime is up to date.',
+          plainEnglishNotice:
+            'Bundled inside ML-PoolOps GitHub Release Windows installers (updates manually when you install a verified new ML-PoolOps release).',
           lastCheckedAt: now,
           lastUpdatedAt: null,
         },
@@ -340,7 +346,10 @@ export class ComponentUpdateRegistry {
     if (latestVersion) comp.latestVersion = latestVersion;
     if (comp.latestVersion !== comp.currentVersion && comp.status === 'up_to_date') {
       comp.status = 'ready_to_apply';
-      comp.plainEnglishNotice = `An update (${comp.latestVersion}) for ${comp.friendlyName} is ready and will apply as soon as it is safe.`;
+      comp.plainEnglishNotice =
+        id === 'app_bundle' || id === 'electron_shell'
+          ? `A newer release (${comp.latestVersion}) for ${comp.friendlyName} is available on GitHub Releases (TheFlyingHotDog/ml-poolops). Download the installer and verify SHA256SUMS.txt manually.`
+          : `A newer version (${comp.latestVersion}) for ${comp.friendlyName} is available on GitHub Releases. Review compatibility and apply via ml-poolops-autoupdater.ps1 or verified manual update.`;
     }
     return { ...comp };
   }

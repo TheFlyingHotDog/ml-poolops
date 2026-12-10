@@ -1547,6 +1547,7 @@ async function startServer() {
 
   app.get('/api/windows-artifacts', (_req, res) => {
     const state = engine.getState();
+    const coreUpdater = state.configSync.coreUpdater;
     const artifacts = generateWindows11Artifacts({
       autoResumeAfterReboot: state.watchdogConfig.autoResumeAfterReboot,
       keepPcAwakeWhileStaking: state.watchdogConfig.keepPcAwakeWhileStaking,
@@ -1557,6 +1558,10 @@ async function startServer() {
       autoInstallUpdates: state.fullStackUpdater.autoInstallEnabled,
       autoRollbackOnFailure: state.fullStackUpdater.autoRollbackOnFailure,
       belowNormalDuringSync: state.resourceGuard.config.belowNormalDuringSync,
+      installedCoreVersion: coreUpdater.installedVersion,
+      minSupportedCoreVersion: coreUpdater.coreCompatibility?.minSupportedVersion,
+      maxTestedCoreVersionExclusive: coreUpdater.coreCompatibility?.maxTestedVersionExclusive,
+      supportedCoreRangeLabel: coreUpdater.supportedCoreRangeLabel,
     });
     res.json({ artifacts });
   });

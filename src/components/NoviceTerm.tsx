@@ -17,7 +17,7 @@ export const NOVICE_GLOSSARY: Record<string, { title: string; body: string }> = 
   },
   oversaturation: {
     title: 'Oversaturation & Hold Timer',
-    body: 'When total pool stake crosses your threshold (e.g. 100% or 105% of 600,000 ML), yield starts diluting. Your Hold Timer waits (1 Day to Indefinite) to see if delegators leave before automatically decommissioning the pool.',
+    body: 'When total pool stake crosses your threshold (e.g. 100% or 105% of 600,000 ML), yield starts diluting. Your Hold Timer waits (1 Day to Indefinite) to see if delegators leave before preparing a Cold Decommission request for your offline signature.',
   },
   self_delegation: {
     title: 'Self-Delegation Slot (>= 1 ML vs 0 ML)',
@@ -38,6 +38,18 @@ export const NOVICE_GLOSSARY: Record<string, { title: string; body: string }> = 
   loopback_127: {
     title: '127.0.0.1 Loopback Binding',
     body: 'Keeps communication between this HUD, wallet-rpc-daemon, and node-daemon strictly inside your PC so any Windows 11 VPN kill switch (ExpressVPN, NordVPN, Proton VPN, Surfshark, Mullvad, WireGuard, etc.) never blocks your local app.',
+  },
+  sha256_staging: {
+    title: 'Simulation SHA-256 Verification Sandbox',
+    body: 'Simulation-only test tool that hashes a small synthetic payload (<= 256 KB) in local staging to prove tampered files are rejected. It never installs or replaces live Mintlayer Core binaries or ML-PoolOps app files.',
+  },
+  maintenance_window: {
+    title: 'Scheduled Maintenance Window',
+    body: 'Sets daily local quiet hours (0–23) for non-urgent update reminders and optional ml-poolops-autoupdater.ps1 compatible Core patch swaps. Community ML-PoolOps builds and breaking Core upgrades always require manual review.',
+  },
+  windows_toast: {
+    title: 'Windows 11 Desktop Notification',
+    body: 'Sends a native Windows 11 toast alert from the Electron app so you can confirm Focus Assist is not hiding pool, hard-fork, or release warnings.',
   },
 };
 

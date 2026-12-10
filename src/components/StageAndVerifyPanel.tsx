@@ -65,7 +65,7 @@ export function StageAndVerifyPanel({ isMainnet = false }: StageAndVerifyPanelPr
         <span className="text-xs font-semibold text-white">
           <NoviceTerm
             termKey="sha256_staging"
-            label="Stage & Verify Component Artifact (SHA-256)"
+            label="Simulation Sandbox: Test SHA-256 Artifact Verification"
             noviceMode={true}
           />
         </span>
@@ -78,6 +78,9 @@ export function StageAndVerifyPanel({ isMainnet = false }: StageAndVerifyPanelPr
           Compute SHA-256 from Payload
         </button>
       </div>
+      <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+        Simulation Mode only: hashes a small synthetic payload (&lt;= 256 KB) in local staging to verify SHA-256 pass/reject handling without altering live Mintlayer Core binaries or ML-PoolOps files.
+      </p>
       <div className="mt-2.5 grid grid-cols-1 gap-2 md:grid-cols-4">
         <select
           value={componentId}
@@ -118,7 +121,7 @@ export function StageAndVerifyPanel({ isMainnet = false }: StageAndVerifyPanelPr
           disabled={busy || !expectedSha256.trim()}
           className="rounded border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-40"
         >
-          {busy ? 'Verifying...' : 'Stage & Verify'}
+          {busy ? 'Verifying...' : 'Run SHA-256 Test'}
         </button>
       </div>
       {result && (

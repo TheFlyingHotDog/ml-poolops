@@ -198,8 +198,8 @@ export function MaintenanceWindowPanel() {
           {saving ? 'Saving...' : 'Save Window'}
         </button>
       </div>
-      <p className="mt-1.5 text-[11px] text-slate-400">
-        Persisted to <span className="font-mono text-slate-300">maintenance-window.json</span> — honored by both Core daemon updates and Electron background auto-updater checks/prompts.
+      <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
+        Saved to <span className="font-mono text-slate-300">maintenance-window.json</span> — honored by non-urgent in-app update reminders and the optional <span className="font-mono text-slate-300">ml-poolops-autoupdater.ps1</span> Core patch script. Community desktop builds never self-update in the background.
       </p>
       {notice && (
         <div

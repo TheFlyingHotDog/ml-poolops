@@ -95,10 +95,10 @@ const GUIDE_SECTIONS: GuideSection[] = [
       'Real Mainnet staking runs through one shared local Mintlayer node-daemon (127.0.0.1:3030) and wallet-rpc-daemon (127.0.0.1:3034) on your Windows 11 PC. All of your staking pools share this single node so you only store one copy of the blockchain.',
     stepsTitle: 'GETTING YOUR LOCAL DAEMONS READY',
     steps: [
-      'Open PC & VPN Protection and inspect the Startup Controller & Full-Stack Update Engine cards to confirm node-daemon and wallet-rpc-daemon binaries pass SHA-256 verification.',
+      'Open PC & VPN Protection and inspect the Mintlayer Core & ML-PoolOps Update Monitor and Sync-Order Startup Monitor cards to confirm your local node-daemon and wallet-rpc-daemon versions fall within the tested v1.5.x (>=1.5.0 <1.6.0) range. Verify any downloaded Mintlayer Core ZIP checksum via ml-poolops-autoupdater.ps1 or PowerShell Get-FileHash before running live daemons.',
       'Verify your local RPC endpoints resolve strictly on 127.0.0.1:3030 (node-daemon) and 127.0.0.1:3034 (wallet-rpc-daemon) using automatic cookie file authentication (.cookie).',
-      'Wait for node-daemon sync progress to reach 100% and match the live Mintlayer Mainnet block height reported by api-server.mintlayer.org. Never force-kill node-daemon during Initial Block Download (IBD) — Core v1.5.0+ is launched with --enable-db-reckless-mode-in-ibd false for LMDB crash safety.',
-      'If a port conflict or stale cookie occurs, click Re-Detect Local Daemons & Cookies or Graceful Restart inside PC & VPN Protection.',
+      'Wait for node-daemon sync progress to reach 100% and match the live Mintlayer Mainnet block height reported by api-server.mintlayer.org. Never force-kill node-daemon during Initial Block Download (IBD) — Core v1.5.0+ launches with --enable-db-reckless-mode-in-ibd false for LMDB crash safety.',
+      'If a port conflict or stale cookie occurs, click Re-Detect & Sync Settings in PC & VPN Protection. To restart live Mainnet daemons cleanly, use ml-poolops-watchdog.ps1 or stop wallet-rpc-daemon first and node-daemon second manually (in-app Graceful Restart is restricted to Simulation Mode).',
     ],
     keyNote:
       'Because both daemons bind strictly to 127.0.0.1 loopback, ML-PoolOps stays connected even if your VPN kill-switch triggers.',
@@ -141,7 +141,7 @@ const GUIDE_SECTIONS: GuideSection[] = [
       'On your phone, open Mintlayer AIO -> Stake -> Pool Operator Vaults.',
       'Copy your Main Wallet mtc1… payout address from the Streamlined Pool Payouts card and paste it into ML-PoolOps -> External Destination Addresses -> Main Wallet Deposit Address.',
       'In Mintlayer AIO, create (or select) your dedicated isolated Cold Decommission Vault, back up its recovery phrase offline, copy its mtc1… address, and paste it into ML-PoolOps -> Cold Decommission Address.',
-      'Verify the green Valid Mainnet (mtc1) Bech32m checksum badges and prefix/suffix previews on both fields, then click Save Destination Addresses.',
+      'Verify the green Valid Mainnet (mtc1) Bech32m checksum badges and prefix/suffix previews on both fields, then click Validate & Save Destination Addresses.',
     ],
     keyNote:
       'Mainnet mode strictly rejects tmt1… testnet addresses and blocks accidentally pasting a recovery phrase or private key into any address box.',
@@ -159,11 +159,11 @@ const GUIDE_SECTIONS: GuideSection[] = [
       'Once your PC Hot Wallet is created and your external addresses are saved, fund Account 0 with enough ML for your pool pledge plus self-delegation and fees, then tune your strategy settings so ML-PoolOps runs your pools exactly to your rules.',
     stepsTitle: 'FUNDING & STRATEGY CONFIGURATION',
     steps: [
-      'In Wallets & Keys Vault, copy your Real Mainnet PC Funding Address (Account 0) — you can also click + New Addr or expand All Account 0 Addresses anytime.',
+      'In Wallets & Keys Vault, copy your Real Mainnet PC Funding Address (Account 0) — you can also click + New Addr or expand Show All Account 0 Addresses anytime.',
       'From Mintlayer AIO, send your pool capital to that Account 0 mtc1… address: at least 40,000 ML protocol minimum pledge + your chosen self-delegation + 25 ML fee buffer (e.g., 40,125 ML or 51,790 ML). Wait for on-chain confirmation.',
       'Open Profit & Fee Optimizer to inspect live staked supply, estimated APY, and pool saturation, and set your default Pledge, Self-Delegation, Cost per Block, and Margin Ratio %.',
-      'Open Command Center -> Autonomous Reward Strategy and choose your mode: Sweep to Main Wallet (payouts go straight to Mintlayer AIO) or Hold & Accumulate to Launch Next Pool (auto-spawns Pool #2, #3… up to Max Pool Cap).',
-      'Set your Harvest Threshold, Sweep Threshold, Launch Threshold, and choose Auto-Launch Ready Pools vs Manual Approval Before Launch.',
+      'Open Command Center -> Reward Strategy and choose your mode: Sweep to Main Wallet (payouts go straight to Mintlayer AIO) or Hold & Accumulate to Launch Next Pool (auto-spawns Pool #2, #3… up to Max Pool Cap).',
+      'Set your Harvest Threshold, Sweep Threshold, Launch Threshold, and choose Auto-Launch vs Notify & Hold.',
     ],
     keyNote:
       'Only send real Mainnet ML to the real wallet-rpc-daemon Account 0 address shown in the green Live PC Hot Staking card — never send real ML to simulated sandbox addresses.',
@@ -243,12 +243,12 @@ const GUIDE_SECTIONS: GuideSection[] = [
     title: 'Step 9 — Windows 11 Watchdog, VPN Drop Guard & PC Resource Protection',
     subtitle: 'Prevent missed PoS blocks from Windows sleep, overnight updates, VPN switches, or clock drift',
     overview:
-      'Proof-of-Stake validators lose block rewards if the PC sleeps, loses peers after a VPN reconnect, drifts > 2 seconds from network time, or runs out of SSD space. PC & VPN Protection automates all of these safeguards.',
+      'Proof-of-Stake validators lose block rewards if the PC sleeps, loses peers after a VPN reconnect, drifts more than 2 seconds from network time, or runs out of SSD space. PC & VPN Protection automates these local uptime safeguards while keeping Core and app upgrades under operator control.',
     stepsTitle: 'ESSENTIAL UPTIME SAFEGUARDS TO ENABLE',
     steps: [
-      'Turn on Auto-Resume After Windows Reboot, Keep PC Awake While Staking (SetThreadExecutionState), Minimize to System Tray on Close, and VPN Drop Guard (works with ExpressVPN, NordVPN, Proton VPN, Mullvad, Surfshark, WireGuard, etc.).',
-      'Complete the 3-step VPN Checkup Card (auto-connect on startup, pin one nearby city, match split-tunneling rules) and run a 4-second live recovery drill to verify peer reconnection.',
-      'Check the System Clock Drift PoS Guard (keeps Windows NTP within ±2.0s of Mintlayer slot time) and Low-Disk Emergency Brake (alerts below 15 GB and halts safely below 5 GB free SSD space).',
+      'Turn on Auto-Resume After Windows Update / Reboot (includes close-to-tray protection), Keep PC Awake While Staking (SetThreadExecutionState), and VPN Drop Guard (Any VPN — works with ExpressVPN, NordVPN, Proton VPN, Mullvad, Surfshark, WireGuard, etc.).',
+      'Complete the 3-step 1-Minute VPN Checkup Card (auto-connect on startup, pin one nearby city, match split-tunneling rules) and run a Simulation Mode recovery drill to preview peer reconnection.',
+      'Monitor the System Clock Drift Guard (flags drift over ±2.0s; if Windows Time sync requires Administrator rights, click Sync now in Windows Date & Time) and the 5 GB Low-Disk Emergency Brake (alerts below 15 GB and halts safely below 5 GB free SSD space).',
       'Choose your PC Safety Scaling Tier inside PC Resource Guard: Conservative (default daily-driver headroom, up to 50), Balanced (mixed-use staking PC, up to 120), High Capacity (dedicated shared-daemon staking PC, up to 250), or Unrestricted Custom Override (with live 95% RAM pressure & 5 GB SSD brakes).',
       'Enable 3D Eco Mode (especially above 50 pools) for near-zero GPU usage while leaving ML-PoolOps running 24/7 in the background or system tray.',
     ],
@@ -270,8 +270,8 @@ const GUIDE_SECTIONS: GuideSection[] = [
     steps: [
       'Open Audit & Unbonding Logs to watch live block countdowns on any pool or delegation currently inside the 7,200-block (~10-day) Mintlayer maturity lock.',
       'Filter the operational log by RPC, Security, Watchdog, or Lifecycle events to verify every automated action taken by Autopilot.',
-      'Use the Tax & Accounting Ledger panel to review pool creations, reward harvests, and Main Wallet sweeps stamped with ML amount, fee, tx hash, block height, and historical USD value at event time.',
-      'Click Export Tax CSV or Export Tax JSON anytime to save clean spreadsheets for tax preparation or personal record-keeping.',
+      'Use the Tax & Accounting Event Ledger panel to review pool creations, reward harvests, and Main Wallet sweeps stamped with ML amount, fee, tx hash, block height, and historical USD value at event time.',
+      'Click Export Tax & Reward CSV or Export Tax JSON anytime for tax reporting (plus Audit CSV / Audit JSON for full operational logs).',
     ],
     keyNote:
       'Security audit logs record only masked SHA-256 fingerprints — seed phrases and wallet passwords are never written to any log file.',
@@ -283,21 +283,21 @@ const GUIDE_SECTIONS: GuideSection[] = [
     stepNumber: 11,
     category: 'tax_troubleshooting',
     categoryLabel: 'Tax & Troubleshooting',
-    title: 'Step 11 — Mintlayer Core & ML-PoolOps Updates (SHA-256 + Auto-Rollback)',
-    subtitle: 'Safe automated routine updates with explicit human approval before hard forks',
+    title: 'Step 11 — Mintlayer Core Compatibility & ML-PoolOps Updates',
+    subtitle: 'What monitors automatically vs. what requires operator approval or a new GitHub release',
     overview:
-      'ML-PoolOps monitors official Mintlayer Core releases and keeps your previous verified binary on disk. Routine non-consensus updates can swap safely with health checks, while consensus hard forks always pause for your explicit approval.',
-    stepsTitle: 'HOW SAFE UPDATES WORK',
+      'ML-PoolOps checks official GitHub Releases every 6 hours for both Mintlayer Core (mintlayer/mintlayer-core) and ML-PoolOps (TheFlyingHotDog/ml-poolops). In-app checks notify you only: community desktop builds do not silently self-update, live Mainnet Core binaries are never swapped from the UI, and ML-PoolOps cannot automatically adapt to breaking Core minor, major, hard-fork, CLI, RPC, or Indexer API changes.',
+    stepsTitle: 'SAFE UPDATE WORKFLOW FOR CORE & ML-POOLOPS',
     steps: [
-      'Check the Core version badge in the top header bar or open PC & VPN Protection -> Full-Stack Update Engine.',
-      'Every downloaded Mintlayer Core archive (e.g. Mintlayer_Node_win_1.5.0.zip) is verified against its official SHA-256 checksum from the GitHub release; mismatched downloads are immediately rejected and deleted.',
-      'During an upgrade, ML-PoolOps waits for IBD and in-flight transactions to clear, swaps BOTH node-daemon.exe and wallet-rpc-daemon.exe together (required across Core v1.5.0 due to TimestampSearchData encoding and Mainnet Block #806,500 consensus activation), restarts in sync order, and verifies staking_status within 90 seconds.',
-      'When installing a newer ML-PoolOps Windows Setup .exe, your %LOCALAPPDATA%\\ML-PoolOps\\user-data\\ folder (wallet DB, saved addresses, mainnet-pools.json, and settings) is always preserved intact.',
+      'Check the top header status badge or open PC & VPN Protection -> Mintlayer Core & ML-PoolOps Update Monitor to inspect your detected Core version against the tested compatibility range (v1.5.x: >=1.5.0 <1.6.0) alongside the latest ML-PoolOps GitHub release.',
+      'Compatible Mintlayer Core patches (within v1.5.x): The optional exported Windows PowerShell updater (ml-poolops-autoupdater.ps1) stages and SHA-256 verifies compatible patches, waits for IBD and active transactions to clear, swaps BOTH node-daemon.exe and wallet-rpc-daemon.exe together, checks health for 90s, and rolls back automatically if startup fails. You can also download and verify official Core ZIPs manually with Get-FileHash.',
+      'Breaking Mintlayer Core upgrades (new minor/major releases such as v1.6.0+, consensus hard forks, or CLI/RPC/API changes): Scripted auto-swaps are always blocked. Check https://github.com/TheFlyingHotDog/ml-poolops/releases for a compatible ML-PoolOps update FIRST, then upgrade node-daemon.exe and wallet-rpc-daemon.exe together.',
+      'Updating ML-PoolOps (community Windows installer): Because open-source community builds are not commercially Authenticode-signed, Electron auto-update fails closed by design. Download the latest ML-PoolOps-Setup-<version>-x64.exe and SHA256SUMS.txt from https://github.com/TheFlyingHotDog/ml-poolops/releases, verify the checksum in PowerShell (Get-FileHash -Algorithm SHA256), and run Setup — your %LOCALAPPDATA%\\ML-PoolOps\\user-data\\ folder (hot wallet DB, saved addresses, mainnet-pools.json, and settings) remains intact.',
     ],
     keyNote:
-      'Mandatory consensus upgrades (such as Core v1.5.0 before Mainnet Block #806,500) display a high-priority notice and require upgrading node-daemon and wallet-rpc-daemon together. Note: Core v1.5.0 also replaced Lovelace testnet with the Babbage testnet (which requires a fresh testnet datadir if testing outside Mainnet).',
+      'Never upgrade Mintlayer Core across a new minor, major, or consensus hard-fork release without first checking github.com/TheFlyingHotDog/ml-poolops/releases for a compatible ML-PoolOps release, and always upgrade node-daemon.exe and wallet-rpc-daemon.exe together (required across Core v1.5.0 / Mainnet Block #806,500 due to TimestampSearchData encoding). Note: Core v1.5.0 replaced Lovelace testnet with Babbage testnet.',
     targetTab: 'protection',
-    actionLabel: 'Inspect Update Engine',
+    actionLabel: 'Inspect Update Monitor',
   },
   {
     id: 'step-12-troubleshooting',
@@ -307,14 +307,15 @@ const GUIDE_SECTIONS: GuideSection[] = [
     title: 'Step 12 — Troubleshooting, 12- vs 24-Word Seed FAQ & Privacy Scanner',
     subtitle: 'Quick answers to common setup issues and pre-share privacy verification',
     overview:
-      'Most startup issues trace back to one of four quick checks: locked hot wallet, offline local daemon, insufficient spendable ML fee buffer, or unsynced Windows clock.',
+      'Most operational issues trace back to one of five quick checks: locked hot wallet, offline local daemon, insufficient spendable ML fee buffer, unsynced Windows clock, or a Mintlayer Core release outside the tested compatibility range.',
     stepsTitle: 'QUICK DIAGNOSTICS & FAQ',
     steps: [
-      'Badge says WALLET LOCKED: Enter your encryption password in Wallets & Keys Vault -> Live PC Hot Staking Wallet and click Unlock for Staking. (Unlock is required once after every PC reboot.)',
-      'Badge says DAEMON OFFLINE: Open PC & VPN Protection and verify node-daemon (127.0.0.1:3030) and wallet-rpc-daemon (127.0.0.1:3034) are running, then click Probe Daemon Wallet.',
+      'Badge says WALLET LOCKED: Enter your encryption password in Wallets & Keys Vault -> Live PC Hot Staking & Harvester Wallet and click Unlock for Staking. (Unlock is required once after every PC reboot.)',
+      'Badge says DAEMON OFFLINE: Open PC & VPN Protection, verify node-daemon (127.0.0.1:3030) and wallet-rpc-daemon (127.0.0.1:3034) are running, and click Re-Detect & Sync Settings — then click Probe Daemon Wallet in Wallets & Keys Vault.',
+      'Banner says Core Outside Tested Range or ML-PoolOps Update Available: Open PC & VPN Protection -> Mintlayer Core & ML-PoolOps Update Monitor, download the latest installer and SHA256SUMS.txt from github.com/TheFlyingHotDog/ml-poolops/releases, verify the SHA-256 hash, and install the update before upgrading Mintlayer Core.',
       'Why is my PC Hot Wallet 24 words while Mintlayer AIO / Mojito default to 12 words? Mintlayer Core wallet-rpc-daemon generates 24-word (256-bit) BIP-39 seeds by default, while Mintlayer AIO defaults to 12 words (128-bit). Both Mintlayer AIO and Mintlayer Core restore either 12-word or 24-word phrases seamlessly.',
       'Pool did not auto-launch: Verify Autopilot: ON, mode is Live Mainnet, active pools < Max Pool Cap, launch behavior is Auto-Launch, and confirmed Account 0 balance >= pledge + self-delegation + 25 ML fee buffer.',
-      'Run Clean & Shareable Privacy Scan in Wallets & Keys Vault anytime to confirm zero personal addresses, wallet DBs, or secrets ever exist inside the app directory.',
+      'Run Privacy & Shareability Check -> Verify Clean Shareable Package in Wallets & Keys Vault anytime to confirm zero personal addresses, wallet DBs, or secrets exist inside the app directory.',
     ],
     keyNote:
       'Need a quick guided refresh? Click Launch 5-Step Setup Wizard at the top of this page or toggle Hover Help: ON in the header bar for live tooltips on every control.',
@@ -369,10 +370,10 @@ export function UserGuide({ state, noviceMode, onNavigateTab, onOpenWizard }: Us
                 </span>
               </div>
               <p className="mt-1 max-w-3xl text-xs leading-relaxed text-slate-300">
-                Everything you need to go from a fresh Windows 11 install to fully autonomous Mintlayer
-                Mainnet staking pools — covering local daemon sync, PC Hot Wallet creation &amp; on-demand
-                seed recovery backup, Mintlayer AIO Main Wallet &amp; Cold Decommission Vault setup, Autopilot strategies,
-                oversaturation hold rules, mobile companion pairing, VPN protection, and tax exports.
+                Everything you need to go from a fresh Windows 11 install to live Mintlayer Mainnet
+                staking pools — covering local daemon sync, PC Hot Wallet setup &amp; seed recovery backup,
+                Mintlayer AIO Main Wallet &amp; Cold Decommission Vault binding, Autopilot reward strategies,
+                oversaturation hold rules, mobile companion pairing, VPN protection, safe updates, and tax exports.
               </p>
             </div>
           </div>
@@ -417,7 +418,7 @@ export function UserGuide({ state, noviceMode, onNavigateTab, onOpenWizard }: Us
               <p className="mt-2 text-xs leading-relaxed text-slate-300">
                 Creates pools, signs PoS blocks 24/7, owns pool self-delegations, harvests rewards, and sweeps
                 unlocked ML to your Main Wallet. Backed up with your 24-word seed (copyable or exportable
-                anytime via <strong>Reveal Seed</strong>).
+                anytime via <strong>Reveal Recovery Seed</strong>).
               </p>
             </div>
 
@@ -461,7 +462,7 @@ export function UserGuide({ state, noviceMode, onNavigateTab, onOpenWizard }: Us
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search guide steps (e.g. seed, 24-word, oversaturation, Tailscale, unlock, tax, 7,200 blocks)…"
+              placeholder="Search guide steps (e.g. seed, 24-word, updates, GitHub, v1.5.x, oversaturation, Tailscale, unlock, tax)…"
               className="w-full rounded-lg border border-slate-700 bg-[#0b1120] py-2 pr-9 pl-9 text-xs text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
             />
             {searchQuery && (

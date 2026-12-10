@@ -38,6 +38,36 @@ export function StartupControllerCard({
     controller.phase === 'shutting_down' ||
     controller.phase === 'recovering_node_crash';
 
+  const mainnetHeaderStatus = isMainnet
+    ? isError
+      ? { label: 'SHA-256 Verification Failed', tone: 'text-rose-400' }
+      : controller.stakingPhase.verifiedActive
+        ? { label: 'staking_status: "Staking"', tone: 'text-emerald-400' }
+        : !controller.nodePhase.running && !controller.walletPhase.running
+          ? { label: 'Daemons Offline', tone: 'text-amber-300' }
+          : !controller.nodePhase.running
+            ? { label: 'Node Daemon Offline', tone: 'text-amber-300' }
+            : !controller.nodePhase.syncedToTip
+              ? {
+                  label: `Syncing Node (${Math.round(controller.nodePhase.syncProgressPct)}%)`,
+                  tone: 'text-amber-300',
+                }
+              : !controller.walletPhase.running
+                ? { label: 'Wallet Daemon Offline', tone: 'text-amber-300' }
+                : !controller.walletPhase.walletLoaded
+                  ? { label: 'Node Synced · Wallet Not Loaded', tone: 'text-amber-300' }
+                  : !controller.walletPhase.walletSynced
+                    ? { label: 'Syncing Wallet', tone: 'text-amber-300' }
+                    : { label: 'Wallet Connected · Awaiting Staking', tone: 'text-amber-300' }
+    : isError
+      ? { label: 'Simulated: SHA-256 Verification Failed', tone: 'text-rose-400' }
+      : controller.stakingPhase.verifiedActive
+        ? { label: 'Simulated: Staking Active', tone: 'text-emerald-400' }
+        : {
+            label: `Simulated: ${controller.phase.replace(/_/g, ' ')}`,
+            tone: isBusy ? 'text-amber-300' : 'text-emerald-400',
+          };
+
   return (
     <section
       className={`rounded-xl border p-5 ${
@@ -50,40 +80,28 @@ export function StartupControllerCard({
     >
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3.5">
-        <div className="space-y-0.5">
+        <div className="min-w-0 flex-1 space-y-0.5">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="font-display text-base font-semibold text-white">
-              Zero-CLI Binary Verifier &amp; Sync-Order Startup Controller
+              Sync-Order Startup Monitor &amp; Watchdog Script Config
             </h2>
             <span className="text-slate-600" aria-hidden="true">·</span>
-            <span
-              className={`font-mono text-xs font-semibold ${
-                isError
-                  ? 'text-rose-400'
-                  : isBusy
-                    ? 'text-amber-300'
-                    : 'text-emerald-400'
-              }`}
-            >
-              {isError
-                ? 'SHA-256 Verification Failed'
-                : controller.stakingPhase.verifiedActive
-                  ? 'staking_status: "Staking"'
-                  : controller.phase.replace(/_/g, ' ')}
+            <span className={`font-mono text-xs font-semibold ${mainnetHeaderStatus.tone}`}>
+              {mainnetHeaderStatus.label}
             </span>
           </div>
-          <p className="text-xs text-slate-400">{controller.statusHeadline}</p>
+          <p className="text-xs leading-relaxed text-slate-400">{controller.statusHeadline}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {isError ? (
+          {isError && !isMainnet ? (
             <button
               type="button"
               onClick={() => void onRetryDownload()}
               className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
             >
               <Download className="h-3.5 w-3.5" />
-              <span>Retry Download</span>
+              <span>Simulate Retry Download</span>
             </button>
           ) : (
             <button
@@ -91,8 +109,8 @@ export function StartupControllerCard({
               disabled={isBusy || isMainnet}
               title={
                 isMainnet
-                  ? 'Simulated graceful restart is disabled in Live Mainnet mode (endpoint returns HTTP 409). Use Safe Shutdown or manage live daemons directly.'
-                  : 'Gracefully stop wallet-rpc-daemon first, then node-daemon, and relaunch in sync order'
+                  ? 'Live daemon restarts are managed externally by ml-poolops-watchdog.ps1 or manually (wallet-rpc-daemon first, then node-daemon) so the app never interrupts live block signing unexpectedly.'
+                  : 'Run a Simulation Mode drill stopping wallet-rpc-daemon first, then node-daemon, and relaunching in sync order'
               }
               onClick={() => void onGracefulRestart()}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0b1120] px-3 py-1.5 text-xs font-medium text-slate-200 whitespace-nowrap hover:border-slate-500 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-45"
@@ -101,7 +119,7 @@ export function StartupControllerCard({
               <span>
                 {isMainnet
                   ? 'Graceful Restart (Disabled on Mainnet)'
-                  : 'Graceful Restart (Wallet -> Node)'}
+                  : 'Simulate Graceful Restart (Wallet -> Node)'}
               </span>
             </button>
           )}
@@ -120,19 +138,23 @@ export function StartupControllerCard({
               <p className="leading-relaxed text-rose-200">
                 {controller.binaryInstaller.errorMessage}
               </p>
-              <div className="font-mono text-[11px] text-rose-300">
-                Expected SHA-256: {controller.binaryInstaller.expectedSha256.slice(0, 20)}… ·
-                Actual: {controller.binaryInstaller.actualSha256?.slice(0, 20)}…
-              </div>
+              {controller.binaryInstaller.expectedSha256 && (
+                <div className="font-mono text-[11px] text-rose-300">
+                  Expected SHA-256: {controller.binaryInstaller.expectedSha256.slice(0, 20)}… ·
+                  Actual: {controller.binaryInstaller.actualSha256?.slice(0, 20) || 'N/A'}…
+                </div>
+              )}
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => void onRetryDownload()}
-            className="shrink-0 rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
-          >
-            Retry Download
-          </button>
+          {!isMainnet && (
+            <button
+              type="button"
+              onClick={() => void onRetryDownload()}
+              className="shrink-0 rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
+            >
+              Simulate Retry Download
+            </button>
+          )}
         </div>
       )}
 
@@ -173,27 +195,37 @@ export function StartupControllerCard({
         <div className="mt-5 space-y-4 border-t border-slate-800 pt-4 text-xs">
           {/* Binary Installer + Mutually Exclusive Auth Mode Selector */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            <div className="space-y-2 rounded-lg border border-slate-800 bg-[#0b1120] p-3.5">
-              <div className="flex items-center justify-between">
+            <div className="min-w-0 space-y-2 rounded-lg border border-slate-800 bg-[#0b1120] p-3.5">
+              <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-white">
-                  <ShieldCheck className="h-4 w-4 text-emerald-400" />
-                  <span>Managed Windows Binary Vault</span>
+                  <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-400" />
+                  <span>Managed Windows Binary Layout</span>
                 </span>
-                <span className="font-mono text-[11px] text-emerald-400">
+                <span className="shrink-0 font-mono text-[11px] text-emerald-400">
                   {controller.binaryInstaller.version}
                 </span>
               </div>
               <div className="space-y-1 font-mono text-[11px] text-slate-300">
-                <div>Folder: {controller.binaryInstaller.targetDir}</div>
-                <div>Archive: {controller.binaryInstaller.archiveName}</div>
-                <div>
-                  SHA-256: {controller.binaryInstaller.expectedSha256.slice(0, 24)}…
+                <div className="truncate">Folder: {controller.binaryInstaller.targetDir}</div>
+                <div className="truncate">Archive: {controller.binaryInstaller.archiveName}</div>
+                <div className="truncate">
+                  SHA-256:{' '}
+                  {isMainnet
+                    ? controller.binaryInstaller.verificationStatus === 'verified' &&
+                      controller.binaryInstaller.actualSha256
+                      ? `${controller.binaryInstaller.actualSha256.slice(0, 24)}…`
+                      : 'Verify externally via updater script or Get-FileHash'
+                    : controller.binaryInstaller.expectedSha256
+                      ? `${controller.binaryInstaller.expectedSha256.slice(0, 24)}… (Simulated)`
+                      : 'Pending (Simulated)'}
                 </div>
-                <div className="text-slate-400">
-                  Extracted:{' '}
+                <div className="truncate text-slate-400">
+                  Binaries:{' '}
                   {controller.binaryInstaller.extractedBinaries.length > 0
-                    ? controller.binaryInstaller.extractedBinaries.join(', ')
-                    : 'Blocked (awaiting verified download)'}
+                    ? `${controller.binaryInstaller.extractedBinaries.join(', ')}${isMainnet ? '' : ' (Simulated)'}`
+                    : isMainnet
+                      ? 'Not detected on disk yet — install official Core ZIP'
+                      : 'Blocked (awaiting simulated retry)'}
                 </div>
               </div>
             </div>
@@ -229,7 +261,7 @@ export function StartupControllerCard({
                 </div>
               </div>
               <p className="text-[11px] leading-relaxed text-slate-400">
-                Uses either cookie-file flags OR username/password flags — never both simultaneously. Omits{' '}
+                Configures the generated <span className="font-mono text-slate-300">ml-poolops-watchdog.ps1</span> launcher script and CLI preview below (ML-PoolOps does not spawn live daemons directly from the UI). Uses either cookie-file flags OR username/password flags — never both simultaneously. Omits{' '}
                 <span className="font-mono text-slate-300">--start-staking-for-account</span> on CLI launch and triggers{' '}
                 <span className="font-mono text-emerald-300">staking_start</span> RPC only after both node and wallet reach 100% sync.
               </p>
@@ -271,7 +303,7 @@ export function StartupControllerCard({
                 onClick={() => void onSimulateNodeCrash()}
                 className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200 whitespace-nowrap hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                Test Node Crash Auto-Recovery
+                Simulate Node Crash Recovery
               </button>
               <button
                 type="button"
@@ -280,7 +312,7 @@ export function StartupControllerCard({
                 onClick={() => void onSimulateHashMismatch()}
                 className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 whitespace-nowrap hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                Test SHA-256 Hash Abort
+                Simulate SHA-256 Hash Abort
               </button>
             </div>
           </div>

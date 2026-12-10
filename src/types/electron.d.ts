@@ -4,6 +4,14 @@ export interface DesktopPreferencesPayload {
   autoResumeAfterReboot?: boolean;
 }
 
+export interface DesktopAutoUpdateStatus {
+  enabled: boolean;
+  autoInstallPermitted: boolean;
+  verifiedSignature: boolean;
+  feedUrl: string | null;
+  reason: string;
+}
+
 export interface DesktopRuntimeStatus {
   isElectron: true;
   platform: string;
@@ -15,6 +23,7 @@ export interface DesktopRuntimeStatus {
   localServerUrl: string;
   userDataDir?: string;
   installerTarget: string;
+  autoUpdateStatus?: DesktopAutoUpdateStatus;
 }
 
 export interface MlDesktopBridge {

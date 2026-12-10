@@ -10,6 +10,10 @@ import path from 'path';
 import QRCode from 'qrcode';
 import { BLOCKS_PER_EMISSION_YEAR, getBlockRewardMl } from '../shared/blockReward.ts';
 import {
+  readPoolOpsPackageVersion,
+  SUPPORTED_CORE_RANGE_LABEL,
+} from './mintlayerRpc.ts';
+import {
   computeEffectivePoolBalanceMl,
   computeEffectiveYieldEfficiencyRatio,
   computePoolSaturationPercent,
@@ -2002,7 +2006,9 @@ export class PoolOpsCompanionService {
       node_id: this.config.nodeId,
       network: st.mode === 'mainnet' ? 'mainnet' : 'simulation',
       node_version: nodeVersion,
-      poolops_version: st.fullStackUpdater.appSelfUpdate.currentAppVersion || 'v1.4.4',
+      poolops_version:
+        st.fullStackUpdater.appSelfUpdate.currentAppVersion ||
+        `v${readPoolOpsPackageVersion()}`,
       sync: {
         is_synced: isSynced,
         sync_progress_pct: Number(syncPct.toFixed(2)),
@@ -2106,6 +2112,12 @@ export class PoolOpsCompanionService {
             st.configSync?.coreUpdater?.v150UpgradeReadiness?.upgradeRequired ?? false,
           is_core_v150_compatible:
             st.configSync?.coreUpdater?.v150UpgradeReadiness?.isCoreV150OrNewer ?? true,
+          supported_core_range:
+            st.configSync?.coreUpdater?.supportedCoreRangeLabel ?? SUPPORTED_CORE_RANGE_LABEL,
+          compatibility_status:
+            st.configSync?.coreUpdater?.coreCompatibility?.status ?? 'compatible',
+          requires_poolops_update:
+            st.configSync?.coreUpdater?.coreCompatibility?.requiresPoolOpsUpdate ?? false,
           daemon_version_skew: st.configSync?.coreUpdater?.daemonVersionSkewDetected ?? false,
           daemon_version_skew_critical:
             st.configSync?.coreUpdater?.daemonVersionSkewCritical ?? false,

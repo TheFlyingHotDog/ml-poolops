@@ -64,7 +64,7 @@ const STEPS: Array<{
     num: 4,
     title: 'Complete Windows 11 Watchdog & 1-Minute VPN Checkup',
     subtitle: 'Prevent missed blocks from overnight Windows updates or VPN reconnects (works with any VPN)',
-    body: 'Confirm Auto-Resume After Reboot, Keep PC Awake While Staking, and VPN Drop Guard (Any VPN — strict 127.0.0.1 loopback binding) are enabled, then check off the 3-step VPN Checkup Card (ExpressVPN, NordVPN, Proton VPN, Surfshark, Mullvad, WireGuard, etc.) and run a 4-second live recovery drill.',
+    body: 'Enable Auto-Resume After Windows Update / Reboot, Keep PC Awake While Staking, and VPN Drop Guard (strict 127.0.0.1 loopback binding for any VPN client), then complete the 3-step VPN Checkup Card and run a Simulation Mode recovery drill. ML-PoolOps also monitors Mintlayer Core and ML-PoolOps GitHub Releases — community app updates and breaking Core minor, major, or hard-fork upgrades always require your review and a verified download from github.com/TheFlyingHotDog/ml-poolops/releases.',
     checklistKey: 'pcAndVpnCheckupDone',
     targetTab: 'protection',
     actionLabel: 'Open PC & VPN Protection',

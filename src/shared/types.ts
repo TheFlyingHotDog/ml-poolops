@@ -479,23 +479,48 @@ export interface CoreV150UpgradeReadiness {
   detail: string;
 }
 
+export type CoreCompatibilityStatus =
+  | 'compatible'
+  | 'upgrade_required_below_min'
+  | 'unsupported_newer_core'
+  | 'prerelease_blocked';
+
+export interface CoreCompatibilityInfo {
+  status: CoreCompatibilityStatus;
+  minSupportedVersion: string;
+  maxTestedVersionExclusive: string;
+  rangeLabel: string;
+  headline: string;
+  detail: string;
+  requiresPoolOpsUpdate: boolean;
+}
+
 export interface CoreReleaseStatus {
   autoUpdateEnabled: boolean;
   installedVersion: string;
+  installedVersionVerifiedFromDisk: boolean;
   latestVersion: string;
   status:
     | 'up_to_date'
     | 'checking'
     | 'routine_available'
     | 'downloading_verifying'
-    | 'mandatory_hard_fork';
-  updateClassification: 'none' | 'routine_non_consensus' | 'mandatory_hard_fork';
+    | 'mandatory_hard_fork'
+    | 'unsupported_newer_core';
+  updateClassification:
+    | 'none'
+    | 'routine_non_consensus'
+    | 'mandatory_hard_fork'
+    | 'unsupported_minor_or_major';
   forkBlockHeight: number | null;
   releaseUrl: string;
   releasePublishedAt: string | null;
   releaseSummary: string;
   expectedAssetName: string;
+  expectedSha256FromRelease: string | null;
   sha256Verified: boolean;
+  supportedCoreRangeLabel: string;
+  coreCompatibility: CoreCompatibilityInfo;
   lastCheckedAt: string;
   nextScheduledCheckAt: string;
   source: 'github_live' | 'official_cache';
@@ -612,6 +637,7 @@ export type CoreSwapPhase =
   | 'relaunching_sync_order'
   | 'health_timeout_rollback'
   | 'paused_hard_fork'
+  | 'unsupported_newer_core'
   | 'rejected_sha256_mismatch';
 
 export type AppSelfUpdateStatus =
@@ -631,12 +657,18 @@ export interface PreservedStateItem {
 }
 
 export interface FullStackUpdateState {
-  autoInstallEnabled: boolean; // "Auto-Install Official Updates Automatically (Recommended — ON)"
-  autoRollbackOnFailure: boolean; // "Auto-Rollback on Failure" safety lock
-  hudBadgeState: 'up_to_date' | 'staged_applying' | 'action_needed_hard_fork' | 'rolled_back';
+  autoInstallEnabled: boolean; // Scripted compatible Core patch update preference (ml-poolops-autoupdater.ps1)
+  autoRollbackOnFailure: boolean; // "Auto-Rollback on Failure" safety lock for scripted patch swaps
+  hudBadgeState:
+    | 'up_to_date'
+    | 'staged_applying'
+    | 'action_needed_hard_fork'
+    | 'app_update_available'
+    | 'rolled_back';
   hudBadgeLabel: string;
   coreBinaryUpdate: {
     installedVersion: string;
+    installedVersionVerifiedFromDisk: boolean;
     previousVersion: string | null;
     latestVersion: string;
     stagedVersion: string | null;
@@ -647,7 +679,10 @@ export interface FullStackUpdateState {
     phaseSummary: string;
     inFlightTxCount: number;
     sha256Verified: boolean;
+    expectedSha256FromRelease: string | null;
     stagedArchiveSha256: string | null;
+    supportedCoreRangeLabel: string;
+    coreCompatibility: CoreCompatibilityInfo;
     healthCheckTimeoutSeconds: number;
     lastSwapAt: string | null;
     lastSwapResult: string;
@@ -663,11 +698,21 @@ export interface FullStackUpdateState {
     latestAppVersion: string;
     previousAppVersion: string | null;
     releaseFeedUrl: string;
+    releasePageUrl: string;
+    releaseApiSource: 'github_live' | 'cached_fallback';
+    updateAvailable: boolean;
+    releasePublishedAt: string | null;
+    releaseNotesSummary: string | null;
+    installerAssetName: string | null;
+    checksumAssetName: string | null;
+    expectedInstallerSha256: string | null;
+    verifyHashCommand: string | null;
+    deliveryMode: 'manual_github_verified' | 'signed_electron_updater';
     status: AppSelfUpdateStatus;
     statusMessage: string;
     signatureVerified: boolean;
     sha256Verified: boolean;
-    packageSha256: string;
+    packageSha256: string | null;
     lastCheckedAt: string;
     lastAppliedAt: string | null;
     postUpdateEndpointResynced: boolean;

@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cpu,
+  ExternalLink,
   Globe,
   RefreshCw,
   Server,
@@ -9,6 +10,8 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import type { ConfigSyncState } from '../shared/types';
+
+const ML_POOLOPS_RELEASES_URL = 'https://github.com/TheFlyingHotDog/ml-poolops/releases';
 
 interface ConfigSyncCardProps {
   configSync: ConfigSyncState;
@@ -49,7 +52,7 @@ export function ConfigSyncCard({
     <section className="rounded-xl border border-slate-800 bg-[#111827] p-5">
       {/* Header Row */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3.5">
-        <div className="space-y-0.5">
+        <div className="min-w-0 flex-1 space-y-0.5">
           <div className="flex flex-wrap items-center gap-2.5">
             <h2 className="font-display text-base font-semibold text-white">
               Connection &amp; Config Sync
@@ -63,12 +66,12 @@ export function ConfigSyncCard({
               {configSync.overallState === 'synced'
                 ? 'All Endpoints & Core Synced'
                 : configSync.overallState === 'updating'
-                  ? 'Updating & Verifying'
+                  ? 'Checking & Syncing'
                   : 'Attention / Failover Active'}
             </span>
           </div>
-          <p className="text-xs text-slate-400">
-            Automatically discovers local RPC ports &amp; cookies every {configSync.discoveryIntervalSeconds}s, validates Mintlayer APIs, and monitors official RBB Lab releases — no manual .env editing required.
+          <p className="text-xs leading-relaxed text-slate-400">
+            Discovers local RPC ports and cookies every {configSync.discoveryIntervalSeconds}s, handles indexer failover, and monitors Mintlayer Core releases. Breaking Core, CLI, RPC, or API changes require an updated ML-PoolOps release from GitHub.
           </p>
         </div>
 
@@ -79,7 +82,7 @@ export function ConfigSyncCard({
               onClick={onOpenProtectionTab}
               className="rounded-lg border border-slate-700 bg-[#0b1120] px-3 py-1.5 text-xs font-medium text-slate-300 whitespace-nowrap hover:border-slate-500 hover:text-white"
             >
-              Manage Auto-Updater
+              Updates &amp; Compatibility
             </button>
           )}
           <button
@@ -180,35 +183,67 @@ export function ConfigSyncCard({
         </div>
 
         {/* 4. Mintlayer Core Version */}
-        <div className="rounded-lg border border-slate-800 bg-[#0b1120] p-3.5 text-xs">
+        <div
+          data-help="core_compatibility_range"
+          className="min-w-0 rounded-lg border border-slate-800 bg-[#0b1120] p-3.5 text-xs"
+        >
           <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 font-semibold text-white">
-              <Cpu className="h-3.5 w-3.5 text-emerald-400" />
-              <span>Mintlayer Core</span>
+            <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold text-white">
+              <Cpu className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              <span className="truncate">Mintlayer Core</span>
             </span>
-            {coreOk ? (
-              <span className="inline-flex items-center gap-1 font-mono text-[11px] text-emerald-400">
-                <CheckCircle2 className="h-3.5 w-3.5" />
+            {configSync.coreUpdater.status === 'unsupported_newer_core' ||
+            configSync.coreUpdater.coreCompatibility?.requiresPoolOpsUpdate ? (
+              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-mono text-[11px] text-rose-400">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>App Update Needed</span>
+              </span>
+            ) : coreOk ? (
+              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-mono text-[11px] text-emerald-400">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                 <span>Up to Date</span>
               </span>
             ) : configSync.coreUpdater.status === 'mandatory_hard_fork' ? (
-              <span className="inline-flex items-center gap-1 font-mono text-[11px] text-rose-400">
-                <AlertTriangle className="h-3.5 w-3.5" />
+              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-mono text-[11px] text-rose-400">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 <span>Hard-Fork Update</span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1 font-mono text-[11px] text-amber-300">
-                <RefreshCw className="h-3 w-3" />
-                <span>{configSync.coreUpdater.status === 'downloading_verifying' ? 'Installing…' : 'Update Ready'}</span>
+              <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-mono text-[11px] text-amber-300">
+                <RefreshCw className="h-3 w-3 shrink-0" />
+                <span>
+                  {configSync.coreUpdater.status === 'downloading_verifying'
+                    ? 'Simulating…'
+                    : configSync.coreUpdater.status === 'checking'
+                      ? 'Checking…'
+                      : 'Patch Available'}
+                </span>
               </span>
             )}
           </div>
           <div className="mt-1.5 font-mono text-slate-200">
-            Installed {configSync.coreUpdater.installedVersion} · Latest {configSync.coreUpdater.latestVersion}
+            Installed {configSync.coreUpdater.installedVersion}
+            {!configSync.coreUpdater.installedVersionVerifiedFromDisk ? ' (tracked)' : ''} · Latest{' '}
+            {configSync.coreUpdater.latestVersion}
+          </div>
+          <div className="mt-0.5 font-mono text-[10px] text-slate-500">
+            Tested Range: {configSync.coreUpdater.supportedCoreRangeLabel || 'v1.5.x (>=1.5.0 <1.6.0)'}
           </div>
           <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
             {configSync.coreUpdater.releaseSummary}
           </p>
+          {(configSync.coreUpdater.status === 'unsupported_newer_core' ||
+            configSync.coreUpdater.coreCompatibility?.requiresPoolOpsUpdate) && (
+            <div className="mt-2 rounded border border-rose-500/45 bg-rose-950/35 px-2 py-1.5 text-[11px] leading-snug text-rose-200">
+              <div className="font-semibold">
+                {configSync.coreUpdater.coreCompatibility?.headline ||
+                  `Core ${configSync.coreUpdater.latestVersion} exceeds tested range`}
+              </div>
+              <div className="mt-0.5 opacity-90">
+                Check <span className="font-mono">TheFlyingHotDog/ml-poolops</span> Releases for a compatible ML-PoolOps update before upgrading Core.
+              </div>
+            </div>
+          )}
           {configSync.coreUpdater.daemonVersionSkewDetected &&
             configSync.coreUpdater.daemonVersionSkewWarning && (
               <div
@@ -238,42 +273,62 @@ export function ConfigSyncCard({
                     : ''}
                 </div>
                 <div className="mt-0.5 opacity-90">
-                  Upgrade node-daemon.exe &amp; wallet-rpc-daemon.exe together to v1.5.0+.
+                  Upgrade node-daemon.exe &amp; wallet-rpc-daemon.exe together to v1.5.x, and check TheFlyingHotDog/ml-poolops Releases before upgrading to newer minor/major Core series.
                 </div>
               </div>
             )}
           {(configSync.coreUpdater.status === 'routine_available' ||
-            configSync.coreUpdater.status === 'mandatory_hard_fork') && (
-            <button
-              type="button"
-              disabled={applyingCore || isMainnet}
-              title={
-                isMainnet
-                  ? 'Simulated core binary swap is locked while Live Mainnet is active'
-                  : undefined
-              }
-              onClick={async () => {
-                if (applyingCore || isMainnet) return;
-                setApplyingCore(true);
-                try {
-                  await onApplyCoreUpdate();
-                } finally {
-                  setApplyingCore(false);
+            configSync.coreUpdater.status === 'mandatory_hard_fork' ||
+            configSync.coreUpdater.status === 'unsupported_newer_core') &&
+            (isMainnet ? (
+              <a
+                href={
+                  configSync.coreUpdater.status === 'routine_available'
+                    ? configSync.coreUpdater.releaseUrl ||
+                      'https://github.com/mintlayer/mintlayer-core/releases'
+                    : ML_POOLOPS_RELEASES_URL
                 }
-              }}
-              className={`mt-2 w-full rounded px-2.5 py-1 text-[11px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-45 ${
-                configSync.coreUpdater.status === 'mandatory_hard_fork'
-                  ? 'bg-rose-600 hover:bg-rose-500'
-                  : 'bg-emerald-600 hover:bg-emerald-500'
-              }`}
-            >
-              {applyingCore
-                ? 'Installing…'
-                : isMainnet
-                  ? `Update ${configSync.coreUpdater.latestVersion} (Install Officially)`
-                  : `Install ${configSync.coreUpdater.latestVersion} Now`}
-            </button>
-          )}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={`mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded px-2.5 py-1 text-[11px] font-semibold text-white ${
+                  configSync.coreUpdater.status === 'routine_available'
+                    ? 'bg-emerald-600 hover:bg-emerald-500'
+                    : 'bg-rose-600 hover:bg-rose-500'
+                }`}
+              >
+                <span className="truncate">
+                  {configSync.coreUpdater.status === 'routine_available'
+                    ? `View Core ${configSync.coreUpdater.latestVersion} Release`
+                    : 'Check ML-PoolOps Releases'}
+                </span>
+                <ExternalLink className="h-3 w-3 shrink-0" />
+              </a>
+            ) : (
+              configSync.coreUpdater.status !== 'unsupported_newer_core' && (
+                <button
+                  type="button"
+                  disabled={applyingCore}
+                  onClick={async () => {
+                    if (applyingCore) return;
+                    setApplyingCore(true);
+                    try {
+                      await onApplyCoreUpdate();
+                    } finally {
+                      setApplyingCore(false);
+                    }
+                  }}
+                  className={`mt-2 w-full rounded px-2.5 py-1 text-[11px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-45 ${
+                    configSync.coreUpdater.status === 'mandatory_hard_fork'
+                      ? 'bg-rose-600 hover:bg-rose-500'
+                      : 'bg-emerald-600 hover:bg-emerald-500'
+                  }`}
+                >
+                  {applyingCore
+                    ? 'Simulating…'
+                    : `Simulate Core Swap (${configSync.coreUpdater.latestVersion})`}
+                </button>
+              )
+            ))}
         </div>
       </div>
 

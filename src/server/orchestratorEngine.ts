@@ -628,6 +628,7 @@ export class OrchestratorEngine {
       },
       this.userDataStore.userDataDir
     );
+    this.configUpdateEngine.setLiveModeChecker(() => this.state?.mode === 'mainnet');
     this.startupController = new StartupController(
       (category, summary, detail, severity, rpcMethod) => {
         if (this.state) {
@@ -644,6 +645,12 @@ export class OrchestratorEngine {
           autopilotEnabled: this.state ? this.state.autopilotEnabled : true,
           mode: this.state ? this.state.mode : 'simulation',
           liveDaemonRpcVerified: this.state?.mode === 'mainnet' && this.liveWalletRpcConnected,
+          installedVersionVerifiedFromDisk: cs.coreUpdater.installedVersionVerifiedFromDisk,
+          expectedSha256FromRelease: cs.coreUpdater.expectedSha256FromRelease,
+          nodeDaemonReachable: this.nodeDaemonReachable,
+          isInitialBlockDownload: this.isInitialBlockDownload,
+          liveWalletOpen: this.state?.liveDaemonWallet?.walletOpen ?? false,
+          liveStakingActive: this.state?.liveDaemonWallet?.stakingStatus === 'staking',
         };
       },
       () => {
@@ -684,7 +691,7 @@ export class OrchestratorEngine {
           auditLogCount: this.state.auditLogs.length,
           watchdogSummary: `Auto-Resume ${wc.autoResumeAfterReboot ? 'ON' : 'OFF'} · Sleep Guard ${wc.keepPcAwakeWhileStaking ? 'ON' : 'OFF'} · VPN Guard ${wc.expressVpnDropGuard ? 'ON' : 'OFF'}`,
           mode: this.state.mode,
-          liveDiskInstallerVerified: this.state.mode === 'mainnet',
+          liveDiskInstallerVerified: this.configUpdateEngine.isInstalledVersionVerifiedFromDisk(),
           isInitialBlockDownload: this.isInitialBlockDownload,
         };
       },
@@ -2595,7 +2602,10 @@ export class OrchestratorEngine {
     this.state.safeguards = this.safeguards.getState();
     const cleanVer = cs.coreUpdater.installedVersion.replace(/^mintlayer-core\s+/i, '').trim();
     this.state.sharedNodeDaemon.version = `mintlayer-core ${cleanVer} (RBB Lab Official)`;
-    this.state.sharedNodeDaemon.binarySha256 = sc.binaryInstaller.expectedSha256;
+    this.state.sharedNodeDaemon.binarySha256 =
+      this.state.mode === 'mainnet'
+        ? cs.coreUpdater.expectedSha256FromRelease || ''
+        : sc.binaryInstaller.expectedSha256;
     if (this.state.mode === 'mainnet') {
       if (this.nodeDaemonReachable && this.isInitialBlockDownload === false) {
         this.state.sharedNodeDaemon.syncProgressPct = 100;
@@ -2765,8 +2775,14 @@ export class OrchestratorEngine {
     const cs = this.state.configSync;
     const sc = this.state.startupController;
     const v150Readiness = cs.coreUpdater.v150UpgradeReadiness;
+    const coreCompat = cs.coreUpdater.coreCompatibility;
+    const unsupportedCoreDetected =
+      cs.coreUpdater.status === 'unsupported_newer_core' ||
+      coreCompat?.status === 'unsupported_newer_core' ||
+      coreCompat?.status === 'prerelease_blocked';
     const binCheckStatus: PreFlightCheckItem['status'] =
       cs.coreUpdater.status === 'mandatory_hard_fork' ||
+      unsupportedCoreDetected ||
       sc.binaryInstaller.verificationStatus === 'hash_mismatch_aborted' ||
       cs.coreUpdater.daemonVersionSkewCritical === true ||
       (isLiveMainnet && v150Readiness?.severity === 'critical')
@@ -2780,17 +2796,23 @@ export class OrchestratorEngine {
         ? 'SHA-256 mismatch detected — corrupted archive deleted; click Retry Download'
         : cs.coreUpdater.daemonVersionSkewWarning
           ? cs.coreUpdater.daemonVersionSkewWarning
-          : cs.coreUpdater.status === 'mandatory_hard_fork'
-            ? `Mandatory consensus upgrade ${cs.coreUpdater.latestVersion} required before Block #${cs.coreUpdater.forkBlockHeight?.toLocaleString() ?? MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()}`
-            : isLiveMainnet && v150Readiness?.upgradeRequired
-              ? v150Readiness.detail
-              : `${sc.binaryInstaller.version} · SHA-256 verified · Extracted to ${sc.binaryInstaller.targetDir}`;
+          : unsupportedCoreDetected
+            ? coreCompat.detail
+            : cs.coreUpdater.status === 'mandatory_hard_fork'
+              ? `Mandatory consensus upgrade ${cs.coreUpdater.latestVersion} required before Block #${cs.coreUpdater.forkBlockHeight?.toLocaleString() ?? MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()}`
+              : isLiveMainnet && v150Readiness?.upgradeRequired
+                ? v150Readiness.detail
+                : isLiveMainnet
+                  ? cs.coreUpdater.installedVersionVerifiedFromDisk
+                    ? `${sc.binaryInstaller.version} detected on disk (${cs.coreUpdater.supportedCoreRangeLabel}) · Verify archive SHA-256 via ml-poolops-watchdog.ps1 / GitHub Releases`
+                    : `${sc.binaryInstaller.version} compatibility baseline (${cs.coreUpdater.supportedCoreRangeLabel}) · Local binaries not detected in %LOCALAPPDATA%\\ML-PoolOps\\bin\\ yet`
+                  : `${sc.binaryInstaller.version} · Compatible (${cs.coreUpdater.supportedCoreRangeLabel}) · Target ${sc.binaryInstaller.targetDir}`;
     const checks: PreFlightCheckItem[] = [
       {
         id: 'bin-sha256',
-        label: 'Official RBB Lab Binaries (SHA-256 & Core v1.5.0 Readiness)',
+        label: 'Mintlayer Core Binaries & Compatibility Range',
         plainEnglish:
-          'Confirms node-daemon.exe and wallet-rpc-daemon.exe match official GitHub Release SHA-256 checksums, share compatible versions, and meet Mainnet Block #806,500 upgrade readiness.',
+          'Confirms node-daemon.exe and wallet-rpc-daemon.exe share matching versions within ML-PoolOps’s tested v1.5.x (>=1.5.0 <1.6.0) range and meet Mainnet Block #806,500 upgrade readiness.',
         status: binCheckStatus,
         detail: binCheckDetail,
       },
@@ -3171,6 +3193,22 @@ export class OrchestratorEngine {
         detail:
           this.state.configSync.coreUpdater.daemonVersionSkewWarning ||
           'node-daemon.exe and wallet-rpc-daemon.exe versions do not match — upgrade both binaries together.',
+        targetTab: 'protection',
+      });
+    }
+    const coreCompatAnom = this.state.configSync.coreUpdater.coreCompatibility;
+    if (
+      this.state.configSync.coreUpdater.status === 'unsupported_newer_core' ||
+      coreCompatAnom?.status === 'unsupported_newer_core' ||
+      coreCompatAnom?.status === 'prerelease_blocked'
+    ) {
+      anomalies.push({
+        id: 'core-compatibility-blocked',
+        severity: 'critical',
+        title: coreCompatAnom?.headline || 'Unsupported Mintlayer Core Version Detected',
+        detail:
+          coreCompatAnom?.detail ||
+          'A Mintlayer Core release outside ML-PoolOps’s tested compatibility range (>=1.5.0 <1.6.0) was detected. Check TheFlyingHotDog/ml-poolops GitHub Releases before upgrading Core.',
         targetTab: 'protection',
       });
     }

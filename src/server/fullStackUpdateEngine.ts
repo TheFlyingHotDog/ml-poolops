@@ -7,30 +7,41 @@ import type {
 import type { ConfigUpdateEngine } from './configUpdateEngine.ts';
 import { ComponentUpdateRegistry } from './componentUpdateRegistry.ts';
 import {
+  APP_GITHUB_LATEST_API_URL,
+  APP_GITHUB_RELEASES_URL,
+  buildPowerShellGetFileHashCommand,
+  compareCoreSemver,
   formatOfficialWindowsZipAssetName,
+  isAllowedGitHubAssetDownloadUrl,
   MAINNET_V150_UPGRADE_BLOCK_HEIGHT,
+  parseExpectedSha256FromReleaseText,
+  readPoolOpsPackageVersion,
+  sanitizeAllowedGitHubReleaseUrl,
+  selectPoolOpsReleaseAssets,
+  SUPPORTED_CORE_RANGE_LABEL,
 } from './mintlayerRpc.ts';
 import type { StartupController } from './startupController.ts';
 
 /**
- * Autonomous Full-Stack Update Engine (Windows 11)
+ * Mintlayer Core & ML-PoolOps Update Monitor (Windows 11)
  *
  * Coordinates:
- *  1. Staged Mintlayer / RBB Lab Binary Updates (`node-daemon.exe` & `wallet-rpc-daemon.exe`)
- *     - Downloads into `%LOCALAPPDATA%\ML-PoolOps\updates\staging\<version>`
- *     - Verifies official SHA-256 checksums before extracting (deletes & aborts on mismatch)
- *     - Pauses automatic swap on mandatory hard-fork / manual migration releases with plain-English instructions
- *     - Safe Autonomous Swap: waits for in-flight tx quiesce -> stops wallet-rpc-daemon first -> stops node-daemon second
- *       -> activates `%LOCALAPPDATA%\ML-PoolOps\bin\<version>` while keeping previous version intact for instant rollback
- *       -> relaunches via StartupController in strict sync order -> verifies `staking_status === "Staking"`
- *     - Auto-Rollback Safety Lock: restores previous verified version automatically if health/sync fails within timeout
- *  2. Autonomous Orchestrator App Self-Update & Config Sync
- *     - Verifies packaged Windows 11 desktop release manifest SHA-256 & Authenticode signature
- *     - Explicitly preserves `.mlvault` encrypted store, pools, hold timers, audit logs, Main/Cold `mtc1...` addresses, and PC & VPN settings
- *     - Automatically re-syncs RPC ports, cookie files, and `api-server.mintlayer.org` indexer endpoints after every update
+ *  1. Mintlayer Core Release Monitoring & Compatibility Gating (tested range >=v1.5.0 <v1.6.0)
+ *     - Tracks official `mintlayer/mintlayer-core` releases via ConfigUpdateEngine.
+ *     - Blocks minor/major/prerelease/hard-fork releases from scripted auto-swaps and directs
+ *       operators to check `TheFlyingHotDog/ml-poolops` GitHub Releases BEFORE upgrading Core.
+ *     - Live Core binary patch swaps & health-check rollbacks execute ONLY via optional Windows
+ *       PowerShell script (`ml-poolops-autoupdater.ps1`), never simulated via setTimeout on Mainnet.
+ *  2. Live ML-PoolOps GitHub Release Checker (`TheFlyingHotDog/ml-poolops`)
+ *     - Polls `https://api.github.com/repos/TheFlyingHotDog/ml-poolops/releases/latest` every 6h
+ *       (and on-demand / when an incompatible Core release is detected).
+ *     - Fetches or parses `SHA256SUMS.txt` guidance and generates exact `Get-FileHash` commands.
+ *     - Unsigned community builds NEVER silently auto-download or auto-install executables.
  */
 
 const SAFE_SEMVER_RE = /^v\d+\.\d+\.\d+(?:[.-][a-zA-Z0-9]+)?$/;
+const APP_RELEASE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const MAX_SHA256SUMS_BYTES = 64 * 1024; // 64 KB cap for SHA256SUMS.txt text fetch
 
 type LogCallback = (
   category: AuditLogEntry['category'],
@@ -73,7 +84,12 @@ export class FullStackUpdateEngine {
   private readonly getPreservedSnapshot: PreservedSnapshotProvider;
   private readonly onChanged: StateChangedCallback;
   private activeTimers: Array<ReturnType<typeof setTimeout>> = [];
+  private appReleaseStartupTimer: ReturnType<typeof setTimeout> | null = null;
+  private appReleaseInterval: ReturnType<typeof setInterval> | null = null;
+  private disposed = false;
   private sequenceToken = 0;
+  private lastCoreTriggeredAppCheckTag: string | null = null;
+  private lastNotifiedAppReleaseTag: string | null = null;
   private maintenanceWindowChecker:
     | (() => {
         enabled: boolean;
@@ -99,10 +115,10 @@ export class FullStackUpdateEngine {
 
     const cs = this.configUpdateEngine.getState();
     const installedVer = sanitizeVersionTag(cs.coreUpdater.installedVersion, 'v1.5.0');
-    const prevVer = 'v1.4.5';
-    this.componentRegistry = new ComponentUpdateRegistry('v1.4.4', installedVer);
+    const appVersion = `v${readPoolOpsPackageVersion()}`;
+    this.componentRegistry = new ComponentUpdateRegistry(appVersion, installedVer);
     const nowIso = new Date().toISOString();
-    const liveDisk = this.isLiveDiskInstallerVerified();
+    const diskVerified = cs.coreUpdater.installedVersionVerifiedFromDisk === true;
 
     this.state = {
       autoInstallEnabled: cs.coreUpdater.autoUpdateEnabled,
@@ -111,24 +127,27 @@ export class FullStackUpdateEngine {
       hudBadgeLabel: `Core ${installedVer} — Up to Date`,
       coreBinaryUpdate: {
         installedVersion: installedVer,
-        previousVersion: prevVer,
+        installedVersionVerifiedFromDisk: diskVerified,
+        previousVersion: null,
         latestVersion: sanitizeVersionTag(cs.coreUpdater.latestVersion, installedVer),
         stagedVersion: null,
         stagingDir: `%LOCALAPPDATA%\\ML-PoolOps\\updates\\staging\\${installedVer}`,
-        activeBinDir: `%LOCALAPPDATA%\\ML-PoolOps\\bin\\${installedVer}`,
-        previousBinDir: `%LOCALAPPDATA%\\ML-PoolOps\\bin\\${prevVer}`,
+        activeBinDir: `%LOCALAPPDATA%\\ML-PoolOps\\bin`,
+        previousBinDir: null,
         phase: 'idle_up_to_date',
-        phaseSummary: liveDisk
-          ? `Running SHA-256 verified Mintlayer Core ${installedVer}. Previous verified build (${prevVer}) retained on disk for instant rollback.`
-          : `Simulated update tracker active for Mintlayer Core ${installedVer} (rollback target ${prevVer} tracked). Live disk binary swaps execute via the Windows PowerShell auto-updater.`,
+        phaseSummary: diskVerified
+          ? `Detected Mintlayer Core ${installedVer} on disk (${SUPPORTED_CORE_RANGE_LABEL}). Compatible patch updates run via ml-poolops-autoupdater.ps1.`
+          : `Tracking Mintlayer Core ${installedVer} compatibility baseline (${SUPPORTED_CORE_RANGE_LABEL}). Live disk binary swaps execute only via the optional Windows PowerShell updater.`,
         inFlightTxCount: 0,
-        sha256Verified: true,
-        stagedArchiveSha256: sha256Hex(`mintlayer-official-release:${installedVer}`),
+        sha256Verified: false,
+        expectedSha256FromRelease: cs.coreUpdater.expectedSha256FromRelease ?? null,
+        stagedArchiveSha256: null,
+        supportedCoreRangeLabel: cs.coreUpdater.supportedCoreRangeLabel || SUPPORTED_CORE_RANGE_LABEL,
+        coreCompatibility: cs.coreUpdater.coreCompatibility,
         healthCheckTimeoutSeconds: 90,
         lastSwapAt: null,
-        lastSwapResult: liveDisk
-          ? `Verified ${installedVer} active with staking_status = "Staking".`
-          : `Simulated baseline: ${installedVer} tracked (no live disk binary swap or daemon RPC verification executed yet).`,
+        lastSwapResult:
+          'No binary swap executed in this session (compatible Core patch swaps run via ml-poolops-autoupdater.ps1).',
         lastRollbackAt: null,
         lastRollbackReason: null,
         hardForkPausedAutoSwap: false,
@@ -137,17 +156,25 @@ export class FullStackUpdateEngine {
         daemonVersionSkewWarning: cs.coreUpdater.daemonVersionSkewWarning ?? null,
       },
       appSelfUpdate: {
-        currentAppVersion: 'v1.4.4',
-        latestAppVersion: 'v1.4.4',
-        previousAppVersion: 'v1.4.3',
-        releaseFeedUrl: 'https://releases.mintlayer-poolops.org/win-x64/latest.json',
+        currentAppVersion: appVersion,
+        latestAppVersion: appVersion,
+        previousAppVersion: null,
+        releaseFeedUrl: APP_GITHUB_RELEASES_URL,
+        releasePageUrl: APP_GITHUB_RELEASES_URL,
+        releaseApiSource: 'cached_fallback',
+        updateAvailable: false,
+        releasePublishedAt: null,
+        releaseNotesSummary: null,
+        installerAssetName: null,
+        checksumAssetName: null,
+        expectedInstallerSha256: null,
+        verifyHashCommand: null,
+        deliveryMode: 'manual_github_verified',
         status: 'up_to_date',
-        statusMessage: liveDisk
-          ? 'ML-PoolOps v1.4.4 is up to date. Release manifest SHA-256 and Windows Authenticode signature verified.'
-          : 'Simulated app update tracker: ML-PoolOps v1.4.4 baseline active (live SHA-256 & Authenticode checks run in the packaged Windows installer).',
-        signatureVerified: true,
-        sha256Verified: true,
-        packageSha256: sha256Hex('ml-poolops-win-x64:v1.4.4'),
+        statusMessage: `ML-PoolOps ${appVersion} (unsigned community build). Monitors TheFlyingHotDog/ml-poolops GitHub Releases every 6 hours; automatic self-install is disabled — verify SHA256SUMS.txt manually before installing updates.`,
+        signatureVerified: false,
+        sha256Verified: false,
+        packageSha256: null,
         lastCheckedAt: nowIso,
         lastAppliedAt: null,
         postUpdateEndpointResynced: true,
@@ -156,11 +183,31 @@ export class FullStackUpdateEngine {
     };
 
     this.refreshDerivedState();
+    this.startAppReleasePolling();
+  }
+
+  private startAppReleasePolling(): void {
+    if (this.disposed) return;
+    this.appReleaseStartupTimer = setTimeout(() => {
+      this.appReleaseStartupTimer = null;
+      if (this.disposed) return;
+      void this.checkAppGitHubReleases(false).catch(() => {});
+    }, 3_500);
+    this.appReleaseStartupTimer.unref?.();
+
+    this.appReleaseInterval = setInterval(() => {
+      if (this.disposed) return;
+      void this.checkAppGitHubReleases(false).catch(() => {});
+    }, APP_RELEASE_CHECK_INTERVAL_MS);
+    this.appReleaseInterval.unref?.();
   }
 
   private isLiveDiskInstallerVerified(): boolean {
     try {
-      return Boolean(this.getPreservedSnapshot().liveDiskInstallerVerified);
+      return (
+        Boolean(this.getPreservedSnapshot().liveDiskInstallerVerified) ||
+        this.configUpdateEngine.isInstalledVersionVerifiedFromDisk()
+      );
     } catch {
       return false;
     }
@@ -169,7 +216,7 @@ export class FullStackUpdateEngine {
   private isLiveExecutionMode(): boolean {
     try {
       const snap = this.getPreservedSnapshot();
-      return snap.mode === 'mainnet' || Boolean(snap.liveDiskInstallerVerified);
+      return snap.mode === 'mainnet';
     } catch {
       return false;
     }
@@ -183,8 +230,17 @@ export class FullStackUpdateEngine {
   }
 
   public dispose(): void {
+    this.disposed = true;
     this.sequenceToken += 1;
     this.clearTimers();
+    if (this.appReleaseStartupTimer !== null) {
+      clearTimeout(this.appReleaseStartupTimer);
+      this.appReleaseStartupTimer = null;
+    }
+    if (this.appReleaseInterval !== null) {
+      clearInterval(this.appReleaseInterval);
+      this.appReleaseInterval = null;
+    }
   }
 
   private schedule(token: number, delayMs: number, fn: () => void): void {
@@ -246,44 +302,101 @@ export class FullStackUpdateEngine {
     const core = this.state.coreBinaryUpdate;
     const app = this.state.appSelfUpdate;
 
-    // Keep version & skew status synchronized with ConfigUpdateEngine when idle
+    // Keep version, compatibility, and skew status synchronized with ConfigUpdateEngine
     core.daemonVersionSkewWarning = cs.coreUpdater.daemonVersionSkewWarning ?? null;
+    core.installedVersionVerifiedFromDisk = cs.coreUpdater.installedVersionVerifiedFromDisk === true;
+    core.expectedSha256FromRelease = cs.coreUpdater.expectedSha256FromRelease ?? null;
+    core.supportedCoreRangeLabel =
+      cs.coreUpdater.supportedCoreRangeLabel || SUPPORTED_CORE_RANGE_LABEL;
+    core.coreCompatibility = cs.coreUpdater.coreCompatibility;
     const ibdActive = this.getPreservedSnapshot().isInitialBlockDownload === true;
     core.ibdSafeDeferralActive = ibdActive;
     if (core.phase === 'idle_up_to_date') {
       core.installedVersion = sanitizeVersionTag(cs.coreUpdater.installedVersion, core.installedVersion);
       core.latestVersion = sanitizeVersionTag(cs.coreUpdater.latestVersion, core.latestVersion);
-      core.activeBinDir = `%LOCALAPPDATA%\\ML-PoolOps\\bin\\${core.installedVersion}`;
+      core.activeBinDir = `%LOCALAPPDATA%\\ML-PoolOps\\bin`;
+    }
+
+    const activeSwapDrillPhases = new Set([
+      'checking_releases',
+      'staging_download',
+      'verifying_sha256',
+      'waiting_tx_quiesce',
+      'health_timeout_rollback',
+      'rejected_sha256_mismatch',
+      'stopping_wallet_first',
+      'stopping_node_second',
+      'swapping_versioned_bin',
+      'relaunching_sync_order',
+    ]);
+
+    // Mirror unsupported newer / pre-release Core detection from ConfigUpdateEngine
+    if (
+      cs.coreUpdater.status === 'unsupported_newer_core' &&
+      core.phase !== 'unsupported_newer_core' &&
+      !activeSwapDrillPhases.has(core.phase)
+    ) {
+      const targetVer = sanitizeVersionTag(cs.coreUpdater.latestVersion, 'v1.6.0');
+      core.latestVersion = targetVer;
+      core.stagedVersion = null;
+      core.phase = 'unsupported_newer_core';
+      core.hardForkPausedAutoSwap = true;
+      core.phaseSummary = cs.coreUpdater.coreCompatibility.detail;
+      core.hardForkInstructions = this.buildUnsupportedCoreInstructions(
+        targetVer,
+        cs.coreUpdater.forkBlockHeight
+      );
+      if (!this.disposed && this.lastCoreTriggeredAppCheckTag !== targetVer) {
+        this.lastCoreTriggeredAppCheckTag = targetVer;
+        void this.checkAppGitHubReleases(false).catch(() => {});
+      }
     }
 
     // Mirror mandatory hard fork from ConfigUpdateEngine if triggered there
     if (
       cs.coreUpdater.status === 'mandatory_hard_fork' &&
       core.phase !== 'paused_hard_fork' &&
-      core.phase !== 'checking_releases' &&
-      core.phase !== 'staging_download' &&
-      core.phase !== 'verifying_sha256' &&
-      core.phase !== 'waiting_tx_quiesce' &&
-      core.phase !== 'health_timeout_rollback' &&
-      core.phase !== 'rejected_sha256_mismatch' &&
-      core.phase !== 'stopping_wallet_first' &&
-      core.phase !== 'stopping_node_second' &&
-      core.phase !== 'swapping_versioned_bin' &&
-      core.phase !== 'relaunching_sync_order'
+      !activeSwapDrillPhases.has(core.phase)
     ) {
-      const forkVer = sanitizeVersionTag(cs.coreUpdater.latestVersion, 'v2.0.0');
+      const forkVer = sanitizeVersionTag(cs.coreUpdater.latestVersion, 'v1.5.0');
       core.latestVersion = forkVer;
       core.stagedVersion = forkVer;
       core.stagingDir = `%LOCALAPPDATA%\\ML-PoolOps\\updates\\staging\\${forkVer}`;
       core.phase = 'paused_hard_fork';
       core.hardForkPausedAutoSwap = true;
-      core.phaseSummary = `Mandatory hard-fork release ${forkVer} detected. Automatic binary swap is paused until you review the instructions below.`;
+      core.phaseSummary = `Mandatory hard-fork release ${forkVer} detected. Automatic binary swap is paused until you review compatibility and instructions below.`;
       core.hardForkInstructions = this.buildHardForkInstructions(forkVer, cs.coreUpdater.forkBlockHeight);
+      if (!this.disposed && this.lastCoreTriggeredAppCheckTag !== `fork:${forkVer}`) {
+        this.lastCoreTriggeredAppCheckTag = `fork:${forkVer}`;
+        void this.checkAppGitHubReleases(false).catch(() => {});
+      }
     }
 
-    // Compute exact novice-friendly HUD badge label
-    const isSwapping =
-      core.phase === 'checking_releases' ||
+    // Clear stale hard-fork / unsupported-core pause state when Core returns to up_to_date or routine_available
+    if (
+      (cs.coreUpdater.status === 'up_to_date' || cs.coreUpdater.status === 'routine_available') &&
+      cs.coreUpdater.coreCompatibility.status !== 'unsupported_newer_core' &&
+      cs.coreUpdater.coreCompatibility.status !== 'prerelease_blocked' &&
+      !activeSwapDrillPhases.has(core.phase)
+    ) {
+      if (core.phase === 'paused_hard_fork' || core.phase === 'unsupported_newer_core') {
+        core.phase = 'idle_up_to_date';
+        core.installedVersion = sanitizeVersionTag(
+          cs.coreUpdater.installedVersion,
+          core.installedVersion
+        );
+        core.latestVersion = sanitizeVersionTag(cs.coreUpdater.latestVersion, core.latestVersion);
+        core.activeBinDir = `%LOCALAPPDATA%\\ML-PoolOps\\bin`;
+      }
+      if (core.hardForkPausedAutoSwap || core.hardForkInstructions.length > 0) {
+        core.hardForkPausedAutoSwap = false;
+        core.hardForkInstructions = [];
+      }
+    }
+
+    // Compute exact honest HUD badge label (never mislabeling release checking as 'Update Staged — Applying Safely')
+    const isChecking = core.phase === 'checking_releases' || app.status === 'checking';
+    const isSwappingDrill =
       core.phase === 'staging_download' ||
       core.phase === 'verifying_sha256' ||
       core.phase === 'waiting_tx_quiesce' ||
@@ -298,6 +411,14 @@ export class FullStackUpdateEngine {
     if (cs.coreUpdater.daemonVersionSkewCritical) {
       this.state.hudBadgeState = 'action_needed_hard_fork';
       this.state.hudBadgeLabel = 'Action Needed — Daemon Version Mismatch';
+    } else if (
+      core.phase === 'unsupported_newer_core' ||
+      cs.coreUpdater.status === 'unsupported_newer_core' ||
+      cs.coreUpdater.coreCompatibility.status === 'unsupported_newer_core' ||
+      cs.coreUpdater.coreCompatibility.status === 'prerelease_blocked'
+    ) {
+      this.state.hudBadgeState = 'action_needed_hard_fork';
+      this.state.hudBadgeLabel = 'Action Needed — Update ML-PoolOps First';
     } else if (core.phase === 'paused_hard_fork' || cs.coreUpdater.status === 'mandatory_hard_fork') {
       this.state.hudBadgeState = 'action_needed_hard_fork';
       this.state.hudBadgeLabel = 'Action Needed — Hard Fork Notice';
@@ -307,9 +428,15 @@ export class FullStackUpdateEngine {
     } else if (core.phase === 'health_timeout_rollback') {
       this.state.hudBadgeState = 'rolled_back';
       this.state.hudBadgeLabel = `Rolling Back to ${core.previousVersion || core.installedVersion}`;
-    } else if (isSwapping) {
+    } else if (isChecking) {
       this.state.hudBadgeState = 'staged_applying';
-      this.state.hudBadgeLabel = 'Update Staged — Applying Safely';
+      this.state.hudBadgeLabel = 'Checking Releases…';
+    } else if (isSwappingDrill) {
+      this.state.hudBadgeState = 'staged_applying';
+      this.state.hudBadgeLabel = 'Simulated Update Drill Active';
+    } else if (app.updateAvailable && app.status === 'update_available') {
+      this.state.hudBadgeState = 'app_update_available';
+      this.state.hudBadgeLabel = `ML-PoolOps ${app.latestAppVersion} Available on GitHub`;
     } else if (core.lastRollbackReason) {
       this.state.hudBadgeState = 'rolled_back';
       this.state.hudBadgeLabel = `Rolled Back to ${core.installedVersion} — Protected`;
@@ -321,15 +448,30 @@ export class FullStackUpdateEngine {
     app.preservedAssets = this.buildPreservedAssetsList();
   }
 
+  private buildUnsupportedCoreInstructions(version: string, forkBlockHeight: number | null): string[] {
+    const heightNote = forkBlockHeight
+      ? ` (release notes reference Block #${forkBlockHeight.toLocaleString()})`
+      : '';
+    return [
+      `1. Do NOT upgrade Mintlayer Core to ${version}${heightNote} until you verify compatibility with ML-PoolOps. This release is outside the tested ${SUPPORTED_CORE_RANGE_LABEL} range.`,
+      `2. Open ML-PoolOps GitHub Releases (${APP_GITHUB_RELEASES_URL}) to check whether a newer ML-PoolOps release adds support for Mintlayer Core ${version}.`,
+      `3. Download the new ML-PoolOps Windows installer + SHA256SUMS.txt, verify the hash with Get-FileHash, and install it (your %LOCALAPPDATA%\\ML-PoolOps\\user-data\\ vault and pools stay untouched).`,
+      `4. Once running a compatible ML-PoolOps version, upgrade node-daemon.exe and wallet-rpc-daemon.exe TOGETHER from official SHA-256 verified Mintlayer Core binaries.`,
+    ];
+  }
+
   private buildHardForkInstructions(version: string, forkBlockHeight: number | null): string[] {
     const heightText = forkBlockHeight
       ? `before Mainnet Block #${forkBlockHeight.toLocaleString()}`
       : 'before consensus activation';
+    const isLive = this.isLiveExecutionMode();
     return [
       `1. Confirm your encrypted .mlvault backup is safely exported (Wallets & Keys Vault tab) and wait until node-daemon Initial Block Download (IBD) is 100% finished.`,
-      `2. Review the official Mintlayer / RBB Lab ${version} consensus release notes — upgrade node-daemon.exe and wallet-rpc-daemon.exe TOGETHER (never mix <v1.5.0 and >=v1.5.0 due to TimestampSearchData wire encoding).`,
-      `3. Click "Approve & Apply Hard-Fork Swap (${version})" ${heightText}. The orchestrator will pause new transactions, stop wallet-rpc-daemon before node-daemon, swap both verified binaries atomically, and re-verify staking_status.`,
-      `4. Your previous ${this.state.coreBinaryUpdate.installedVersion} binaries remain intact on disk in case rollback is ever needed.`,
+      `2. Check ${APP_GITHUB_RELEASES_URL} to confirm your ML-PoolOps version supports Mintlayer Core ${version}, and review the official Mintlayer ${version} consensus release notes.`,
+      isLive
+        ? `3. Upgrade node-daemon.exe and wallet-rpc-daemon.exe TOGETHER ${heightText} using official SHA-256 verified binaries (never mix <v1.5.0 and >=v1.5.0 due to TimestampSearchData wire encoding). Stop wallet-rpc-daemon first, then node-daemon, then relaunch via ml-poolops-watchdog.ps1.`
+        : `3. In Live Mainnet, upgrade node-daemon.exe and wallet-rpc-daemon.exe TOGETHER ${heightText} from official SHA-256 verified binaries (or click the Simulation drill button below to test the shutdown/relaunch workflow safely).`,
+      `4. Keep your previous ${this.state.coreBinaryUpdate.installedVersion} binary folder intact in %LOCALAPPDATA%\\ML-PoolOps\\bin\\ for rollback if needed.`,
     ];
   }
 
@@ -408,27 +550,283 @@ export class FullStackUpdateEngine {
   }
 
   /**
-   * "Check & Apply Updates Now" — checks both official Mintlayer Core GitHub Releases
-   * and the packaged Windows 11 Orchestrator App manifest, then applies safe routine updates
-   * autonomously when Auto-Install is ON.
+   * Evaluates and applies GitHub Release metadata for `TheFlyingHotDog/ml-poolops`.
+   * Exposed cleanly so unit tests can verify release detection + SHA256SUMS parsing without live HTTP.
+   */
+  public applyEvaluatedAppRelease(
+    release: {
+      tag_name?: string;
+      name?: string;
+      body?: string;
+      html_url?: string;
+      published_at?: string;
+      draft?: boolean;
+      prerelease?: boolean;
+      assets?: Array<{ name?: string; browser_download_url?: string }>;
+    },
+    opts: {
+      userTriggered?: boolean;
+      checksumText?: string | null;
+      source?: 'github_live' | 'cached_fallback';
+    } = {}
+  ): void {
+    const nowIso = new Date().toISOString();
+    const app = this.state.appSelfUpdate;
+    app.lastCheckedAt = nowIso;
+    app.releaseApiSource = opts.source ?? 'github_live';
+    app.deliveryMode = 'manual_github_verified';
+    app.signatureVerified = false;
+    app.sha256Verified = false;
+
+    if (release.draft === true || release.prerelease === true) {
+      app.status = app.updateAvailable ? 'update_available' : 'up_to_date';
+      this.refreshDerivedState();
+      this.onChanged();
+      return;
+    }
+
+    const rawTag = (release.tag_name || '').trim();
+    const normalizedTag = rawTag
+      ? rawTag.startsWith('v') || rawTag.startsWith('V')
+        ? `v${rawTag.slice(1)}`
+        : `v${rawTag}`
+      : app.currentAppVersion;
+    const latestTag = sanitizeVersionTag(normalizedTag, app.currentAppVersion);
+    const safeReleaseUrl = sanitizeAllowedGitHubReleaseUrl(
+      release.html_url,
+      'TheFlyingHotDog/ml-poolops'
+    );
+    const { installerAsset, checksumAsset } = selectPoolOpsReleaseAssets(release.assets);
+    const installerName =
+      installerAsset?.name?.trim() ||
+      `ML-PoolOps-Setup-${latestTag.replace(/^v/i, '')}-x64.exe`;
+    const checksumName = checksumAsset?.name?.trim() || 'SHA256SUMS.txt';
+
+    const parsedSha =
+      (opts.checksumText
+        ? parseExpectedSha256FromReleaseText(opts.checksumText, installerName)
+        : null) || parseExpectedSha256FromReleaseText(release.body, installerName);
+    const verifyCmd = buildPowerShellGetFileHashCommand(installerName);
+    const firstSummaryLine = (release.body || '')
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^[#*\->\s]+/, '').trim())
+      .find((line) => line.length > 15);
+
+    app.latestAppVersion = latestTag;
+    app.releasePageUrl = safeReleaseUrl;
+    app.releaseFeedUrl = safeReleaseUrl;
+    app.releasePublishedAt = release.published_at || null;
+    app.releaseNotesSummary = firstSummaryLine?.slice(0, 220) || release.name?.trim() || null;
+    app.installerAssetName = installerName;
+    app.checksumAssetName = checksumName;
+    app.expectedInstallerSha256 = parsedSha;
+    app.packageSha256 = parsedSha;
+    app.verifyHashCommand = verifyCmd;
+
+    const isNewer = compareCoreSemver(latestTag, app.currentAppVersion) > 0;
+    app.updateAvailable = isNewer;
+
+    if (isNewer) {
+      app.status = 'update_available';
+      app.statusMessage = `ML-PoolOps ${latestTag} is available on GitHub Releases (installed: ${app.currentAppVersion}). Because community builds are unsigned, automatic self-install is disabled — download ${installerName} & ${checksumName} from GitHub and verify SHA-256 before installing.`;
+      this.componentRegistry.recordCheck('app_bundle', latestTag);
+      if (opts.userTriggered || this.lastNotifiedAppReleaseTag !== latestTag) {
+        this.lastNotifiedAppReleaseTag = latestTag;
+        this.log(
+          'lifecycle',
+          `New ML-PoolOps Release Available on GitHub: ${latestTag}`,
+          `Installed ${app.currentAppVersion} · Download ${installerName} and ${checksumName} from ${safeReleaseUrl} and run "${verifyCmd || 'Get-FileHash'}" before installing. Your %LOCALAPPDATA%\\ML-PoolOps\\user-data\\ folder is preserved.`,
+          'info'
+        );
+      }
+    } else {
+      app.status = 'up_to_date';
+      app.statusMessage = `ML-PoolOps ${app.currentAppVersion} is up to date with GitHub Releases (latest published: ${latestTag}). Unsigned community builds never auto-install; always verify SHA256SUMS.txt on new releases.`;
+      if (opts.userTriggered) {
+        this.log(
+          'lifecycle',
+          `ML-PoolOps is up to date (${app.currentAppVersion})`,
+          `Checked TheFlyingHotDog/ml-poolops GitHub Releases (latest published: ${latestTag}).`,
+          'success'
+        );
+      }
+    }
+
+    this.refreshDerivedState();
+    this.onChanged();
+  }
+
+  /**
+   * Live server-side GitHub Release check for `TheFlyingHotDog/ml-poolops` + optional
+   * allowlisted `SHA256SUMS.txt` fetch (<= 64 KB, strictly pinned hosts, never downloads `.exe`).
+   */
+  public async checkAppGitHubReleases(
+    userTriggered: boolean,
+    opts: { fetchImpl?: typeof fetch } = {}
+  ): Promise<void> {
+    if (this.disposed) return;
+    const nowIso = new Date().toISOString();
+    const app = this.state.appSelfUpdate;
+    const fetchFn = opts.fetchImpl ?? fetch;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const res = await fetchFn(APP_GITHUB_LATEST_API_URL, {
+        signal: controller.signal,
+        redirect: 'error',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'ML-PoolOps-Orchestrator',
+        },
+      });
+      if (!res.ok) {
+        throw new Error(`ML-PoolOps GitHub Releases HTTP ${res.status}`);
+      }
+      const release = (await res.json()) as {
+        tag_name?: string;
+        name?: string;
+        body?: string;
+        html_url?: string;
+        published_at?: string;
+        draft?: boolean;
+        prerelease?: boolean;
+        assets?: Array<{ name?: string; browser_download_url?: string }>;
+      };
+
+      let checksumText: string | null = null;
+      const { installerAsset, checksumAsset } = selectPoolOpsReleaseAssets(release.assets);
+      const installerName =
+        installerAsset?.name?.trim() ||
+        `ML-PoolOps-Setup-${(release.tag_name || '').trim().replace(/^v/i, '')}-x64.exe`;
+      const bodyHash = parseExpectedSha256FromReleaseText(release.body, installerName);
+
+      if (
+        !bodyHash &&
+        checksumAsset?.browser_download_url &&
+        isAllowedGitHubAssetDownloadUrl(
+          checksumAsset.browser_download_url,
+          'TheFlyingHotDog/ml-poolops'
+        )
+      ) {
+        checksumText = await this.fetchAllowlistedChecksumText(
+          checksumAsset.browser_download_url,
+          controller.signal,
+          fetchFn
+        );
+      }
+
+      this.applyEvaluatedAppRelease(release, {
+        userTriggered,
+        checksumText,
+        source: 'github_live',
+      });
+    } catch {
+      app.releaseApiSource = 'cached_fallback';
+      app.lastCheckedAt = nowIso;
+      app.status = app.updateAvailable ? 'update_available' : 'up_to_date';
+      if (userTriggered) {
+        this.log(
+          'lifecycle',
+          `ML-PoolOps GitHub release check skipped (${app.currentAppVersion} installed)`,
+          'GitHub Releases API temporarily unreachable or rate-limited; retaining last known ML-PoolOps release status.',
+          'info'
+        );
+      }
+      this.refreshDerivedState();
+      this.onChanged();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async fetchAllowlistedChecksumText(
+    rawUrl: string,
+    signal: AbortSignal,
+    fetchFn: typeof fetch
+  ): Promise<string | null> {
+    let targetUrl = rawUrl;
+    for (let hops = 0; hops < 2; hops += 1) {
+      if (!isAllowedGitHubAssetDownloadUrl(targetUrl, 'TheFlyingHotDog/ml-poolops')) {
+        return null;
+      }
+      try {
+        const res = await fetchFn(targetUrl, {
+          signal,
+          redirect: 'manual',
+          headers: {
+            Accept: 'text/plain',
+            'User-Agent': 'ML-PoolOps-Orchestrator',
+          },
+        });
+        if (res.status >= 300 && res.status < 400) {
+          const location = res.headers.get('location');
+          if (!location) return null;
+          const resolved = new URL(location, targetUrl).toString();
+          if (!isAllowedGitHubAssetDownloadUrl(resolved, 'TheFlyingHotDog/ml-poolops')) {
+            return null;
+          }
+          targetUrl = resolved;
+          continue;
+        }
+        if (!res.ok) return null;
+        const contentLen = Number(res.headers.get('content-length'));
+        if (Number.isFinite(contentLen) && contentLen > MAX_SHA256SUMS_BYTES) {
+          return null;
+        }
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length === 0 || buf.length > MAX_SHA256SUMS_BYTES) {
+          return null;
+        }
+        return buf.toString('utf8');
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * "Check Releases & Sync Now" — checks BOTH official Mintlayer Core GitHub Releases
+   * (with tested compatibility range gating) and `TheFlyingHotDog/ml-poolops` GitHub Releases,
+   * plus refreshes local 127.0.0.1 RPC discovery & indexer health. Never simulates binary/app installs on Mainnet.
    */
   public async checkAndApplyUpdatesNow(): Promise<void> {
     const nowIso = new Date().toISOString();
-    const liveDisk = this.isLiveDiskInstallerVerified();
     this.state.coreBinaryUpdate.phase = 'checking_releases';
     this.state.coreBinaryUpdate.phaseSummary =
-      'Checking official Mintlayer / RBB Lab GitHub Releases and Windows 11 desktop app manifest…';
+      'Checking official Mintlayer Core GitHub Releases and TheFlyingHotDog/ml-poolops Releases…';
     this.state.appSelfUpdate.status = 'checking';
     this.state.appSelfUpdate.lastCheckedAt = nowIso;
     this.refreshDerivedState();
     this.onChanged();
 
-    await this.configUpdateEngine.checkOfficialCoreReleases(true);
+    await Promise.all([
+      this.configUpdateEngine.checkOfficialCoreReleases(true),
+      this.checkAppGitHubReleases(true),
+    ]);
     const cs = this.configUpdateEngine.getState();
+
+    // Unsupported newer or pre-release Mintlayer Core detected -> block auto-swap & guide to ML-PoolOps GitHub Releases
+    if (cs.coreUpdater.status === 'unsupported_newer_core') {
+      const targetVer = sanitizeVersionTag(cs.coreUpdater.latestVersion, 'v1.6.0');
+      this.state.coreBinaryUpdate.latestVersion = targetVer;
+      this.state.coreBinaryUpdate.stagedVersion = null;
+      this.state.coreBinaryUpdate.phase = 'unsupported_newer_core';
+      this.state.coreBinaryUpdate.hardForkPausedAutoSwap = true;
+      this.state.coreBinaryUpdate.phaseSummary = cs.coreUpdater.coreCompatibility.detail;
+      this.state.coreBinaryUpdate.hardForkInstructions = this.buildUnsupportedCoreInstructions(
+        targetVer,
+        cs.coreUpdater.forkBlockHeight
+      );
+      this.refreshDerivedState();
+      this.onChanged();
+      return;
+    }
 
     // If a mandatory hard fork was detected, pause automatic swap cleanly
     if (cs.coreUpdater.status === 'mandatory_hard_fork') {
-      const forkVer = sanitizeVersionTag(cs.coreUpdater.latestVersion, 'v2.0.0');
+      const forkVer = sanitizeVersionTag(cs.coreUpdater.latestVersion, 'v1.5.0');
       this.state.coreBinaryUpdate.latestVersion = forkVer;
       this.state.coreBinaryUpdate.stagedVersion = forkVer;
       this.state.coreBinaryUpdate.phase = 'paused_hard_fork';
@@ -437,19 +835,19 @@ export class FullStackUpdateEngine {
         forkVer,
         cs.coreUpdater.forkBlockHeight
       );
-      this.state.appSelfUpdate.status = 'up_to_date';
       this.refreshDerivedState();
       this.onChanged();
       return;
     }
 
-    // If a routine core update is available, honor IBD safety gate and maintenance window and NEVER fake-install on live systems
+    // If a compatible Core patch update is available, honor IBD safety gate and maintenance window and NEVER fake-install on live systems
     if (
       cs.coreUpdater.status === 'routine_available' ||
       cs.coreUpdater.status === 'downloading_verifying'
     ) {
       const targetVer = sanitizeVersionTag(cs.coreUpdater.latestVersion, 'v1.5.1');
-      this.state.appSelfUpdate.status = 'up_to_date';
+      this.state.coreBinaryUpdate.hardForkPausedAutoSwap = false;
+      this.state.coreBinaryUpdate.hardForkInstructions = [];
       this.componentRegistry.recordCheck('mintlayer_core_binaries', targetVer);
 
       if (this.getPreservedSnapshot().isInitialBlockDownload === true) {
@@ -457,7 +855,7 @@ export class FullStackUpdateEngine {
         this.state.coreBinaryUpdate.latestVersion = targetVer;
         this.state.coreBinaryUpdate.stagedVersion = targetVer;
         this.state.coreBinaryUpdate.ibdSafeDeferralActive = true;
-        this.state.coreBinaryUpdate.phaseSummary = `Official Mintlayer Core ${targetVer} is available, deferred while node-daemon Initial Block Download (IBD) is active to protect the LMDB chainstate DB.`;
+        this.state.coreBinaryUpdate.phaseSummary = `Compatible Mintlayer Core patch ${targetVer} is available, deferred while node-daemon Initial Block Download (IBD) is active to protect the LMDB chainstate DB.`;
         this.syncComponentQuiesce('mintlayer_core_binaries', 0, true);
         this.refreshDerivedState();
         this.onChanged();
@@ -469,7 +867,7 @@ export class FullStackUpdateEngine {
         this.state.coreBinaryUpdate.phase = 'idle_up_to_date';
         this.state.coreBinaryUpdate.latestVersion = targetVer;
         this.state.coreBinaryUpdate.stagedVersion = targetVer;
-        this.state.coreBinaryUpdate.phaseSummary = `Official Mintlayer Core ${targetVer} is available, deferred until your configured Maintenance Window (${String(mw.startHour).padStart(2, '0')}:00–${String(mw.endHour).padStart(2, '0')}:00).`;
+        this.state.coreBinaryUpdate.phaseSummary = `Compatible Mintlayer Core patch ${targetVer} is available, deferred until your configured Maintenance Window (${String(mw.startHour).padStart(2, '0')}:00–${String(mw.endHour).padStart(2, '0')}:00).`;
         this.log(
           'lifecycle',
           `Deferred Mintlayer Core ${targetVer} update outside Maintenance Window`,
@@ -486,22 +884,21 @@ export class FullStackUpdateEngine {
       this.state.coreBinaryUpdate.phase = 'idle_up_to_date';
       this.state.coreBinaryUpdate.latestVersion = targetVer;
       this.state.coreBinaryUpdate.stagedVersion = targetVer;
-      this.state.coreBinaryUpdate.phaseSummary = `Official Mintlayer Core ${targetVer} is available on GitHub Releases. Apply it via ml-poolops-autoupdater.ps1 or the verified Windows release archive (never simulated in memory).`;
+      this.state.coreBinaryUpdate.phaseSummary = `Compatible Mintlayer Core patch ${targetVer} (${SUPPORTED_CORE_RANGE_LABEL}) is available on GitHub Releases. Apply it via ml-poolops-autoupdater.ps1 or the verified Windows release archive (never simulated in memory).`;
       this.refreshDerivedState();
       this.onChanged();
       return;
     }
 
-    // Otherwise both core and app are up to date — also refresh RPC ports & indexer endpoints
+    // Core is up to date — also refresh RPC ports & indexer endpoints
+    const diskVerified = cs.coreUpdater.installedVersionVerifiedFromDisk === true;
     this.state.coreBinaryUpdate.phase = 'idle_up_to_date';
+    this.state.coreBinaryUpdate.hardForkPausedAutoSwap = false;
+    this.state.coreBinaryUpdate.hardForkInstructions = [];
     this.state.coreBinaryUpdate.lastRollbackReason = null;
-    this.state.coreBinaryUpdate.phaseSummary = liveDisk
-      ? `Checked official Mintlayer GitHub Releases (${cs.coreUpdater.installedVersion}) and ML-PoolOps manifest (${this.state.appSelfUpdate.currentAppVersion}) — everything is up to date.`
-      : `Checked official Mintlayer GitHub Releases (${cs.coreUpdater.installedVersion}) — up to date. Local app version ${this.state.appSelfUpdate.currentAppVersion} tracked (live binary/installer swaps run on Windows).`;
-    this.state.appSelfUpdate.status = 'up_to_date';
-    this.state.appSelfUpdate.statusMessage = liveDisk
-      ? `ML-PoolOps ${this.state.appSelfUpdate.currentAppVersion} verified against official Windows 11 release manifest (SHA-256 + Authenticode OK).`
-      : `ML-PoolOps ${this.state.appSelfUpdate.currentAppVersion} baseline up to date (simulated manifest check; live Authenticode verification executes in the packaged Windows installer).`;
+    this.state.coreBinaryUpdate.phaseSummary = diskVerified
+      ? `Checked Mintlayer Core GitHub Releases (on-disk ${cs.coreUpdater.installedVersion}, compatible ${SUPPORTED_CORE_RANGE_LABEL}) and TheFlyingHotDog/ml-poolops Releases (${this.state.appSelfUpdate.currentAppVersion}).`
+      : `Checked Mintlayer Core GitHub Releases (baseline ${cs.coreUpdater.installedVersion}, compatible ${SUPPORTED_CORE_RANGE_LABEL}) and TheFlyingHotDog/ml-poolops Releases (${this.state.appSelfUpdate.currentAppVersion}). Local on-disk Core binaries not detected yet.`;
     await this.configUpdateEngine.runLocalDiscoveryAndCookieSync(false);
     await this.configUpdateEngine.verifyIndexerEndpoints(false);
     this.state.appSelfUpdate.postUpdateEndpointResynced = true;
@@ -783,8 +1180,8 @@ export class FullStackUpdateEngine {
     const targetVer = sanitizeVersionTag(rawNextVersion || autoNext, autoNext);
 
     if (this.isLiveExecutionMode()) {
-      app.status = 'up_to_date';
-      app.statusMessage = `Live desktop app updates (${prevAppVer} -> ${targetVer}) execute through the signed Electron Authenticode installer; timed in-memory self-update simulation is disabled in live mode.`;
+      app.status = app.updateAvailable ? 'update_available' : 'up_to_date';
+      app.statusMessage = `Automatic app self-install is disabled on unsigned community builds. Download ML-PoolOps releases manually from ${APP_GITHUB_RELEASES_URL} and verify SHA256SUMS.txt with Get-FileHash before installing.`;
       this.log(
         'security',
         `Blocked simulated app self-update in Live Mainnet mode (${targetVer})`,
@@ -864,6 +1261,17 @@ export class FullStackUpdateEngine {
       | 'app_self_update'
       | 'staged_sha_mismatch'
   ): void {
+    if (this.isLiveExecutionMode()) {
+      this.log(
+        'security',
+        `Blocked simulated update drill (${drill}) in Live Mainnet mode`,
+        'Simulation update drills are strictly disabled while Live Mainnet mode is active.',
+        'warning'
+      );
+      this.refreshDerivedState();
+      this.onChanged();
+      return;
+    }
     const core = this.state.coreBinaryUpdate;
 
     if (drill === 'routine_core_swap') {
@@ -936,31 +1344,47 @@ export class FullStackUpdateEngine {
     this.clearTimers();
     ++this.sequenceToken;
     const safeVer = sanitizeVersionTag(restoreVersion, 'v1.5.0');
+    const cs = this.configUpdateEngine.getState();
     const core = this.state.coreBinaryUpdate;
+    const diskVerified = cs.coreUpdater.installedVersionVerifiedFromDisk === true;
     core.installedVersion = safeVer;
+    core.installedVersionVerifiedFromDisk = diskVerified;
     core.latestVersion = safeVer;
     core.stagedVersion = null;
+    core.previousVersion = null;
+    core.previousBinDir = null;
+    core.activeBinDir = '%LOCALAPPDATA%\\ML-PoolOps\\bin';
     core.phase = 'idle_up_to_date';
     core.hardForkPausedAutoSwap = false;
     core.hardForkInstructions = [];
-    core.sha256Verified = true;
+    core.sha256Verified = false;
+    core.expectedSha256FromRelease = cs.coreUpdater.expectedSha256FromRelease ?? null;
     core.stagedArchiveSha256 = null;
+    core.supportedCoreRangeLabel = cs.coreUpdater.supportedCoreRangeLabel || SUPPORTED_CORE_RANGE_LABEL;
+    core.coreCompatibility = cs.coreUpdater.coreCompatibility;
     core.lastRollbackReason = null;
     core.lastRollbackAt = null;
-    core.phaseSummary = this.isLiveDiskInstallerVerified()
-      ? `Mintlayer Core ${safeVer} is active and verified in %LOCALAPPDATA%\\ML-PoolOps\\bin\\${safeVer}.`
-      : `Tracked baseline active for Mintlayer Core ${safeVer} (simulation drills cleared).`;
+    core.phaseSummary = diskVerified
+      ? `Detected Mintlayer Core ${safeVer} on disk (${SUPPORTED_CORE_RANGE_LABEL}).`
+      : `Tracked compatibility baseline active for Mintlayer Core ${safeVer} (${SUPPORTED_CORE_RANGE_LABEL}; simulation drills cleared).`;
 
+    const appVersion = `v${readPoolOpsPackageVersion()}`;
     const app = this.state.appSelfUpdate;
-    app.currentAppVersion = 'v1.4.4';
-    app.latestAppVersion = 'v1.4.4';
-    app.previousAppVersion = 'v1.4.3';
+    app.currentAppVersion = appVersion;
+    app.latestAppVersion = appVersion;
+    app.previousAppVersion = null;
+    app.releaseFeedUrl = APP_GITHUB_RELEASES_URL;
+    app.releasePageUrl = APP_GITHUB_RELEASES_URL;
+    app.updateAvailable = false;
     app.status = 'up_to_date';
-    app.sha256Verified = true;
-    app.signatureVerified = true;
+    app.sha256Verified = false;
+    app.signatureVerified = false;
+    app.packageSha256 = null;
+    app.expectedInstallerSha256 = null;
+    app.verifyHashCommand = null;
+    app.deliveryMode = 'manual_github_verified';
     app.postUpdateEndpointResynced = true;
-    app.statusMessage =
-      'ML-PoolOps v1.4.4 baseline active (simulation drills cleared; live updates run in packaged Windows installer).';
+    app.statusMessage = `ML-PoolOps ${appVersion} (unsigned community build; simulation drills cleared). Check ${APP_GITHUB_RELEASES_URL} and verify SHA256SUMS.txt for manual updates.`;
 
     this.refreshDerivedState();
     this.onChanged();

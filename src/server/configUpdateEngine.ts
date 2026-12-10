@@ -10,7 +10,10 @@ import type {
   IndexerEndpointCandidate,
 } from '../shared/types.ts';
 import {
+  APP_GITHUB_RELEASES_URL,
   compareCoreSemver,
+  CORE_GITHUB_RELEASES_URL,
+  evaluateCoreVersionCompatibility,
   evaluateDaemonVersionCompatibility,
   evaluateMainnetV150UpgradeReadiness,
   fetchWithRetry429,
@@ -18,7 +21,9 @@ import {
   isCoreV150OrNewer,
   MAINNET_V150_UPGRADE_BLOCK_HEIGHT,
   parseExpectedSha256FromReleaseText,
+  sanitizeAllowedGitHubReleaseUrl,
   selectWindowsReleaseZipAsset,
+  SUPPORTED_CORE_RANGE_LABEL,
 } from './mintlayerRpc.ts';
 import { isPathInside, writeJsonAtomically } from './userDataStore.ts';
 
@@ -86,9 +91,54 @@ export function resolveSafeManagedBinaryCandidates(
   binName: 'node-daemon.exe' | 'node-daemon' | 'wallet-rpc-daemon.exe' | 'wallet-rpc-daemon'
 ): string[] {
   const candidates: string[] = [];
+  const seen = new Set<string>();
+  const addIfSafeFile = (candidatePath: string, resolvedRoot: string): void => {
+    if (!candidatePath) return;
+    const resolved = path.resolve(candidatePath);
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) return;
+    if (
+      path.isAbsolute(resolved) &&
+      isPathInside(resolved, resolvedRoot) &&
+      fs.existsSync(resolved) &&
+      fs.statSync(resolved).isFile()
+    ) {
+      seen.add(key);
+      candidates.push(resolved);
+    }
+  };
   try {
     const resolvedRoot = path.resolve(binRoot);
     if (fs.existsSync(resolvedRoot) && fs.statSync(resolvedRoot).isDirectory()) {
+      // 1. Prioritize active-version.json pointer maintained by watchdog / patch updater
+      try {
+        const activeMetaPath = path.resolve(resolvedRoot, 'active-version.json');
+        if (
+          isPathInside(activeMetaPath, resolvedRoot) &&
+          fs.existsSync(activeMetaPath) &&
+          fs.statSync(activeMetaPath).isFile()
+        ) {
+          const meta = JSON.parse(fs.readFileSync(activeMetaPath, 'utf8')) as {
+            nodeExe?: string;
+            walletExe?: string;
+            versionBinDir?: string;
+          };
+          const targetMetaExe = binName.startsWith('node-daemon') ? meta?.nodeExe : meta?.walletExe;
+          if (typeof targetMetaExe === 'string' && targetMetaExe.trim()) {
+            addIfSafeFile(targetMetaExe.trim(), resolvedRoot);
+          }
+          if (typeof meta?.versionBinDir === 'string' && meta.versionBinDir.trim()) {
+            addIfSafeFile(path.resolve(meta.versionBinDir.trim(), binName), resolvedRoot);
+          }
+        }
+      } catch {
+        // Non-fatal if active-version.json is missing or corrupt
+      }
+
+      // 2. Active direct binary inside binRoot (matches installer.nsh scoped firewall rule)
+      addIfSafeFile(path.resolve(resolvedRoot, binName), resolvedRoot);
+
+      // 3. Versioned subdirectories newest-first (including 1-level nested ZIP extraction folders)
       const subdirs = fs
         .readdirSync(resolvedRoot, { withFileTypes: true })
         .filter((d) => d.isDirectory() && /^v?\d+\.\d+\.\d+/.test(d.name))
@@ -103,7 +153,7 @@ export function resolveSafeManagedBinaryCandidates(
           fs.existsSync(exe) &&
           fs.statSync(exe).isFile()
         ) {
-          candidates.push(exe);
+          addIfSafeFile(exe, resolvedRoot);
           continue;
         }
         // Also inspect 1-level nested folder created by official Mintlayer_Node_win_*.zip archives
@@ -119,22 +169,13 @@ export function resolveSafeManagedBinaryCandidates(
               fs.existsSync(nestedExe) &&
               fs.statSync(nestedExe).isFile()
             ) {
-              candidates.push(nestedExe);
+              addIfSafeFile(nestedExe, resolvedRoot);
               break;
             }
           }
         } catch {
           // Non-fatal
         }
-      }
-      const directExe = path.resolve(resolvedRoot, binName);
-      if (
-        path.isAbsolute(directExe) &&
-        isPathInside(directExe, resolvedRoot) &&
-        fs.existsSync(directExe) &&
-        fs.statSync(directExe).isFile()
-      ) {
-        candidates.push(directExe);
       }
     }
   } catch {
@@ -310,11 +351,12 @@ export function classifyReleaseNotes(
   body: string,
   installedVersion?: string | null
 ): {
-  classification: 'routine_non_consensus' | 'mandatory_hard_fork';
+  classification: 'routine_non_consensus' | 'mandatory_hard_fork' | 'unsupported_minor_or_major';
   forkBlockHeight: number | null;
   summary: string;
 } {
   const combined = `${title}\n${body}`.toLowerCase();
+  const compat = evaluateCoreVersionCompatibility(tagName);
   const crossesV150Boundary =
     Boolean(installedVersion) &&
     !isCoreV150OrNewer(installedVersion) &&
@@ -339,6 +381,18 @@ export function classifyReleaseNotes(
     forkBlockHeight = MAINNET_V150_UPGRADE_BLOCK_HEIGHT;
   }
 
+  if (compat.status === 'unsupported_newer_core' || compat.status === 'prerelease_blocked') {
+    const forkNote =
+      forkBlockHeight !== null
+        ? ` Mentions activation block #${forkBlockHeight.toLocaleString()}.`
+        : '';
+    return {
+      classification: 'unsupported_minor_or_major',
+      forkBlockHeight,
+      summary: `${compat.detail}${forkNote}`,
+    };
+  }
+
   const firstParagraph = (body || '')
     .split(/\r?\n/)
     .map((line) => line.replace(/^[#*\->\s]+/, '').trim())
@@ -353,7 +407,7 @@ export function classifyReleaseNotes(
         ? `Mintlayer Core ${tagName} includes mandatory Mainnet consensus activation at Block #${(forkBlockHeight ?? MAINNET_V150_UPGRADE_BLOCK_HEIGHT).toLocaleString()} and coupled node-daemon + wallet-rpc-daemon wire encoding changes — upgrade both daemons together.`
         : isHardFork
           ? `Official Mintlayer ${tagName} includes mandatory consensus protocol updates.`
-          : `Official Mintlayer ${tagName} routine stability, P2P, and wallet-rpc maintenance release (no resync required).`),
+          : `Official Mintlayer ${tagName} compatible patch release (${SUPPORTED_CORE_RANGE_LABEL}; no resync required).`),
   };
 }
 
@@ -374,6 +428,7 @@ export class ConfigUpdateEngine {
   private baselineNodePort: number;
   private baselineWalletPort: number;
   private externalBlockHeightHint: number | null = null;
+  private liveModeChecker: (() => boolean) | null = null;
 
   constructor(log: LogCallback, onSync: StateSyncCallback, userDataDir?: string) {
     this.log = log;
@@ -511,16 +566,19 @@ export class ConfigUpdateEngine {
       coreUpdater: {
         autoUpdateEnabled: true,
         installedVersion: 'v1.5.0',
+        installedVersionVerifiedFromDisk: false,
         latestVersion: 'v1.5.0',
         status: 'up_to_date',
         updateClassification: 'none',
         forkBlockHeight: null,
-        releaseUrl: 'https://github.com/mintlayer/mintlayer-core/releases/latest',
+        releaseUrl: `${CORE_GITHUB_RELEASES_URL}/latest`,
         releasePublishedAt: null,
-        releaseSummary:
-          'Running verified official Mintlayer / RBB Lab binaries with automatic 6-hour release monitoring.',
+        releaseSummary: `Tracking Mintlayer Core ${SUPPORTED_CORE_RANGE_LABEL} compatibility baseline. Local on-disk daemon binaries have not been verified yet; release monitor checks GitHub every 6 hours.`,
         expectedAssetName: formatOfficialWindowsZipAssetName('v1.5.0'),
-        sha256Verified: true,
+        expectedSha256FromRelease: null,
+        sha256Verified: false,
+        supportedCoreRangeLabel: SUPPORTED_CORE_RANGE_LABEL,
+        coreCompatibility: evaluateCoreVersionCompatibility('v1.5.0'),
         lastCheckedAt: nowIso,
         nextScheduledCheckAt: nextCheckIso,
         source: 'official_cache',
@@ -593,6 +651,7 @@ export class ConfigUpdateEngine {
       ) {
         this.state.coreUpdater.installedVersion = raw.installedVersion;
         this.installedVersionVerifiedFromDisk = true;
+        this.state.coreUpdater.installedVersionVerifiedFromDisk = true;
       }
     } catch {
       // Ignore corrupt local cache and keep clean defaults
@@ -689,6 +748,14 @@ export class ConfigUpdateEngine {
     return { found: false, fingerprint: '' };
   }
 
+  public setLiveModeChecker(checker: () => boolean): void {
+    this.liveModeChecker = checker;
+  }
+
+  public isInstalledVersionVerifiedFromDisk(): boolean {
+    return this.installedVersionVerifiedFromDisk;
+  }
+
   public updateUpgradeReadinessContext(blockHeight: number | null): void {
     if (typeof blockHeight === 'number' && Number.isFinite(blockHeight) && blockHeight > 0) {
       this.externalBlockHeightHint = Math.round(blockHeight);
@@ -713,7 +780,18 @@ export class ConfigUpdateEngine {
       cu.expectedAssetName = formatOfficialWindowsZipAssetName(skew.effectiveLowestVersion);
       if (opts?.verifiedFromDisk) {
         this.installedVersionVerifiedFromDisk = true;
+        cu.installedVersionVerifiedFromDisk = true;
       }
+    }
+    const installedCompat = evaluateCoreVersionCompatibility(cu.installedVersion);
+    if (
+      installedCompat.status === 'unsupported_newer_core' ||
+      installedCompat.status === 'prerelease_blocked'
+    ) {
+      cu.status = 'unsupported_newer_core';
+      cu.updateClassification = 'unsupported_minor_or_major';
+      cu.coreCompatibility = installedCompat;
+      cu.releaseSummary = installedCompat.detail;
     }
     this.refreshV150ReadinessAndSkew();
     this.recomputeOverallState();
@@ -721,6 +799,8 @@ export class ConfigUpdateEngine {
 
   private refreshV150ReadinessAndSkew(): void {
     const cu = this.state.coreUpdater;
+    cu.installedVersionVerifiedFromDisk = this.installedVersionVerifiedFromDisk;
+    cu.supportedCoreRangeLabel = SUPPORTED_CORE_RANGE_LABEL;
     const skew = evaluateDaemonVersionCompatibility(
       cu.nodeDaemonVersion ?? null,
       cu.walletDaemonVersion ?? null
@@ -735,6 +815,31 @@ export class ConfigUpdateEngine {
       walletDaemonVersion: cu.walletDaemonVersion ?? null,
       currentBlockHeight: effectiveHeight,
     });
+    const installedCompat = evaluateCoreVersionCompatibility(
+      skew.effectiveLowestVersion || cu.installedVersion
+    );
+    const latestCompat = evaluateCoreVersionCompatibility(cu.latestVersion);
+    if (
+      installedCompat.status === 'unsupported_newer_core' ||
+      installedCompat.status === 'prerelease_blocked'
+    ) {
+      cu.coreCompatibility = installedCompat;
+    } else if (
+      cu.status === 'unsupported_newer_core' &&
+      (cu.coreCompatibility?.status === 'unsupported_newer_core' ||
+        cu.coreCompatibility?.status === 'prerelease_blocked')
+    ) {
+      // Preserve explicit prerelease_blocked or unsupported_newer_core verdict from GitHub check
+    } else if (
+      (compareSemver(cu.latestVersion, cu.installedVersion) > 0 ||
+        latestCompat.status === 'prerelease_blocked') &&
+      (latestCompat.status === 'unsupported_newer_core' ||
+        latestCompat.status === 'prerelease_blocked')
+    ) {
+      cu.coreCompatibility = latestCompat;
+    } else {
+      cu.coreCompatibility = installedCompat;
+    }
   }
 
   private recomputeOverallState(): void {
@@ -744,6 +849,9 @@ export class ConfigUpdateEngine {
       this.state.overallState = 'updating';
     } else if (
       cu.status === 'mandatory_hard_fork' ||
+      cu.status === 'unsupported_newer_core' ||
+      cu.coreCompatibility.status === 'unsupported_newer_core' ||
+      cu.coreCompatibility.status === 'prerelease_blocked' ||
       cu.daemonVersionSkewDetected === true ||
       this.state.indexer.status === 'failover_local_rpc' ||
       this.state.nodeRpc.status === 'recovering' ||
@@ -1185,7 +1293,149 @@ export class ConfigUpdateEngine {
   }
 
   /**
-   * Mechanism 3: Official Mintlayer Core Release Watcher & Safe Auto-Updater
+   * Applies evaluated GitHub Release metadata for `mintlayer/mintlayer-core` against
+   * ML-PoolOps's tested compatibility range (>=v1.5.0 <v1.6.0). Exposed for unit verification.
+   */
+  public applyEvaluatedCoreRelease(
+    release: {
+      tag_name?: string;
+      name?: string;
+      body?: string;
+      html_url?: string;
+      published_at?: string;
+      prerelease?: boolean;
+      assets?: Array<{ name?: string }>;
+    },
+    opts: { userTriggered?: boolean; source?: 'github_live' | 'official_cache' } = {}
+  ): void {
+    const nowIso = new Date().toISOString();
+    const nextCheckIso = new Date(Date.now() + RELEASE_CHECK_INTERVAL_MS).toISOString();
+    const latestTag = (release.tag_name || this.state.coreUpdater.installedVersion).trim();
+    const matchedZip = selectWindowsReleaseZipAsset(release.assets);
+    const winAsset = matchedZip?.name || formatOfficialWindowsZipAssetName(latestTag);
+    const bodySha256 = parseExpectedSha256FromReleaseText(release.body, winAsset);
+
+    this.state.coreUpdater.latestVersion = latestTag;
+    this.state.coreUpdater.releaseUrl = sanitizeAllowedGitHubReleaseUrl(
+      release.html_url,
+      'mintlayer/mintlayer-core'
+    );
+    this.state.coreUpdater.releasePublishedAt = release.published_at || null;
+    this.state.coreUpdater.expectedAssetName = winAsset;
+    this.state.coreUpdater.expectedSha256FromRelease = bodySha256;
+    // Never mark sha256Verified=true solely from reading a release body; real verification hashes downloaded disk files
+    this.state.coreUpdater.sha256Verified = false;
+    this.state.coreUpdater.source = opts.source ?? 'github_live';
+    this.state.coreUpdater.lastCheckedAt = nowIso;
+    this.state.coreUpdater.nextScheduledCheckAt = nextCheckIso;
+
+    let latestCompat = evaluateCoreVersionCompatibility(latestTag);
+    if (release.prerelease === true && latestCompat.status !== 'prerelease_blocked') {
+      latestCompat = {
+        ...latestCompat,
+        status: 'prerelease_blocked',
+        headline: `Pre-release Mintlayer Core ${latestTag} Blocked`,
+        detail: `Mintlayer Core ${latestTag} is flagged as a GitHub pre-release and is blocked from automatic updates. Check ${APP_GITHUB_RELEASES_URL} before testing pre-release Core builds.`,
+        requiresPoolOpsUpdate: true,
+      };
+    }
+
+    const cmp = compareSemver(latestTag, this.state.coreUpdater.installedVersion);
+    const isBlockedOutOfRange =
+      latestCompat.status === 'unsupported_newer_core' ||
+      latestCompat.status === 'prerelease_blocked';
+
+    if (isBlockedOutOfRange) {
+      const parsed = classifyReleaseNotes(
+        latestTag,
+        release.name || '',
+        release.body || '',
+        this.state.coreUpdater.installedVersion
+      );
+      this.state.coreUpdater.status = 'unsupported_newer_core';
+      this.state.coreUpdater.updateClassification = 'unsupported_minor_or_major';
+      this.state.coreUpdater.coreCompatibility = latestCompat;
+      this.state.coreUpdater.forkBlockHeight = parsed.forkBlockHeight;
+      this.state.coreUpdater.windowsNotificationSent = true;
+      this.state.coreUpdater.releaseSummary =
+        parsed.forkBlockHeight !== null
+          ? `${latestCompat.detail} (Release notes reference block #${parsed.forkBlockHeight.toLocaleString()}.)`
+          : latestCompat.detail;
+      this.log(
+        'security',
+        `Unsupported Mintlayer Core Release Blocked (${latestTag}) — Check ML-PoolOps Releases First`,
+        `${this.state.coreUpdater.releaseSummary} Automatic binary updates are paused until an updated ML-PoolOps release confirms compatibility.`,
+        'warning'
+      );
+    } else if (cmp > 0) {
+      const parsed = classifyReleaseNotes(
+        latestTag,
+        release.name || '',
+        release.body || '',
+        this.state.coreUpdater.installedVersion
+      );
+      this.state.coreUpdater.updateClassification = parsed.classification;
+      this.state.coreUpdater.forkBlockHeight = parsed.forkBlockHeight;
+      this.state.coreUpdater.releaseSummary = parsed.summary;
+      this.state.coreUpdater.coreCompatibility = latestCompat;
+
+      if (parsed.classification === 'mandatory_hard_fork') {
+        this.state.coreUpdater.status = 'mandatory_hard_fork';
+        this.state.coreUpdater.windowsNotificationSent = true;
+        this.log(
+          'security',
+          `Mandatory Hard-Fork Update Detected: Mintlayer Core ${latestTag}`,
+          `${parsed.summary} Check ${APP_GITHUB_RELEASES_URL} for compatibility guidance, then upgrade node-daemon.exe and wallet-rpc-daemon.exe together using verified binaries.`,
+          'critical'
+        );
+      } else {
+        // Never auto-run a simulated in-memory upgrade on live release detection
+        this.state.coreUpdater.status = 'routine_available';
+        this.log(
+          'lifecycle',
+          `Compatible Mintlayer Core patch available (${this.state.coreUpdater.installedVersion} -> ${latestTag})`,
+          `${parsed.summary} Within tested range ${SUPPORTED_CORE_RANGE_LABEL}; apply via ml-poolops-autoupdater.ps1 or official SHA-256 verified Windows release archive.`,
+          'info'
+        );
+      }
+    } else {
+      const installedCompat = evaluateCoreVersionCompatibility(
+        this.state.coreUpdater.installedVersion
+      );
+      if (
+        installedCompat.status === 'unsupported_newer_core' ||
+        installedCompat.status === 'prerelease_blocked'
+      ) {
+        this.state.coreUpdater.status = 'unsupported_newer_core';
+        this.state.coreUpdater.updateClassification = 'unsupported_minor_or_major';
+        this.state.coreUpdater.coreCompatibility = installedCompat;
+        this.state.coreUpdater.releaseSummary = installedCompat.detail;
+      } else {
+        this.state.coreUpdater.status = 'up_to_date';
+        this.state.coreUpdater.updateClassification = 'none';
+        this.state.coreUpdater.forkBlockHeight = null;
+        this.state.coreUpdater.coreCompatibility = installedCompat;
+        this.state.coreUpdater.releaseSummary = this.installedVersionVerifiedFromDisk
+          ? `Detected on-disk Mintlayer Core ${this.state.coreUpdater.installedVersion} matches latest official release (${latestTag}) within tested range ${SUPPORTED_CORE_RANGE_LABEL}.`
+          : `Tracked Mintlayer Core baseline ${this.state.coreUpdater.installedVersion} matches latest official release (${latestTag}) within ${SUPPORTED_CORE_RANGE_LABEL} (local on-disk binaries not detected yet).`;
+        if (opts.userTriggered) {
+          this.log(
+            'lifecycle',
+            `Mintlayer Core is up to date (${this.state.coreUpdater.installedVersion})`,
+            `Verified against official GitHub Releases API (${latestTag}; tested range ${SUPPORTED_CORE_RANGE_LABEL}).`,
+            'success'
+          );
+        }
+      }
+    }
+
+    this.persistNonSecretConfig();
+    this.recomputeOverallState();
+    this.onSync();
+  }
+
+  /**
+   * Mechanism 3: Official Mintlayer Core Release Watcher & Compatibility Gate
    */
   public async checkOfficialCoreReleases(userTriggered: boolean): Promise<void> {
     const nowIso = new Date().toISOString();
@@ -1200,6 +1450,7 @@ export class ConfigUpdateEngine {
     try {
       const res = await fetch(OFFICIAL_GITHUB_RELEASE_URL, {
         signal: controller.signal,
+        redirect: 'error',
         headers: {
           Accept: 'application/vnd.github+json',
           'User-Agent': 'ML-PoolOps-Orchestrator',
@@ -1216,82 +1467,26 @@ export class ConfigUpdateEngine {
         body?: string;
         html_url?: string;
         published_at?: string;
+        prerelease?: boolean;
         assets?: Array<{ name?: string }>;
       };
 
-      const latestTag = (release.tag_name || this.state.coreUpdater.installedVersion).trim();
-      const matchedZip = selectWindowsReleaseZipAsset(release.assets);
-      const winAsset = matchedZip?.name || formatOfficialWindowsZipAssetName(latestTag);
-      const bodySha256 = parseExpectedSha256FromReleaseText(release.body, winAsset);
-
-      this.state.coreUpdater.latestVersion = latestTag;
-      this.state.coreUpdater.releaseUrl =
-        release.html_url || 'https://github.com/mintlayer/mintlayer-core/releases/latest';
-      this.state.coreUpdater.releasePublishedAt = release.published_at || null;
-      this.state.coreUpdater.expectedAssetName = winAsset;
-      this.state.coreUpdater.source = 'github_live';
-      this.state.coreUpdater.lastCheckedAt = nowIso;
-      this.state.coreUpdater.nextScheduledCheckAt = nextCheckIso;
-      if (bodySha256) {
-        this.state.coreUpdater.sha256Verified = true;
-      }
-
-      const cmp = compareSemver(latestTag, this.state.coreUpdater.installedVersion);
-      if (cmp > 0) {
-        const parsed = classifyReleaseNotes(
-          latestTag,
-          release.name || '',
-          release.body || '',
-          this.state.coreUpdater.installedVersion
-        );
-        this.state.coreUpdater.updateClassification = parsed.classification;
-        this.state.coreUpdater.forkBlockHeight = parsed.forkBlockHeight;
-        this.state.coreUpdater.releaseSummary = parsed.summary;
-
-        if (parsed.classification === 'mandatory_hard_fork') {
-          this.state.coreUpdater.status = 'mandatory_hard_fork';
-          this.state.coreUpdater.windowsNotificationSent = true;
-          this.log(
-            'security',
-            `Mandatory Hard-Fork Update Detected: Mintlayer Core ${latestTag}`,
-            `${parsed.summary} Update required before consensus activation height — install official verified binaries on Windows (ml-poolops-autoupdater.ps1 or GitHub Releases).`,
-            'critical'
-          );
-        } else {
-          // Never auto-run a simulated in-memory upgrade on live release detection
-          this.state.coreUpdater.status = 'routine_available';
-          this.log(
-            'lifecycle',
-            `Routine Mintlayer Core update available (${this.state.coreUpdater.installedVersion} -> ${latestTag})`,
-            `${parsed.summary} Apply via ml-poolops-autoupdater.ps1 or official Windows installer (never faked in memory).`,
-            'info'
-          );
-        }
-      } else {
-        this.state.coreUpdater.status = 'up_to_date';
-        this.state.coreUpdater.updateClassification = 'none';
-        this.state.coreUpdater.forkBlockHeight = null;
-        this.state.coreUpdater.sha256Verified = true;
-        this.state.coreUpdater.releaseSummary = this.installedVersionVerifiedFromDisk
-          ? `Detected on-disk Mintlayer Core ${this.state.coreUpdater.installedVersion} matches latest official RBB Lab release (${latestTag}).`
-          : `Tracked Mintlayer Core ${this.state.coreUpdater.installedVersion} matches latest official RBB Lab release (${latestTag}).`;
-        if (userTriggered) {
-          this.log(
-            'lifecycle',
-            `Mintlayer Core is up to date (${this.state.coreUpdater.installedVersion})`,
-            `Verified against official GitHub Releases API (${latestTag}).`,
-            'success'
-          );
-        }
-      }
+      this.applyEvaluatedCoreRelease(release, {
+        userTriggered,
+        source: 'github_live',
+      });
+      return;
     } catch {
-      // Preserve pending update / hard-fork state if GitHub API is unreachable or rate-limited
+      // Preserve pending update / hard-fork / unsupported-newer-core state if GitHub API is unreachable or rate-limited
       this.state.coreUpdater.status =
-        this.state.coreUpdater.updateClassification === 'mandatory_hard_fork'
-          ? 'mandatory_hard_fork'
-          : previousStatus === 'routine_available'
-            ? 'routine_available'
-            : 'up_to_date';
+        this.state.coreUpdater.updateClassification === 'unsupported_minor_or_major' ||
+        previousStatus === 'unsupported_newer_core'
+          ? 'unsupported_newer_core'
+          : this.state.coreUpdater.updateClassification === 'mandatory_hard_fork'
+            ? 'mandatory_hard_fork'
+            : previousStatus === 'routine_available'
+              ? 'routine_available'
+              : 'up_to_date';
       this.state.coreUpdater.source = 'official_cache';
       this.state.coreUpdater.lastCheckedAt = nowIso;
       this.state.coreUpdater.nextScheduledCheckAt = nextCheckIso;
@@ -1317,10 +1512,10 @@ export class ConfigUpdateEngine {
     this.persistNonSecretConfig();
     this.log(
       'lifecycle',
-      `Auto-Update Mintlayer Node Software preference turned ${enabled ? 'ON' : 'OFF'}`,
+      `Scripted Core Patch Auto-Update preference turned ${enabled ? 'ON' : 'OFF'}`,
       enabled
-        ? 'Windows auto-updater script (ml-poolops-autoupdater.ps1) will stage, SHA-256 verify, and apply routine non-consensus releases during safe windows.'
-        : 'Automatic binary updates paused. Mandatory hard-fork warnings remain active.',
+        ? `Optional Windows script (ml-poolops-autoupdater.ps1) will stage, SHA-256 verify, and apply compatible ${SUPPORTED_CORE_RANGE_LABEL} patch releases during safe maintenance windows. Minor/major/hard-fork releases remain blocked pending manual review.`
+        : 'Scripted Core patch updates paused. Compatibility & hard-fork monitoring alerts remain active.',
       'info'
     );
     this.recomputeOverallState();
@@ -1329,6 +1524,15 @@ export class ConfigUpdateEngine {
 
   public applyPendingCoreUpdate(): void {
     if (this.disposed) return;
+    if (this.liveModeChecker?.() === true) {
+      this.log(
+        'security',
+        'Blocked simulated Core update drill in Live Mainnet mode',
+        'In Live Mainnet mode, compatible Mintlayer Core patch updates must execute via ml-poolops-autoupdater.ps1 or manual SHA-256 verified archive extraction.',
+        'warning'
+      );
+      return;
+    }
     if (this.updateActionTimer) {
       clearTimeout(this.updateActionTimer);
       this.updateActionTimer = null;
@@ -1378,16 +1582,17 @@ export class ConfigUpdateEngine {
     this.state.coreUpdater.status = 'up_to_date';
     this.state.coreUpdater.updateClassification = 'none';
     this.state.coreUpdater.forkBlockHeight = null;
-    this.state.coreUpdater.sha256Verified = true;
+    this.state.coreUpdater.sha256Verified = verifiedFromDisk;
     this.state.coreUpdater.windowsNotificationSent = false;
     this.state.coreUpdater.expectedAssetName = formatOfficialWindowsZipAssetName(version);
     this.state.coreUpdater.nodeDaemonVersion = version;
     this.state.coreUpdater.walletDaemonVersion = version;
     this.state.coreUpdater.releaseSummary = verifiedFromDisk
-      ? `Active verified Mintlayer Core ${version} detected in managed Windows versioned folder.`
+      ? `Active Mintlayer Core ${version} detected in managed Windows bin folder.`
       : `[Simulated] Modeled Mintlayer Core ${version} state in Simulation Mode (not persisted as an installed Mainnet binary).`;
     if (verifiedFromDisk) {
       this.installedVersionVerifiedFromDisk = true;
+      this.state.coreUpdater.installedVersionVerifiedFromDisk = true;
       this.persistNonSecretConfig();
     }
     this.recomputeOverallState();
@@ -1431,11 +1636,15 @@ export class ConfigUpdateEngine {
         ? this.state.coreUpdater.installedVersion
         : 'v1.5.0';
     this.state.coreUpdater.installedVersion = safeVer;
+    this.state.coreUpdater.installedVersionVerifiedFromDisk = this.installedVersionVerifiedFromDisk;
     this.state.coreUpdater.latestVersion = safeVer;
     this.state.coreUpdater.status = 'up_to_date';
     this.state.coreUpdater.updateClassification = 'none';
     this.state.coreUpdater.forkBlockHeight = null;
-    this.state.coreUpdater.sha256Verified = true;
+    this.state.coreUpdater.sha256Verified = false;
+    this.state.coreUpdater.expectedSha256FromRelease = null;
+    this.state.coreUpdater.supportedCoreRangeLabel = SUPPORTED_CORE_RANGE_LABEL;
+    this.state.coreUpdater.coreCompatibility = evaluateCoreVersionCompatibility(safeVer);
     this.state.coreUpdater.windowsNotificationSent = false;
     this.state.coreUpdater.expectedAssetName = formatOfficialWindowsZipAssetName(safeVer);
     this.state.coreUpdater.releaseSummary = `Tracked Mintlayer Core ${safeVer} baseline restored (simulation drills cleared).`;

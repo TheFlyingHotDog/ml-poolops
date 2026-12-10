@@ -7,6 +7,7 @@ import {
   Circle,
   Compass,
   Cpu,
+  ExternalLink,
   FileText,
   HelpCircle,
   KeyRound,
@@ -638,12 +639,25 @@ export default function App() {
 
   const coreUpdater = state.configSync.coreUpdater;
   const fullUpdater = state.fullStackUpdater;
+  const appReleasesUrl =
+    fullUpdater.appSelfUpdate?.releasePageUrl ||
+    'https://github.com/TheFlyingHotDog/ml-poolops/releases';
+  const showUnsupportedCoreBanner =
+    coreUpdater.status === 'unsupported_newer_core' ||
+    fullUpdater.coreBinaryUpdate.phase === 'unsupported_newer_core' ||
+    Boolean(coreUpdater.coreCompatibility?.requiresPoolOpsUpdate);
+  const showHardForkBanner =
+    !showUnsupportedCoreBanner &&
+    (coreUpdater.status === 'mandatory_hard_fork' ||
+      fullUpdater.coreBinaryUpdate.hardForkPausedAutoSwap);
   const corePillTone =
     fullUpdater.hudBadgeState === 'up_to_date'
       ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
       : fullUpdater.hudBadgeState === 'action_needed_hard_fork'
         ? 'border-rose-500/50 bg-rose-500/15 text-rose-300'
-        : 'border-amber-500/45 bg-amber-500/15 text-amber-300';
+        : fullUpdater.hudBadgeState === 'app_update_available'
+          ? 'border-sky-500/45 bg-sky-500/15 text-sky-300'
+          : 'border-amber-500/45 bg-amber-500/15 text-amber-300';
 
   const corePillLabel = fullUpdater.hudBadgeLabel;
 
@@ -954,20 +968,21 @@ export default function App() {
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={handleRetryBinaryDownload}
-                className="shrink-0 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
-              >
-                Retry Download
-              </button>
+              {state.mode !== 'mainnet' && (
+                <button
+                  type="button"
+                  onClick={handleRetryBinaryDownload}
+                  className="shrink-0 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
+                >
+                  Simulate Retry Download
+                </button>
+              )}
             </div>
           </div>
         )}
 
         {/* High-Priority Mandatory Hard-Fork / Consensus Update HUD Banner */}
-        {(coreUpdater.status === 'mandatory_hard_fork' ||
-          fullUpdater.coreBinaryUpdate.hardForkPausedAutoSwap) && (
+        {showHardForkBanner && (
           <div className="border-b border-rose-500/40 bg-rose-950/45 px-6 py-3 text-xs text-rose-100">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-start gap-2.5">
@@ -983,11 +998,21 @@ export default function App() {
                     </span>
                   )}
                   <p className="mt-0.5 text-rose-200/90">
-                    {fullUpdater.coreBinaryUpdate.phaseSummary}
+                    {fullUpdater.coreBinaryUpdate.phaseSummary} Check{' '}
+                    <span className="font-mono text-white">TheFlyingHotDog/ml-poolops</span> GitHub Releases for a compatible ML-PoolOps release before upgrading Core.
                   </p>
                 </div>
               </div>
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <a
+                  href={appReleasesUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
+                >
+                  <span>Check ML-PoolOps Releases</span>
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
                 <button
                   type="button"
                   onClick={() => setActiveTab('protection')}
@@ -999,11 +1024,93 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleApplyCoreSwap}
-                    className="rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
+                    className="rounded-lg border border-rose-400/50 bg-rose-500/20 px-3.5 py-1.5 text-xs font-semibold text-rose-100 whitespace-nowrap hover:bg-rose-500/30"
                   >
-                    Approve &amp; Swap Safely
+                    Simulate Hard-Fork Swap
                   </button>
                 )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* High-Priority Unsupported Newer Mintlayer Core Compatibility Banner */}
+        {showUnsupportedCoreBanner && (
+          <div
+            data-help="core_compatibility_range"
+            className="border-b border-rose-500/40 bg-rose-950/45 px-6 py-3 text-xs text-rose-100"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                <div className="min-w-0">
+                  <span className="font-semibold text-white">
+                    {coreUpdater.coreCompatibility?.headline ||
+                      `Action Needed — Mintlayer Core ${coreUpdater.latestVersion} Outside Tested Range (${coreUpdater.supportedCoreRangeLabel || 'v1.5.x'})`}
+                  </span>
+                  <p className="mt-0.5 text-rose-200/90">
+                    {coreUpdater.coreCompatibility?.detail ||
+                      'ML-PoolOps cannot automatically adapt to breaking Mintlayer Core minor, major, CLI, RPC, or API changes. Check TheFlyingHotDog/ml-poolops GitHub Releases for a compatible ML-PoolOps update before upgrading Core.'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <a
+                  href={appReleasesUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
+                >
+                  <span>Open ML-PoolOps Releases</span>
+                  <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('protection')}
+                  className="rounded-lg border border-rose-400/40 bg-rose-950/60 px-3 py-1.5 text-xs font-medium text-rose-100 whitespace-nowrap hover:bg-rose-900/60"
+                >
+                  Inspect Update Monitor
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Non-Blocking ML-PoolOps GitHub Release Update Notice */}
+        {fullUpdater.appSelfUpdate?.updateAvailable && (
+          <div
+            data-help="app_github_releases"
+            className="border-b border-sky-500/35 bg-sky-950/30 px-6 py-2.5 text-xs text-sky-100"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <Cpu className="h-4 w-4 shrink-0 text-sky-400" />
+                <span className="min-w-0 leading-relaxed">
+                  <strong className="text-white">
+                    ML-PoolOps {fullUpdater.appSelfUpdate.latestAppVersion} Available on GitHub
+                  </strong>{' '}
+                  (installed {fullUpdater.appSelfUpdate.currentAppVersion}). Community installers do not silently self-update — download Setup and verify{' '}
+                  <span className="font-mono text-sky-300">SHA256SUMS.txt</span> (your{' '}
+                  <span className="font-mono text-sky-300">user-data</span> stays intact).
+                </span>
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <a
+                  href={appReleasesUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1 text-xs font-semibold text-white whitespace-nowrap hover:bg-sky-500"
+                >
+                  <span>Download on GitHub Releases</span>
+                  <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('protection')}
+                  className="rounded-lg border border-sky-400/40 bg-sky-500/15 px-3 py-1 text-xs font-medium text-sky-200 whitespace-nowrap hover:bg-sky-500/25"
+                >
+                  SHA-256 Instructions
+                </button>
               </div>
             </div>
           </div>
@@ -1026,7 +1133,7 @@ export default function App() {
                   onClick={() => setActiveTab('protection')}
                   className="rounded border border-amber-400/40 bg-amber-950/50 px-2.5 py-1 text-[11px] font-medium text-amber-200 whitespace-nowrap hover:bg-amber-900/50"
                 >
-                  Inspect Update Engine
+                  Inspect Update Monitor
                 </button>
               </div>
             </div>

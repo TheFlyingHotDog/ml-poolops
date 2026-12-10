@@ -1,5 +1,12 @@
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import { validateMintlayerAddress } from '../shared/bech32.ts';
-import type { CoreV150UpgradeReadiness, NetworkBenchmark } from '../shared/types.ts';
+import type {
+  CoreCompatibilityInfo,
+  CoreV150UpgradeReadiness,
+  NetworkBenchmark,
+} from '../shared/types.ts';
 
 /**
  * Official Mintlayer / RBB Lab RPC methods and Mainnet Indexer integration.
@@ -13,11 +20,56 @@ const ATOMS_PER_ML = 100_000_000_000n;
 const OPTIMAL_POOL_SATURATION_CAP_ML = 599_990.8;
 
 export const MINTLAYER_CORE_V150_VERSION = 'v1.5.0';
+export const MIN_SUPPORTED_CORE_VERSION = 'v1.5.0';
+export const MAX_TESTED_CORE_VERSION_EXCLUSIVE = 'v1.6.0';
+export const SUPPORTED_CORE_RANGE_LABEL = 'v1.5.x (>=1.5.0 <1.6.0)';
+export const CORE_GITHUB_RELEASES_URL = 'https://github.com/mintlayer/mintlayer-core/releases';
+export const APP_GITHUB_REPO_SLUG = 'TheFlyingHotDog/ml-poolops';
+export const APP_GITHUB_RELEASES_URL = 'https://github.com/TheFlyingHotDog/ml-poolops/releases';
+export const APP_GITHUB_LATEST_API_URL =
+  'https://api.github.com/repos/TheFlyingHotDog/ml-poolops/releases/latest';
 export const MAINNET_V150_UPGRADE_BLOCK_HEIGHT = 806_500;
 export const MAX_API_V2_OFFSET = 1_000_000;
 export const BLOCKS_PER_DAY_MAINNET = 720;
 export const BABBAGE_TESTNET_DATADIR_NOTE =
   'Mintlayer Core v1.5.0 replaced the legacy Lovelace testnet with the Babbage testnet; testnet operators must use a fresh datadir separate from legacy Lovelace data (Mainnet datadir and mtc1... addresses are unaffected).';
+
+/**
+ * Safely reads the current ML-PoolOps package version, checking `ML_POOLOPS_APP_VERSION`
+ * (forwarded by Electron main for packaged builds) before reading `package.json` or fallback.
+ */
+export function readPoolOpsPackageVersion(): string {
+  const fallback = '1.4.5';
+  const envVer = (process.env.ML_POOLOPS_APP_VERSION || '').trim().replace(/^v/i, '');
+  if (/^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?$/.test(envVer)) {
+    return envVer;
+  }
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      path.resolve(here, '..', '..', 'package.json'),
+      path.resolve(here, '..', 'package.json'),
+      path.resolve(process.cwd(), 'package.json'),
+    ];
+    for (const candidate of candidates) {
+      if (!fs.existsSync(candidate)) continue;
+      const raw = JSON.parse(fs.readFileSync(candidate, 'utf8')) as {
+        name?: string;
+        version?: string;
+      };
+      const ver = typeof raw?.version === 'string' ? raw.version.trim().replace(/^v/i, '') : '';
+      if (
+        (!raw?.name || raw.name === 'ml-poolops') &&
+        /^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?$/.test(ver)
+      ) {
+        return ver;
+      }
+    }
+  } catch {
+    // Non-fatal in packaged ASAR runtimes where package.json is not unpacked
+  }
+  return fallback;
+}
 
 /**
  * Mintlayer Core v1.5.0 (`node-lib/src/options.rs`) changed all `Option<bool>` CLI flags
@@ -60,6 +112,202 @@ export function compareCoreSemver(a: string, b: string): number {
 export function isCoreV150OrNewer(version: string | null | undefined): boolean {
   if (!version || !/\d+\.\d+\.\d+/.test(version)) return false;
   return compareCoreSemver(version, MINTLAYER_CORE_V150_VERSION) >= 0;
+}
+
+export function isCorePrereleaseVersion(version: string | null | undefined): boolean {
+  if (!version) return false;
+  const clean = version
+    .trim()
+    .replace(/^mintlayer-core\s+/i, '')
+    .replace(/^v/i, '');
+  return /^\d+\.\d+\.\d+-[0-9A-Za-z.-]+$/.test(clean);
+}
+
+/**
+ * Evaluates whether a Mintlayer Core version lies inside ML-PoolOps's tested compatibility range
+ * (>= v1.5.0 and < v1.6.0, stable releases only). Blocks unsupported minor/major/prerelease versions
+ * so operators check ML-PoolOps GitHub Releases before upgrading Core across breaking boundaries.
+ */
+export function evaluateCoreVersionCompatibility(
+  version: string | null | undefined
+): CoreCompatibilityInfo {
+  const clean = (version || '')
+    .trim()
+    .replace(/^mintlayer-core\s+/i, '')
+    .trim();
+  const displayVer = clean
+    ? clean.startsWith('v') || clean.startsWith('V')
+      ? `v${clean.slice(1)}`
+      : `v${clean}`
+    : 'unknown';
+
+  if (isCorePrereleaseVersion(clean)) {
+    return {
+      status: 'prerelease_blocked',
+      minSupportedVersion: MIN_SUPPORTED_CORE_VERSION,
+      maxTestedVersionExclusive: MAX_TESTED_CORE_VERSION_EXCLUSIVE,
+      rangeLabel: SUPPORTED_CORE_RANGE_LABEL,
+      headline: `Pre-release Mintlayer Core ${displayVer} Blocked`,
+      detail: `Mintlayer Core ${displayVer} is a pre-release build and is blocked from automatic updates. ML-PoolOps supports stable releases in ${SUPPORTED_CORE_RANGE_LABEL}. Check ${APP_GITHUB_RELEASES_URL} before testing pre-release Core builds.`,
+      requiresPoolOpsUpdate: true,
+    };
+  }
+
+  if (!/\d+\.\d+\.\d+/.test(clean) || compareCoreSemver(clean, MIN_SUPPORTED_CORE_VERSION) < 0) {
+    return {
+      status: 'upgrade_required_below_min',
+      minSupportedVersion: MIN_SUPPORTED_CORE_VERSION,
+      maxTestedVersionExclusive: MAX_TESTED_CORE_VERSION_EXCLUSIVE,
+      rangeLabel: SUPPORTED_CORE_RANGE_LABEL,
+      headline: `Mintlayer Core ${displayVer} Below Minimum Supported (${MIN_SUPPORTED_CORE_VERSION})`,
+      detail: `ML-PoolOps requires Mintlayer Core ${SUPPORTED_CORE_RANGE_LABEL} for Mainnet Block #${MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()} readiness and v1.5.x CLI/RPC compatibility. Upgrade node-daemon.exe and wallet-rpc-daemon.exe together to a stable v1.5.x release.`,
+      requiresPoolOpsUpdate: false,
+    };
+  }
+
+  if (compareCoreSemver(clean, MAX_TESTED_CORE_VERSION_EXCLUSIVE) >= 0) {
+    return {
+      status: 'unsupported_newer_core',
+      minSupportedVersion: MIN_SUPPORTED_CORE_VERSION,
+      maxTestedVersionExclusive: MAX_TESTED_CORE_VERSION_EXCLUSIVE,
+      rangeLabel: SUPPORTED_CORE_RANGE_LABEL,
+      headline: `Mintlayer Core ${displayVer} Exceeds Tested Range — Check ML-PoolOps Releases First`,
+      detail: `Mintlayer Core ${displayVer} is newer than ML-PoolOps's tested compatibility range (${SUPPORTED_CORE_RANGE_LABEL}). Minor/major Core releases can change CLI flags, JSON-RPC schemas, or consensus rules. Check ${APP_GITHUB_RELEASES_URL} for a compatible ML-PoolOps release BEFORE upgrading Mintlayer Core.`,
+      requiresPoolOpsUpdate: true,
+    };
+  }
+
+  return {
+    status: 'compatible',
+    minSupportedVersion: MIN_SUPPORTED_CORE_VERSION,
+    maxTestedVersionExclusive: MAX_TESTED_CORE_VERSION_EXCLUSIVE,
+    rangeLabel: SUPPORTED_CORE_RANGE_LABEL,
+    headline: `Mintlayer Core ${displayVer} Compatible (${SUPPORTED_CORE_RANGE_LABEL})`,
+    detail: `Mintlayer Core ${displayVer} is within ML-PoolOps's tested compatibility range (${SUPPORTED_CORE_RANGE_LABEL}).`,
+    requiresPoolOpsUpdate: false,
+  };
+}
+
+/**
+ * Strictly validates a GitHub Releases page URL against an exact owner/repo allowlist.
+ * Returns the canonical releases page fallback on any mismatch or malformed URL.
+ */
+export function sanitizeAllowedGitHubReleaseUrl(
+  rawUrl: string | null | undefined,
+  repoSlug: 'mintlayer/mintlayer-core' | 'TheFlyingHotDog/ml-poolops'
+): string {
+  const fallback = `https://github.com/${repoSlug}/releases`;
+  if (!rawUrl || typeof rawUrl !== 'string') return fallback;
+  try {
+    const trimmed = rawUrl.trim();
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      return fallback;
+    }
+    if (parsed.hostname.toLowerCase() !== 'github.com') {
+      return fallback;
+    }
+    let decodedPath = parsed.pathname;
+    try {
+      decodedPath = decodeURIComponent(parsed.pathname);
+    } catch {
+      return fallback;
+    }
+    if (
+      trimmed.includes('..') ||
+      parsed.pathname.includes('..') ||
+      decodedPath.includes('..')
+    ) {
+      return fallback;
+    }
+    const expectedPrefix = `/${repoSlug.toLowerCase()}/releases`;
+    const lowerPath = parsed.pathname.toLowerCase();
+    if (lowerPath === expectedPrefix || lowerPath.startsWith(`${expectedPrefix}/`)) {
+      return `https://github.com${parsed.pathname}`;
+    }
+  } catch {
+    // Reject malformed URL cleanly
+  }
+  return fallback;
+}
+
+/**
+ * Validates that a GitHub release asset download URL (or CDN redirect target) is strictly HTTPS
+ * and pinned to the expected repo's /releases/download/ path or GitHub's official asset CDN hosts.
+ */
+export function isAllowedGitHubAssetDownloadUrl(
+  rawUrl: string | null | undefined,
+  repoSlug: 'mintlayer/mintlayer-core' | 'TheFlyingHotDog/ml-poolops'
+): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const trimmed = rawUrl.trim();
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      return false;
+    }
+    let decodedPath = parsed.pathname;
+    try {
+      decodedPath = decodeURIComponent(parsed.pathname);
+    } catch {
+      return false;
+    }
+    if (
+      trimmed.includes('..') ||
+      parsed.pathname.includes('..') ||
+      decodedPath.includes('..')
+    ) {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'github.com') {
+      return parsed.pathname
+        .toLowerCase()
+        .startsWith(`/${repoSlug.toLowerCase()}/releases/download/`);
+    }
+    return (
+      host === 'objects.githubusercontent.com' ||
+      host === 'release-assets.githubusercontent.com'
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Selects the Windows NSIS Setup installer and SHA256SUMS.txt assets from a
+ * TheFlyingHotDog/ml-poolops GitHub Release asset list.
+ */
+export function selectPoolOpsReleaseAssets<
+  T extends { name?: string; browser_download_url?: string },
+>(assets: readonly T[] | null | undefined): {
+  installerAsset: T | null;
+  checksumAsset: T | null;
+} {
+  if (!Array.isArray(assets) || assets.length === 0) {
+    return { installerAsset: null, checksumAsset: null };
+  }
+  const installerAsset =
+    assets.find((a) => /^ML-PoolOps-Setup-.*-x64\.exe$/i.test((a?.name || '').trim())) ??
+    assets.find((a) => /^ML-PoolOps.*Setup.*\.exe$/i.test((a?.name || '').trim())) ??
+    null;
+  const checksumAsset =
+    assets.find((a) => /^SHA256SUMS(?:\.txt)?$/i.test((a?.name || '').trim())) ??
+    assets.find((a) => /sha256|checksum/i.test((a?.name || '').trim()) && /\.txt$/i.test((a?.name || '').trim())) ??
+    null;
+  return { installerAsset, checksumAsset };
+}
+
+/**
+ * Formats a safe PowerShell Get-FileHash verification command for a release installer filename.
+ */
+export function buildPowerShellGetFileHashCommand(
+  assetFileName: string | null | undefined
+): string | null {
+  if (!assetFileName || typeof assetFileName !== 'string') return null;
+  const base = assetFileName.trim().split(/[\\/]/).pop() || '';
+  if (!/^[A-Za-z0-9._-]{3,128}$/.test(base)) return null;
+  return `Get-FileHash .\\${base} -Algorithm SHA256`;
 }
 
 /**
@@ -1281,19 +1529,35 @@ export function generateWindows11Artifacts(config: {
   autoInstallUpdates?: boolean;
   autoRollbackOnFailure?: boolean;
   belowNormalDuringSync?: boolean;
+  installedCoreVersion?: string;
+  minSupportedCoreVersion?: string;
+  maxTestedCoreVersionExclusive?: string;
+  supportedCoreRangeLabel?: string;
 }): WindowsDeploymentArtifact[] {
   const vpnDropGuardEnabled = config.vpnDropGuard ?? config.expressVpnDropGuard;
-  const authMode = config.authMode || 'cookie_file';
   const autoInstallUpdates = config.autoInstallUpdates ?? true;
   const autoRollbackOnFailure = config.autoRollbackOnFailure ?? true;
   const belowNormalDuringSync = config.belowNormalDuringSync ?? true;
+  const sanitizeBound = (v: string | undefined, fallback: string): string => {
+    const clean = (v || '').trim();
+    return /^v\d+\.\d+\.\d+$/.test(clean) ? clean : fallback;
+  };
+  const minSupportedVer = sanitizeBound(config.minSupportedCoreVersion, MIN_SUPPORTED_CORE_VERSION);
+  const maxTestedExclusiveVer = sanitizeBound(
+    config.maxTestedCoreVersionExclusive,
+    MAX_TESTED_CORE_VERSION_EXCLUSIVE
+  );
+  const supportedRangeLabel = (config.supportedCoreRangeLabel || SUPPORTED_CORE_RANGE_LABEL)
+    .replace(/[`"$]/g, '')
+    .trim();
   const psWatchdog = `# ML-PoolOps - Windows 11 Zero-CLI Binary Verifier, Sync-Order Controller & Watchdog
 # Strictly enforces:
-#   1) SHA-256 verification before extracting/running binaries (aborts & deletes on mismatch)
-#   2) Phase 1: node-daemon.exe mainnet -> 100% synced
-#   3) Phase 2: wallet-rpc-daemon.exe mainnet (mutually exclusive auth flags, NO premature --start-staking-for-account)
-#   4) Phase 3: RPC staking_start + verify staking_status == "Staking"
-#   5) Graceful Shutdown: wallet-rpc-daemon stops cleanly BEFORE node-daemon
+#   1) Local-first offline-safe boot using verified binaries inside %LOCALAPPDATA%\\ML-PoolOps\\bin\\
+#   2) Compatible Mintlayer Core range gating (${supportedRangeLabel}) & SHA-256 verification on first-time bootstrap
+#   3) Phase 1: node-daemon.exe mainnet -> 100% synced
+#   4) Phase 2: wallet-rpc-daemon.exe mainnet (mutually exclusive auth flags, NO premature --start-staking-for-account)
+#   5) Phase 3: RPC staking_start + verify staking_status == "Staking"
+#   6) Graceful Shutdown: wallet-rpc-daemon stops cleanly BEFORE node-daemon (IBD-safe 180s wait)
 
 param(
   [string]$BinDir,
@@ -1301,9 +1565,21 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch { }
 $ManagedRoot = "$env:LOCALAPPDATA\\ML-PoolOps"
 $DataDir = "$ManagedRoot\\mainnet-ssd"
-New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+$BinRoot = "$ManagedRoot\\bin"
+$UserDataRoot = "$ManagedRoot\\user-data"
+$ActiveVersionPath = "$BinRoot\\active-version.json"
+$SwapLockPath = "$ManagedRoot\\updates\\swap.lock"
+$FailedVersionsPath = "$ManagedRoot\\updates\\failed-versions.json"
+$WatchdogPidPath = "$UserDataRoot\\watchdog.pid"
+$MinSupportedCoreVersion = "${minSupportedVer}"
+$MaxTestedCoreVersionExclusive = "${maxTestedExclusiveVer}"
+$PoolOpsReleasesUrl = "${APP_GITHUB_RELEASES_URL}"
+New-Item -ItemType Directory -Force -Path $DataDir, $BinRoot, $UserDataRoot | Out-Null
 try {
   $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
   if ($currentSid) {
@@ -1313,7 +1589,7 @@ try {
 $script:GracefulStopCompleted = $false
 $script:HandOffHealthyDaemons = $false
 
-# --- Step 1: Automated Official Binary Download & SHA-256 Verification ---
+# --- Step 1: Compatibility Range, Official Binary Verification & Active Binary Sync ---
 function Assert-AllowedGitHubReleaseUrl([string]$Url) {
   [System.Uri]$uri = $null
   if (-not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$uri)) {
@@ -1324,7 +1600,8 @@ function Assert-AllowedGitHubReleaseUrl([string]$Url) {
   }
   $allowed =
     ($uri.AbsoluteUri -match '^https://github\\.com/mintlayer/mintlayer-core/releases/download/') -or
-    ($uri.AbsoluteUri -match '^https://objects\\.githubusercontent\\.com/')
+    ($uri.AbsoluteUri -match '^https://objects\\.githubusercontent\\.com/') -or
+    ($uri.AbsoluteUri -match '^https://release-assets\\.githubusercontent\\.com/')
   if (-not $allowed) {
     throw "Blocked unapproved release download host/path: $($uri.AbsoluteUri)"
   }
@@ -1370,11 +1647,40 @@ function Resolve-ExpectedSha256([string]$ChecksumPath, [string]$TargetFileName) 
   return Resolve-ExpectedSha256FromText -Text ([string]$rawText) -TargetFileName $TargetFileName
 }
 
+function Compare-CoreSemver([string]$A, [string]$B) {
+  $aMatch = [regex]::Match(([string]$A).Trim(), '(?i)^v?(\\d+)\\.(\\d+)\\.(\\d+)')
+  $bMatch = [regex]::Match(([string]$B).Trim(), '(?i)^v?(\\d+)\\.(\\d+)\\.(\\d+)')
+  if (-not $aMatch.Success -or -not $bMatch.Success) { return 0 }
+  for ($i = 1; $i -le 3; $i++) {
+    $ai = [int]$aMatch.Groups[$i].Value
+    $bi = [int]$bMatch.Groups[$i].Value
+    if ($ai -ne $bi) {
+      if ($ai -gt $bi) { return 1 } else { return -1 }
+    }
+  }
+  return 0
+}
+
+function Test-CoreVersionSupportedRange([string]$VersionStr, [string]$MinSupported = "${minSupportedVer}", [string]$MaxExclusive = "${maxTestedExclusiveVer}") {
+  if ([string]::IsNullOrWhiteSpace($VersionStr)) { return $false }
+  $clean = $VersionStr.Trim()
+  if ($clean -match '-') { return $false }
+  if ($clean -notmatch '(?i)^v?(\\d+)\\.(\\d+)\\.(\\d+)$') { return $false }
+  $vMaj = [int]$Matches[1]; $vMin = [int]$Matches[2]; $vPat = [int]$Matches[3]
+  if ($MinSupported -notmatch '(?i)^v?(\\d+)\\.(\\d+)\\.(\\d+)$') { return $false }
+  $minMaj = [int]$Matches[1]; $minMin = [int]$Matches[2]; $minPat = [int]$Matches[3]
+  if ($MaxExclusive -notmatch '(?i)^v?(\\d+)\\.(\\d+)\\.(\\d+)$') { return $false }
+  $maxMaj = [int]$Matches[1]; $maxMin = [int]$Matches[2]; $maxPat = [int]$Matches[3]
+  $geMin = ($vMaj -gt $minMaj) -or ($vMaj -eq $minMaj -and ($vMin -gt $minMin -or ($vMin -eq $minMin -and $vPat -ge $minPat)))
+  $ltMax = ($vMaj -lt $maxMaj) -or ($vMaj -eq $maxMaj -and ($vMin -lt $maxMin -or ($vMin -eq $maxMin -and $vPat -lt $maxPat)))
+  return ($geMin -and $ltMax)
+}
+
 function Get-MintlayerBinarySemver([string]$ExePath) {
   if (-not $ExePath -or -not (Test-Path $ExePath)) { return "" }
   try {
     $out = (& $ExePath --version 2>&1 | Out-String)
-    if ($out -match '(?i)\\bv?(\\d+\\.\\d+\\.\\d+)\\b') {
+    if ($out -match '(?i)\\bv?(\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?)\\b') {
       return "v$($Matches[1])"
     }
   } catch { }
@@ -1413,11 +1719,156 @@ function Assert-MatchedCoreDaemonVersions([string]$NodeExe, [string]$WalletExe) 
   }
 }
 
+function Get-FailedCoreVersions {
+  $failed = @()
+  if (Test-Path $FailedVersionsPath) {
+    try {
+      $parsed = Get-Content -Raw -Path $FailedVersionsPath | ConvertFrom-Json
+      if ($parsed -and $parsed.versions) {
+        $failed = @($parsed.versions | ForEach-Object { [string]$_ })
+      }
+    } catch { }
+  }
+  return $failed
+}
+
+function Sync-ActiveCoreBinaries([string]$Version, [string]$VersionBinDir, [string]$SourceNodeExe, [string]$SourceWalletExe) {
+  $activeNode = Join-Path $BinRoot "node-daemon.exe"
+  $activeWallet = Join-Path $BinRoot "wallet-rpc-daemon.exe"
+  $nodeRunning = [bool](Get-Process -Name "node-daemon" -ErrorAction SilentlyContinue)
+  $walletRunning = [bool](Get-Process -Name "wallet-rpc-daemon" -ErrorAction SilentlyContinue)
+
+  if ((-not $nodeRunning) -and ($SourceNodeExe -ine $activeNode)) {
+    $sameNode = $false
+    if (Test-Path $activeNode) {
+      try {
+        $sameNode = ((Get-FileHash -Path $SourceNodeExe -Algorithm SHA256).Hash -eq (Get-FileHash -Path $activeNode -Algorithm SHA256).Hash)
+      } catch { }
+    }
+    if (-not $sameNode) {
+      $tmpNode = "$activeNode.tmp"
+      Copy-Item -Force -Path $SourceNodeExe -Destination $tmpNode
+      Move-Item -Force -Path $tmpNode -Destination $activeNode
+    }
+  }
+  if ((-not $walletRunning) -and ($SourceWalletExe -ine $activeWallet)) {
+    $sameWallet = $false
+    if (Test-Path $activeWallet) {
+      try {
+        $sameWallet = ((Get-FileHash -Path $SourceWalletExe -Algorithm SHA256).Hash -eq (Get-FileHash -Path $activeWallet -Algorithm SHA256).Hash)
+      } catch { }
+    }
+    if (-not $sameWallet) {
+      $tmpWallet = "$activeWallet.tmp"
+      Copy-Item -Force -Path $SourceWalletExe -Destination $tmpWallet
+      Move-Item -Force -Path $tmpWallet -Destination $activeWallet
+    }
+  }
+
+  $finalNode = if (Test-Path $activeNode) { $activeNode } else { $SourceNodeExe }
+  $finalWallet = if (Test-Path $activeWallet) { $activeWallet } else { $SourceWalletExe }
+  try {
+    $meta = @{
+      version = $Version
+      versionBinDir = $VersionBinDir
+      nodeExe = $finalNode
+      walletExe = $finalWallet
+      activatedAt = (Get-Date).ToUniversalTime().ToString("o")
+    } | ConvertTo-Json -Depth 4
+    Set-Content -Path $ActiveVersionPath -Value $meta -Encoding UTF8
+  } catch { }
+  return @{ Version = $Version; BinDir = $VersionBinDir; NodeExe = $finalNode; WalletExe = $finalWallet }
+}
+
+function Resolve-InstalledCoreBinaries {
+  # 1. Active running node-daemon process path (highest accuracy)
+  try {
+    $runningNode = Get-Process -Name "node-daemon" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($runningNode -and $runningNode.Path -and (Test-Path $runningNode.Path)) {
+      $runDir = Split-Path -Path $runningNode.Path -Parent
+      $runWallet = Join-Path $runDir "wallet-rpc-daemon.exe"
+      if (-not (Test-Path $runWallet)) {
+        $runWallet = Join-Path $BinRoot "wallet-rpc-daemon.exe"
+      }
+      if (Test-Path $runWallet) {
+        $runVer = Get-MintlayerBinarySemver $runningNode.Path
+        if ($runVer) {
+          Assert-MatchedCoreDaemonVersions -NodeExe $runningNode.Path -WalletExe $runWallet
+          return @{ Version = $runVer; BinDir = $runDir; NodeExe = $runningNode.Path; WalletExe = $runWallet }
+        }
+      }
+    }
+  } catch { }
+
+  # 2. Explicit active-version.json pointer maintained by watchdog / patch updater
+  if (Test-Path $ActiveVersionPath) {
+    try {
+      $meta = Get-Content -Raw -Path $ActiveVersionPath | ConvertFrom-Json
+      $mNode = [string]$meta.nodeExe
+      $mWallet = [string]$meta.walletExe
+      $mDir = [string]$meta.versionBinDir
+      if ($mNode -and $mWallet -and (Test-Path $mNode) -and (Test-Path $mWallet)) {
+        $detectedVer = Get-MintlayerBinarySemver $mNode
+        if (-not $detectedVer) { $detectedVer = [string]$meta.version }
+        if ($detectedVer -and (Test-CoreVersionSupportedRange $detectedVer)) {
+          Assert-MatchedCoreDaemonVersions -NodeExe $mNode -WalletExe $mWallet
+          return @{ Version = $detectedVer; BinDir = $(if ($mDir -and (Test-Path $mDir)) { $mDir } else { $BinRoot }); NodeExe = $mNode; WalletExe = $mWallet }
+        }
+      }
+    } catch { }
+  }
+
+  # 3. Direct active binaries in %LOCALAPPDATA%\\ML-PoolOps\\bin\\ (matches installer.nsh firewall rule)
+  $directNode = Join-Path $BinRoot "node-daemon.exe"
+  $directWallet = Join-Path $BinRoot "wallet-rpc-daemon.exe"
+  if ((Test-Path $directNode) -and (Test-Path $directWallet)) {
+    $dVer = Get-MintlayerBinarySemver $directNode
+    if ($dVer -and (Test-CoreVersionSupportedRange $dVer)) {
+      Assert-MatchedCoreDaemonVersions -NodeExe $directNode -WalletExe $directWallet
+      return @{ Version = $dVer; BinDir = $BinRoot; NodeExe = $directNode; WalletExe = $directWallet }
+    }
+  }
+
+  # 4. Highest already-installed compatible versioned folder inside %LOCALAPPDATA%\\ML-PoolOps\\bin\\v*
+  $failedVersions = Get-FailedCoreVersions
+  $versionDirs = Get-ChildItem -Path $BinRoot -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^v\\d+\\.\\d+\\.\\d+$' -and (Test-CoreVersionSupportedRange $_.Name) -and ($failedVersions -notcontains $_.Name) }
+  $bestCandidate = $null
+  foreach ($dir in $versionDirs) {
+    $candNode = Get-ChildItem -Path $dir.FullName -Recurse -Filter "node-daemon.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $candWallet = Get-ChildItem -Path $dir.FullName -Recurse -Filter "wallet-rpc-daemon.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $candNode -or -not $candWallet) { continue }
+    $candVer = Get-MintlayerBinarySemver $candNode.FullName
+    if (-not $candVer) { $candVer = $dir.Name }
+    if (-not (Test-CoreVersionSupportedRange $candVer)) { continue }
+    if (($null -eq $bestCandidate) -or ((Compare-CoreSemver $candVer $bestCandidate.Version) -gt 0)) {
+      $bestCandidate = @{ Version = $candVer; BinDir = $dir.FullName; NodeExe = $candNode.FullName; WalletExe = $candWallet.FullName }
+    }
+  }
+  if ($null -ne $bestCandidate) {
+    Assert-MatchedCoreDaemonVersions -NodeExe $bestCandidate.NodeExe -WalletExe $bestCandidate.WalletExe
+    return Sync-ActiveCoreBinaries -Version $bestCandidate.Version -VersionBinDir $bestCandidate.BinDir -SourceNodeExe $bestCandidate.NodeExe -SourceWalletExe $bestCandidate.WalletExe
+  }
+  return $null
+}
+
 function Install-VerifiedMintlayerBinaries {
   $release = Invoke-RestMethod -Uri "https://api.github.com/repos/mintlayer/mintlayer-core/releases/latest" -Headers @{ "User-Agent" = "ML-PoolOps" } -TimeoutSec 10
   $ver = ([string]$release.tag_name).Trim()
   if ($ver -notmatch '^v\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?$') {
     throw "Invalid release version tag returned by GitHub API: $ver"
+  }
+  if (-not (Test-CoreVersionSupportedRange $ver)) {
+    Write-Warning "[Binaries] Latest GitHub release ($ver) is outside ML-PoolOps's tested range (${supportedRangeLabel}). Searching recent releases for a compatible v1.5.x build..."
+    $allReleases = Invoke-RestMethod -Uri "https://api.github.com/repos/mintlayer/mintlayer-core/releases?per_page=15" -Headers @{ "User-Agent" = "ML-PoolOps" } -TimeoutSec 10
+    $compatible = $allReleases | Where-Object {
+      (-not $_.prerelease) -and (-not $_.draft) -and (Test-CoreVersionSupportedRange ([string]$_.tag_name).Trim())
+    } | Select-Object -First 1
+    if (-not $compatible) {
+      throw "No Mintlayer Core release inside ML-PoolOps's tested compatibility range (${supportedRangeLabel}) was found. Latest Core is $ver - check $PoolOpsReleasesUrl for an updated ML-PoolOps release first."
+    }
+    $release = $compatible
+    $ver = ([string]$release.tag_name).Trim()
   }
   $binDir = Join-Path "$ManagedRoot\\bin" $ver
   New-Item -ItemType Directory -Force -Path $binDir | Out-Null
@@ -1434,7 +1885,7 @@ function Install-VerifiedMintlayerBinaries {
   }
   if ((Test-Path $nodeExe) -and (Test-Path $walletExe)) {
     Assert-MatchedCoreDaemonVersions -NodeExe $nodeExe -WalletExe $walletExe
-    return @{ Version = $ver; BinDir = $binDir; NodeExe = $nodeExe; WalletExe = $walletExe }
+    return Sync-ActiveCoreBinaries -Version $ver -VersionBinDir $binDir -SourceNodeExe $nodeExe -SourceWalletExe $walletExe
   }
 
   $zipAsset = $release.assets | Where-Object { $_.name -match "^Mintlayer_Node_win_.*\\.zip$" } | Select-Object -First 1
@@ -1452,7 +1903,7 @@ function Install-VerifiedMintlayerBinaries {
     throw "Invalid release asset filename returned by GitHub API."
   }
   $zipPath = Join-Path $binDir $zipName
-  Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $zipPath -UseBasicParsing
+  Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $zipPath -UseBasicParsing -TimeoutSec 60
 
   $expectedHash = ""
   if ($sumAsset) {
@@ -1460,7 +1911,7 @@ function Install-VerifiedMintlayerBinaries {
     $sumName = [System.IO.Path]::GetFileName([string]$sumAsset.name)
     if ($sumName) {
       $sumPath = Join-Path $binDir $sumName
-      Invoke-WebRequest -Uri $sumAsset.browser_download_url -OutFile $sumPath -UseBasicParsing
+      Invoke-WebRequest -Uri $sumAsset.browser_download_url -OutFile $sumPath -UseBasicParsing -TimeoutSec 60
       $expectedHash = Resolve-ExpectedSha256 -ChecksumPath $sumPath -TargetFileName $zipName
     }
   }
@@ -1496,7 +1947,7 @@ function Install-VerifiedMintlayerBinaries {
     throw "Extracted archive in $binDir is missing node-daemon.exe or wallet-rpc-daemon.exe."
   }
   Assert-MatchedCoreDaemonVersions -NodeExe $nodeExe -WalletExe $walletExe
-  return @{ Version = $ver; BinDir = $binDir; NodeExe = $nodeExe; WalletExe = $walletExe }
+  return Sync-ActiveCoreBinaries -Version $ver -VersionBinDir $binDir -SourceNodeExe $nodeExe -SourceWalletExe $walletExe
 }
 
 function Find-OpenLoopbackPort([int]$PreferredPort, [int[]]$Avoid = @(), [string]$ExistingProcessName = "") {
@@ -1685,9 +2136,20 @@ function Resolve-MintlayerBinaries {
       throw "Specified -BinDir ($resolvedDir) is missing node-daemon.exe or wallet-rpc-daemon.exe."
     }
     Assert-MatchedCoreDaemonVersions -NodeExe $nodeExe -WalletExe $walletExe
-    Write-Output "[Binaries] Using specified -BinDir: $resolvedDir"
-    return @{ Version = (Split-Path $resolvedDir -Leaf); BinDir = $resolvedDir; NodeExe = $nodeExe; WalletExe = $walletExe }
+    $detectedVer = Get-MintlayerBinarySemver $nodeExe
+    if (-not $detectedVer) { $detectedVer = (Split-Path $resolvedDir -Leaf) }
+    Write-Output "[Binaries] Using specified -BinDir: $resolvedDir ($detectedVer)"
+    return Sync-ActiveCoreBinaries -Version $detectedVer -VersionBinDir $resolvedDir -SourceNodeExe $nodeExe -SourceWalletExe $walletExe
   }
+
+  # Local-first offline-safe boot: prefer already-installed compatible binaries before contacting GitHub
+  $localBins = Resolve-InstalledCoreBinaries
+  if ($null -ne $localBins) {
+    Write-Output "[Binaries] Using verified local Mintlayer Core $($localBins.Version) ($($localBins.NodeExe))."
+    return $localBins
+  }
+
+  # First-time bootstrap only (strictly gated to ML-PoolOps's tested compatibility range)
   return Install-VerifiedMintlayerBinaries
 }
 
@@ -1730,12 +2192,19 @@ Test-SsdFreeSpaceGuard | Out-Null
 # --- Windows Firewall Readiness & System Clock Drift Guard (24/7 Staking) ---
 try {
   $fwName = "ML-PoolOps - Mintlayer node-daemon (P2P In)"
-  if (-not (Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue)) {
+  $existingFw = Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $existingFw) {
     New-NetFirewallRule -DisplayName $fwName -Direction Inbound -Protocol TCP -LocalPort 3031 -Program $Bins.NodeExe -Action Allow -Profile Private,Domain | Out-Null
-    Write-Output "[Firewall] Registered Windows Firewall allow rule for node-daemon.exe (TCP 3031)."
+    Write-Output "[Firewall] Registered Windows Firewall allow rule for $($Bins.NodeExe) (TCP 3031)."
+  } else {
+    $appFilter = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $existingFw -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($appFilter -and ($appFilter.Program -ine $Bins.NodeExe)) {
+      Set-NetFirewallRule -DisplayName $fwName -Program $Bins.NodeExe -Profile Private,Domain | Out-Null
+      Write-Output "[Firewall] Updated Windows Firewall rule path to $($Bins.NodeExe) (TCP 3031)."
+    }
   }
 } catch {
-  Write-Output "[Firewall] Note: Run installer or elevated PowerShell once to register firewall rule."
+  Write-Output "[Firewall] Note: Run installer or elevated PowerShell once to register/update firewall rule."
 }
 
 try {
@@ -1842,11 +2311,16 @@ try {
     $script:HandOffHealthyDaemons = $true
   } else {
     # Stay resident: actively monitor node-daemon and wallet-rpc-daemon liveness and recover cleanly on crashes
+    try { Set-Content -Path $WatchdogPidPath -Value "$PID" -Encoding UTF8 } catch { }
     Write-Output "[Watchdog] Monitoring active daemons (Ctrl+C or service stop triggers graceful Wallet -> Node shutdown)..."
     $watchdogTick = 0
     while ($true) {
       Start-Sleep -Seconds 15
       $watchdogTick += 1
+      if (Test-Path $SwapLockPath) {
+        Write-Output "[Watchdog] Update swap lock active ($SwapLockPath) - pausing relaunch supervision until swap finishes."
+        continue
+      }
       $nodeAlive = [bool](Get-Process -Name "node-daemon" -ErrorAction SilentlyContinue)
       $walletAlive = [bool](Get-Process -Name "wallet-rpc-daemon" -ErrorAction SilentlyContinue)
       if (-not $nodeAlive) {
@@ -1860,14 +2334,39 @@ try {
         }
         Start-Process -FilePath $Bins.NodeExe -ArgumentList $nodeArgs -WindowStyle Hidden
         if ($BelowNormalDuringSync) { Set-MintlayerPriority "BelowNormal" }
-        Start-Sleep -Seconds 5
-        Start-Process -FilePath $Bins.WalletExe -ArgumentList $walletArgs -WindowStyle Hidden
-        try {
-          $rpcCookieDir = "$ManagedRoot\\user-data\\rpc"
-          New-Item -ItemType Directory -Force -Path $rpcCookieDir | Out-Null
-          if (Test-Path $nodeCookiePath) { Copy-Item -Force $nodeCookiePath (Join-Path $rpcCookieDir "node-rpc-cookie") -ErrorAction SilentlyContinue }
-          if (Test-Path $walletCookiePath) { Copy-Item -Force $walletCookiePath (Join-Path $rpcCookieDir "wallet-rpc-cookie") -ErrorAction SilentlyContinue }
-        } catch { }
+        Write-Output "[Watchdog] Waiting for restarted node-daemon to finish IBD before relaunching wallet-rpc-daemon..."
+        $recoveredNodeSynced = $false
+        while (-not $recoveredNodeSynced) {
+          if (Test-Path $SwapLockPath) { break }
+          Start-Sleep -Seconds 5
+          try {
+            $recCookie = if (Test-Path $nodeCookiePath) { $nodeCookiePath } elseif (Test-Path "$DataDir\\.cookie") { "$DataDir\\.cookie" } else { $null }
+            $recHeaders = Get-CookieAuthHeaders $recCookie
+            $recIbd = Test-NodeIsInInitialBlockDownload -RpcUrl $NodeRpc -Headers $recHeaders
+            $recPeers = Invoke-MintlayerJsonRpc -Uri $NodeRpc -Headers $recHeaders -Body '{"jsonrpc":"2.0","id":22,"method":"p2p_get_peer_count","params":[]}' -TimeoutSec 4
+            if ($recIbd -eq $false -and $recPeers.result -ge 1) {
+              $recoveredNodeSynced = $true
+              Set-MintlayerPriority "Normal"
+            }
+          } catch { }
+        }
+        if (-not (Test-Path $SwapLockPath)) {
+          Start-Process -FilePath $Bins.WalletExe -ArgumentList $walletArgs -WindowStyle Hidden
+          Start-Sleep -Seconds 3
+          try {
+            $rpcCookieDir = "$ManagedRoot\\user-data\\rpc"
+            New-Item -ItemType Directory -Force -Path $rpcCookieDir | Out-Null
+            if (Test-Path $nodeCookiePath) { Copy-Item -Force $nodeCookiePath (Join-Path $rpcCookieDir "node-rpc-cookie") -ErrorAction SilentlyContinue }
+            if (Test-Path $walletCookiePath) { Copy-Item -Force $walletCookiePath (Join-Path $rpcCookieDir "wallet-rpc-cookie") -ErrorAction SilentlyContinue }
+          } catch { }
+          try {
+            $recWalletHeaders = Get-CookieAuthHeaders $walletCookiePath
+            $recWInfo = Invoke-MintlayerJsonRpc -Uri $WalletRpc -Headers $recWalletHeaders -Body '{"jsonrpc":"2.0","id":23,"method":"wallet_info","params":[]}' -TimeoutSec 5
+            if ($null -ne $recWInfo.result -and $null -eq $recWInfo.error) {
+              Invoke-MintlayerJsonRpc -Uri $WalletRpc -Headers $recWalletHeaders -Body '{"jsonrpc":"2.0","id":24,"method":"staking_start","params":{"account":0}}' -TimeoutSec 5 | Out-Null
+            }
+          } catch { }
+        }
       } elseif (-not $walletAlive) {
         Write-Warning "[Watchdog] wallet-rpc-daemon exited unexpectedly - relaunching wallet-rpc-daemon..."
         Start-Process -FilePath $Bins.WalletExe -ArgumentList $walletArgs -WindowStyle Hidden
@@ -1876,6 +2375,13 @@ try {
           $rpcCookieDir = "$ManagedRoot\\user-data\\rpc"
           New-Item -ItemType Directory -Force -Path $rpcCookieDir | Out-Null
           if (Test-Path $walletCookiePath) { Copy-Item -Force $walletCookiePath (Join-Path $rpcCookieDir "wallet-rpc-cookie") -ErrorAction SilentlyContinue }
+        } catch { }
+        try {
+          $recWalletHeaders = Get-CookieAuthHeaders $walletCookiePath
+          $recWInfo = Invoke-MintlayerJsonRpc -Uri $WalletRpc -Headers $recWalletHeaders -Body '{"jsonrpc":"2.0","id":25,"method":"wallet_info","params":[]}' -TimeoutSec 5
+          if ($null -ne $recWInfo.result -and $null -eq $recWInfo.error) {
+            Invoke-MintlayerJsonRpc -Uri $WalletRpc -Headers $recWalletHeaders -Body '{"jsonrpc":"2.0","id":26,"method":"staking_start","params":{"account":0}}' -TimeoutSec 5 | Out-Null
+          }
         } catch { }
       }
       if (($watchdogTick % 20) -eq 0) {
@@ -1888,6 +2394,11 @@ try {
   Stop-MintlayerGracefully
   throw
 } finally {
+  try {
+    if ((Test-Path $WatchdogPidPath) -and ((Get-Content -Raw -Path $WatchdogPidPath -ErrorAction SilentlyContinue).Trim() -eq "$PID")) {
+      Remove-Item -Force $WatchdogPidPath -ErrorAction SilentlyContinue
+    }
+  } catch { }
   if (-not $script:HandOffHealthyDaemons) {
     Stop-MintlayerGracefully
   }
@@ -1898,29 +2409,39 @@ try {
 }
 `;
 
-  const psAutoUpdater = `# ML-PoolOps - Autonomous Full-Stack Update & Rollback Engine (Windows 11)
-# Polls mintlayer/mintlayer-core releases every 6 hours, stages downloads into %LOCALAPPDATA%\\ML-PoolOps\\updates\\staging\\<version>,
-# verifies SHA-256 checksums, pauses auto-swap on hard-fork notices, swaps versioned bin folders while preserving
-# previous versions for instant rollback, and preserves encrypted .mlvault & pool state across app updates.
+  const psAutoUpdater = `# ML-PoolOps - Mintlayer Core Patch Updater & Auto-Rollback Script (Windows 11)
+# Single-run script (invoke manually or via optional Windows Task Scheduler schedule).
+# Auto-detects the active installed Mintlayer Core version, checks mintlayer/mintlayer-core GitHub Releases,
+# ONLY applies stable SHA-256-verified patch updates inside ML-PoolOps's tested range (${supportedRangeLabel}),
+# blocks minor/major/prerelease/hard-fork upgrades until you check ${APP_GITHUB_RELEASES_URL},
+# honors maintenance-window.json & IBD safety, coordinates with ml-poolops-watchdog.ps1 via updates\\swap.lock,
+# activates binaries in bin\\node-daemon.exe + bin\\wallet-rpc-daemon.exe (matching installer.nsh firewall rule),
+# and preserves previous versioned bin\\<ver> folders for automatic rollback on health failure.
 
 param(
-  [string]$CurrentVersion = "v1.5.0"
+  [string]$CurrentVersion = ""
 )
 
 $ErrorActionPreference = "Stop"
-if ($CurrentVersion -notmatch '^v\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?$') {
-  throw "Invalid -CurrentVersion semver format: $CurrentVersion"
-}
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch { }
 $ManagedRoot = "$env:LOCALAPPDATA\\ML-PoolOps"
 $DataDir = "$ManagedRoot\\mainnet-ssd"
 $StagingRoot = "$ManagedRoot\\updates\\staging"
 $BinRoot = "$ManagedRoot\\bin"
 $UserDataRoot = "$ManagedRoot\\user-data" # Strict local profile isolation (.mlvault, addresses, cookies, logs)
+$ActiveVersionPath = "$BinRoot\\active-version.json"
+$SwapLockPath = "$ManagedRoot\\updates\\swap.lock"
+$FailedVersionsPath = "$ManagedRoot\\updates\\failed-versions.json"
+$WatchdogPidPath = "$UserDataRoot\\watchdog.pid"
+$MaintenanceWindowPath = "$UserDataRoot\\maintenance-window.json"
+$MinSupportedCoreVersion = "${minSupportedVer}"
+$MaxTestedCoreVersionExclusive = "${maxTestedExclusiveVer}"
+$PoolOpsReleasesUrl = "${APP_GITHUB_RELEASES_URL}"
 $AutoInstallEnabled = $${autoInstallUpdates ? 'true' : 'false'}
 $AutoRollbackOnFailure = $${autoRollbackOnFailure ? 'true' : 'false'}
 $HealthTimeoutSec = 90
-$NodeRpcUrl = "http://${config.nodeRpcBind}"
-$WalletRpcUrl = "http://${config.walletRpcBind}"
 
 New-Item -ItemType Directory -Force -Path $StagingRoot, $BinRoot, $UserDataRoot | Out-Null
 try {
@@ -1940,7 +2461,8 @@ function Assert-AllowedGitHubReleaseUrl([string]$Url) {
   }
   $allowed =
     ($uri.AbsoluteUri -match '^https://github\\.com/mintlayer/mintlayer-core/releases/download/') -or
-    ($uri.AbsoluteUri -match '^https://objects\\.githubusercontent\\.com/')
+    ($uri.AbsoluteUri -match '^https://objects\\.githubusercontent\\.com/') -or
+    ($uri.AbsoluteUri -match '^https://release-assets\\.githubusercontent\\.com/')
   if (-not $allowed) {
     throw "Blocked unapproved release download host/path: $($uri.AbsoluteUri)"
   }
@@ -1986,11 +2508,40 @@ function Resolve-ExpectedSha256([string]$ChecksumPath, [string]$TargetFileName) 
   return Resolve-ExpectedSha256FromText -Text ([string]$rawText) -TargetFileName $TargetFileName
 }
 
+function Compare-CoreSemver([string]$A, [string]$B) {
+  $aMatch = [regex]::Match(([string]$A).Trim(), '(?i)^v?(\\d+)\\.(\\d+)\\.(\\d+)')
+  $bMatch = [regex]::Match(([string]$B).Trim(), '(?i)^v?(\\d+)\\.(\\d+)\\.(\\d+)')
+  if (-not $aMatch.Success -or -not $bMatch.Success) { return 0 }
+  for ($i = 1; $i -le 3; $i++) {
+    $ai = [int]$aMatch.Groups[$i].Value
+    $bi = [int]$bMatch.Groups[$i].Value
+    if ($ai -ne $bi) {
+      if ($ai -gt $bi) { return 1 } else { return -1 }
+    }
+  }
+  return 0
+}
+
+function Test-CoreVersionSupportedRange([string]$VersionStr, [string]$MinSupported = "${minSupportedVer}", [string]$MaxExclusive = "${maxTestedExclusiveVer}") {
+  if ([string]::IsNullOrWhiteSpace($VersionStr)) { return $false }
+  $clean = $VersionStr.Trim()
+  if ($clean -match '-') { return $false }
+  if ($clean -notmatch '(?i)^v?(\\d+)\\.(\\d+)\\.(\\d+)$') { return $false }
+  $vMaj = [int]$Matches[1]; $vMin = [int]$Matches[2]; $vPat = [int]$Matches[3]
+  if ($MinSupported -notmatch '(?i)^v?(\\d+)\\.(\\d+)\\.(\\d+)$') { return $false }
+  $minMaj = [int]$Matches[1]; $minMin = [int]$Matches[2]; $minPat = [int]$Matches[3]
+  if ($MaxExclusive -notmatch '(?i)^v?(\\d+)\\.(\\d+)\\.(\\d+)$') { return $false }
+  $maxMaj = [int]$Matches[1]; $maxMin = [int]$Matches[2]; $maxPat = [int]$Matches[3]
+  $geMin = ($vMaj -gt $minMaj) -or ($vMaj -eq $minMaj -and ($vMin -gt $minMin -or ($vMin -eq $minMin -and $vPat -ge $minPat)))
+  $ltMax = ($vMaj -lt $maxMaj) -or ($vMaj -eq $maxMaj -and ($vMin -lt $maxMin -or ($vMin -eq $maxMin -and $vPat -lt $maxPat)))
+  return ($geMin -and $ltMax)
+}
+
 function Get-MintlayerBinarySemver([string]$ExePath) {
   if (-not $ExePath -or -not (Test-Path $ExePath)) { return "" }
   try {
     $out = (& $ExePath --version 2>&1 | Out-String)
-    if ($out -match '(?i)\\bv?(\\d+\\.\\d+\\.\\d+)\\b') {
+    if ($out -match '(?i)\\bv?(\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?)\\b') {
       return "v$($Matches[1])"
     }
   } catch { }
@@ -2005,6 +2556,27 @@ function Test-CoreVersionAtLeast150([string]$VersionStr) {
   }
   return $false
 }
+
+function Find-OpenLoopbackPort([int]$PreferredPort, [int[]]$Avoid = @(), [string]$ExistingProcessName = "") {
+  if (-not [string]::IsNullOrWhiteSpace($ExistingProcessName)) {
+    $existingProcs = Get-Process -Name $ExistingProcessName -ErrorAction SilentlyContinue
+    if ($existingProcs) {
+      $existingPids = @($existingProcs | ForEach-Object { $_.Id })
+      $existingConn = Get-NetTCPConnection -LocalAddress "127.0.0.1" -State Listen -ErrorAction SilentlyContinue |
+        Where-Object { $existingPids -contains $_.OwningProcess -and ($Avoid -notcontains $_.LocalPort) } |
+        Select-Object -First 1
+      if ($existingConn) {
+        return [int]$existingConn.LocalPort
+      }
+    }
+  }
+  return $PreferredPort
+}
+
+$NodePort = Find-OpenLoopbackPort ${config.nodeRpcBind.split(':')[1] || '3030'} @(3000) "node-daemon"
+$WalletPort = Find-OpenLoopbackPort ${config.walletRpcBind.split(':')[1] || '3034'} @(3000, $NodePort) "wallet-rpc-daemon"
+$NodeRpcUrl = "http://127.0.0.1:$NodePort"
+$WalletRpcUrl = "http://127.0.0.1:$WalletPort"
 
 function Get-CookieAuthHeaders([string]$CookiePath) {
   $headers = @{}
@@ -2061,6 +2633,137 @@ function Test-NodeIsInInitialBlockDownload([string]$RpcUrl, [hashtable]$Headers)
   return $null
 }
 
+function Test-WithinMaintenanceWindow {
+  if (-not (Test-Path $MaintenanceWindowPath)) { return $true }
+  try {
+    $mw = Get-Content -Raw -Path $MaintenanceWindowPath | ConvertFrom-Json
+    if (-not $mw -or ($mw.enabled -ne $true)) { return $true }
+    $startHour = [int]$mw.startHour
+    $endHour = [int]$mw.endHour
+    if ($startHour -eq $endHour) { return $true }
+    $h = (Get-Date).Hour
+    if ($startHour -lt $endHour) {
+      return ($h -ge $startHour -and $h -lt $endHour)
+    }
+    return ($h -ge $startHour -or $h -lt $endHour)
+  } catch {
+    return $true
+  }
+}
+
+function Get-FailedCoreVersions {
+  $failed = @()
+  if (Test-Path $FailedVersionsPath) {
+    try {
+      $parsed = Get-Content -Raw -Path $FailedVersionsPath | ConvertFrom-Json
+      if ($parsed -and $parsed.versions) {
+        $failed = @($parsed.versions | ForEach-Object { [string]$_ })
+      }
+    } catch { }
+  }
+  return $failed
+}
+
+function Add-FailedCoreVersion([string]$Version) {
+  try {
+    $existing = @(Get-FailedCoreVersions)
+    if ($existing -notcontains $Version) {
+      $existing += $Version
+    }
+    $payload = @{ updatedAt = (Get-Date).ToUniversalTime().ToString("o"); versions = $existing } | ConvertTo-Json -Depth 4
+    Set-Content -Path $FailedVersionsPath -Value $payload -Encoding UTF8
+  } catch { }
+}
+
+function Resolve-InstalledCoreBinaries {
+  # 1. Running node-daemon process path
+  try {
+    $runningNode = Get-Process -Name "node-daemon" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($runningNode -and $runningNode.Path -and (Test-Path $runningNode.Path)) {
+      $runVer = Get-MintlayerBinarySemver $runningNode.Path
+      if ($runVer) {
+        $runBinDir = Join-Path $BinRoot $runVer
+        if (-not (Test-Path $runBinDir)) { $runBinDir = Split-Path -Path $runningNode.Path -Parent }
+        return @{ Version = $runVer; BinDir = $runBinDir; NodeExe = $runningNode.Path }
+      }
+    }
+  } catch { }
+
+  # 2. active-version.json pointer
+  if (Test-Path $ActiveVersionPath) {
+    try {
+      $meta = Get-Content -Raw -Path $ActiveVersionPath | ConvertFrom-Json
+      if ($meta -and $meta.nodeExe -and (Test-Path ([string]$meta.nodeExe))) {
+        $mVer = Get-MintlayerBinarySemver ([string]$meta.nodeExe)
+        if (-not $mVer) { $mVer = [string]$meta.version }
+        if ($mVer) {
+          return @{ Version = $mVer; BinDir = $(if ($meta.versionBinDir -and (Test-Path ([string]$meta.versionBinDir))) { [string]$meta.versionBinDir } else { $BinRoot }); NodeExe = [string]$meta.nodeExe }
+        }
+      }
+    } catch { }
+  }
+
+  # 3. Direct active binaries in bin\\
+  $directNode = Join-Path $BinRoot "node-daemon.exe"
+  if (Test-Path $directNode) {
+    $dVer = Get-MintlayerBinarySemver $directNode
+    if ($dVer) {
+      $dBinDir = Join-Path $BinRoot $dVer
+      if (-not (Test-Path $dBinDir)) { $dBinDir = $BinRoot }
+      return @{ Version = $dVer; BinDir = $dBinDir; NodeExe = $directNode }
+    }
+  }
+
+  # 4. Highest versioned bin\\v* directory
+  $versionDirs = Get-ChildItem -Path $BinRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^v\\d+\\.\\d+\\.\\d+$' }
+  $best = $null
+  foreach ($dir in $versionDirs) {
+    $candNode = Get-ChildItem -Path $dir.FullName -Recurse -Filter "node-daemon.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $candNode) { continue }
+    $candVer = Get-MintlayerBinarySemver $candNode.FullName
+    if (-not $candVer) { $candVer = $dir.Name }
+    if (($null -eq $best) -or ((Compare-CoreSemver $candVer $best.Version) -gt 0)) {
+      $best = @{ Version = $candVer; BinDir = $dir.FullName; NodeExe = $candNode.FullName }
+    }
+  }
+  return $best
+}
+
+function Sync-ActiveCoreBinaries([string]$Version, [string]$VersionBinDir, [string]$SourceNodeExe, [string]$SourceWalletExe) {
+  $activeNode = Join-Path $BinRoot "node-daemon.exe"
+  $activeWallet = Join-Path $BinRoot "wallet-rpc-daemon.exe"
+  if ($SourceNodeExe -ine $activeNode) {
+    $tmpNode = "$activeNode.tmp"
+    Copy-Item -Force -Path $SourceNodeExe -Destination $tmpNode
+    Move-Item -Force -Path $tmpNode -Destination $activeNode
+  }
+  if ($SourceWalletExe -ine $activeWallet) {
+    $tmpWallet = "$activeWallet.tmp"
+    Copy-Item -Force -Path $SourceWalletExe -Destination $tmpWallet
+    Move-Item -Force -Path $tmpWallet -Destination $activeWallet
+  }
+  try {
+    $meta = @{
+      version = $Version
+      versionBinDir = $VersionBinDir
+      nodeExe = $activeNode
+      walletExe = $activeWallet
+      activatedAt = (Get-Date).ToUniversalTime().ToString("o")
+    } | ConvertTo-Json -Depth 4
+    Set-Content -Path $ActiveVersionPath -Value $meta -Encoding UTF8
+  } catch { }
+  try {
+    $fwName = "ML-PoolOps - Mintlayer node-daemon (P2P In)"
+    $existingFw = Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($existingFw) {
+      $appFilter = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $existingFw -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($appFilter -and ($appFilter.Program -ine $activeNode)) {
+        Set-NetFirewallRule -DisplayName $fwName -Program $activeNode -Profile Private,Domain | Out-Null
+      }
+    }
+  } catch { }
+}
+
 function Stop-MintlayerDaemonsGracefully {
   $walletProc = Get-Process -Name "wallet-rpc-daemon" -ErrorAction SilentlyContinue
   if ($walletProc) {
@@ -2110,18 +2813,70 @@ function Stop-MintlayerDaemonsGracefully {
 }
 
 function Invoke-SafeMintlayerCoreUpdate {
-  param([string]$CurrentVersion)
-  if ($CurrentVersion -notmatch '^v\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?$') { throw "Invalid current version format: $CurrentVersion" }
+  param([string]$RequestedCurrentVersion = "")
+
+  $installed = Resolve-InstalledCoreBinaries
+  $activeCurrentVer = ""
+  $prevBinDir = ""
+  if (-not [string]::IsNullOrWhiteSpace($RequestedCurrentVersion)) {
+    $activeCurrentVer = $RequestedCurrentVersion.Trim()
+    if ($activeCurrentVer -notmatch '^v\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?$') {
+      throw "Invalid -CurrentVersion semver format: $activeCurrentVer"
+    }
+    $prevBinDir = Join-Path $BinRoot $activeCurrentVer
+  } elseif ($null -ne $installed) {
+    $activeCurrentVer = [string]$installed.Version
+    $prevBinDir = [string]$installed.BinDir
+    Write-Output "[Updater] Auto-detected installed Mintlayer Core $activeCurrentVer ($prevBinDir)."
+  } else {
+    Write-Warning "[Updater] No installed Mintlayer Core binaries detected in $BinRoot. Run ml-poolops-watchdog.ps1 first to perform initial verified bootstrap."
+    return
+  }
+
   $release = Invoke-RestMethod -Uri "https://api.github.com/repos/mintlayer/mintlayer-core/releases/latest" -Headers @{ "User-Agent" = "ML-PoolOps-Updater" } -TimeoutSec 10
   $nextVer = ([string]$release.tag_name).Trim()
   if ($nextVer -notmatch '^v\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?$') { throw "Invalid release version format: $nextVer" }
-  if ($nextVer -eq $CurrentVersion) { Write-Output "Mintlayer Core $CurrentVersion is up to date."; return }
+  if ((Compare-CoreSemver $nextVer $activeCurrentVer) -le 0) {
+    Write-Output "Mintlayer Core $activeCurrentVer is up to date (latest official release: $nextVer)."
+    return
+  }
 
-  # 0. IBD Safety Gate: never interrupt an active Initial Block Download (Core v1.5.0 defaults to reckless LMDB mode in IBD)
+  $failedVersions = Get-FailedCoreVersions
+  if ($failedVersions -contains $nextVer) {
+    Write-Warning "Skipping Mintlayer Core $nextVer because a prior swap failed health checks and rolled back. Inspect logs or delete $FailedVersionsPath to retry manually."
+    return
+  }
+
+  # 0a. Compatibility Range Gate BEFORE downloading (blocks unsupported minor/major/prerelease Core releases)
+  if (-not (Test-CoreVersionSupportedRange $nextVer)) {
+    Write-Warning "Action Needed - Mintlayer Core $nextVer is outside ML-PoolOps's tested compatibility range (${supportedRangeLabel}). Automatic download/swap is BLOCKED. Check $PoolOpsReleasesUrl for a compatible ML-PoolOps release BEFORE upgrading Mintlayer Core."
+    return
+  }
+
+  # 0b. Detect hard-fork / mandatory consensus flags BEFORE downloading or swapping
+  $notes = "$($release.name)\`n$($release.body)"
+  $crossesV150 = (-not (Test-CoreVersionAtLeast150 $activeCurrentVer)) -and (Test-CoreVersionAtLeast150 $nextVer)
+  if ($crossesV150 -or ($notes -match "(?i)hard[\\s-]?fork|mandatory|consensus[\\s-]?(change|upgrade|breaking)|manual[\\s-]?migration|806,?500")) {
+    Write-Warning "Action Needed - Hard Fork / Consensus Upgrade Notice ($nextVer). Automatic swap is paused pending operator review and compatibility check at $PoolOpsReleasesUrl."
+    return
+  }
+
+  if (-not $AutoInstallEnabled) {
+    Write-Output "Auto-Install OFF - compatible Mintlayer Core patch $nextVer is available on GitHub Releases (no binaries downloaded or swapped)."
+    return
+  }
+
+  # 0c. Maintenance Window Gate (honors %LOCALAPPDATA%\\ML-PoolOps\\user-data\\maintenance-window.json)
+  if (-not (Test-WithinMaintenanceWindow)) {
+    Write-Output "Deferring Mintlayer Core patch update ($activeCurrentVer -> $nextVer) until the configured local Maintenance Window opens."
+    return
+  }
+
+  # 0d. IBD Safety Gate: never interrupt an active Initial Block Download (Core v1.5.0 defaults to reckless LMDB mode in IBD)
   $nCookiePre = if (Test-Path "$DataDir\\node-rpc-cookie") { "$DataDir\\node-rpc-cookie" } else { "$DataDir\\.cookie" }
   $nHeadersPre = Get-CookieAuthHeaders $nCookiePre
   if ((Test-NodeIsInInitialBlockDownload -RpcUrl $NodeRpcUrl -Headers $nHeadersPre) -eq $true) {
-    Write-Warning "Deferring Mintlayer Core update ($CurrentVersion -> $nextVer) while Initial Block Download (IBD) is active to prevent LMDB chainstate corruption."
+    Write-Warning "Deferring Mintlayer Core update ($activeCurrentVer -> $nextVer) while Initial Block Download (IBD) is active to prevent LMDB chainstate corruption."
     return
   }
 
@@ -2152,14 +2907,14 @@ function Invoke-SafeMintlayerCoreUpdate {
     throw "Invalid release asset filename returned by GitHub API."
   }
   $zipPath = Join-Path $stageDir $zipName
-  Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $zipPath -UseBasicParsing
+  Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $zipPath -UseBasicParsing -TimeoutSec 60
 
   $expectedHash = ""
   if ($sumAsset) {
     $sumName = [System.IO.Path]::GetFileName([string]$sumAsset.name)
     if ($sumName) {
       $sumPath = Join-Path $stageDir $sumName
-      Invoke-WebRequest -Uri $sumAsset.browser_download_url -OutFile $sumPath -UseBasicParsing
+      Invoke-WebRequest -Uri $sumAsset.browser_download_url -OutFile $sumPath -UseBasicParsing -TimeoutSec 60
       $expectedHash = Resolve-ExpectedSha256 -ChecksumPath $sumPath -TargetFileName $zipName
     }
   }
@@ -2173,18 +2928,8 @@ function Invoke-SafeMintlayerCoreUpdate {
     throw "SHA-256 mismatch on staged $nextVer archive. Deleted staged download; active daemons untouched."
   }
 
-  # 2. Detect hard-fork / mandatory consensus flags (including block 806,500 or coupled <1.5.0 -> >=1.5.0 upgrade)
-  $notes = "$($release.name)\`n$($release.body)"
-  $crossesV150 = (-not (Test-CoreVersionAtLeast150 $CurrentVersion)) -and (Test-CoreVersionAtLeast150 $nextVer)
-  if ($crossesV150 -or ($notes -match "(?i)hard[\\s-]?fork|mandatory|consensus[\\s-]?(change|upgrade|breaking)|manual[\\s-]?migration|806,?500")) {
-    Write-Warning "Action Needed - Hard Fork / Consensus Upgrade Notice ($nextVer). Staged & SHA-256 verified (node-daemon and wallet-rpc-daemon will swap together); auto-swap paused pending review."
-    return
-  }
-  if (-not $AutoInstallEnabled) { Write-Output "Auto-Install OFF - $nextVer staged cleanly."; return }
-
-  # 3. Extract into new versioned folder (after Zip-Slip verification) while keeping previous version folder intact for instant rollback
+  # 2. Extract into new versioned folder (after Zip-Slip verification) while keeping previous version folder intact for instant rollback
   $nextBinDir = Join-Path $BinRoot $nextVer
-  $prevBinDir = Join-Path $BinRoot $CurrentVersion
   try {
     Assert-SafeZipArchive -ZipPath $zipPath -DestDir $nextBinDir
   } catch {
@@ -2194,7 +2939,7 @@ function Invoke-SafeMintlayerCoreUpdate {
   Expand-Archive -Path $zipPath -DestinationPath $nextBinDir -Force
   Remove-Item -Force -Recurse $stageDir -ErrorAction SilentlyContinue
 
-  # Coupled Upgrade Verification: confirm BOTH node-daemon.exe AND wallet-rpc-daemon.exe exist and match BEFORE stopping active daemons
+  # Coupled Upgrade Verification: confirm BOTH node-daemon.exe AND wallet-rpc-daemon.exe exist, match EXACTLY, and stay within tested range BEFORE stopping active daemons
   $extractedNode = Get-ChildItem -Path $nextBinDir -Recurse -Filter "node-daemon.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
   $extractedWallet = Get-ChildItem -Path $nextBinDir -Recurse -Filter "wallet-rpc-daemon.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
   if (-not $extractedNode -or -not $extractedWallet) {
@@ -2203,51 +2948,101 @@ function Invoke-SafeMintlayerCoreUpdate {
   }
   $nextNodeVer = Get-MintlayerBinarySemver $extractedNode.FullName
   $nextWalletVer = Get-MintlayerBinarySemver $extractedWallet.FullName
-  if ($nextNodeVer -and $nextWalletVer -and ((Test-CoreVersionAtLeast150 $nextNodeVer) -ne (Test-CoreVersionAtLeast150 $nextWalletVer))) {
+  if ($nextNodeVer -and $nextWalletVer -and ($nextNodeVer -ne $nextWalletVer)) {
     Remove-Item -Force -Recurse $nextBinDir -ErrorAction SilentlyContinue
-    throw "Extracted $nextVer binaries have mismatched v1.5.0 compatibility ($nextNodeVer vs $nextWalletVer) - aborted."
+    throw "Extracted $nextVer binaries have mismatched versions ($nextNodeVer vs $nextWalletVer) - aborted before stopping active daemons."
+  }
+  if ($nextNodeVer -and (-not (Test-CoreVersionSupportedRange $nextNodeVer))) {
+    Remove-Item -Force -Recurse $nextBinDir -ErrorAction SilentlyContinue
+    throw "Extracted binary reported unsupported Core version $nextNodeVer (outside ${supportedRangeLabel}) - aborted."
   }
 
-  # 4. Graceful stop (wallet-rpc-daemon FIRST, then node-daemon), relaunch in strict sync order & verify health
-  Stop-MintlayerDaemonsGracefully
-
-  $healthy = $false
+  # 3. Acquire swap.lock so resident ml-poolops-watchdog.ps1 does not race during shutdown/swap
+  Set-Content -Path $SwapLockPath -Value "$PID" -Encoding UTF8
+  $hadResidentWatchdog = $false
   try {
-    & "$ManagedRoot\\ml-poolops-watchdog.ps1" -BinDir $nextBinDir -TimeoutSec $HealthTimeoutSec
-    $healthy = $true
-  } catch {
-    $healthy = $false
-  }
+    if (Test-Path $WatchdogPidPath) {
+      try {
+        $wdPid = [int]((Get-Content -Raw -Path $WatchdogPidPath).Trim())
+        if ($wdPid -gt 0 -and $wdPid -ne $PID) {
+          $wdProc = Get-Process -Id $wdPid -ErrorAction SilentlyContinue
+          if ($wdProc -and ($wdProc.ProcessName -match '^(powershell|pwsh)$')) {
+            $wdCim = Get-CimInstance Win32_Process -Filter "ProcessId = $wdPid" -ErrorAction SilentlyContinue
+            if (-not $wdCim) {
+              $wdCim = Get-WmiObject Win32_Process -Filter "ProcessId = $wdPid" -ErrorAction SilentlyContinue
+            }
+            if ($wdCim -and ([string]$wdCim.CommandLine -like '*ml-poolops-watchdog.ps1*')) {
+              $hadResidentWatchdog = $true
+              Stop-Process -Id $wdPid -Force -ErrorAction SilentlyContinue
+            }
+          }
+        }
+      } catch { }
+    }
 
-  # 5. Auto-Rollback on Failure safety lock
-  if (-not $healthy -and $AutoRollbackOnFailure -and (Test-Path $prevBinDir)) {
-    Write-Warning "Health/sync check failed within $HealthTimeoutSec s - rolling back to verified $CurrentVersion ($prevBinDir)!"
+    # 4. Graceful stop (wallet-rpc-daemon FIRST, then node-daemon), back up flat bin\\*.exe if needed, activate bin\\*.exe, relaunch & verify health
     Stop-MintlayerDaemonsGracefully
-    & "$ManagedRoot\\ml-poolops-watchdog.ps1" -BinDir $prevBinDir
+    if ($prevBinDir -and ($prevBinDir.TrimEnd('\\') -ieq $BinRoot.TrimEnd('\\'))) {
+      $backupPrevDir = Join-Path $BinRoot $activeCurrentVer
+      New-Item -ItemType Directory -Force -Path $backupPrevDir | Out-Null
+      $flatNode = Join-Path $BinRoot "node-daemon.exe"
+      $flatWallet = Join-Path $BinRoot "wallet-rpc-daemon.exe"
+      if (Test-Path $flatNode) { Copy-Item -Force -Path $flatNode -Destination (Join-Path $backupPrevDir "node-daemon.exe") }
+      if (Test-Path $flatWallet) { Copy-Item -Force -Path $flatWallet -Destination (Join-Path $backupPrevDir "wallet-rpc-daemon.exe") }
+      $prevBinDir = $backupPrevDir
+    }
+    Sync-ActiveCoreBinaries -Version $nextVer -VersionBinDir $nextBinDir -SourceNodeExe $extractedNode.FullName -SourceWalletExe $extractedWallet.FullName
+
+    $healthy = $false
+    try {
+      & "$ManagedRoot\\ml-poolops-watchdog.ps1" -BinDir $nextBinDir -TimeoutSec $HealthTimeoutSec
+      $healthy = $true
+    } catch {
+      $healthy = $false
+    }
+
+    # 5. Auto-Rollback on Failure safety lock
+    if (-not $healthy -and $AutoRollbackOnFailure -and $prevBinDir -and (Test-Path $prevBinDir)) {
+      Write-Warning "Health/sync check failed within $HealthTimeoutSec s - rolling back to verified $activeCurrentVer ($prevBinDir)!"
+      Add-FailedCoreVersion -Version $nextVer
+      Stop-MintlayerDaemonsGracefully
+      $prevNode = Get-ChildItem -Path $prevBinDir -Recurse -Filter "node-daemon.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+      $prevWallet = Get-ChildItem -Path $prevBinDir -Recurse -Filter "wallet-rpc-daemon.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($prevNode -and $prevWallet) {
+        Sync-ActiveCoreBinaries -Version $activeCurrentVer -VersionBinDir $prevBinDir -SourceNodeExe $prevNode.FullName -SourceWalletExe $prevWallet.FullName
+      }
+      & "$ManagedRoot\\ml-poolops-watchdog.ps1" -BinDir $prevBinDir
+    }
+  } finally {
+    Remove-Item -Force $SwapLockPath -ErrorAction SilentlyContinue
+    if ($hadResidentWatchdog -and (Test-Path "$ManagedRoot\\ml-poolops-watchdog.ps1")) {
+      try {
+        Start-Process -FilePath "$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", "$ManagedRoot\\ml-poolops-watchdog.ps1") -WindowStyle Hidden
+      } catch { }
+    }
   }
 }
 
-Invoke-SafeMintlayerCoreUpdate -CurrentVersion $CurrentVersion
+Invoke-SafeMintlayerCoreUpdate -RequestedCurrentVersion $CurrentVersion
 `;
 
-  const taskSchedulerXml = `<?xml version="1.0" encoding="UTF-16"?>
+  const taskSchedulerXml = `<?xml version="1.0" encoding="UTF-8"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>ML-PoolOps Auto-Resume After Windows 11 Update or Reboot</Description>
+    <Description>ML-PoolOps Auto-Resume Watchdog on Windows 11 Sign-In (Offline-Safe Local Binaries)</Description>
   </RegistrationInfo>
   <Triggers>
-    <BootTrigger>
-      <Enabled>${config.autoResumeAfterReboot ? 'true' : 'false'}</Enabled>
-      <Delay>PT25S</Delay>
-    </BootTrigger>
     <LogonTrigger>
       <Enabled>${config.autoResumeAfterReboot ? 'true' : 'false'}</Enabled>
+      <Delay>PT25S</Delay>
     </LogonTrigger>
   </Triggers>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
     <RestartOnFailure>
       <Interval>PT1M</Interval>
       <Count>999</Count>
@@ -2308,15 +3103,15 @@ Invoke-SafeMintlayerCoreUpdate -CurrentVersion $CurrentVersion
       filename: 'ml-poolops-watchdog.ps1',
       title: 'Windows 11 Watchdog & Sleep Guard Script',
       description:
-        'PowerShell launcher using SetThreadExecutionState, shared 127.0.0.1 node-daemon binding, and vendor-neutral VPN peer recovery.',
+        'Offline-safe local-first PowerShell launcher using SetThreadExecutionState, tested-range bootstrap gating, 127.0.0.1 loopback binding, and IBD-safe crash recovery.',
       content: psWatchdog,
     },
     {
       id: 'ps-autoupdater',
       filename: 'ml-poolops-autoupdater.ps1',
-      title: 'Autonomous Full-Stack Update & Auto-Rollback Engine Script',
+      title: 'Mintlayer Core Patch Updater & Rollback Script (Compatible Range Only)',
       description:
-        'Staged SHA-256 binary updater (%LOCALAPPDATA%\\ML-PoolOps\\updates\\staging), hard-fork pause guard, versioned bin swap, and automatic rollback on failure.',
+        `Optional single-run Windows PowerShell script that auto-detects your installed Mintlayer Core version, SHA-256 verifies compatible ${supportedRangeLabel} patch updates during maintenance windows, blocks minor/major/hard-fork releases, and auto-rolls back on health failure.`,
       content: psAutoUpdater,
     },
     {
@@ -2324,7 +3119,7 @@ Invoke-SafeMintlayerCoreUpdate -CurrentVersion $CurrentVersion
       filename: 'ml-poolops-task.xml',
       title: 'Windows Task Scheduler Auto-Resume Definition',
       description:
-        'Automatically resumes shared Mintlayer node-daemon & staking pools 25 seconds after any Windows 11 Update reboot.',
+        'UTF-8 LogonTrigger task that resumes shared Mintlayer node-daemon & staking pools 25 seconds after Windows 11 sign-in using verified local binaries.',
       content: taskSchedulerXml,
     },
     {
@@ -2367,14 +3162,21 @@ files:
   - "!**/*.mlvault"
   - "!**/.env"
   - "!**/.env.*"
+  - "!**/.env*"
   - "!**/user-data/**"
   - "!**/*.dat"
   - "!**/*.db"
   - "!**/*.sqlite"
   - "!**/*.sqlite3"
+  - "!**/*.sqlite*"
   - "!**/*-rpc-cookie"
   - "!**/companion-interop.json"
+  - "!**/companion-tls.json"
   - "!**/*.key"
+  - "!**/*.pem"
+  - "!**/*.crt"
+  - "!**/*.p12"
+  - "!**/*.jks"
   - "!**/RECOVERY_INSTRUCTIONS.txt"
 
 extraMetadata:
@@ -2388,6 +3190,7 @@ win:
         - x64
   artifactName: "\${productName}-Setup-\${version}-\${arch}.\${ext}"
   requestedExecutionLevel: asInvoker
+  verifyUpdateCodeSignature: true
 
 nsis:
   oneClick: false
@@ -2403,8 +3206,11 @@ nsis:
   installerHeaderIcon: build/icon.ico
   runAfterFinish: true
   deleteAppDataOnUninstall: false
-  # Registers clean Windows Firewall allow rule for node-daemon.exe (TCP 3031)
+  # Registers scoped Windows Firewall allow rules for node-daemon.exe (TCP 3031) & Companion HTTPS (TCP 3001)
   include: build/installer.nsh
+
+portable:
+  artifactName: "\${productName}-Portable-\${version}-\${arch}.\${ext}"
 
 # Personal user-data always stays isolated in %LOCALAPPDATA%\\ML-PoolOps\\user-data\\
 # Build on Windows 11: npm install && npm run dist:win`,

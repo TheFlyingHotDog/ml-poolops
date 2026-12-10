@@ -1,9 +1,11 @@
 import appIconUrl from '../assets/images/ml_poolops_app_icon_1795222591661.jpg';
 import { MaintenanceWindowPanel } from './MaintenanceWindowPanel';
+import { writeClipboardTextSafe } from '../lib/clipboard';
 import {
   Check,
   CheckCircle2,
   Copy,
+  ExternalLink,
   Minimize2,
   Monitor,
   Power,
@@ -11,6 +13,8 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { DesktopRuntimeStatus } from '../types/electron';
+
+const ML_POOLOPS_RELEASES_URL = 'https://github.com/TheFlyingHotDog/ml-poolops/releases';
 
 interface WindowsDesktopCardProps {
   minimizeToTrayOnClose: boolean;
@@ -55,14 +59,17 @@ export function WindowsDesktopCard({
   }, [minimizeToTrayOnClose, keepPcAwakeWhileStaking, autoResumeAfterReboot]);
 
   const handleCopyBuildCommand = async () => {
-    try {
-      await navigator.clipboard.writeText('npm run dist:win');
+    const res = await writeClipboardTextSafe('npm run dist:win', { sensitive: false });
+    if (res.ok) {
       setCopiedCmd(true);
       window.setTimeout(() => setCopiedCmd(false), 2000);
-    } catch {
-      // Clipboard blocked in restricted frame
     }
   };
+
+  const autoUpdateStatus = desktopStatus?.autoUpdateStatus;
+  const signedAutoUpdaterActive = Boolean(
+    autoUpdateStatus?.enabled && autoUpdateStatus?.verifiedSignature
+  );
 
   return (
     <section className="rounded-xl border border-slate-800 bg-[#111827] p-5">
@@ -82,8 +89,8 @@ export function WindowsDesktopCard({
             </div>
           )}
 
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2.5">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
               <h2 className="font-display text-base font-semibold text-white">
                 Windows 11 Native Desktop App &amp; Installer
               </h2>
@@ -94,12 +101,23 @@ export function WindowsDesktopCard({
                 }`}
               >
                 {isElectron
-                  ? `Electron Desktop Active (v${desktopStatus?.appVersion || '1.4.4'})`
-                  : 'Electron x64 NSIS Installer Configured'}
+                  ? `Desktop Active · v${desktopStatus?.appVersion || '1.4.5'}`
+                  : 'Windows x64 NSIS Installer'}
+              </span>
+              <span className="text-slate-600" aria-hidden="true">·</span>
+              <span
+                data-help="app_github_releases"
+                className={`font-mono text-[11px] font-medium ${
+                  signedAutoUpdaterActive ? 'text-emerald-300' : 'text-amber-300'
+                }`}
+              >
+                {signedAutoUpdaterActive
+                  ? 'Signed Auto-Updater Active'
+                  : 'Community Build · Manual GitHub Updates'}
               </span>
             </div>
             <p className="max-w-3xl text-xs leading-relaxed text-slate-400">
-              Packaged with Electron and electron-builder for Windows 11 x64 with a Start menu shortcut, Desktop shortcut, multi-resolution custom icon, native System Tray integration, and an embedded 127.0.0.1 backend for local Mintlayer daemon &amp; RPC management.
+              Packaged with Electron and electron-builder for Windows 11 x64 with Start Menu and Desktop shortcuts, multi-resolution custom icons, native System Tray integration, and an embedded 127.0.0.1 backend for local Mintlayer daemon &amp; RPC management.
             </p>
           </div>
         </div>
@@ -178,9 +196,9 @@ export function WindowsDesktopCard({
             <span className="font-semibold text-white">Windows 11 Installer</span>
             <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
           </div>
-          <div className="font-mono text-[11px] text-slate-300">NSIS Setup (.exe) + Portable</div>
+          <div className="font-mono text-[11px] text-slate-300">NSIS Setup (.exe)</div>
           <p className="text-[11px] leading-relaxed text-slate-400">
-            Creates Start Menu shortcut (<span className="font-mono">Mintlayer / ML-PoolOps</span>), Desktop shortcut, and preserves <span className="font-mono">.mlvault</span> keys on uninstall.
+            Creates Start Menu shortcut (<span className="font-mono">Mintlayer / ML-PoolOps</span>), Desktop shortcut, and preserves <span className="font-mono">.mlvault</span> keys on uninstall. Verify <span className="font-mono">SHA256SUMS.txt</span> from GitHub Releases when updating.
           </p>
         </div>
 
@@ -205,7 +223,7 @@ export function WindowsDesktopCard({
             {keepPcAwakeWhileStaking ? 'ON' : 'OFF'}
           </div>
           <p className="text-[11px] leading-relaxed text-slate-400">
-            Clicking window X hides cleanly to the system tray with native controls for updates, graceful daemon restarts, and safe shutdown.
+            Clicking window X hides cleanly to the system tray with native controls for checking releases, safe shutdown, and Simulation-mode restart drills. Unsigned community builds update manually via GitHub Releases.
           </p>
         </div>
 
@@ -222,6 +240,26 @@ export function WindowsDesktopCard({
           </p>
         </div>
       </div>
+      {isElectron && autoUpdateStatus && !signedAutoUpdaterActive && (
+        <div
+          data-help="app_github_releases"
+          className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/35 bg-amber-950/20 px-3.5 py-2.5 text-[11px] text-amber-100"
+        >
+          <div className="min-w-0 flex-1 leading-relaxed">
+            <strong className="text-amber-200">Desktop Self-Update Guard:</strong>{' '}
+            <span>{autoUpdateStatus.reason}</span>
+          </div>
+          <a
+            href={ML_POOLOPS_RELEASES_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-amber-400/40 bg-amber-500/15 px-2.5 py-1 font-medium text-amber-200 hover:bg-amber-500/25"
+          >
+            <span>Open GitHub Releases</span>
+            <ExternalLink className="h-3 w-3 shrink-0" />
+          </a>
+        </div>
+      )}
       <MaintenanceWindowPanel />
     </section>
   );

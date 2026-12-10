@@ -287,7 +287,7 @@ export function SmokeTestRunnerCard({
               Live Mainnet Safety Lock Active:
             </span>{' '}
             The automated smoke-test runner only executes in{' '}
-            <span className="font-semibold">Simulation Mode</span> (blocked with HTTP 409 in Mainnet) so live staking pools and funds are never touched.
+            <span className="font-semibold">Simulation Mode</span> (disabled in Live Mainnet) so live staking pools and funds are never touched.
           </div>
         </div>
       )}
