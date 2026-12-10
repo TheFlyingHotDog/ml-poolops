@@ -16,6 +16,7 @@ import {
   Play,
   Shield,
   SlidersHorizontal,
+  X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AuditLogs } from './components/AuditLogs';
@@ -65,6 +66,13 @@ export default function App() {
   const [confirmMainnetModalOpen, setConfirmMainnetModalOpen] = useState(false);
   const [confirmMainnetAutopilotOpen, setConfirmMainnetAutopilotOpen] = useState(false);
   const [bannerBusyKey, setBannerBusyKey] = useState<string | null>(null);
+  const [dismissedAppUpdateTag, setDismissedAppUpdateTag] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('ml_poolops_dismissed_app_update_tag') || '';
+    } catch {
+      return '';
+    }
+  });
   const errorTimerRef = useRef<number | null>(null);
   const inFlightKeysRef = useRef<Set<string>>(new Set());
   const pollEpochRef = useRef<number>(0);
@@ -915,7 +923,8 @@ export default function App() {
         )}
 
         {/* Non-Blocking ML-PoolOps GitHub Release Update Notice */}
-        {fullUpdater.appSelfUpdate?.updateAvailable && (
+        {fullUpdater.appSelfUpdate?.updateAvailable &&
+          dismissedAppUpdateTag !== fullUpdater.appSelfUpdate.latestAppVersion && (
           <div
             data-help="app_github_releases"
             className="border-b border-sky-500/35 bg-sky-950/30 px-6 py-2.5 text-xs text-sky-100"
@@ -948,6 +957,23 @@ export default function App() {
                   className="rounded-lg border border-sky-400/40 bg-sky-500/15 px-3 py-1 text-xs font-medium text-sky-200 whitespace-nowrap hover:bg-sky-500/25"
                 >
                   SHA-256 Instructions
+                </button>
+                <button
+                  type="button"
+                  aria-label={`Dismiss ML-PoolOps ${fullUpdater.appSelfUpdate.latestAppVersion} update notice`}
+                  title="Dismiss until next release"
+                  onClick={() => {
+                    const tag = fullUpdater.appSelfUpdate.latestAppVersion;
+                    setDismissedAppUpdateTag(tag);
+                    try {
+                      window.localStorage.setItem('ml_poolops_dismissed_app_update_tag', tag);
+                    } catch {
+                      // Non-fatal if storage is unavailable
+                    }
+                  }}
+                  className="inline-flex items-center justify-center rounded-lg border border-sky-400/30 bg-sky-950/50 p-1 text-sky-300 hover:bg-sky-900/60 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
                 </button>
               </div>
             </div>

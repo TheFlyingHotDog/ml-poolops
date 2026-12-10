@@ -880,8 +880,8 @@ async function runCoreV150CompatAudit(): Promise<void> {
             };
           };
           assert.ok(
-            String(health160.poolops_version || '').includes('1.4.6'),
-            `Companion poolops_version must dynamically report 1.4.6 (got ${health160.poolops_version})`
+            String(health160.poolops_version || '').includes('1.4.7'),
+            `Companion poolops_version must dynamically report 1.4.7 (got ${health160.poolops_version})`
           );
           assert.equal(health160.telemetry.core_upgrade.supported_core_range, SUPPORTED_CORE_RANGE_LABEL);
           assert.equal(health160.telemetry.core_upgrade.compatibility_status, 'unsupported_newer_core');
@@ -926,19 +926,19 @@ async function runCoreV150CompatAudit(): Promise<void> {
     // SUITE 8: Live TheFlyingHotDog/ml-poolops GitHub Release Checker & SHA256SUMS
     // -------------------------------------------------------------------------
     {
-      assert.equal(readPoolOpsPackageVersion(), '1.4.6');
+      assert.equal(readPoolOpsPackageVersion(), '1.4.7');
 
       // URL allowlist & SSRF hardening
       assert.equal(
         sanitizeAllowedGitHubReleaseUrl(
-          'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.4.7',
+          'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.4.8',
           'TheFlyingHotDog/ml-poolops'
         ),
-        'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.4.7'
+        'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.4.8'
       );
       assert.equal(
         sanitizeAllowedGitHubReleaseUrl(
-          'https://evil.example.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.4.7',
+          'https://evil.example.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.4.8',
           'TheFlyingHotDog/ml-poolops'
         ),
         APP_GITHUB_RELEASES_URL
@@ -952,7 +952,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
       );
       assert.equal(
         isAllowedGitHubAssetDownloadUrl(
-          'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.4.7/SHA256SUMS.txt',
+          'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.4.8/SHA256SUMS.txt',
           'TheFlyingHotDog/ml-poolops'
         ),
         true
@@ -973,21 +973,21 @@ async function runCoreV150CompatAudit(): Promise<void> {
       );
       assert.equal(
         isAllowedGitHubAssetDownloadUrl(
-          'http://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.4.7/SHA256SUMS.txt',
+          'http://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.4.8/SHA256SUMS.txt',
           'TheFlyingHotDog/ml-poolops'
         ),
         false
       );
 
       const assetsSel = selectPoolOpsReleaseAssets([
-        { name: 'ML-PoolOps-Setup-1.4.7-x64.exe', browser_download_url: 'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.4.7/ML-PoolOps-Setup-1.4.7-x64.exe' },
-        { name: 'SHA256SUMS.txt', browser_download_url: 'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.4.7/SHA256SUMS.txt' },
+        { name: 'ML-PoolOps-Setup-1.4.8-x64.exe', browser_download_url: 'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.4.8/ML-PoolOps-Setup-1.4.8-x64.exe' },
+        { name: 'SHA256SUMS.txt', browser_download_url: 'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.4.8/SHA256SUMS.txt' },
       ]);
-      assert.equal(assetsSel.installerAsset?.name, 'ML-PoolOps-Setup-1.4.7-x64.exe');
+      assert.equal(assetsSel.installerAsset?.name, 'ML-PoolOps-Setup-1.4.8-x64.exe');
       assert.equal(assetsSel.checksumAsset?.name, 'SHA256SUMS.txt');
       assert.equal(
-        buildPowerShellGetFileHashCommand('ML-PoolOps-Setup-1.4.7-x64.exe'),
-        'Get-FileHash .\\ML-PoolOps-Setup-1.4.7-x64.exe -Algorithm SHA256'
+        buildPowerShellGetFileHashCommand('ML-PoolOps-Setup-1.4.8-x64.exe'),
+        'Get-FileHash .\\ML-PoolOps-Setup-1.4.8-x64.exe -Algorithm SHA256'
       );
       assert.equal(buildPowerShellGetFileHashCommand('bad;calc.exe'), null);
 
@@ -1001,41 +1001,41 @@ async function runCoreV150CompatAudit(): Promise<void> {
         if (url === 'https://api.github.com/repos/TheFlyingHotDog/ml-poolops/releases/latest') {
           return new Response(
             JSON.stringify({
-              tag_name: 'v1.4.7',
-              name: 'ML-PoolOps v1.4.7',
+              tag_name: 'v1.4.8',
+              name: 'ML-PoolOps v1.4.8',
               body: 'Adds support for Mintlayer Core v1.6.x and improved compatibility checks.',
-              html_url: 'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.4.7',
+              html_url: 'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.4.8',
               published_at: '2026-12-10T00:00:00Z',
               draft: false,
               prerelease: false,
               assets: [
                 {
-                  name: 'ML-PoolOps-Setup-1.4.7-x64.exe',
+                  name: 'ML-PoolOps-Setup-1.4.8-x64.exe',
                   browser_download_url:
-                    'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.4.7/ML-PoolOps-Setup-1.4.7-x64.exe',
+                    'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.4.8/ML-PoolOps-Setup-1.4.8-x64.exe',
                 },
                 {
                   name: 'SHA256SUMS.txt',
                   browser_download_url:
-                    'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.4.7/SHA256SUMS.txt',
+                    'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.4.8/SHA256SUMS.txt',
                 },
               ],
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } }
           );
         }
-        if (url === 'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.4.7/SHA256SUMS.txt') {
+        if (url === 'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.4.8/SHA256SUMS.txt') {
           return new Response(null, {
             status: 302,
             headers: {
               Location: redirectToAttacker
                 ? 'https://attacker.example.com/SHA256SUMS.txt'
-                : 'https://objects.githubusercontent.com/ml-poolops/v1.4.7/SHA256SUMS.txt',
+                : 'https://objects.githubusercontent.com/ml-poolops/v1.4.8/SHA256SUMS.txt',
             },
           });
         }
-        if (url === 'https://objects.githubusercontent.com/ml-poolops/v1.4.7/SHA256SUMS.txt') {
-          return new Response(`${MOCK_APP_SHA256}  ML-PoolOps-Setup-1.4.7-x64.exe\n`, {
+        if (url === 'https://objects.githubusercontent.com/ml-poolops/v1.4.8/SHA256SUMS.txt') {
+          return new Response(`${MOCK_APP_SHA256}  ML-PoolOps-Setup-1.4.8-x64.exe\n`, {
             status: 200,
             headers: { 'Content-Type': 'text/plain' },
           });
@@ -1051,25 +1051,25 @@ async function runCoreV150CompatAudit(): Promise<void> {
           fetchImpl: mockFetch,
         });
         const appSt = appRelEngine.fullStackUpdateEngine.getState();
-        assert.equal(appSt.appSelfUpdate.currentAppVersion, 'v1.4.6');
-        assert.equal(appSt.appSelfUpdate.latestAppVersion, 'v1.4.7');
+        assert.equal(appSt.appSelfUpdate.currentAppVersion, 'v1.4.7');
+        assert.equal(appSt.appSelfUpdate.latestAppVersion, 'v1.4.8');
         assert.equal(appSt.appSelfUpdate.updateAvailable, true);
         assert.equal(appSt.appSelfUpdate.status, 'update_available');
         assert.equal(appSt.appSelfUpdate.releaseApiSource, 'github_live');
         assert.equal(appSt.appSelfUpdate.deliveryMode, 'manual_github_verified');
         assert.equal(appSt.appSelfUpdate.signatureVerified, false);
         assert.equal(appSt.appSelfUpdate.sha256Verified, false);
-        assert.equal(appSt.appSelfUpdate.installerAssetName, 'ML-PoolOps-Setup-1.4.7-x64.exe');
+        assert.equal(appSt.appSelfUpdate.installerAssetName, 'ML-PoolOps-Setup-1.4.8-x64.exe');
         assert.equal(appSt.appSelfUpdate.checksumAssetName, 'SHA256SUMS.txt');
         assert.equal(appSt.appSelfUpdate.expectedInstallerSha256, MOCK_APP_SHA256);
         assert.equal(appSt.appSelfUpdate.packageSha256, MOCK_APP_SHA256);
         assert.equal(
           appSt.appSelfUpdate.verifyHashCommand,
-          'Get-FileHash .\\ML-PoolOps-Setup-1.4.7-x64.exe -Algorithm SHA256'
+          'Get-FileHash .\\ML-PoolOps-Setup-1.4.8-x64.exe -Algorithm SHA256'
         );
         assert.equal(
           appSt.appSelfUpdate.releasePageUrl,
-          'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.4.7'
+          'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.4.8'
         );
         assert.equal(appSt.hudBadgeState, 'app_update_available');
         assert.ok(
@@ -1109,7 +1109,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
       results.push({
         suite: 'V150-8 Live TheFlyingHotDog/ml-poolops GitHub Checker, SHA256SUMS & Zero Placeholder URLs',
         detail:
-          'Verified v1.4.6 package version, allowlisted GitHub release + SHA256SUMS redirect fetch, Get-FileHash command, signatureVerified=false, hostile-redirect block, and zero releases.mintlayer-poolops.org references.',
+          'Verified v1.4.7 package version, allowlisted GitHub release + SHA256SUMS redirect fetch, Get-FileHash command, signatureVerified=false, hostile-redirect block, and zero releases.mintlayer-poolops.org references.',
       });
     }
 
@@ -1371,7 +1371,7 @@ foreach ($c in $cases) {
       );
 
       const readmeSrc = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
-      assert.ok(readmeSrc.includes('ML-PoolOps-Setup-1.4.6-x64.exe'), 'README.md must reference v1.4.6 installer');
+      assert.ok(readmeSrc.includes('ML-PoolOps-Setup-1.4.7-x64.exe'), 'README.md must reference v1.4.7 installer');
       assert.ok(
         readmeSrc.includes('Updates & Mintlayer Core Compatibility'),
         'README.md must include Updates & Mintlayer Core Compatibility section'
@@ -1396,7 +1396,7 @@ foreach ($c in $cases) {
       const pkgJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as {
         version?: string;
       };
-      assert.equal(pkgJson.version, '1.4.6', 'package.json version must be 1.4.6');
+      assert.equal(pkgJson.version, '1.4.7', 'package.json version must be 1.4.7');
 
       // Verify every data-help="..." and <NoviceTerm termKey="..."> across src/ resolves cleanly
       const helpKeys = new Set(Object.keys(HOVER_HELP_CATALOG));
@@ -1441,7 +1441,7 @@ foreach ($c in $cases) {
       results.push({
         suite: 'V150-10 PowerShell Range Execution, Offline Boot, swap.lock, UTF-8 Task XML & Honest Copy',
         detail:
-          'Verified live PowerShell Test-CoreVersionSupportedRange (8 cases), local-first watchdog boot, autoupdater auto-detection & swap.lock, valid UTF-8 LogonTrigger XML, 100% valid data-help/NoviceTerm keys, and honest v1.4.6 UI/README copy.',
+          'Verified live PowerShell Test-CoreVersionSupportedRange (8 cases), local-first watchdog boot, autoupdater auto-detection & swap.lock, valid UTF-8 LogonTrigger XML, 100% valid data-help/NoviceTerm keys, and honest v1.4.7 UI/README copy.',
       });
     }
 

@@ -37,7 +37,7 @@ import {
  *  - `GET  /api/poolops/v1/pools`
  *  - `GET  /api/poolops/v1/events/stream` (SSE with `Last-Event-ID`, `since_id`, `types`)
  *  - `GET  /api/poolops/v1/watchlist`
- *  - `POST /api/poolops/v1/watchlist/import`
+ *  - `POST /api/poolops/v1/watchlist/import` (403 read-only lock)
  *  - `POST /api/poolops/v1/cold-decommission/broadcast`
  *
  * Features zero-restart live Mobile Companion Listener on a dedicated port (serving ONLY
@@ -1410,7 +1410,12 @@ export class PoolOpsCompanionService {
     const certFingerprintSha256 = this.getCertFingerprintSha256();
     const isTailscaleCaHost = (() => {
       try {
-        return TAILSCALE_DNS_RE.test(new URL(cleanBase).hostname.toLowerCase());
+        const parsed = new URL(cleanBase);
+        return (
+          parsed.protocol === 'https:' &&
+          TAILSCALE_DNS_RE.test(parsed.hostname.toLowerCase()) &&
+          (!parsed.port || parsed.port === '443')
+        );
       } catch {
         return false;
       }
@@ -2323,62 +2328,6 @@ export class PoolOpsCompanionService {
         saturation_warn_percent: 85.0,
         tip_lag_warn_seconds: 180,
       },
-    };
-  }
-
-  public importWatchlistBundle(body: unknown): {
-    ok: boolean;
-    imported_count: number;
-    total_entries: number;
-    error?: string;
-  } {
-    if (!body || typeof body !== 'object') {
-      return { ok: false, imported_count: 0, total_entries: this.config.customWatchlist.length, error: 'Invalid JSON payload.' };
-    }
-    const rawEntries = (body as { entries?: unknown }).entries;
-    if (!Array.isArray(rawEntries)) {
-      return { ok: false, imported_count: 0, total_entries: this.config.customWatchlist.length, error: 'Missing entries array.' };
-    }
-
-    const byId = new Map<string, PoolOpsWatchlistEntryV1>();
-    for (const existing of this.config.customWatchlist) {
-      byId.set(existing.identifier, existing);
-    }
-
-    let imported = 0;
-    for (const item of rawEntries.slice(0, MAX_CUSTOM_WATCHLIST_ENTRIES)) {
-      if (!item || typeof item !== 'object') continue;
-      const o = item as Record<string, unknown>;
-      const identifier = String(o.identifier || '').trim().slice(0, 128);
-      if (!identifier) continue;
-      if (byId.size >= MAX_CUSTOM_WATCHLIST_ENTRIES && !byId.has(identifier)) continue;
-      const rawKind = String(o.kind || 'WALLET_ADDRESS').toUpperCase();
-      const kind: PoolOpsWatchlistEntryV1['kind'] =
-        rawKind === 'STAKING_POOL' || rawKind === 'DELEGATION' ? rawKind : 'WALLET_ADDRESS';
-      byId.set(identifier, {
-        identifier,
-        kind,
-        nickname: String(o.nickname || identifier.slice(0, 14)).trim().slice(0, 80),
-        category: String(o.category || 'Staking Pool').trim().slice(0, 48),
-        notes: String(o.notes || '').trim().slice(0, 280),
-        alerts_enabled: o.alerts_enabled !== false,
-        min_alert_amount_ml: Number.isFinite(Number(o.min_alert_amount_ml))
-          ? Math.max(0, Number(o.min_alert_amount_ml))
-          : 5_000,
-      });
-      imported += 1;
-    }
-
-    this.config = {
-      ...this.config,
-      customWatchlist: Array.from(byId.values()).slice(0, MAX_CUSTOM_WATCHLIST_ENTRIES),
-    };
-    this.saveConfig(this.config);
-
-    return {
-      ok: true,
-      imported_count: imported,
-      total_entries: this.config.customWatchlist.length,
     };
   }
 

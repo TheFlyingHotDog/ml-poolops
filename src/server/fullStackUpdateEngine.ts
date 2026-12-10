@@ -13,6 +13,7 @@ import {
   compareCoreSemver,
   formatOfficialWindowsZipAssetName,
   isAllowedGitHubAssetDownloadUrl,
+  isCorePrereleaseVersion,
   MAINNET_V150_UPGRADE_BLOCK_HEIGHT,
   parseExpectedSha256FromReleaseText,
   readPoolOpsPackageVersion,
@@ -578,14 +579,18 @@ export class FullStackUpdateEngine {
     app.signatureVerified = false;
     app.sha256Verified = false;
 
-    if (release.draft === true || release.prerelease === true) {
+    const rawTag = (release.tag_name || '').trim();
+    if (
+      release.draft === true ||
+      release.prerelease === true ||
+      isCorePrereleaseVersion(rawTag)
+    ) {
       app.status = app.updateAvailable ? 'update_available' : 'up_to_date';
       this.refreshDerivedState();
       this.onChanged();
       return;
     }
 
-    const rawTag = (release.tag_name || '').trim();
     const normalizedTag = rawTag
       ? rawTag.startsWith('v') || rawTag.startsWith('V')
         ? `v${rawTag.slice(1)}`

@@ -58,7 +58,7 @@ function loadCompiledElectronMainWithMock(repoRoot: string): CompiledElectronMai
       quit: () => {},
       on: () => {},
       whenReady: () => Promise.resolve(),
-      getVersion: () => '1.4.6',
+      getVersion: () => '1.4.7',
       getPath: () => os.tmpdir(),
       getAppPath: () => repoRoot,
     },
@@ -264,13 +264,11 @@ async function runWave2ElectronHardeningSuite(): Promise<void> {
           !/name="ML-PoolOps"\s/i.test(line),
           `Blanket all-ports "ML-PoolOps" firewall rule must be removed: ${line}`
         );
+        const isAllowedTcp = /protocol=TCP/i.test(line) && /localport=(3031|3001)\b/i.test(line);
+        const isAllowedUdp = /protocol=UDP/i.test(line) && /localport=41235\b/i.test(line);
         assert.ok(
-          /protocol=TCP/i.test(line),
-          `Firewall rule must restrict protocol=TCP: ${line}`
-        );
-        assert.ok(
-          /localport=(3031|3001)\b/i.test(line),
-          `Firewall rule must restrict localport to 3031 or 3001: ${line}`
+          isAllowedTcp || isAllowedUdp,
+          `Firewall rule must restrict strictly to TCP 3031/3001 or UDP 41235: ${line}`
         );
         assert.ok(
           /program="[^"]+"/i.test(line),
@@ -282,14 +280,22 @@ async function runWave2ElectronHardeningSuite(): Promise<void> {
         );
       }
       assert.ok(
+        addRuleLines.some((l) => /protocol=UDP/i.test(l) && /localport=41235\b/i.test(l)),
+        'installer.nsh must include scoped UDP 41235 LAN discovery firewall rule'
+      );
+      assert.ok(
         installerNsh.includes('delete rule name="ML-PoolOps"'),
         'installer.nsh must clean up legacy blanket "ML-PoolOps" rule on install/uninstall'
+      );
+      assert.ok(
+        installerNsh.includes('delete rule name="ML-PoolOps - Mobile Companion LAN Discovery (UDP 41235)"'),
+        'installer.nsh must clean up UDP 41235 LAN discovery rule on install/uninstall'
       );
 
       results.push({
         suite: 'P1-9 Hardcoded 127.0.0.1 Bind & Scoped NSIS Firewall Rules',
         detail:
-          'Confirmed packaged HUD unconditionally binds 127.0.0.1 and installer.nsh restricts inbound TCP rules strictly to ports 3031 & 3001 on private,domain.',
+          'Confirmed packaged HUD unconditionally binds 127.0.0.1 and installer.nsh restricts inbound rules strictly to TCP 3031/3001 and UDP 41235 on private,domain.',
       });
     }
 
