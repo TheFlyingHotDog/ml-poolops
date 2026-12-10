@@ -1,0 +1,2850 @@
+import { execFile } from 'child_process';
+import crypto from 'crypto';
+import dgram from 'dgram';
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
+import fs from 'fs';
+import https from 'https';
+import net from 'net';
+import os from 'os';
+import path from 'path';
+import QRCode from 'qrcode';
+import { BLOCKS_PER_EMISSION_YEAR, getBlockRewardMl } from '../shared/blockReward.ts';
+import {
+  computeEffectivePoolBalanceMl,
+  computeEffectiveYieldEfficiencyRatio,
+  computePoolSaturationPercent,
+  type OrchestratorEngine,
+} from './orchestratorEngine.ts';
+import type { AuditLogEntry, OperatingMode, OrchestratorState, StakingPool } from '../shared/types.ts';
+import { writeJsonAtomically } from './userDataStore.ts';
+import {
+  dpapiProtectUtf8,
+  dpapiUnprotectUtf8,
+  dpapiUnprotectUtf8WithMeta,
+  sha256Hex,
+} from './vaultCrypto.ts';
+
+/**
+ * Mintlayer AIO <-> ML-PoolOps Interoperability Server (`v1`)
+ *
+ * Implements the versioned `/api/poolops/v1/*` contract defined in `POOLOPS_INTEROP.md`:
+ *  - `POST /api/poolops/v1/pair/exchange` (1-time 6-digit pairing code -> scoped Bearer token)
+ *  - `GET  /api/poolops/v1/health`
+ *  - `GET  /api/poolops/v1/pools`
+ *  - `GET  /api/poolops/v1/events/stream` (SSE with `Last-Event-ID`, `since_id`, `types`)
+ *  - `GET  /api/poolops/v1/watchlist`
+ *  - `POST /api/poolops/v1/watchlist/import`
+ *  - `POST /api/poolops/v1/cold-decommission/broadcast`
+ *
+ * Features zero-restart live Mobile Companion Listener on a dedicated port (serving ONLY
+ * `/api/poolops/v1/*` — never exposing the desktop HUD or vault over LAN/Tailscale),
+ * UDP Wi-Fi Auto-Discovery (port 41235), QR code rendering, and Tailscale MagicDNS detection.
+ */
+
+export const LAN_DISCOVERY_UDP_PORT = 41235;
+export const LAN_DISCOVERY_PROBE_MAGIC = 'ML_POOLOPS_DISCOVER_V1';
+export const FALLBACK_NETWORK_STAKE_ML = 200_000_000;
+
+/**
+ * Dynamically computes a Mintlayer staking pool's effective net delegator APY (%)
+ * from the live era block subsidy (`blockReward.ts`), pool `cost_per_block_ml`,
+ * `margin_ratio_per_thousand`, oversaturation dilution, and live network stake.
+ * Deducts `cost_per_block_ml` BEFORE applying pool margin and returns 0 whenever
+ * the pool is decommissioned or `cost_per_block_ml >= blockSubsidyMl`.
+ */
+export function computePoolEffectiveApyPercent(params: {
+  blockSubsidyMl: number;
+  costPerBlockMl: number;
+  marginRatioPct: number;
+  yieldDilutionPct?: number;
+  liveNetworkStakeMl?: number | null;
+  isDecommissioned?: boolean;
+}): number {
+  if (params.isDecommissioned) return 0;
+  const subsidy = Number.isFinite(params.blockSubsidyMl) ? params.blockSubsidyMl : 0;
+  if (subsidy <= 0) return 0;
+
+  const cost = Math.max(0, Number.isFinite(params.costPerBlockMl) ? params.costPerBlockMl : 0);
+  if (cost >= subsidy) return 0;
+
+  const clampedMarginPct = Math.max(
+    0,
+    Math.min(100, Number.isFinite(params.marginRatioPct) ? params.marginRatioPct : 0)
+  );
+  const marginPerThousand = Math.round(clampedMarginPct * 10);
+  const netBlockShare = ((subsidy - cost) / subsidy) * (1 - marginPerThousand / 1000);
+  if (netBlockShare <= 0) return 0;
+
+  const effectiveNetworkStakeMl =
+    typeof params.liveNetworkStakeMl === 'number' &&
+    Number.isFinite(params.liveNetworkStakeMl) &&
+    params.liveNetworkStakeMl > 0
+      ? params.liveNetworkStakeMl
+      : FALLBACK_NETWORK_STAKE_ML;
+
+  const grossNetworkApyPct =
+    ((subsidy * BLOCKS_PER_EMISSION_YEAR) / effectiveNetworkStakeMl) * 100;
+  const dilutionPct = Math.max(
+    0,
+    Math.min(100, Number.isFinite(params.yieldDilutionPct ?? 0) ? (params.yieldDilutionPct ?? 0) : 0)
+  );
+  const dilutionFactor = 1 - dilutionPct / 100;
+  const effectiveApy = grossNetworkApyPct * netBlockShare * dilutionFactor;
+  return Number(Math.max(0, Math.min(100, effectiveApy)).toFixed(2));
+}
+
+export interface PoolOpsWatchlistEntryV1 {
+  identifier: string;
+  kind: 'STAKING_POOL' | 'WALLET_ADDRESS' | 'DELEGATION';
+  nickname: string;
+  category: string;
+  notes: string;
+  alerts_enabled: boolean;
+  min_alert_amount_ml: number;
+}
+
+export interface PoolOpsWatchlistBundleV1 {
+  schema_version: 1;
+  exported_at_ms: number;
+  source: string;
+  network: string;
+  entries: PoolOpsWatchlistEntryV1[];
+  watchdog_thresholds?: {
+    margin_delta_percent: number;
+    cost_per_block_delta_ml: number;
+    delegation_surge_ml: number;
+    saturation_warn_percent: number;
+    tip_lag_warn_seconds: number;
+  };
+}
+
+export interface PoolOpsSseEventV1 {
+  schema_version: 1;
+  event_id: string;
+  event_type:
+    | 'pool_decommissioned'
+    | 'pool_margin_changed'
+    | 'pool_cost_changed'
+    | 'delegation_surge'
+    | 'block_produced'
+    | 'node_lag'
+    | 'staking_stopped'
+    | 'mempool_tx_seen';
+  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'INFO';
+  timestamp_ms: number;
+  pool_id: string;
+  wallet_address: string;
+  delegation_id: string;
+  tx_hash: string;
+  direction: string;
+  amount_ml: number;
+  previous_value: number | null;
+  new_value: number | null;
+  title: string;
+  message: string;
+}
+
+export type CompanionTokenScope = 'read:telemetry';
+
+export interface PersistedHashedCompanionDeviceToken {
+  id: string;
+  tokenHashSha256: string;
+  maskedToken: string;
+  scope: CompanionTokenScope;
+  label: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+interface PersistedCompanionConfig {
+  schemaVersion: 1;
+  nodeId: string;
+  label: string;
+  token: string | null;
+  dpapiProtectedTokenBase64?: string | null;
+  hashedTokens: PersistedHashedCompanionDeviceToken[];
+  createdAt: string;
+  revokedAt: string | null;
+  allowMobileLanAccess: boolean;
+  customWatchlist: PoolOpsWatchlistEntryV1[];
+}
+
+interface CompanionTlsIdentity {
+  certPem: string;
+  privateKeyPem: string;
+  fingerprintSha256: string;
+  notAfterMs: number;
+}
+
+interface PersistedCompanionTlsFile {
+  schemaVersion: 1;
+  certPem: string;
+  dpapiProtectedKeyBase64: string | null;
+  privateKeyPem: string | null;
+  fingerprintSha256: string;
+  createdAt: string;
+  notAfter: string;
+}
+
+export interface DetectedCompanionUrl {
+  label: string;
+  url: string;
+  kind: 'tailscale' | 'lan' | 'localhost';
+}
+
+interface RateBucket {
+  count: number;
+  resetAtMs: number;
+}
+
+interface ActivePairCode {
+  code: string;
+  bootstrapToken: string;
+  expiresAtMs: number;
+  createdAtMs: number;
+}
+
+export function buildPairingUri(params: {
+  scheme: 'mintlayeraio' | 'mlsurveillance';
+  baseUrl: string;
+  token: string;
+  nodeId: string;
+  label: string;
+  certFingerprintSha256?: string;
+}): string {
+  const qs = new URLSearchParams();
+  qs.set('v', '1');
+  qs.set('base_url', params.baseUrl.trim().replace(/\/+$/, ''));
+  qs.set('token', params.token.trim());
+  qs.set('node_id', params.nodeId.trim());
+  if (params.label.trim()) {
+    qs.set('label', params.label.trim());
+  }
+  if (params.certFingerprintSha256?.trim()) {
+    qs.set('fp', params.certFingerprintSha256.trim());
+  }
+  return `${params.scheme}://pair-poolops?${qs.toString()}`;
+}
+
+export function buildColdDecommissionDeepLink(params: {
+  scheme: 'mintlayeraio' | 'mlsurveillance';
+  poolId: string;
+  outputAddress: string;
+  unsignedHex: string;
+  callbackUrl?: string;
+  broadcastNonce?: string;
+}): string {
+  const qs = new URLSearchParams();
+  qs.set('v', '1');
+  qs.set('pool_id', params.poolId.trim());
+  qs.set('output_address', params.outputAddress.trim());
+  qs.set('unsigned_hex', params.unsignedHex.trim());
+  if (params.callbackUrl?.trim()) {
+    qs.set('callback_url', params.callbackUrl.trim());
+  }
+  if (params.broadcastNonce?.trim()) {
+    qs.set('nonce', params.broadcastNonce.trim());
+  }
+  return `${params.scheme}://sign-cold-decommission?${qs.toString()}`;
+}
+
+export async function renderQrDataUrlSafe(text: string): Promise<string | null> {
+  if (!text || text.length > 2900) return null;
+  try {
+    return await QRCode.toDataURL(text, {
+      errorCorrectionLevel: 'M',
+      margin: 2,
+      width: 224,
+      color: {
+        dark: '#050b17',
+        light: '#ffffff',
+      },
+    });
+  } catch {
+    return null;
+  }
+}
+
+let cachedTailscaleMagicDns: { checkedAtMs: number; dnsName: string | null } = {
+  checkedAtMs: 0,
+  dnsName: null,
+};
+
+function probeTailscaleMagicDns(): Promise<string | null> {
+  const now = Date.now();
+  if (now - cachedTailscaleMagicDns.checkedAtMs < 60_000) {
+    return Promise.resolve(cachedTailscaleMagicDns.dnsName);
+  }
+  return new Promise((resolve) => {
+    try {
+      execFile('tailscale', ['status', '--json'], { timeout: 1500, windowsHide: true }, (err, stdout) => {
+        if (err || !stdout) {
+          cachedTailscaleMagicDns = { checkedAtMs: Date.now(), dnsName: null };
+          resolve(null);
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout) as { Self?: { DNSName?: string; Online?: boolean } };
+          const rawDns = parsed?.Self?.DNSName?.trim().replace(/\.+$/, '') || '';
+          const validDns = rawDns && parsed?.Self?.Online !== false ? rawDns : null;
+          cachedTailscaleMagicDns = { checkedAtMs: Date.now(), dnsName: validDns };
+          resolve(validDns);
+        } catch {
+          cachedTailscaleMagicDns = { checkedAtMs: Date.now(), dnsName: null };
+          resolve(null);
+        }
+      });
+    } catch {
+      cachedTailscaleMagicDns = { checkedAtMs: Date.now(), dnsName: null };
+      resolve(null);
+    }
+  });
+}
+
+function collectLocalCompanionSanEntries(tailscaleMagicDns: string | null = null): {
+  dnsNames: string[];
+  ipv4Addrs: string[];
+  ipv6Addrs: string[];
+} {
+  const dnsSet = new Set<string>(['localhost']);
+  const ipv4Set = new Set<string>(['127.0.0.1']);
+  const ipv6Set = new Set<string>(['::1']);
+
+  const cleanTs = (tailscaleMagicDns || '').trim().toLowerCase().replace(/\.+$/, '');
+  if (cleanTs && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.ts\.net$/.test(cleanTs)) {
+    dnsSet.add(cleanTs);
+  }
+
+  const nets = os.networkInterfaces();
+  for (const addrs of Object.values(nets)) {
+    if (!addrs) continue;
+    for (const info of addrs) {
+      if (info.family !== 'IPv4' || info.internal) continue;
+      if (isPrivateOrTailscaleIpv4(info.address)) {
+        ipv4Set.add(info.address);
+      }
+    }
+  }
+
+  return {
+    dnsNames: Array.from(dnsSet),
+    ipv4Addrs: Array.from(ipv4Set),
+    ipv6Addrs: Array.from(ipv6Set),
+  };
+}
+
+function derEncodeLength(len: number): Buffer {
+  if (len < 0x80) return Buffer.from([len]);
+  const bytes: number[] = [];
+  let n = len;
+  while (n > 0) {
+    bytes.unshift(n & 0xff);
+    n >>>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function derWrap(tag: number, content: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), derEncodeLength(content.length), content]);
+}
+
+function derSequence(...items: Buffer[]): Buffer {
+  return derWrap(0x30, Buffer.concat(items));
+}
+
+function derSet(...items: Buffer[]): Buffer {
+  return derWrap(0x31, Buffer.concat(items));
+}
+
+function derExplicit(tagNum: number, content: Buffer): Buffer {
+  return derWrap(0xa0 | tagNum, content);
+}
+
+function derInteger(raw: Buffer): Buffer {
+  let start = 0;
+  while (start < raw.length - 1 && raw[start] === 0) start += 1;
+  const trimmed = raw.subarray(start);
+  const needsZeroPad = trimmed.length === 0 || (trimmed[0] & 0x80) !== 0;
+  return derWrap(0x02, needsZeroPad ? Buffer.concat([Buffer.from([0x00]), trimmed]) : trimmed);
+}
+
+function derBitString(raw: Buffer, unusedBits = 0): Buffer {
+  return derWrap(0x03, Buffer.concat([Buffer.from([unusedBits]), raw]));
+}
+
+function derOctetString(raw: Buffer): Buffer {
+  return derWrap(0x04, raw);
+}
+
+function derOid(oid: string): Buffer {
+  const parts = oid.split('.').map((p) => Number.parseInt(p, 10));
+  const out: number[] = [40 * parts[0] + parts[1]];
+  for (let i = 2; i < parts.length; i += 1) {
+    let v = parts[i];
+    if (v === 0) {
+      out.push(0);
+      continue;
+    }
+    const enc: number[] = [];
+    while (v > 0) {
+      enc.unshift(v & 0x7f);
+      v >>>= 7;
+    }
+    for (let j = 0; j < enc.length - 1; j += 1) {
+      enc[j] |= 0x80;
+    }
+    out.push(...enc);
+  }
+  return derWrap(0x06, Buffer.from(out));
+}
+
+function derUtf8String(value: string): Buffer {
+  return derWrap(0x0c, Buffer.from(value, 'utf8'));
+}
+
+function derUtcTime(date: Date): Buffer {
+  const yy = String(date.getUTCFullYear() % 100).padStart(2, '0');
+  const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(date.getUTCDate()).padStart(2, '0');
+  const hh = String(date.getUTCHours()).padStart(2, '0');
+  const mi = String(date.getUTCMinutes()).padStart(2, '0');
+  const ss = String(date.getUTCSeconds()).padStart(2, '0');
+  return derWrap(0x17, Buffer.from(`${yy}${mm}${dd}${hh}${mi}${ss}Z`, 'ascii'));
+}
+
+function derExtension(oid: string, critical: boolean, valueDer: Buffer): Buffer {
+  const parts = [derOid(oid)];
+  if (critical) {
+    parts.push(derWrap(0x01, Buffer.from([0xff])));
+  }
+  parts.push(derOctetString(valueDer));
+  return derSequence(...parts);
+}
+
+function derToPem(label: string, der: Buffer): string {
+  const b64 = der.toString('base64');
+  const lines = b64.match(/.{1,64}/g) || [b64];
+  return `-----BEGIN ${label}-----\n${lines.join('\n')}\n-----END ${label}-----\n`;
+}
+
+export function computeCertLeafFingerprintSha256(certPem: string): string {
+  const x509 = new crypto.X509Certificate(certPem);
+  const hex = crypto.createHash('sha256').update(x509.raw).digest('hex');
+  return `sha256:${hex}`;
+}
+
+export function generateSelfSignedCompanionTlsIdentity(
+  nodeId: string,
+  tailscaleMagicDns: string | null = null
+): CompanionTlsIdentity {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', {
+    namedCurve: 'prime256v1',
+  });
+  const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const spkiDer = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+
+  const serial = crypto.randomBytes(16);
+  serial[0] = (serial[0] & 0x7f) | 0x01;
+
+  // ecdsa-with-SHA256 (1.2.840.10045.4.3.2) — per RFC 5758 Sec 3.2 parameters MUST be omitted
+  const sigAlg = derSequence(derOid('1.2.840.10045.4.3.2'));
+
+  const safeCn = sanitizeNodeId(nodeId).slice(0, 48);
+  const rdnName = derSequence(
+    derSet(derSequence(derOid('2.5.4.10'), derUtf8String('ML-PoolOps'))),
+    derSet(derSequence(derOid('2.5.4.3'), derUtf8String(safeCn)))
+  );
+
+  const nowMs = Date.now();
+  const notBefore = new Date(nowMs - 5 * 60 * 1000);
+  const notAfter = new Date(nowMs + 365 * 24 * 60 * 60 * 1000);
+  const validity = derSequence(derUtcTime(notBefore), derUtcTime(notAfter));
+
+  const sans = collectLocalCompanionSanEntries(tailscaleMagicDns);
+  const sanGeneralNames: Buffer[] = [];
+  for (const dns of sans.dnsNames) {
+    sanGeneralNames.push(derWrap(0x82, Buffer.from(dns, 'ascii')));
+  }
+  for (const ip of sans.ipv4Addrs) {
+    const octets = ip.split('.').map((n) => Number.parseInt(n, 10));
+    if (octets.length === 4 && octets.every((o) => Number.isInteger(o) && o >= 0 && o <= 255)) {
+      sanGeneralNames.push(derWrap(0x87, Buffer.from(octets)));
+    }
+  }
+  for (const ip6 of sans.ipv6Addrs) {
+    if (ip6 === '::1') {
+      const buf = Buffer.alloc(16, 0);
+      buf[15] = 1;
+      sanGeneralNames.push(derWrap(0x87, buf));
+    }
+  }
+
+  const extensions = derSequence(
+    // BasicConstraints (critical, cA=FALSE)
+    derExtension('2.5.29.19', true, derSequence()),
+    // KeyUsage (critical, digitalSignature = bit 0 -> 0x80 with 7 unused bits)
+    derExtension('2.5.29.15', true, derBitString(Buffer.from([0x80]), 7)),
+    // ExtendedKeyUsage (id-kp-serverAuth)
+    derExtension('2.5.29.37', false, derSequence(derOid('1.3.6.1.5.5.7.3.1'))),
+    // SubjectAltName
+    derExtension('2.5.29.17', false, derSequence(...sanGeneralNames))
+  );
+
+  const tbsCertificate = derSequence(
+    derExplicit(0, derInteger(Buffer.from([2]))), // X.509 v3
+    derInteger(serial),
+    sigAlg,
+    rdnName,
+    validity,
+    rdnName,
+    spkiDer,
+    derExplicit(3, extensions)
+  );
+
+  const signature = crypto.sign('sha256', tbsCertificate, privateKey);
+  const certDer = derSequence(tbsCertificate, sigAlg, derBitString(signature));
+  const certPem = derToPem('CERTIFICATE', certDer);
+  const fingerprintSha256 = computeCertLeafFingerprintSha256(certPem);
+
+  return {
+    certPem,
+    privateKeyPem,
+    fingerprintSha256,
+    notAfterMs: notAfter.getTime(),
+  };
+}
+
+function isPrivateOrTailscaleIpv4(ip: string): boolean {
+  const clean = ip.replace(/^::ffff:/i, '').trim();
+  const parts = clean.split('.');
+  if (parts.length !== 4 || !parts.every((p) => /^\d{1,3}$/.test(p))) return false;
+  const [a, b, c, d] = parts.map(Number);
+  if ([a, b, c, d].some((n) => n < 0 || n > 255)) return false;
+  const isRfc1918 = a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+  const isTailscaleCgnat = a === 100 && b >= 64 && b <= 127;
+  const isLoopback = a === 127;
+  return isRfc1918 || isTailscaleCgnat || isLoopback;
+}
+
+function sanitizeNodeId(raw: unknown): string {
+  if (typeof raw !== 'string') return defaultNodeId();
+  const cleaned = raw.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+  return cleaned || defaultNodeId();
+}
+
+const ALLOWED_SSE_EVENT_TYPES = new Set<PoolOpsSseEventV1['event_type']>([
+  'pool_decommissioned',
+  'pool_margin_changed',
+  'pool_cost_changed',
+  'delegation_surge',
+  'block_produced',
+  'node_lag',
+  'staking_stopped',
+  'mempool_tx_seen',
+]);
+
+const SAFE_SSE_EVENT_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+
+export function sanitizeSseEventId(raw: unknown): string {
+  const clean = String(raw ?? '').trim();
+  return SAFE_SSE_EVENT_ID_RE.test(clean) ? clean : '';
+}
+
+export function sanitizeCompanionErrorMessage(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw
+    .replace(/[\r\n\x00-\x1f\x7f]+/g, ' ')
+    .replace(/[A-Za-z]:\\[^\s"'<>|]+/g, '[redacted-path]')
+    .replace(/\/(?:Users|home|var|etc|tmp|opt|mnt)\/[^\s"'<>|]+/gi, '[redacted-path]')
+    .replace(/\bmlpo_(?:live|pair)_[0-9a-f]+\b/gi, '[redacted-token]')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, 220);
+}
+
+export function detectCompanionBaseUrls(
+  companionPort: number,
+  tailscaleMagicDns: string | null = null,
+  useHttpsForLocalhost = false
+): DetectedCompanionUrl[] {
+  const results: DetectedCompanionUrl[] = [];
+  const seen = new Set<string>();
+
+  if (tailscaleMagicDns) {
+    const httpsUrl = `https://${tailscaleMagicDns}`;
+    seen.add(httpsUrl);
+    results.push({
+      label: `Tailscale HTTPS (${tailscaleMagicDns})`,
+      url: httpsUrl,
+      kind: 'tailscale',
+    });
+  }
+
+  const nets = os.networkInterfaces();
+  for (const [ifaceName, addrs] of Object.entries(nets)) {
+    if (!addrs) continue;
+    for (const info of addrs) {
+      if (info.family !== 'IPv4' || info.internal) continue;
+      const ip = info.address;
+      const parts = ip.split('.').map(Number);
+      if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) continue;
+      const [a, b] = parts;
+      let kind: 'tailscale' | 'lan' | null = null;
+      if (a === 100 && b >= 64 && b <= 127) {
+        kind = 'tailscale';
+      } else if (
+        a === 10 ||
+        (a === 192 && b === 168) ||
+        (a === 172 && b >= 16 && b <= 31)
+      ) {
+        kind = 'lan';
+      }
+      if (!kind) continue;
+      const url = `https://${ip}:${companionPort}`;
+      if (seen.has(url)) continue;
+      seen.add(url);
+      results.push({
+        label:
+          kind === 'tailscale'
+            ? `Tailscale TLS (${ip}:${companionPort})`
+            : `Home Wi-Fi HTTPS / ${ifaceName} (${ip})`,
+        url,
+        kind,
+      });
+    }
+  }
+  results.sort((x, y) => {
+    const rank = (u: DetectedCompanionUrl) =>
+      u.kind === 'tailscale' && !u.url.match(/^https:\/\/\d+\./)
+        ? 0
+        : u.kind === 'tailscale'
+          ? 1
+          : u.kind === 'lan'
+            ? 2
+            : 3;
+    return rank(x) - rank(y);
+  });
+  const localScheme = useHttpsForLocalhost ? 'https' : 'http';
+  results.push({
+    label: `Localhost (127.0.0.1:${companionPort})`,
+    url: `${localScheme}://127.0.0.1:${companionPort}`,
+    kind: 'localhost',
+  });
+  return results;
+}
+
+function probePortAvailableOnAllInterfaces(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.once('error', () => resolve(false));
+    srv.once('listening', () => srv.close(() => resolve(true)));
+    srv.listen(port, '0.0.0.0');
+  });
+}
+
+async function findFreeCompanionPort(preferred: number): Promise<number> {
+  for (let p = preferred; p < preferred + 30; p += 1) {
+    if (await probePortAvailableOnAllInterfaces(p)) return p;
+  }
+  return preferred;
+}
+
+function generateCompanionToken(): string {
+  return `mlpo_live_${crypto.randomBytes(24).toString('hex')}`;
+}
+
+function generateBootstrapPairingToken(): string {
+  return `mlpo_pair_${crypto.randomBytes(24).toString('hex')}`;
+}
+
+function generateSixDigitPairCode(): string {
+  return String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
+}
+
+function defaultNodeId(): string {
+  const host = os.hostname().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
+  return host ? `ml-poolops-${host.slice(0, 24)}` : 'ml-poolops-desktop-01';
+}
+
+function maskTokenFingerprint(tokenHashSha256: string): string {
+  const clean = tokenHashSha256.trim().toLowerCase();
+  if (clean.length < 12) return '••••••••';
+  return `sha256:${clean.slice(0, 6)}••••${clean.slice(-4)}`;
+}
+
+const LOOPBACK_HOST_HEADER_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+const MAX_SSE_CLIENTS = 16;
+const MAX_SSE_BUFFER_BYTES = 512 * 1024;
+const MAX_CUSTOM_WATCHLIST_ENTRIES = 500;
+const MAX_RATE_LIMIT_BUCKETS = 512;
+const MAX_PAIR_CODE_GLOBAL_FAILURES = 5;
+const MAX_PAIRED_DEVICE_TOKENS = 16;
+const MAX_SIGNED_TX_HEX_LEN = 200_000;
+const NETWORK_STAKE_FALLBACK_ML = 189_000_000;
+const TAILSCALE_DNS_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.ts\.net$/;
+const BROADCAST_NONCE_RE = /^[0-9a-fA-F]{32,128}$/;
+
+function pruneRateLimitMap(map: Map<string, RateBucket>, nowMs: number): void {
+  if (map.size < MAX_RATE_LIMIT_BUCKETS) return;
+  for (const [k, v] of map) {
+    if (nowMs >= v.resetAtMs) {
+      map.delete(k);
+    }
+  }
+  if (map.size >= MAX_RATE_LIMIT_BUCKETS) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+}
+
+function isAllowedCompanionHost(
+  hostname: string,
+  protocol: string,
+  requireHttpsNonLoopback = false
+): boolean {
+  const lower = hostname.toLowerCase();
+  if (lower === '127.0.0.1' || lower === 'localhost' || lower === '[::1]') {
+    return protocol === 'http:' || protocol === 'https:';
+  }
+  if (TAILSCALE_DNS_RE.test(lower)) {
+    // Strictly require HTTPS for *.ts.net (never allow cleartext http://*.ts.net)
+    return protocol === 'https:';
+  }
+  const ipv4Parts = lower.split('.');
+  if (ipv4Parts.length === 4 && ipv4Parts.every((p) => /^\d{1,3}$/.test(p))) {
+    const [a, b, c, d] = ipv4Parts.map(Number);
+    if ([a, b, c, d].some((n) => n < 0 || n > 255)) return false;
+    const isRfc1918 =
+      a === 10 ||
+      (a === 192 && b === 168) ||
+      (a === 172 && b >= 16 && b <= 31);
+    const isTailscaleCgnat = a === 100 && b >= 64 && b <= 127;
+    if (isRfc1918 || isTailscaleCgnat) {
+      return requireHttpsNonLoopback
+        ? protocol === 'https:'
+        : protocol === 'https:' || protocol === 'http:';
+    }
+  }
+  return false;
+}
+
+/**
+ * Sanitizes a user-supplied companion base URL so pairing URIs and Cold Decommission
+ * callback deep links can NEVER be poisoned to point a phone's Bearer token or signed tx
+ * at an external attacker server. Production callers pass `requireHttpsNonLoopback: true`
+ * to guarantee TLS-only transport for all non-loopback LAN/Tailscale hosts.
+ */
+export function sanitizeCompanionBaseUrl(
+  rawUrl: string | undefined,
+  fallbackUrl: string,
+  opts?: { requireHttpsNonLoopback?: boolean }
+): string {
+  if (!rawUrl || !rawUrl.trim()) return fallbackUrl;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.username || parsed.password) return fallbackUrl;
+    if (!isAllowedCompanionHost(parsed.hostname, parsed.protocol, Boolean(opts?.requireHttpsNonLoopback))) {
+      return fallbackUrl;
+    }
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return fallbackUrl;
+  }
+}
+
+export function isAllowedCompanionHostHeader(rawHostHeader: string | undefined): boolean {
+  const host = String(rawHostHeader || '').trim();
+  if (!host) return false;
+  try {
+    const parsed = new URL(`https://${host}`);
+    if (parsed.username || parsed.password || parsed.pathname !== '/') return false;
+    return isAllowedCompanionHost(parsed.hostname, 'https:', false);
+  } catch {
+    return false;
+  }
+}
+
+function isSameOriginOrLoopback(req: Request, expectedPort?: number): boolean {
+  const hostHeader = String(req.headers.host || '').trim();
+  if (!hostHeader || !LOOPBACK_HOST_HEADER_RE.test(hostHeader)) {
+    return false;
+  }
+  const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+    return false;
+  }
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const parsedOrigin = new URL(origin);
+    if (parsedOrigin.protocol !== 'http:') return false;
+    if (expectedPort && Number.isInteger(expectedPort)) {
+      const allowedOrigins = new Set([
+        `http://127.0.0.1:${expectedPort}`,
+        `http://localhost:${expectedPort}`,
+        `http://[::1]:${expectedPort}`,
+      ]);
+      return allowedOrigins.has(parsedOrigin.origin);
+    }
+    return LOOPBACK_HOST_HEADER_RE.test(parsedOrigin.host);
+  } catch {
+    return false;
+  }
+}
+
+export class PoolOpsCompanionService {
+  private readonly engine: OrchestratorEngine;
+  private readonly mainListenPort: number;
+  private readonly configPath: string;
+  private readonly tlsConfigPath: string;
+  private readonly startedAtMs = Date.now();
+  private config: PersistedCompanionConfig;
+  private companionTlsIdentity: CompanionTlsIdentity | null = null;
+  private readonly rateLimits = new Map<string, RateBucket>();
+  private readonly pairExchangeRateLimits = new Map<string, RateBucket>();
+  private readonly udpDiscoveryRateLimits = new Map<string, RateBucket>();
+  private udpGlobalRateBucket: RateBucket = { count: 0, resetAtMs: 0 };
+  private activePairCode: ActivePairCode | null = null;
+  private pairCodeFailedAttempts = 0;
+  private readonly eventRing: PoolOpsSseEventV1[] = [];
+  private readonly sseClients = new Set<{
+    clientId: string;
+    res: Response;
+    types: Set<PoolOpsSseEventV1['event_type']> | null;
+    isDedicatedListener: boolean;
+  }>();
+  private seenAuditLogIds = new Set<string>();
+  private prevPoolSnapshot = new Map<
+    string,
+    {
+      state: string;
+      marginPct: number;
+      costPerBlockMl: number;
+      delegatedMl: number;
+      blocksSigned: number;
+    }
+  >();
+  private prevStakingActive = true;
+  private prevMode: OperatingMode = 'simulation';
+  private lastBlockProducedHeight = 0;
+  private lastBlockProducedAtMs = 0;
+  private eventSeq = 0;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+
+  // Dedicated zero-restart Mobile Companion HTTPS (TLS 1.3) server + hardened UDP Discovery responder
+  private companionHttpsServer: https.Server | null = null;
+  private companionListenPort: number | null = null;
+  private listenerStartPromise: Promise<{ ok: boolean; port: number | null; error?: string }> | null = null;
+  private lanDiscoverySocket: dgram.Socket | null = null;
+  private companionListenerError: string | null = null;
+
+  constructor(engine: OrchestratorEngine, mainListenPort: number) {
+    this.engine = engine;
+    this.mainListenPort = mainListenPort;
+    const userDataDir = engine.getState().storageIsolation.resolvedUserDataDir;
+    this.configPath = path.join(userDataDir, 'companion-interop.json');
+    this.tlsConfigPath = path.join(userDataDir, 'companion-tls.json');
+    this.config = this.loadOrInitConfig();
+    this.seedBaselineFromState(engine.getState());
+    this.startWatchers();
+
+    if (this.config.allowMobileLanAccess) {
+      void this.startDedicatedCompanionListener();
+    }
+  }
+
+  public dispose(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (this.keepaliveTimer) {
+      clearInterval(this.keepaliveTimer);
+      this.keepaliveTimer = null;
+    }
+    this.stopDedicatedCompanionListener();
+    this.terminateAllSseClients();
+  }
+
+  private terminateAllSseClients(): void {
+    for (const client of Array.from(this.sseClients)) {
+      this.sseClients.delete(client);
+      try {
+        client.res.end();
+      } catch {
+        // ignore closed sockets
+      }
+      try {
+        client.res.destroy();
+      } catch {
+        // ignore closed sockets
+      }
+    }
+    this.sseClients.clear();
+  }
+
+  private ensureCompanionTlsIdentity(tailscaleMagicDns: string | null = null): CompanionTlsIdentity {
+    const now = Date.now();
+    const minRemainingMs = 30 * 24 * 60 * 60 * 1000;
+    if (this.companionTlsIdentity && this.companionTlsIdentity.notAfterMs - now > minRemainingMs) {
+      return this.companionTlsIdentity;
+    }
+
+    // Attempt to hydrate persisted TLS cert + DPAPI-protected private key
+    try {
+      if (fs.existsSync(this.tlsConfigPath)) {
+        const parsed = JSON.parse(
+          fs.readFileSync(this.tlsConfigPath, 'utf8')
+        ) as Partial<PersistedCompanionTlsFile>;
+        if (parsed && parsed.schemaVersion === 1 && typeof parsed.certPem === 'string') {
+          let recoveredKeyPem: string | null = null;
+          let shouldResealWithV2Entropy = false;
+          if (
+            typeof parsed.dpapiProtectedKeyBase64 === 'string' &&
+            parsed.dpapiProtectedKeyBase64.trim().length > 0
+          ) {
+            const unsealed = dpapiUnprotectUtf8WithMeta(parsed.dpapiProtectedKeyBase64);
+            if (unsealed) {
+              recoveredKeyPem = unsealed.value;
+              shouldResealWithV2Entropy = unsealed.usedLegacyNullEntropy;
+            }
+          } else if (
+            process.platform !== 'win32' &&
+            typeof parsed.privateKeyPem === 'string' &&
+            parsed.privateKeyPem.trim().length > 0
+          ) {
+            recoveredKeyPem = parsed.privateKeyPem;
+          }
+
+          if (recoveredKeyPem) {
+            const x509 = new crypto.X509Certificate(parsed.certPem);
+            const notAfterMs = Date.parse(x509.validTo);
+            if (Number.isFinite(notAfterMs) && notAfterMs - now > minRemainingMs) {
+              const fingerprintSha256 = computeCertLeafFingerprintSha256(parsed.certPem);
+              this.companionTlsIdentity = {
+                certPem: parsed.certPem,
+                privateKeyPem: recoveredKeyPem,
+                fingerprintSha256,
+                notAfterMs,
+              };
+              if (shouldResealWithV2Entropy && process.platform === 'win32') {
+                const resealedBlob = dpapiProtectUtf8(recoveredKeyPem);
+                if (resealedBlob) {
+                  const resealedPayload: PersistedCompanionTlsFile = {
+                    schemaVersion: 1,
+                    certPem: parsed.certPem,
+                    dpapiProtectedKeyBase64: resealedBlob,
+                    privateKeyPem: null,
+                    fingerprintSha256,
+                    createdAt:
+                      typeof parsed.createdAt === 'string'
+                        ? parsed.createdAt
+                        : new Date().toISOString(),
+                    notAfter: new Date(notAfterMs).toISOString(),
+                  };
+                  writeJsonAtomically(this.tlsConfigPath, resealedPayload, 'companion-tls.json');
+                }
+              }
+              return this.companionTlsIdentity;
+            }
+          }
+        }
+      }
+    } catch {
+      // Regenerate fresh self-signed TLS identity below
+    }
+
+    const generated = generateSelfSignedCompanionTlsIdentity(
+      this.config.nodeId,
+      tailscaleMagicDns ?? cachedTailscaleMagicDns.dnsName
+    );
+    this.companionTlsIdentity = generated;
+
+    // Seal private key with Windows DPAPI on win32; refuse writing plaintext private key to disk on win32
+    let dpapiBlob: string | null = null;
+    let diskPrivateKey: string | null = null;
+    if (process.platform === 'win32') {
+      dpapiBlob = dpapiProtectUtf8(generated.privateKeyPem);
+      if (!dpapiBlob) {
+        console.error(
+          '[ML-PoolOps] Windows DPAPI sealing unavailable for companion TLS private key; keeping TLS identity ephemeral in memory.'
+        );
+      }
+    } else {
+      diskPrivateKey = generated.privateKeyPem;
+    }
+
+    if (dpapiBlob || diskPrivateKey) {
+      const payload: PersistedCompanionTlsFile = {
+        schemaVersion: 1,
+        certPem: generated.certPem,
+        dpapiProtectedKeyBase64: dpapiBlob,
+        privateKeyPem: dpapiBlob ? null : diskPrivateKey,
+        fingerprintSha256: generated.fingerprintSha256,
+        createdAt: new Date().toISOString(),
+        notAfter: new Date(generated.notAfterMs).toISOString(),
+      };
+      writeJsonAtomically(this.tlsConfigPath, payload, 'companion-tls.json');
+    }
+
+    return generated;
+  }
+
+  public getCertFingerprintSha256(): string {
+    return this.ensureCompanionTlsIdentity(cachedTailscaleMagicDns.dnsName).fingerprintSha256;
+  }
+
+  private createCompanionOnlyApp(): Express {
+    const companionApp = express();
+    companionApp.disable('x-powered-by');
+    companionApp.use(express.json({ limit: '256kb' }));
+    companionApp.use((req, res, next) => {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+      if (!isAllowedCompanionHostHeader(req.headers.host)) {
+        res.status(403).json({
+          schema_version: 1,
+          error: 'Forbidden Host header on companion listener.',
+        });
+        return;
+      }
+      next();
+    });
+    this.mountPoolOpsV1Endpoints(companionApp, true);
+    // Reject every non-/api/poolops/v1 route explicitly so desktop HUD & vault are NEVER exposed
+    companionApp.use((_req, res) => {
+      res.status(404).json({
+        schema_version: 1,
+        error: 'Only /api/poolops/v1/* companion endpoints are served on this listener.',
+      });
+    });
+    companionApp.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+      if (res.headersSent) return;
+      const errObj = err as { type?: string; status?: number } | null;
+      if (errObj?.type === 'entity.parse.failed') {
+        res.status(400).json({ schema_version: 1, error: 'Malformed JSON request body.' });
+        return;
+      }
+      if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
+        res.status(413).json({ schema_version: 1, error: 'Request payload exceeds 256 KB limit.' });
+        return;
+      }
+      res.status(500).json({ schema_version: 1, error: 'Internal companion server error.' });
+    });
+    return companionApp;
+  }
+
+  public async startDedicatedCompanionListener(): Promise<{ ok: boolean; port: number | null; error?: string }> {
+    if (this.companionHttpsServer && this.companionListenPort !== null) {
+      return { ok: true, port: this.companionListenPort };
+    }
+    if (this.listenerStartPromise) {
+      return this.listenerStartPromise;
+    }
+
+    this.listenerStartPromise = (async () => {
+      try {
+        this.companionListenerError = null;
+        const preferredPort = this.mainListenPort === 3000 ? 3001 : this.mainListenPort + 1;
+        const targetPort = await findFreeCompanionPort(preferredPort);
+        const tlsIdentity = this.ensureCompanionTlsIdentity(cachedTailscaleMagicDns.dnsName);
+        const app = this.createCompanionOnlyApp();
+
+        return await new Promise<{ ok: boolean; port: number | null; error?: string }>((resolve) => {
+          const server = https.createServer(
+            {
+              key: tlsIdentity.privateKeyPem,
+              cert: tlsIdentity.certPem,
+              minVersion: 'TLSv1.3',
+            },
+            app
+          );
+          server.once('error', (err) => {
+            this.companionListenerError = sanitizeCompanionErrorMessage(
+              err instanceof Error ? err.message : '',
+              'Unable to start mobile companion HTTPS listener.'
+            );
+            this.companionHttpsServer = null;
+            this.companionListenPort = null;
+            resolve({ ok: false, port: null, error: this.companionListenerError });
+          });
+          server.listen(targetPort, '0.0.0.0', () => {
+            this.companionHttpsServer = server;
+            this.companionListenPort = targetPort;
+            this.startLanDiscoveryResponder(targetPort);
+            resolve({ ok: true, port: targetPort });
+          });
+        });
+      } finally {
+        this.listenerStartPromise = null;
+      }
+    })();
+
+    return this.listenerStartPromise;
+  }
+
+  public stopDedicatedCompanionListener(): void {
+    if (this.lanDiscoverySocket) {
+      try {
+        this.lanDiscoverySocket.close();
+      } catch {
+        // ignore
+      }
+      this.lanDiscoverySocket = null;
+    }
+    // Immediately close all active SSE streams attached to the dedicated listener
+    for (const client of Array.from(this.sseClients)) {
+      if (client.isDedicatedListener) {
+        this.sseClients.delete(client);
+        try {
+          client.res.end();
+        } catch {
+          // ignore
+        }
+        try {
+          client.res.destroy();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (this.companionHttpsServer) {
+      const srv = this.companionHttpsServer;
+      this.companionHttpsServer = null;
+      try {
+        srv.closeAllConnections?.();
+      } catch {
+        // ignore
+      }
+      try {
+        srv.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.companionListenPort = null;
+  }
+
+  private startLanDiscoveryResponder(companionPort: number): void {
+    if (this.lanDiscoverySocket) return;
+    try {
+      const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+      sock.on('error', () => {
+        // Non-fatal if UDP port 41235 is busy or restricted by firewall
+        try {
+          sock.close();
+        } catch {
+          // ignore
+        }
+        if (this.lanDiscoverySocket === sock) {
+          this.lanDiscoverySocket = null;
+        }
+      });
+      sock.on('message', (msg, rinfo) => {
+        // Drop non-RFC1918 / non-Tailscale / non-loopback sources immediately
+        if (!isPrivateOrTailscaleIpv4(rinfo.address)) return;
+        if (msg.length > 128) return;
+        const text = msg.toString('utf8').trim();
+        if (!text.startsWith(LAN_DISCOVERY_PROBE_MAGIC)) return;
+
+        // Global & per-IP rate limiting to defeat UDP amplification/flooding
+        const now = Date.now();
+        if (now >= this.udpGlobalRateBucket.resetAtMs) {
+          this.udpGlobalRateBucket = { count: 1, resetAtMs: now + 10_000 };
+        } else {
+          this.udpGlobalRateBucket.count += 1;
+          if (this.udpGlobalRateBucket.count > 20) return;
+        }
+        pruneRateLimitMap(this.udpDiscoveryRateLimits, now);
+        const ipBucket = this.udpDiscoveryRateLimits.get(rinfo.address);
+        if (!ipBucket || now >= ipBucket.resetAtMs) {
+          this.udpDiscoveryRateLimits.set(rinfo.address, { count: 1, resetAtMs: now + 10_000 });
+        } else {
+          ipBucket.count += 1;
+          if (ipBucket.count > 4) return;
+        }
+
+        const urls = detectCompanionBaseUrls(companionPort, null, true);
+        const preferredLan = urls.find((u) => u.kind === 'lan') || urls.find((u) => u.kind === 'tailscale');
+        // Never leak private tailscale_url or pair_code_active oracle in unauthenticated UDP replies
+        const reply = JSON.stringify({
+          proto: 'ML_POOLOPS_V1',
+          node_id: this.config.nodeId,
+          label: this.config.label,
+          port: companionPort,
+          base_url: preferredLan?.url || '',
+        });
+        const buf = Buffer.from(reply, 'utf8');
+        sock.send(buf, 0, buf.length, rinfo.port, rinfo.address, () => {});
+      });
+      sock.bind(LAN_DISCOVERY_UDP_PORT, '0.0.0.0');
+      this.lanDiscoverySocket = sock;
+    } catch {
+      this.lanDiscoverySocket = null;
+    }
+  }
+
+  public getEffectiveCompanionPort(): number {
+    return this.companionListenPort ?? this.mainListenPort;
+  }
+
+  public isDedicatedListenerRunning(): boolean {
+    return this.companionHttpsServer !== null && this.companionListenPort !== null;
+  }
+
+  public getPreferredExternalBaseUrl(): string | null {
+    if (!this.config.allowMobileLanAccess && !cachedTailscaleMagicDns.dnsName) return null;
+    const candidates = detectCompanionBaseUrls(
+      this.getEffectiveCompanionPort(),
+      cachedTailscaleMagicDns.dnsName,
+      this.isDedicatedListenerRunning()
+    );
+    const nonLoopback = candidates.find(
+      (c) => (c.kind === 'tailscale' || c.kind === 'lan') && c.url.startsWith('https://')
+    );
+    return nonLoopback?.url || null;
+  }
+
+  public generateOneTimePairCode(): ActivePairCode {
+    const now = Date.now();
+    this.pairCodeFailedAttempts = 0;
+    this.activePairCode = {
+      code: generateSixDigitPairCode(),
+      bootstrapToken: generateBootstrapPairingToken(),
+      createdAtMs: now,
+      expiresAtMs: now + 180_000, // 3 minutes
+    };
+    return this.activePairCode;
+  }
+
+  public getActivePairCode(): ActivePairCode | null {
+    if (!this.activePairCode) return null;
+    if (Date.now() >= this.activePairCode.expiresAtMs) {
+      this.activePairCode = null;
+      return null;
+    }
+    return this.activePairCode;
+  }
+
+  private loadOrInitConfig(): PersistedCompanionConfig {
+    try {
+      if (fs.existsSync(this.configPath)) {
+        const parsed = JSON.parse(
+          fs.readFileSync(this.configPath, 'utf8')
+        ) as Partial<PersistedCompanionConfig>;
+        if (parsed && parsed.schemaVersion === 1 && typeof parsed.nodeId === 'string') {
+          const hashedTokens: PersistedHashedCompanionDeviceToken[] = [];
+          let needsMigrationSave = false;
+
+          if (Array.isArray(parsed.hashedTokens)) {
+            for (const item of parsed.hashedTokens.slice(0, MAX_PAIRED_DEVICE_TOKENS)) {
+              if (
+                item &&
+                typeof item === 'object' &&
+                typeof item.tokenHashSha256 === 'string' &&
+                /^[0-9a-f]{64}$/i.test(item.tokenHashSha256)
+              ) {
+                hashedTokens.push({
+                  id: typeof item.id === 'string' && item.id ? item.id.slice(0, 64) : crypto.randomUUID(),
+                  tokenHashSha256: item.tokenHashSha256.toLowerCase(),
+                  maskedToken:
+                    typeof item.maskedToken === 'string' &&
+                    item.maskedToken &&
+                    !item.maskedToken.includes('mlpo_live_')
+                      ? item.maskedToken.slice(0, 32)
+                      : maskTokenFingerprint(item.tokenHashSha256),
+                  scope: 'read:telemetry',
+                  label:
+                    typeof item.label === 'string' && item.label.trim()
+                      ? item.label.trim().slice(0, 64)
+                      : 'Paired Companion',
+                  createdAt:
+                    typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
+                  lastUsedAt: typeof item.lastUsedAt === 'string' ? item.lastUsedAt : null,
+                });
+              }
+            }
+          }
+
+          // Migrate legacy single DPAPI/plaintext token seamlessly into SHA-256 hashed storage
+          let legacyToken: string | null = null;
+          if (
+            typeof parsed.dpapiProtectedTokenBase64 === 'string' &&
+            parsed.dpapiProtectedTokenBase64.trim().length > 0
+          ) {
+            legacyToken = dpapiUnprotectUtf8(parsed.dpapiProtectedTokenBase64);
+            needsMigrationSave = true;
+          } else if (typeof parsed.token === 'string' && parsed.token.trim().length > 0) {
+            legacyToken = parsed.token.trim();
+            needsMigrationSave = true;
+          }
+          if (legacyToken) {
+            const hash = sha256Hex(legacyToken);
+            if (!hashedTokens.some((t) => t.tokenHashSha256 === hash)) {
+              hashedTokens.push({
+                id: 'migrated-legacy-device',
+                tokenHashSha256: hash,
+                maskedToken: maskTokenFingerprint(hash),
+                scope: 'read:telemetry',
+                label: 'Migrated Companion Device',
+                createdAt:
+                  typeof parsed.createdAt === 'string' ? parsed.createdAt : new Date().toISOString(),
+                lastUsedAt: null,
+              });
+            }
+          }
+
+          const hydrated: PersistedCompanionConfig = {
+            schemaVersion: 1,
+            nodeId: sanitizeNodeId(parsed.nodeId),
+            label:
+              typeof parsed.label === 'string' && parsed.label.trim()
+                ? parsed.label.trim().slice(0, 64)
+                : 'ML-PoolOps Desktop',
+            token: null,
+            dpapiProtectedTokenBase64: null,
+            hashedTokens: hashedTokens.slice(-MAX_PAIRED_DEVICE_TOKENS),
+            createdAt:
+              typeof parsed.createdAt === 'string' ? parsed.createdAt : new Date().toISOString(),
+            revokedAt: typeof parsed.revokedAt === 'string' ? parsed.revokedAt : null,
+            allowMobileLanAccess: parsed.allowMobileLanAccess === true,
+            customWatchlist: Array.isArray(parsed.customWatchlist)
+              ? parsed.customWatchlist.slice(0, MAX_CUSTOM_WATCHLIST_ENTRIES)
+              : [],
+          };
+
+          if (needsMigrationSave) {
+            this.saveConfig(hydrated);
+          }
+          return hydrated;
+        }
+      }
+    } catch {
+      // Back up corrupt companion-interop.json before initializing fresh config
+      try {
+        if (fs.existsSync(this.configPath)) {
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+          fs.copyFileSync(this.configPath, `${this.configPath}.bak.${stamp}`);
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+
+    const fresh: PersistedCompanionConfig = {
+      schemaVersion: 1,
+      nodeId: defaultNodeId(),
+      label: 'ML-PoolOps Desktop',
+      token: null,
+      dpapiProtectedTokenBase64: null,
+      hashedTokens: [],
+      createdAt: new Date().toISOString(),
+      revokedAt: null,
+      allowMobileLanAccess: false,
+      customWatchlist: [],
+    };
+    this.saveConfig(fresh);
+    return fresh;
+  }
+
+  private saveConfig(cfg: PersistedCompanionConfig): void {
+    const diskPayload: PersistedCompanionConfig = {
+      schemaVersion: 1,
+      nodeId: sanitizeNodeId(cfg.nodeId),
+      label: cfg.label,
+      // Zero plaintext or recoverable Bearer tokens on disk — only SHA-256 device hashes!
+      token: null,
+      dpapiProtectedTokenBase64: null,
+      hashedTokens: cfg.hashedTokens.slice(-MAX_PAIRED_DEVICE_TOKENS),
+      createdAt: cfg.createdAt,
+      revokedAt: cfg.revokedAt,
+      allowMobileLanAccess: cfg.allowMobileLanAccess,
+      customWatchlist: cfg.customWatchlist.slice(0, MAX_CUSTOM_WATCHLIST_ENTRIES),
+    };
+    writeJsonAtomically(this.configPath, diskPayload, 'companion-interop.json');
+  }
+
+  public async getPairingInfo(baseUrlOverride?: string): Promise<{
+    ok: true;
+    nodeId: string;
+    label: string;
+    active: boolean;
+    pairedDeviceCount: number;
+    createdAt: string;
+    revokedAt: string | null;
+    maskedToken: string;
+    token: string | null;
+    certFingerprintSha256: string;
+    defaultBaseUrl: string;
+    listenPort: number;
+    bindHost: string;
+    allowMobileLanAccess: boolean;
+    listenerRunning: boolean;
+    lanDiscoveryActive: boolean;
+    listenerError: string | null;
+    pairCode: string | null;
+    pairCodeExpiresAtMs: number | null;
+    detectedBaseUrls: DetectedCompanionUrl[];
+    pairingUri: string | null;
+    legacyPairingUri: string | null;
+    pairingQrDataUrl: string | null;
+  }> {
+    const tailscaleDns = await probeTailscaleMagicDns();
+    const effectivePort = this.getEffectiveCompanionPort();
+    const dedicatedRunning = this.isDedicatedListenerRunning();
+    const detectedBaseUrls = detectCompanionBaseUrls(effectivePort, tailscaleDns, dedicatedRunning);
+    const preferredUrl =
+      detectedBaseUrls[0]?.url || `${dedicatedRunning ? 'https' : 'http'}://127.0.0.1:${effectivePort}`;
+    const cleanBase = sanitizeCompanionBaseUrl(baseUrlOverride, preferredUrl, {
+      requireHttpsNonLoopback: true,
+    });
+    const certFingerprintSha256 = this.getCertFingerprintSha256();
+    const isTailscaleCaHost = (() => {
+      try {
+        return TAILSCALE_DNS_RE.test(new URL(cleanBase).hostname.toLowerCase());
+      } catch {
+        return false;
+      }
+    })();
+    const uriCertPin = isTailscaleCaHost ? undefined : certFingerprintSha256;
+
+    const pairCodeObj = this.getActivePairCode();
+    // Never embed or re-expose any live mlpo_live_ Bearer token!
+    // Pairing URIs carry only a short-lived 3-min single-use bootstrap token (mlpo_pair_...) + TLS leaf cert pin.
+    const pairingUri = pairCodeObj
+      ? buildPairingUri({
+          scheme: 'mintlayeraio',
+          baseUrl: cleanBase,
+          token: pairCodeObj.bootstrapToken,
+          nodeId: this.config.nodeId,
+          label: this.config.label,
+          certFingerprintSha256: uriCertPin,
+        })
+      : null;
+    const legacyPairingUri = pairCodeObj
+      ? buildPairingUri({
+          scheme: 'mlsurveillance',
+          baseUrl: cleanBase,
+          token: pairCodeObj.bootstrapToken,
+          nodeId: this.config.nodeId,
+          label: this.config.label,
+          certFingerprintSha256: uriCertPin,
+        })
+      : null;
+    const pairingQrDataUrl = pairingUri ? await renderQrDataUrlSafe(pairingUri) : null;
+
+    const pairedCount = this.config.hashedTokens.length;
+    const active = pairedCount > 0;
+    const latestMasked =
+      pairedCount > 0
+        ? pairedCount === 1
+          ? this.config.hashedTokens[0].maskedToken
+          : `${this.config.hashedTokens[pairedCount - 1].maskedToken} (+${pairedCount - 1})`
+        : this.config.revokedAt
+          ? 'Revoked'
+          : 'Not Paired';
+
+    return {
+      ok: true,
+      nodeId: this.config.nodeId,
+      label: this.config.label,
+      active,
+      pairedDeviceCount: pairedCount,
+      createdAt: this.config.createdAt,
+      revokedAt: this.config.revokedAt,
+      maskedToken: latestMasked,
+      // Never return any standalone cleartext Bearer token in status snapshots
+      token: null,
+      certFingerprintSha256,
+      defaultBaseUrl: cleanBase,
+      listenPort: effectivePort,
+      bindHost: dedicatedRunning ? '0.0.0.0' : '127.0.0.1',
+      allowMobileLanAccess: this.config.allowMobileLanAccess,
+      listenerRunning: dedicatedRunning,
+      lanDiscoveryActive: this.lanDiscoverySocket !== null,
+      listenerError: this.companionListenerError,
+      pairCode: pairCodeObj?.code ?? null,
+      pairCodeExpiresAtMs: pairCodeObj?.expiresAtMs ?? null,
+      detectedBaseUrls,
+      pairingUri,
+      legacyPairingUri,
+      pairingQrDataUrl,
+    };
+  }
+
+  public async setAllowMobileLanAccess(enabled: boolean): Promise<{ ok: boolean; error?: string }> {
+    this.config = {
+      ...this.config,
+      allowMobileLanAccess: enabled,
+    };
+    this.saveConfig(this.config);
+    if (enabled) {
+      const started = await this.startDedicatedCompanionListener();
+      if (!started.ok) {
+        return { ok: false, error: started.error };
+      }
+      if (!this.getActivePairCode()) {
+        this.generateOneTimePairCode();
+      }
+      return { ok: true };
+    } else {
+      this.stopDedicatedCompanionListener();
+      this.activePairCode = null;
+      this.pairCodeFailedAttempts = 0;
+      return { ok: true };
+    }
+  }
+
+  public rotateToken(label?: string): void {
+    this.config = {
+      ...this.config,
+      label: label?.trim() ? label.trim().slice(0, 64) : this.config.label,
+      token: null,
+      dpapiProtectedTokenBase64: null,
+      hashedTokens: [],
+      createdAt: new Date().toISOString(),
+      revokedAt: null,
+    };
+    this.activePairCode = null;
+    this.pairCodeFailedAttempts = 0;
+    this.saveConfig(this.config);
+    // Immediately disconnect all live SSE streams so rotated/old tokens cannot remain connected
+    this.terminateAllSseClients();
+    // Issue a fresh 3-minute one-time pairing bootstrap session so the operator can re-pair immediately
+    this.generateOneTimePairCode();
+  }
+
+  public revokeToken(): void {
+    this.config = {
+      ...this.config,
+      token: null,
+      dpapiProtectedTokenBase64: null,
+      hashedTokens: [],
+      revokedAt: new Date().toISOString(),
+    };
+    this.activePairCode = null;
+    this.pairCodeFailedAttempts = 0;
+    this.saveConfig(this.config);
+    this.terminateAllSseClients();
+  }
+
+  public handlePairCodeExchange = (
+    req: Request,
+    res: Response,
+    isDedicatedListener = false
+  ): void => {
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    if (!contentType.includes('application/json')) {
+      res.status(415).json({
+        schema_version: 1,
+        ok: false,
+        error: 'Content-Type must be application/json.',
+      });
+      return;
+    }
+
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    pruneRateLimitMap(this.pairExchangeRateLimits, now);
+    const bucket = this.pairExchangeRateLimits.get(ip);
+    if (!bucket || now >= bucket.resetAtMs) {
+      this.pairExchangeRateLimits.set(ip, { count: 1, resetAtMs: now + 120_000 });
+    } else {
+      bucket.count += 1;
+      if (bucket.count > 5) {
+        const retrySec = Math.max(1, Math.ceil((bucket.resetAtMs - now) / 1000));
+        res.setHeader('Retry-After', String(retrySec));
+        res.status(429).json({
+          schema_version: 1,
+          ok: false,
+          error: 'Too many pairing code attempts. Wait 2 minutes and generate a new code on PC.',
+        });
+        return;
+      }
+    }
+
+    const activeCode = this.getActivePairCode();
+    const reqBody = (req.body ?? {}) as {
+      code?: unknown;
+      bootstrap_token?: unknown;
+      bootstrapToken?: unknown;
+      token?: unknown;
+      device_label?: unknown;
+      label?: unknown;
+    };
+    const suppliedCode = String(reqBody.code ?? '')
+      .replace(/\D+/g, '')
+      .trim();
+    const suppliedBootstrap = String(
+      reqBody.bootstrap_token ?? reqBody.bootstrapToken ?? reqBody.token ?? ''
+    ).trim();
+
+    if (!activeCode) {
+      res.status(401).json({
+        schema_version: 1,
+        ok: false,
+        error: 'No active pairing code on ML-PoolOps. Click "New 6-Digit Code" on your PC.',
+      });
+      return;
+    }
+
+    const timingSafeMatch = (expected: string, supplied: string): boolean => {
+      if (!expected || !supplied) return false;
+      const expectedBuf = Buffer.from(expected, 'utf8');
+      const suppliedBuf = Buffer.from(supplied, 'utf8');
+      if (expectedBuf.length !== suppliedBuf.length) return false;
+      return crypto.timingSafeEqual(expectedBuf, suppliedBuf);
+    };
+
+    const matchedCode = suppliedCode.length > 0 && timingSafeMatch(activeCode.code, suppliedCode);
+    const matchedBootstrap =
+      suppliedBootstrap.length > 0 && timingSafeMatch(activeCode.bootstrapToken, suppliedBootstrap);
+
+    if (!matchedCode && !matchedBootstrap) {
+      this.pairCodeFailedAttempts += 1;
+      if (this.pairCodeFailedAttempts >= MAX_PAIR_CODE_GLOBAL_FAILURES) {
+        this.activePairCode = null;
+        this.pairCodeFailedAttempts = 0;
+        res.status(401).json({
+          schema_version: 1,
+          ok: false,
+          error: 'Pairing code invalidated after too many failed attempts. Generate a new 6-digit code on ML-PoolOps.',
+        });
+        return;
+      }
+      res.status(401).json({
+        schema_version: 1,
+        ok: false,
+        error: 'Incorrect pairing code or bootstrap token.',
+      });
+      return;
+    }
+
+    // Consume single-use bootstrap credential immediately and mint a per-device read:telemetry token
+    this.activePairCode = null;
+    this.pairCodeFailedAttempts = 0;
+
+    const issuedToken = generateCompanionToken();
+    const deviceLabelRaw =
+      typeof reqBody.device_label === 'string'
+        ? reqBody.device_label
+        : typeof reqBody.label === 'string'
+          ? reqBody.label
+          : String(req.headers['x-poolops-client'] || 'Mintlayer AIO');
+    const sanitizedDeviceLabel =
+      deviceLabelRaw
+        .replace(/[\r\n\x00-\x1f\x7f]+/g, ' ')
+        .trim()
+        .slice(0, 64) || 'Mintlayer AIO';
+    const deviceRecord: PersistedHashedCompanionDeviceToken = {
+      id: crypto.randomUUID(),
+      tokenHashSha256: sha256Hex(issuedToken),
+      maskedToken: maskTokenFingerprint(sha256Hex(issuedToken)),
+      scope: 'read:telemetry',
+      label: sanitizedDeviceLabel,
+      createdAt: new Date().toISOString(),
+      lastUsedAt: null,
+    };
+
+    this.config = {
+      ...this.config,
+      token: null,
+      dpapiProtectedTokenBase64: null,
+      hashedTokens: [...this.config.hashedTokens, deviceRecord].slice(-MAX_PAIRED_DEVICE_TOKENS),
+      revokedAt: null,
+    };
+    this.saveConfig(this.config);
+
+    const hostHeader = String(req.headers.host || '').trim();
+    const isEncryptedSocket =
+      isDedicatedListener ||
+      req.secure ||
+      Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+    const isTsHost = (() => {
+      try {
+        return hostHeader ? TAILSCALE_DNS_RE.test(new URL(`https://${hostHeader}`).hostname.toLowerCase()) : false;
+      } catch {
+        return false;
+      }
+    })();
+    const isLoopbackHost = LOOPBACK_HOST_HEADER_RE.test(hostHeader);
+    // Never downgrade *.ts.net (behind tailscale serve TLS) or non-loopback hosts to cleartext http://
+    const proto = isEncryptedSocket || isTsHost || !isLoopbackHost ? 'https' : 'http';
+    const fallbackBase =
+      this.getPreferredExternalBaseUrl() ||
+      `${this.isDedicatedListenerRunning() ? 'https' : 'http'}://127.0.0.1:${this.getEffectiveCompanionPort()}`;
+    const resolvedBase = sanitizeCompanionBaseUrl(
+      hostHeader ? `${proto}://${hostHeader}` : undefined,
+      fallbackBase,
+      { requireHttpsNonLoopback: true }
+    );
+
+    const includeSelfSignedPin = isDedicatedListener || !isTsHost;
+    const certFp = includeSelfSignedPin ? this.getCertFingerprintSha256() : '';
+
+    res.json({
+      schema_version: 1,
+      ok: true,
+      node_id: this.config.nodeId,
+      label: this.config.label,
+      token: issuedToken,
+      scope: 'read:telemetry',
+      base_url: resolvedBase,
+      ...(certFp ? { cert_fingerprint_sha256: certFp, fp: certFp } : {}),
+    });
+  };
+
+  public verifyBearerAuth = (req: Request, res: Response, next: NextFunction): void => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    pruneRateLimitMap(this.rateLimits, now);
+    const bucket = this.rateLimits.get(ip);
+    if (!bucket || now >= bucket.resetAtMs) {
+      this.rateLimits.set(ip, { count: 1, resetAtMs: now + 60_000 });
+    } else {
+      bucket.count += 1;
+      if (bucket.count > 120) {
+        const retrySec = Math.max(1, Math.ceil((bucket.resetAtMs - now) / 1000));
+        res.setHeader('Retry-After', String(retrySec));
+        res.status(429).json({
+          schema_version: 1,
+          error: 'Rate limit exceeded for /api/poolops/v1.',
+          retry_after_seconds: retrySec,
+        });
+        return;
+      }
+    }
+
+    const authHeader = String(req.headers.authorization || '').trim();
+    const supplied = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+
+    if (this.config.hashedTokens.length === 0 || !supplied) {
+      res.status(401).json({
+        schema_version: 1,
+        error: 'Unauthorized. Provide a valid ML-PoolOps Bearer token.',
+      });
+      return;
+    }
+
+    const suppliedHashBuf = crypto.createHash('sha256').update(supplied, 'utf8').digest();
+    let matchedRecord: PersistedHashedCompanionDeviceToken | null = null;
+    for (const entry of this.config.hashedTokens) {
+      const expectedBuf = Buffer.from(entry.tokenHashSha256, 'hex');
+      if (expectedBuf.length === 32 && crypto.timingSafeEqual(expectedBuf, suppliedHashBuf)) {
+        matchedRecord = entry;
+      }
+    }
+
+    if (!matchedRecord) {
+      res.status(401).json({
+        schema_version: 1,
+        error: 'Bearer token is invalid or has been revoked.',
+      });
+      return;
+    }
+
+    res.locals.companionToken = matchedRecord;
+    next();
+  };
+
+  public mountPoolOpsV1Endpoints(targetApp: Express, isDedicatedListener = false): void {
+    // Reject browser cross-origin / fetch-metadata requests on all /api/poolops/v1/* endpoints
+    // (native mobile clients like Mintlayer AIO OkHttp do not send Origin or Sec-Fetch-Site headers)
+    targetApp.use('/api/poolops/v1', (req, res, next) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Pragma', 'no-cache');
+      if (req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined) {
+        res.status(403).json({
+          schema_version: 1,
+          ok: false,
+          error: 'Browser Origin / Sec-Fetch-Site requests are forbidden on /api/poolops/v1.',
+        });
+        return;
+      }
+      next();
+    });
+
+    // 1-time 6-digit code / QR bootstrap exchange (unauthenticated, strictly rate-limited 5 tries / 2 min)
+    targetApp.post('/api/poolops/v1/pair/exchange', (req, res) => {
+      this.handlePairCodeExchange(req, res, isDedicatedListener);
+    });
+
+    // All telemetry, watchlist, and cold-decommission routes require scoped Bearer auth
+    targetApp.use('/api/poolops/v1', (req, res, next) => {
+      if (req.path === '/pair/exchange') {
+        next();
+        return;
+      }
+      this.verifyBearerAuth(req, res, next);
+    });
+
+    targetApp.get('/api/poolops/v1/health', (_req, res) => {
+      res.json(this.buildHealthPayload());
+    });
+
+    targetApp.get('/api/poolops/v1/pools', (_req, res) => {
+      res.json(this.buildPoolsPayload());
+    });
+
+    targetApp.get('/api/poolops/v1/events/stream', (req, res) => {
+      this.handleSseStream(req, res, isDedicatedListener);
+    });
+
+    targetApp.get('/api/poolops/v1/watchlist', (_req, res) => {
+      res.json(this.buildWatchlistBundle());
+    });
+
+    // Enforce strictly read-only read:telemetry scope on paired mobile tokens
+    targetApp.post('/api/poolops/v1/watchlist/import', (_req, res) => {
+      res.status(403).json({
+        schema_version: 1,
+        ok: false,
+        error:
+          'Companion Bearer token scope is strictly read:telemetry (read-only). Mutating watchlist imports are disabled.',
+      });
+    });
+
+    targetApp.post('/api/poolops/v1/cold-decommission/broadcast', async (req, res) => {
+      try {
+        if (this.engine.getState().mode !== 'mainnet') {
+          res.status(409).json({
+            schema_version: 1,
+            ok: false,
+            error:
+              'Cold-decommission broadcast is blocked while ML-PoolOps is in Simulation Mode. Switch to Live Mainnet first.',
+          });
+          return;
+        }
+        const body = (req.body ?? {}) as {
+          signed_tx_hex?: unknown;
+          signedTxHex?: unknown;
+          expectedPoolId?: unknown;
+          expected_pool_id?: unknown;
+          pool_id?: unknown;
+          poolId?: unknown;
+          broadcast_nonce?: unknown;
+          broadcastNonce?: unknown;
+          nonce?: unknown;
+        };
+        const headerNonce = String(req.headers['x-poolops-decommission-nonce'] || '').trim();
+        const bodyNonce = String(
+          body.broadcast_nonce ?? body.broadcastNonce ?? body.nonce ?? ''
+        ).trim();
+        const broadcastNonce = headerNonce || bodyNonce;
+        if (!broadcastNonce || !BROADCAST_NONCE_RE.test(broadcastNonce)) {
+          res.status(403).json({
+            schema_version: 1,
+            ok: false,
+            error:
+              'Missing or invalid single-use cold-decommission broadcast nonce (X-PoolOps-Decommission-Nonce / broadcast_nonce). Read-only telemetry tokens cannot broadcast transactions alone.',
+          });
+          return;
+        }
+        const rawHex = String(body.signed_tx_hex ?? body.signedTxHex ?? '')
+          .trim()
+          .replace(/^0x/i, '');
+        if (
+          rawHex.length < 20 ||
+          rawHex.length > MAX_SIGNED_TX_HEX_LEN ||
+          rawHex.length % 2 !== 0 ||
+          !/^[0-9a-fA-F]+$/.test(rawHex)
+        ) {
+          res.status(400).json({
+            schema_version: 1,
+            ok: false,
+            error:
+              'Signed transaction must be an even-length hexadecimal string (20 to 200,000 chars).',
+          });
+          return;
+        }
+        const expectedPoolIdRaw =
+          body.expectedPoolId ?? body.expected_pool_id ?? body.poolId ?? body.pool_id;
+        const expectedPoolId =
+          typeof expectedPoolIdRaw === 'string' && expectedPoolIdRaw.trim()
+            ? expectedPoolIdRaw.trim()
+            : undefined;
+        const result = await this.engine.broadcastSignedTransaction(rawHex, {
+          expectedPoolId,
+          requirePendingMatch: true,
+          broadcastNonce,
+          requireBroadcastNonce: true,
+        });
+        if (!result.ok) {
+          const errStr = sanitizeCompanionErrorMessage(
+            result.error,
+            'Cold-decommission broadcast rejected.'
+          );
+          const status = /nonce/i.test(errStr) ? 403 : 400;
+          res.status(status).json({ schema_version: 1, ok: false, error: errStr });
+          return;
+        }
+        res.json({ schema_version: 1, ...result });
+      } catch {
+        res.status(500).json({
+          schema_version: 1,
+          ok: false,
+          error: 'Cold-decommission broadcast failed unexpectedly.',
+        });
+      }
+    });
+  }
+
+  public buildHealthPayload(): Record<string, unknown> {
+    const st: OrchestratorState = this.engine.getState();
+    const nowMs = Date.now();
+    const isMainnet = st.mode === 'mainnet';
+    const dt = st.dashboardTelemetry;
+    const rg = st.resourceGuard;
+
+    const nodeDaemonReachable = isMainnet
+      ? Boolean(dt.nodeHealth.nodeDaemonReachable)
+      : Boolean(st.startupController.nodePhase.running);
+    const walletDaemonReachable = isMainnet
+      ? Boolean(dt.nodeHealth.walletDaemonReachable || st.liveDaemonWallet.daemonReachable)
+      : Boolean(st.startupController.walletPhase.running);
+    const nodeRunning = isMainnet
+      ? nodeDaemonReachable || walletDaemonReachable
+      : Boolean(st.startupController.nodePhase.running);
+
+    const rawSyncPct = st.sharedNodeDaemon.syncProgressPct;
+    const syncPct = isMainnet ? (nodeDaemonReachable ? rawSyncPct : 0) : rawSyncPct;
+    const isIbd = isMainnet
+      ? dt.nodeHealth.isInitialBlockDownload !== null
+        ? dt.nodeHealth.isInitialBlockDownload
+        : !nodeDaemonReachable
+      : dt.nodeHealth.isInitialBlockDownload !== null
+        ? dt.nodeHealth.isInitialBlockDownload
+        : syncPct < 90;
+    const isSynced = isMainnet
+      ? nodeDaemonReachable && isIbd === false && syncPct >= 99.5
+      : syncPct >= 99.5 && st.startupController.nodePhase.syncedToTip;
+
+    const peerCount = isMainnet
+      ? nodeDaemonReachable
+        ? (st.watchdogStatus.peerCount ?? st.safeguards.peerFirewall.activePeerCount ?? 0)
+        : 0
+      : (st.watchdogStatus.peerCount ?? st.safeguards.peerFirewall.activePeerCount ?? 0);
+    const bestHeight = isMainnet
+      ? (dt.networkPulse.currentHeight || st.benchmark.liveChainHeight || st.sharedNodeDaemon.chainHeight || 0)
+      : (st.benchmark.liveChainHeight ?? st.sharedNodeDaemon.chainHeight ?? st.simBlockHeight);
+    const activePoolsOperated = st.pools.filter(
+      (p) => p.state === 'STAKING_ACTIVE' || p.state === 'OVERSATURATED_HOLD'
+    ).length;
+    const livePoolsNeedingSigning = st.pools.filter(
+      (p) =>
+        p.state !== 'CREATING_POOL' &&
+        p.state !== 'SWEPT_COMPLETE' &&
+        p.state !== 'UNBONDING_LOCK' &&
+        p.state !== 'DECOMMISSIONING'
+    ).length;
+    const walletLocked = isMainnet ? Boolean(st.liveDaemonWallet.walletLocked) : false;
+    const stakingEnabled = isMainnet
+      ? walletDaemonReachable &&
+        st.liveDaemonWallet.stakingStatus === 'staking' &&
+        !walletLocked &&
+        activePoolsOperated > 0
+      : st.startupController.stakingPhase.stakingStatusResult === 'Staking' && activePoolsOperated > 0;
+    const totalStakeMl = st.pools.reduce((acc, p) => acc + (p.effectiveBalanceMl || 0), 0);
+    const networkStakeMl = st.benchmark.liveNetworkStakeMl || NETWORK_STAKE_FALLBACK_ML;
+    const expectedBlocks7d =
+      networkStakeMl > 0
+        ? Number(((totalStakeMl / networkStakeMl) * (7 * 720)).toFixed(2))
+        : 0;
+    const tipLagSeconds = isSynced ? 0 : Math.max(30, Math.round((100 - syncPct) * 6));
+    const lowPeers = peerCount < st.safeguards.peerFirewall.minHealthyPeers;
+    const clockDriftWarn = st.safeguards.clockDrift.alertActive;
+    const diskBrake = st.resourceGuard.lowDiskBrake.emergencyBrakeActive;
+
+    let status: 'HEALTHY' | 'SYNCING' | 'DEGRADED' | 'STAKING_PAUSED' | 'OFFLINE' = 'HEALTHY';
+    if (!nodeRunning) {
+      status = 'OFFLINE';
+    } else if (!isSynced) {
+      status = 'SYNCING';
+    } else if ((walletLocked || !stakingEnabled) && livePoolsNeedingSigning > 0) {
+      status = 'STAKING_PAUSED';
+    } else if (walletLocked || lowPeers || clockDriftWarn || diskBrake) {
+      status = 'DEGRADED';
+    }
+
+    const walletLiquidMl = isMainnet
+      ? st.liveDaemonWallet.confirmedSpendableMl || 0
+      : st.vault.stagingVaultBalanceMl || 0;
+    const walletPendingRewardsMl = st.pools.reduce(
+      (acc, p) => acc + (p.selfDelegation?.pendingRewardsMl || 0),
+      0
+    );
+    const parsedLastBlockMs = dt.networkPulse.lastBlockTimestamp
+      ? Date.parse(dt.networkPulse.lastBlockTimestamp)
+      : NaN;
+    const bestBlockTimestampSec = Number.isFinite(parsedLastBlockMs)
+      ? Math.floor(parsedLastBlockMs / 1000)
+      : Math.floor(nowMs / 1000) - tipLagSeconds;
+
+    const rawNodeVer = (st.sharedNodeDaemon.version || '').trim();
+    const nodeVersion = /^mintlayer-core\b/i.test(rawNodeVer)
+      ? rawNodeVer
+      : `mintlayer-core ${rawNodeVer || 'unknown'}`;
+    const indexerTotalPools = Math.max(
+      dt.rpcIndexer.indexerTotalTrackedPools,
+      dt.rpcIndexer.indexerFreshPoolCount + dt.rpcIndexer.indexerStalePoolCount
+    );
+
+    return {
+      schema_version: 1,
+      timestamp_ms: nowMs,
+      node_id: this.config.nodeId,
+      network: st.mode === 'mainnet' ? 'mainnet' : 'simulation',
+      node_version: nodeVersion,
+      poolops_version: st.fullStackUpdater.appSelfUpdate.currentAppVersion || 'v1.4.4',
+      sync: {
+        is_synced: isSynced,
+        sync_progress_pct: Number(syncPct.toFixed(2)),
+        is_initial_block_download: isIbd,
+        best_block_height: bestHeight,
+        best_block_id: '',
+        best_block_timestamp_sec: bestBlockTimestampSec,
+        tip_lag_seconds: tipLagSeconds,
+        peer_count: peerCount,
+      },
+      staking: {
+        staking_enabled: stakingEnabled,
+        active_pools_operated: activePoolsOperated,
+        wallet_locked: walletLocked,
+        last_block_produced_height: this.lastBlockProducedHeight,
+        last_block_produced_at_ms: this.lastBlockProducedAtMs,
+        blocks_produced_24h: dt.fleetYield.blocks24h,
+        blocks_produced_7d: dt.fleetYield.blocks7d,
+        blocks_produced_30d: dt.fleetYield.blocks30d,
+        expected_blocks_7d: expectedBlocks7d,
+        uptime_seconds: dt.nodeHealth.uptimeSeconds || Math.floor((nowMs - this.startedAtMs) / 1000),
+      },
+      telemetry: {
+        node_daemon_reachable: nodeDaemonReachable,
+        wallet_daemon_reachable: walletDaemonReachable,
+        wallet_liquid_ml: Number(walletLiquidMl.toFixed(4)),
+        wallet_pending_rewards_ml: Number(walletPendingRewardsMl.toFixed(4)),
+        network_pulse: {
+          current_height: dt.networkPulse.currentHeight || bestHeight,
+          target_block_time_sec: dt.networkPulse.targetBlockTimeSeconds,
+          observed_avg_block_time_sec: dt.networkPulse.observedAvgBlockTimeSeconds,
+          last_block_timestamp: dt.networkPulse.lastBlockTimestamp,
+          sample_count: dt.networkPulse.sampleCount,
+        },
+        fleet_yield: {
+          active_pool_count: dt.fleetYield.activePoolCount,
+          total_pledge_ml: dt.fleetYield.totalPledgeMl,
+          total_delegated_ml: Number(
+            (dt.fleetYield.totalSelfDelegatedMl + dt.fleetYield.totalExternalDelegatedMl).toFixed(4)
+          ),
+          total_fleet_stake_ml: dt.fleetYield.totalFleetStakeMl,
+          blocks_24h: dt.fleetYield.blocks24h,
+          blocks_7d: dt.fleetYield.blocks7d,
+          blocks_30d: dt.fleetYield.blocks30d,
+          est_daily_yield_ml: dt.fleetYield.estDailyYieldMl,
+          est_monthly_yield_ml: dt.fleetYield.estMonthlyYieldMl,
+        },
+        harvest_queue: {
+          eligible_pool_count: dt.harvestQueue.eligiblePoolCount,
+          next_batch_count: dt.harvestQueue.nextBatchCount,
+          remaining_after_next_batch: dt.harvestQueue.remainingAfterNextBatch,
+          in_mempool_cooldown_count: dt.harvestQueue.inMempoolCooldownCount,
+          max_per_tick: dt.harvestQueue.maxPerTick,
+          last_harvest_at: dt.harvestQueue.lastHarvestAt,
+          total_auto_harvested_ml: dt.harvestQueue.totalAutoHarvestedMl,
+          next_autopilot_sync_in_sec: dt.harvestQueue.nextAutopilotSyncInSeconds,
+        },
+        rpc_indexer: {
+          wallet_rpc_last_latency_ms: dt.rpcIndexer.walletRpcLastLatencyMs,
+          wallet_rpc_avg_latency_ms: dt.rpcIndexer.walletRpcAvgLatencyMs,
+          wallet_rpc_error_count: dt.rpcIndexer.walletRpcErrorCount,
+          node_rpc_last_latency_ms: dt.rpcIndexer.nodeRpcLastLatencyMs,
+          indexer_fresh_pools: dt.rpcIndexer.indexerFreshPoolCount,
+          indexer_stale_pools: dt.rpcIndexer.indexerStalePoolCount,
+          indexer_total_pools: indexerTotalPools,
+          indexer_429_count: dt.rpcIndexer.indexer429Count,
+          indexer_error_count: dt.rpcIndexer.indexerErrorCount,
+        },
+        pc_safety: {
+          active_tier: rg.hardwareLimit.activeTier,
+          active_pools: rg.hardwareLimit.currentActivePools,
+          max_safe_pools: rg.hardwareLimit.maxSafePools,
+          global_hard_cap: rg.hardwareLimit.globalHardCapPools,
+          ram_used_pct: rg.metrics.ramUsedPct,
+          ram_used_gb: rg.metrics.ramUsedGb,
+          ram_total_gb: rg.metrics.ramTotalGb,
+          ram_pressure_gate_pct: rg.hardwareLimit.liveRamPressureBrakePct,
+          ram_pressure_blocked: rg.hardwareLimit.liveRamPressureBlocked,
+          ssd_free_gb: rg.metrics.ssdFreeGb,
+          low_disk_brake_active: rg.lowDiskBrake.emergencyBrakeActive,
+          low_disk_threshold_gb: rg.lowDiskBrake.emergencyThresholdGb,
+        },
+        anomalies: dt.anomalies.slice(0, 8).map((a) => ({
+          id: a.id,
+          severity: a.severity,
+          title: a.title,
+          detail: a.detail,
+          pool_id: a.poolId || '',
+        })),
+        core_upgrade: {
+          installed_version: st.configSync?.coreUpdater?.installedVersion ?? rawNodeVer,
+          node_daemon_version: st.configSync?.coreUpdater?.nodeDaemonVersion ?? null,
+          wallet_daemon_version: st.configSync?.coreUpdater?.walletDaemonVersion ?? null,
+          target_version:
+            st.configSync?.coreUpdater?.v150UpgradeReadiness?.targetVersion ?? 'v1.5.0',
+          activation_block_height:
+            st.configSync?.coreUpdater?.v150UpgradeReadiness?.activationBlockHeight ?? 806_500,
+          blocks_remaining:
+            st.configSync?.coreUpdater?.v150UpgradeReadiness?.blocksRemaining ?? null,
+          upgrade_required:
+            st.configSync?.coreUpdater?.v150UpgradeReadiness?.upgradeRequired ?? false,
+          is_core_v150_compatible:
+            st.configSync?.coreUpdater?.v150UpgradeReadiness?.isCoreV150OrNewer ?? true,
+          daemon_version_skew: st.configSync?.coreUpdater?.daemonVersionSkewDetected ?? false,
+          daemon_version_skew_critical:
+            st.configSync?.coreUpdater?.daemonVersionSkewCritical ?? false,
+          headline: st.configSync?.coreUpdater?.v150UpgradeReadiness?.headline ?? '',
+        },
+      },
+      status,
+    };
+  }
+
+  public buildPoolsPayload(): Record<string, unknown> {
+    const st = this.engine.getState();
+    const nowMs = Date.now();
+    const isMainnet = st.mode === 'mainnet';
+    const dt = st.dashboardTelemetry;
+    const nodeDaemonReachable = isMainnet
+      ? Boolean(dt.nodeHealth.nodeDaemonReachable)
+      : Boolean(st.startupController.nodePhase.running);
+    const rawSyncPct = st.sharedNodeDaemon.syncProgressPct;
+    const syncPct = isMainnet ? (nodeDaemonReachable ? rawSyncPct : 0) : rawSyncPct;
+    const isIbd = isMainnet
+      ? dt.nodeHealth.isInitialBlockDownload !== null
+        ? dt.nodeHealth.isInitialBlockDownload
+        : !nodeDaemonReachable
+      : dt.nodeHealth.isInitialBlockDownload !== null
+        ? dt.nodeHealth.isInitialBlockDownload
+        : syncPct < 90;
+    const isSynced = isMainnet
+      ? nodeDaemonReachable && isIbd === false && syncPct >= 99.5
+      : syncPct >= 99.5 && st.startupController.nodePhase.syncedToTip;
+    const peerCount = isMainnet
+      ? nodeDaemonReachable
+        ? (st.watchdogStatus.peerCount ?? st.safeguards.peerFirewall.activePeerCount ?? 0)
+        : 0
+      : (st.watchdogStatus.peerCount ?? st.safeguards.peerFirewall.activePeerCount ?? 0);
+    const lowPeers = peerCount < st.safeguards.peerFirewall.minHealthyPeers;
+    const activeHeight = isMainnet
+      ? st.sharedNodeDaemon.chainHeight || st.benchmark.liveChainHeight || 0
+      : st.simBlockHeight || 0;
+    const blockSubsidyMl = getBlockRewardMl(activeHeight);
+    // Report the actual staking operator address (hot staking key), NEVER mainWalletDepositAddress (harvest payout destination)
+    const harvestDestLower = (st.vault.mainWalletDepositAddress || '').trim().toLowerCase();
+    const rawOperatorAddress = isMainnet
+      ? st.liveDaemonWallet.primaryDepositAddress || ''
+      : st.vault.keys.find((k) => k.role === 'hot_staking')?.publicAddress || '';
+    const operatorAddress =
+      rawOperatorAddress && rawOperatorAddress.trim().toLowerCase() !== harvestDestLower
+        ? rawOperatorAddress.trim()
+        : '';
+
+    const pools = st.pools.map((p: StakingPool) => {
+      const isDecomm =
+        p.state === 'DECOMMISSIONING' ||
+        p.state === 'UNBONDING_LOCK' ||
+        p.state === 'SWEPT_COMPLETE';
+      const costPerBlockMl = p.costPerBlockMl || 0;
+      const totalStakedMl = Number((p.totalStakeMl || 0).toFixed(4));
+      const operatorPledgeMl = Number((p.pledgeMl + (p.compoundedPledgeRewardsMl || 0)).toFixed(4));
+      const effectiveBalanceMl = computeEffectivePoolBalanceMl(operatorPledgeMl, totalStakedMl);
+      const computedSatPct =
+        totalStakedMl > 0
+          ? computePoolSaturationPercent(totalStakedMl)
+          : Number((p.saturationPct || 0).toFixed(2));
+      const effectiveYieldEfficiencyRatio = computeEffectiveYieldEfficiencyRatio(
+        operatorPledgeMl,
+        totalStakedMl
+      );
+      const effectiveApy = computePoolEffectiveApyPercent({
+        blockSubsidyMl,
+        costPerBlockMl,
+        marginRatioPct: p.marginRatioPct || 0,
+        yieldDilutionPct: p.yieldDilutionPct || 0,
+        liveNetworkStakeMl: st.benchmark.liveNetworkStakeMl,
+        isDecommissioned: isDecomm,
+      });
+
+      const healthFlags: string[] = [];
+      if (p.state === 'PAUSED_MAINTENANCE') healthFlags.push('STAKING_DISABLED');
+      if (isDecomm) healthFlags.push('DECOMMISSIONED');
+      if (!isDecomm && (costPerBlockMl >= blockSubsidyMl || effectiveApy === 0)) {
+        healthFlags.push('ZERO_YIELD');
+      } else if (!isDecomm && blockSubsidyMl > 0 && costPerBlockMl >= blockSubsidyMl * 0.5) {
+        healthFlags.push('HIGH_COST');
+      }
+      if (computedSatPct >= 85) healthFlags.push('NEAR_SATURATION');
+      if (lowPeers) healthFlags.push('LOW_PEERS');
+      if (!isSynced) healthFlags.push('TIP_LAGGING');
+
+      const delegatedBalance = Number(
+        ((p.selfDelegation?.stakedMl || 0) + (p.externalDelegatedMl || 0)).toFixed(4)
+      );
+
+      return {
+        pool_id: p.poolAddress || p.id,
+        pool_name: p.label,
+        role: 'OPERATED',
+        operator_address: operatorAddress,
+        decommission_destination: p.coldDecommissionAddress || st.vault.coldDecommissionAddress || '',
+        vrf_public_key: '',
+        is_decommissioned: isDecomm,
+        status_label: p.state,
+        total_staked_ml: totalStakedMl,
+        effective_balance_ml: effectiveBalanceMl,
+        operator_pledge_ml: operatorPledgeMl,
+        delegated_balance_ml: delegatedBalance,
+        margin_percent: Number((p.marginRatioPct || 0).toFixed(2)),
+        cost_per_block_ml: Number((p.costPerBlockMl || 0).toFixed(4)),
+        effective_apy_percent: effectiveApy,
+        effective_yield_efficiency_ratio: effectiveYieldEfficiencyRatio,
+        saturation_pct: computedSatPct,
+        saturation_percent: computedSatPct,
+        delegator_count: p.externalDelegatedMl > 0 ? 2 : p.selfDelegation?.enabled ? 1 : 0,
+        blocks_produced_24h: Math.min(p.blocksSigned || 0, Math.max(0, Math.round((p.blocksSigned || 0) / 7))),
+        blocks_produced_7d: p.blocksSigned || 0,
+        rewards_earned_24h_ml: Number((p.selfDelegation?.pendingRewardsMl || 0).toFixed(4)),
+        last_parameter_change_height: 0,
+        health_flags: healthFlags,
+      };
+    });
+
+    return {
+      schema_version: 1,
+      timestamp_ms: nowMs,
+      pools,
+    };
+  }
+
+  public buildWatchlistBundle(): PoolOpsWatchlistBundleV1 {
+    const st = this.engine.getState();
+    const seen = new Set<string>();
+    const entries: PoolOpsWatchlistEntryV1[] = [];
+
+    const pushUnique = (entry: PoolOpsWatchlistEntryV1) => {
+      const key = entry.identifier.trim();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      entries.push({ ...entry, identifier: key });
+    };
+
+    for (const p of st.pools) {
+      if (p.poolAddress) {
+        pushUnique({
+          identifier: p.poolAddress,
+          kind: 'STAKING_POOL',
+          nickname: p.label,
+          category: 'Staking Pool',
+          notes: `Operated pool (${Math.round(p.pledgeMl).toLocaleString()} ML pledge)`,
+          alerts_enabled: true,
+          min_alert_amount_ml: 25_000,
+        });
+      }
+      if (p.selfDelegation?.delegationId) {
+        pushUnique({
+          identifier: p.selfDelegation.delegationId,
+          kind: 'DELEGATION',
+          nickname: `${p.label} Self-Delegation`,
+          category: 'Staking Pool',
+          notes: `Self-delegation slot on ${p.label}`,
+          alerts_enabled: true,
+          min_alert_amount_ml: 5_000,
+        });
+      }
+    }
+
+    if (st.vault.mainWalletDepositAddress) {
+      pushUnique({
+        identifier: st.vault.mainWalletDepositAddress,
+        kind: 'WALLET_ADDRESS',
+        nickname: 'PoolOps Main Harvest Wallet',
+        category: 'Staking Pool',
+        notes: 'Destination for swept staking rewards',
+        alerts_enabled: true,
+        min_alert_amount_ml: 5_000,
+      });
+    }
+
+    if (st.vault.coldDecommissionAddress) {
+      pushUnique({
+        identifier: st.vault.coldDecommissionAddress,
+        kind: 'WALLET_ADDRESS',
+        nickname: 'PoolOps Cold Decommission Dest',
+        category: 'Staking Pool',
+        notes: 'Cold storage destination for decommissioned pool pledges',
+        alerts_enabled: true,
+        min_alert_amount_ml: 5_000,
+      });
+    }
+
+    for (const custom of this.config.customWatchlist) {
+      pushUnique(custom);
+    }
+
+    return {
+      schema_version: 1,
+      exported_at_ms: Date.now(),
+      source: 'ml-poolops',
+      network: st.mode === 'mainnet' ? 'mainnet' : 'simulation',
+      entries,
+      watchdog_thresholds: {
+        margin_delta_percent: 0.25,
+        cost_per_block_delta_ml: 1.0,
+        delegation_surge_ml: 25_000,
+        saturation_warn_percent: 85.0,
+        tip_lag_warn_seconds: 180,
+      },
+    };
+  }
+
+  public importWatchlistBundle(body: unknown): {
+    ok: boolean;
+    imported_count: number;
+    total_entries: number;
+    error?: string;
+  } {
+    if (!body || typeof body !== 'object') {
+      return { ok: false, imported_count: 0, total_entries: this.config.customWatchlist.length, error: 'Invalid JSON payload.' };
+    }
+    const rawEntries = (body as { entries?: unknown }).entries;
+    if (!Array.isArray(rawEntries)) {
+      return { ok: false, imported_count: 0, total_entries: this.config.customWatchlist.length, error: 'Missing entries array.' };
+    }
+
+    const byId = new Map<string, PoolOpsWatchlistEntryV1>();
+    for (const existing of this.config.customWatchlist) {
+      byId.set(existing.identifier, existing);
+    }
+
+    let imported = 0;
+    for (const item of rawEntries.slice(0, MAX_CUSTOM_WATCHLIST_ENTRIES)) {
+      if (!item || typeof item !== 'object') continue;
+      const o = item as Record<string, unknown>;
+      const identifier = String(o.identifier || '').trim().slice(0, 128);
+      if (!identifier) continue;
+      if (byId.size >= MAX_CUSTOM_WATCHLIST_ENTRIES && !byId.has(identifier)) continue;
+      const rawKind = String(o.kind || 'WALLET_ADDRESS').toUpperCase();
+      const kind: PoolOpsWatchlistEntryV1['kind'] =
+        rawKind === 'STAKING_POOL' || rawKind === 'DELEGATION' ? rawKind : 'WALLET_ADDRESS';
+      byId.set(identifier, {
+        identifier,
+        kind,
+        nickname: String(o.nickname || identifier.slice(0, 14)).trim().slice(0, 80),
+        category: String(o.category || 'Staking Pool').trim().slice(0, 48),
+        notes: String(o.notes || '').trim().slice(0, 280),
+        alerts_enabled: o.alerts_enabled !== false,
+        min_alert_amount_ml: Number.isFinite(Number(o.min_alert_amount_ml))
+          ? Math.max(0, Number(o.min_alert_amount_ml))
+          : 5_000,
+      });
+      imported += 1;
+    }
+
+    this.config = {
+      ...this.config,
+      customWatchlist: Array.from(byId.values()).slice(0, MAX_CUSTOM_WATCHLIST_ENTRIES),
+    };
+    this.saveConfig(this.config);
+
+    return {
+      ok: true,
+      imported_count: imported,
+      total_entries: this.config.customWatchlist.length,
+    };
+  }
+
+  public handleSseStream = (req: Request, res: Response, isDedicatedListener = false): void => {
+    // Evict any stale/destroyed SSE handles before checking capacity
+    for (const existing of Array.from(this.sseClients)) {
+      if (existing.res.writableEnded || existing.res.destroyed) {
+        this.sseClients.delete(existing);
+      }
+    }
+    if (this.sseClients.size >= MAX_SSE_CLIENTS) {
+      res.status(429).json({
+        schema_version: 1,
+        error: 'Maximum concurrent SSE companion streams reached.',
+      });
+      return;
+    }
+
+    req.socket?.setKeepAlive(true, 15_000);
+    req.socket?.setTimeout(0);
+
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const typesQuery = typeof req.query.types === 'string' ? req.query.types.trim().slice(0, 256) : '';
+    const parsedTypes = typesQuery
+      ? typesQuery
+          .split(',')
+          .map((t) => t.trim().toLowerCase())
+          .filter((t): t is PoolOpsSseEventV1['event_type'] =>
+            ALLOWED_SSE_EVENT_TYPES.has(t as PoolOpsSseEventV1['event_type'])
+          )
+      : [];
+    const allowedTypes = parsedTypes.length > 0 ? new Set(parsedTypes) : null;
+
+    const lastEventId = sanitizeSseEventId(
+      req.headers['last-event-id'] || (typeof req.query.since_id === 'string' ? req.query.since_id : '')
+    );
+
+    let startIdx = 0;
+    if (lastEventId) {
+      const found = this.eventRing.findIndex((e) => e.event_id === lastEventId);
+      startIdx = found >= 0 ? found + 1 : this.eventRing.length;
+    } else {
+      startIdx = Math.max(0, this.eventRing.length - 10);
+    }
+
+    for (let i = startIdx; i < this.eventRing.length; i += 1) {
+      const ev = this.eventRing[i];
+      if (!allowedTypes || allowedTypes.has(ev.event_type)) {
+        if (!this.writeSseFrame(res, ev)) {
+          try {
+            res.destroy();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+      }
+    }
+
+    if (res.writableEnded || res.destroyed) return;
+    const clientId = crypto.randomUUID();
+    res.write(`: connected node_id=${sanitizeNodeId(this.config.nodeId)} client_id=${clientId}\n\n`);
+
+    const client = { clientId, res, types: allowedTypes, isDedicatedListener };
+    this.sseClients.add(client);
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      this.sseClients.delete(client);
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', () => {
+      cleanup();
+      try {
+        res.destroy();
+      } catch {
+        // ignore
+      }
+    });
+  };
+
+  private writeSseFrame(res: Response, ev: PoolOpsSseEventV1): boolean {
+    if (res.writableEnded || res.destroyed || res.writableLength > MAX_SSE_BUFFER_BYTES) {
+      return false;
+    }
+    try {
+      const safeId = sanitizeSseEventId(ev.event_id) || 'evt_0';
+      const safeType = String(ev.event_type || 'event').replace(/[\r\n\x00-\x1f\x7f]+/g, '');
+      res.write(`id: ${safeId}\n`);
+      res.write(`event: ${safeType}\n`);
+      res.write(`data: ${JSON.stringify(ev)}\n\n`);
+      return res.writableLength <= MAX_SSE_BUFFER_BYTES;
+    } catch {
+      return false;
+    }
+  }
+
+  private emitEvent(partial: Omit<PoolOpsSseEventV1, 'schema_version' | 'event_id' | 'timestamp_ms'>): void {
+    const st = this.engine.getState();
+    const height = st.benchmark.liveChainHeight ?? st.sharedNodeDaemon.chainHeight ?? st.simBlockHeight;
+    this.eventSeq += 1;
+    const ev: PoolOpsSseEventV1 = {
+      schema_version: 1,
+      event_id: `evt_${height}_${String(this.eventSeq).padStart(4, '0')}`,
+      timestamp_ms: Date.now(),
+      ...partial,
+    };
+    this.eventRing.push(ev);
+    if (this.eventRing.length > 200) {
+      this.eventRing.splice(0, this.eventRing.length - 200);
+    }
+    for (const client of Array.from(this.sseClients)) {
+      if (!client.types || client.types.has(ev.event_type)) {
+        const ok = this.writeSseFrame(client.res, ev);
+        if (!ok) {
+          this.sseClients.delete(client);
+          try {
+            client.res.destroy();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  }
+
+  private seedBaselineFromState(st: OrchestratorState): void {
+    this.prevMode = st.mode;
+    this.prevPoolSnapshot.clear();
+    this.seenAuditLogIds.clear();
+    for (const log of st.auditLogs) {
+      this.seenAuditLogIds.add(log.id);
+    }
+    for (const p of st.pools) {
+      this.prevPoolSnapshot.set(p.poolAddress || p.id, {
+        state: p.state,
+        marginPct: p.marginRatioPct,
+        costPerBlockMl: p.costPerBlockMl,
+        delegatedMl: p.externalDelegatedMl + (p.selfDelegation?.stakedMl || 0),
+        blocksSigned: p.blocksSigned,
+      });
+    }
+    this.prevStakingActive =
+      st.mode === 'mainnet'
+        ? st.liveDaemonWallet.stakingStatus === 'staking' && !st.liveDaemonWallet.walletLocked
+        : st.startupController.stakingPhase.stakingStatusResult === 'Staking';
+  }
+
+  private startWatchers(): void {
+    this.pollTimer = setInterval(() => {
+      this.diffOrchestratorState();
+    }, 3000);
+    this.pollTimer.unref?.();
+
+    this.keepaliveTimer = setInterval(() => {
+      for (const client of Array.from(this.sseClients)) {
+        if (
+          client.res.writableEnded ||
+          client.res.destroyed ||
+          client.res.writableLength > MAX_SSE_BUFFER_BYTES
+        ) {
+          this.sseClients.delete(client);
+          try {
+            client.res.destroy();
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+        try {
+          client.res.write(`: keepalive ${Date.now()}\n\n`);
+        } catch {
+          this.sseClients.delete(client);
+          try {
+            client.res.destroy();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }, 20_000);
+    this.keepaliveTimer.unref?.();
+  }
+
+  private diffOrchestratorState(): void {
+    const st = this.engine.getState();
+
+    // Reset diff baseline cleanly on Simulation <-> Mainnet mode switches so synthetic events never bleed into Mainnet SSE
+    if (st.mode !== this.prevMode) {
+      if (st.mode === 'mainnet') {
+        this.eventRing.length = 0;
+      }
+      this.seedBaselineFromState(st);
+      return;
+    }
+
+    // Suppress synthetic Simulation Mode alerts from being pushed to paired Mainnet mobile companions
+    if (st.mode !== 'mainnet') {
+      this.seedBaselineFromState(st);
+      return;
+    }
+
+    const stakingNow =
+      st.liveDaemonWallet.daemonReachable &&
+      st.liveDaemonWallet.stakingStatus === 'staking' &&
+      !st.liveDaemonWallet.walletLocked;
+    if (this.prevStakingActive && !stakingNow && st.pools.length > 0) {
+      const stopReason = st.liveDaemonWallet.walletLocked
+        ? 'wallet locked'
+        : !st.liveDaemonWallet.daemonReachable
+          ? 'wallet-rpc-daemon unreachable'
+          : st.liveDaemonWallet.stakingStatus || 'paused';
+      this.emitEvent({
+        event_type: 'staking_stopped',
+        severity: 'CRITICAL',
+        pool_id: '',
+        wallet_address: st.vault.mainWalletDepositAddress || '',
+        delegation_id: '',
+        tx_hash: '',
+        direction: '',
+        amount_ml: 0,
+        previous_value: 1,
+        new_value: 0,
+        title: 'Staking Paused on ML-PoolOps Node',
+        message: `Node ${this.config.nodeId} stopped live Mainnet staking (${stopReason}).`,
+      });
+    }
+    this.prevStakingActive = stakingNow;
+
+    const currentPoolKeys = new Set<string>();
+    const liveTipHeight =
+      st.dashboardTelemetry.networkPulse.currentHeight ||
+      st.benchmark.liveChainHeight ||
+      st.sharedNodeDaemon.chainHeight ||
+      0;
+
+    for (const p of st.pools) {
+      const poolKey = p.poolAddress || p.id;
+      currentPoolKeys.add(poolKey);
+      const delegatedNow = p.externalDelegatedMl + (p.selfDelegation?.stakedMl || 0);
+      const prev = this.prevPoolSnapshot.get(poolKey);
+      if (prev) {
+        if (
+          prev.state !== p.state &&
+          (p.state === 'DECOMMISSIONING' || p.state === 'UNBONDING_LOCK')
+        ) {
+          const awaitingColdSig = p.state === 'DECOMMISSIONING';
+          this.emitEvent({
+            event_type: 'pool_decommissioned',
+            severity: 'CRITICAL',
+            pool_id: poolKey,
+            wallet_address: p.coldDecommissionAddress || st.vault.coldDecommissionAddress || '',
+            delegation_id: p.selfDelegation?.delegationId || '',
+            tx_hash: '',
+            direction: 'UNBONDING',
+            amount_ml: p.pledgeMl,
+            previous_value: p.pledgeMl,
+            new_value: 0,
+            title: awaitingColdSig
+              ? `Action Required: Sign Cold Decommission (${p.label})`
+              : `Pool Decommissioned: ${p.label}`,
+            message: awaitingColdSig
+              ? `${poolKey} is ready to decommission -> ${p.coldDecommissionAddress}. Open Wallets & Keys Vault on ML-PoolOps and scan the QR code with Mintlayer AIO Cold Decommission Vault to sign & broadcast.`
+              : `${poolKey} entered ${p.state}. Pledge returns to ${p.coldDecommissionAddress}.`,
+          });
+        }
+
+        if (Math.abs(p.marginRatioPct - prev.marginPct) >= 0.25) {
+          this.emitEvent({
+            event_type: 'pool_margin_changed',
+            severity: 'HIGH',
+            pool_id: poolKey,
+            wallet_address: '',
+            delegation_id: '',
+            tx_hash: '',
+            direction: p.marginRatioPct > prev.marginPct ? 'INCREASE' : 'DECREASE',
+            amount_ml: 0,
+            previous_value: prev.marginPct,
+            new_value: p.marginRatioPct,
+            title: `Pool Margin Updated (${p.label})`,
+            message: `Margin moved from ${prev.marginPct}% to ${p.marginRatioPct}%.`,
+          });
+        }
+
+        if (Math.abs(p.costPerBlockMl - prev.costPerBlockMl) >= 1.0) {
+          this.emitEvent({
+            event_type: 'pool_cost_changed',
+            severity: 'MEDIUM',
+            pool_id: poolKey,
+            wallet_address: '',
+            delegation_id: '',
+            tx_hash: '',
+            direction: p.costPerBlockMl > prev.costPerBlockMl ? 'INCREASE' : 'DECREASE',
+            amount_ml: 0,
+            previous_value: prev.costPerBlockMl,
+            new_value: p.costPerBlockMl,
+            title: `Pool Cost/Block Updated (${p.label})`,
+            message: `Cost per block moved from ${prev.costPerBlockMl} ML to ${p.costPerBlockMl} ML.`,
+          });
+        }
+
+        const dlgDelta = delegatedNow - prev.delegatedMl;
+        if (Math.abs(dlgDelta) >= 25_000) {
+          const isInflow = dlgDelta > 0;
+          this.emitEvent({
+            event_type: 'delegation_surge',
+            severity: 'HIGH',
+            pool_id: poolKey,
+            wallet_address: '',
+            delegation_id: p.selfDelegation?.delegationId || '',
+            tx_hash: '',
+            direction: isInflow ? 'INFLOW' : 'UNBONDING',
+            amount_ml: Math.abs(dlgDelta),
+            previous_value: prev.delegatedMl,
+            new_value: delegatedNow,
+            title: `${isInflow ? 'Delegation Inflow' : 'Large Pool Unbonding'} (${p.label})`,
+            message: `Delegated stake ${isInflow ? 'increased' : 'dropped'} by ${Math.round(Math.abs(dlgDelta)).toLocaleString()} ML.`,
+          });
+        }
+
+        if (p.blocksSigned > prev.blocksSigned) {
+          const deltaBlocks = p.blocksSigned - prev.blocksSigned;
+          this.lastBlockProducedHeight = liveTipHeight;
+          this.lastBlockProducedAtMs = Date.now();
+          this.emitEvent({
+            event_type: 'block_produced',
+            severity: 'INFO',
+            pool_id: poolKey,
+            wallet_address: st.vault.mainWalletDepositAddress || '',
+            delegation_id: '',
+            tx_hash: '',
+            direction: 'REWARD',
+            amount_ml: 0,
+            previous_value: prev.blocksSigned,
+            new_value: p.blocksSigned,
+            title: `Block Produced by ${p.label}`,
+            message: `Signed ${deltaBlocks} new block(s) (total ${p.blocksSigned}).`,
+          });
+        }
+      }
+
+      this.prevPoolSnapshot.set(poolKey, {
+        state: p.state,
+        marginPct: p.marginRatioPct,
+        costPerBlockMl: p.costPerBlockMl,
+        delegatedMl: delegatedNow,
+        blocksSigned: p.blocksSigned,
+      });
+    }
+
+    // Prune pool keys no longer present
+    for (const key of Array.from(this.prevPoolSnapshot.keys())) {
+      if (!currentPoolKeys.has(key)) {
+        this.prevPoolSnapshot.delete(key);
+      }
+    }
+
+    for (const log of st.auditLogs.slice(0, 10)) {
+      if (this.seenAuditLogIds.has(log.id)) continue;
+      this.seenAuditLogIds.add(log.id);
+      if (log.category === 'watchdog' && (log.severity === 'warning' || log.severity === 'critical')) {
+        this.emitNodeLagFromAudit(log);
+      }
+    }
+    if (this.seenAuditLogIds.size > 500) {
+      this.seenAuditLogIds = new Set(st.auditLogs.map((l) => l.id));
+    }
+  }
+
+  private emitNodeLagFromAudit(log: AuditLogEntry): void {
+    this.emitEvent({
+      event_type: 'node_lag',
+      severity: log.severity === 'critical' ? 'CRITICAL' : 'HIGH',
+      pool_id: log.poolId || '',
+      wallet_address: '',
+      delegation_id: '',
+      tx_hash: '',
+      direction: '',
+      amount_ml: 0,
+      previous_value: null,
+      new_value: null,
+      title: log.summary,
+      message: log.detail,
+    });
+  }
+}
+
+export function registerPoolOpsCompanionRoutes(
+  app: Express,
+  engine: OrchestratorEngine,
+  listenPort: number
+): PoolOpsCompanionService {
+  const companion = new PoolOpsCompanionService(engine, listenPort);
+
+  // Mount /api/poolops/v1/* on main localhost app (so `tailscale serve --bg 3000` works too)
+  companion.mountPoolOpsV1Endpoints(app, false);
+
+  // Local Desktop HUD Pairing Management Routes (same-origin / loopback protected)
+  app.use('/api/companion', (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    if (!isSameOriginOrLoopback(req, listenPort)) {
+      res.status(403).json({ error: 'Cross-origin companion management request rejected.' });
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/companion/pairing', async (req, res, next) => {
+    try {
+      const baseUrl = typeof req.query.base_url === 'string' ? req.query.base_url : undefined;
+      res.json(await companion.getPairingInfo(baseUrl));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/companion/token/rotate', async (req, res, next) => {
+    try {
+      const baseUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : undefined;
+      const label = typeof req.body?.label === 'string' ? req.body.label : undefined;
+      companion.rotateToken(label);
+      res.json(await companion.getPairingInfo(baseUrl));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/companion/token/revoke', async (req, res, next) => {
+    try {
+      const baseUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : undefined;
+      companion.revokeToken();
+      res.json(await companion.getPairingInfo(baseUrl));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/companion/pair-code', async (req, res, next) => {
+    try {
+      const baseUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : undefined;
+      companion.generateOneTimePairCode();
+      res.json(await companion.getPairingInfo(baseUrl));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/companion/network-access', async (req, res, next) => {
+    try {
+      const enabled = Boolean(req.body?.allowMobileLanAccess);
+      const baseUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : undefined;
+      const toggleRes = await companion.setAllowMobileLanAccess(enabled);
+      const info = await companion.getPairingInfo(baseUrl);
+      if (!toggleRes.ok) {
+        res.status(500).json({
+          ...info,
+          ok: false,
+          error: sanitizeCompanionErrorMessage(
+            toggleRes.error,
+            'Unable to update mobile companion network access.'
+          ),
+        });
+        return;
+      }
+      res.json({ ...info, restartRequired: false });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  return companion;
+}

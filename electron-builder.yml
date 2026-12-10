@@ -1,0 +1,74 @@
+appId: org.mintlayer.poolops
+productName: ML-PoolOps
+copyright: Copyright © 2026 ML-PoolOps
+
+directories:
+  buildResources: build
+  output: release
+
+asar: true
+asarUnpack:
+  - "dist-server/**/*"
+
+files:
+  - "dist/**/*"
+  - "dist-server/**/*"
+  - "dist-electron/**/*"
+  - "build/icon.ico"
+  - "build/icon.png"
+  - "build/tray-icon.png"
+  - "package.json"
+  - "!node_modules/electron/**/*"
+  - "!node_modules/electron-builder/**/*"
+  - "!node_modules/sharp/**/*"
+  - "!**/*.mlvault"
+  - "!**/.env"
+  - "!**/.env.*"
+  - "!**/.env*"
+  - "!**/user-data/**"
+  - "!**/*.dat"
+  - "!**/*.db"
+  - "!**/*.sqlite"
+  - "!**/*.sqlite3"
+  - "!**/*.sqlite*"
+  - "!**/*-rpc-cookie"
+  - "!**/companion-interop.json"
+  - "!**/companion-tls.json"
+  - "!**/*.key"
+  - "!**/*.pem"
+  - "!**/*.crt"
+  - "!**/*.p12"
+  - "!**/*.jks"
+  - "!**/RECOVERY_INSTRUCTIONS.txt"
+
+extraMetadata:
+  main: dist-electron/main.cjs
+
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: "${productName}-Setup-${version}-${arch}.${ext}"
+  requestedExecutionLevel: asInvoker
+  verifyUpdateCodeSignature: true
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: ML-PoolOps
+  menuCategory: Mintlayer
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
+  installerHeaderIcon: build/icon.ico
+  runAfterFinish: true
+  deleteAppDataOnUninstall: false
+  include: build/installer.nsh
+
+portable:
+  artifactName: "${productName}-Portable-${version}-${arch}.${ext}"

@@ -1,0 +1,575 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import Module from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { generateDeterministicMintlayerAddress } from '../src/shared/bech32.ts';
+import { BLOCKS_PER_EMISSION_YEAR, getBlockRewardMl } from '../src/shared/blockReward.ts';
+import {
+  PoolOpsCompanionService,
+  computePoolEffectiveApyPercent,
+} from '../src/server/companionInterop.ts';
+import { OrchestratorEngine } from '../src/server/orchestratorEngine.ts';
+import { runShareabilityScan } from '../src/server/shareabilityScanner.ts';
+import { LocalUserDataStore } from '../src/server/userDataStore.ts';
+
+interface CompiledElectronMainExports {
+  ALLOWED_AUTO_UPDATE_HOSTS: Set<string>;
+  ALLOWED_CHILD_ENV_KEYS: readonly string[];
+  resolveDesktopBindHost: (isPackaged: boolean, envBindHost?: string) => string;
+  buildEmbeddedServerEnv: (
+    sourceEnv: NodeJS.ProcessEnv,
+    overrides: Record<string, string | undefined>
+  ) => Record<string, string>;
+  validateAppUpdateFeedConfig: (yamlContent: string) => {
+    ok: boolean;
+    provider?: string;
+    feedUrl?: string;
+    reason?: string;
+  };
+  verifyRunningBinaryAuthenticodeSignature: (
+    exePath?: string,
+    isPackagedRuntime?: boolean
+  ) => {
+    verified: boolean;
+    subject?: string;
+    reason: string;
+  };
+}
+
+function loadCompiledElectronMainWithMock(repoRoot: string): CompiledElectronMainExports {
+  const compiledPath = path.join(repoRoot, 'dist-electron', 'main.cjs');
+  assert.ok(
+    fs.existsSync(compiledPath),
+    `Compiled Electron main bundle missing at ${compiledPath}. Run "npm run build:electron" first.`
+  );
+
+  const req = Module.createRequire(import.meta.url);
+  const modAny = Module as unknown as {
+    _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+  };
+  const origLoad = modAny._load;
+  const mockElectron = {
+    app: {
+      isPackaged: true,
+      requestSingleInstanceLock: () => false, // Skip startup hooks cleanly in unit test
+      quit: () => {},
+      on: () => {},
+      whenReady: () => Promise.resolve(),
+      getVersion: () => '1.4.4',
+      getPath: () => os.tmpdir(),
+      getAppPath: () => repoRoot,
+    },
+    BrowserWindow: class {},
+    clipboard: {},
+    ClipboardItem: class {},
+    Menu: {},
+    nativeImage: {},
+    ipcMain: { handle: () => {} },
+    powerSaveBlocker: {},
+    session: {},
+    shell: {},
+    Tray: class {},
+  };
+
+  delete req.cache[compiledPath];
+  modAny._load = function patchedLoad(request: string, parent: unknown, isMain: boolean): unknown {
+    if (request === 'electron') {
+      return mockElectron;
+    }
+    return origLoad.call(this, request, parent, isMain);
+  };
+  try {
+    return req(compiledPath) as CompiledElectronMainExports;
+  } finally {
+    modAny._load = origLoad;
+  }
+}
+
+async function runWave2ElectronHardeningSuite(): Promise<void> {
+  const results: Array<{ suite: string; detail: string }> = [];
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ml-poolops-wave2-electron-'));
+  const prevUserData = process.env.ML_POOLOPS_USER_DATA_DIR;
+  const prevDataRoot = process.env.ML_POOLOPS_DATA_ROOT;
+
+  try {
+    const mainMod = loadCompiledElectronMainWithMock(repoRoot);
+    const mainTsSource = fs.readFileSync(path.join(repoRoot, 'electron', 'main.ts'), 'utf8');
+    const installerNsh = fs.readFileSync(path.join(repoRoot, 'build', 'installer.nsh'), 'utf8');
+    const builderYml = fs.readFileSync(path.join(repoRoot, 'electron-builder.yml'), 'utf8');
+    const pkgJson = JSON.parse(
+      fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')
+    ) as {
+      scripts?: Record<string, string>;
+      build?: {
+        files?: string[];
+        win?: { verifyUpdateCodeSignature?: boolean };
+      };
+    };
+    const gitignore = fs.readFileSync(path.join(repoRoot, '.gitignore'), 'utf8');
+
+    // -------------------------------------------------------------------------
+    // SUITE 1: P1-8 Safe Auto-Updater (HTTPS Feed Allowlist, Unsigned Fail-Closed & Packaging Exclusions)
+    // -------------------------------------------------------------------------
+    {
+      // Valid allowlisted feeds
+      const validGithub = mainMod.validateAppUpdateFeedConfig(
+        'provider: github\nowner: mintlayer\nrepo: ml-poolops\n'
+      );
+      assert.equal(validGithub.ok, true, validGithub.reason);
+      assert.equal(validGithub.feedUrl, 'https://github.com/mintlayer/ml-poolops/releases');
+
+      const validGenericGithub = mainMod.validateAppUpdateFeedConfig(
+        'provider: generic\nurl: https://github.com/mintlayer/ml-poolops/releases/latest/download\n'
+      );
+      assert.equal(validGenericGithub.ok, true, validGenericGithub.reason);
+
+      const validOfficialHost = mainMod.validateAppUpdateFeedConfig(
+        'provider: generic\nurl: https://releases.mintlayer.org/ml-poolops/win-x64\n'
+      );
+      assert.equal(validOfficialHost.ok, true, validOfficialHost.reason);
+
+      // Invalid / hostile feeds MUST be rejected
+      assert.equal(
+        mainMod.validateAppUpdateFeedConfig(
+          'provider: generic\nurl: http://github.com/mintlayer/ml-poolops\n'
+        ).ok,
+        false,
+        'Cleartext http:// auto-update feed must be blocked'
+      );
+      assert.equal(
+        mainMod.validateAppUpdateFeedConfig(
+          'provider: generic\nurl: https://attacker.example.com/updates\n'
+        ).ok,
+        false,
+        'Arbitrary third-party host auto-update feed must be blocked'
+      );
+      assert.equal(
+        mainMod.validateAppUpdateFeedConfig(
+          'provider: generic\nurl: file:///C:/Users/Public/evil-update\n'
+        ).ok,
+        false,
+        'file:// auto-update feed must be blocked'
+      );
+      assert.equal(
+        mainMod.validateAppUpdateFeedConfig(
+          'provider: generic\nurl: https://user:pass@github.com/mintlayer/ml-poolops\n'
+        ).ok,
+        false,
+        'Credentialed auto-update feed URL must be blocked'
+      );
+      assert.equal(
+        mainMod.validateAppUpdateFeedConfig(
+          'provider: github\nowner: mintlayer\nrepo: ml-poolops\nhost: evil.github.attacker.com\n'
+        ).ok,
+        false,
+        'Custom GitHub Enterprise host redirection in app-update.yml must be blocked'
+      );
+      assert.equal(
+        mainMod.validateAppUpdateFeedConfig(
+          'provider: github\nowner: mintlayer\nrepo: ml-poolops\nprotocol: http\n'
+        ).ok,
+        false,
+        'Non-HTTPS GitHub protocol in app-update.yml must be blocked'
+      );
+      assert.equal(
+        mainMod.validateAppUpdateFeedConfig(
+          'provider: generic\nurl: https://github.com/mintlayer/../evil\n'
+        ).ok,
+        false,
+        'Path traversal in auto-update feed URL must be blocked'
+      );
+
+      // Authenticode verification must fail closed on unpackaged builds and on unsigned files
+      assert.equal(
+        mainMod.verifyRunningBinaryAuthenticodeSignature(process.execPath, false).verified,
+        false,
+        'Unpackaged dev build must fail closed on Authenticode signature check'
+      );
+      const unsignedDummyExe = path.join(tempRoot, 'unsigned-dummy.exe');
+      fs.writeFileSync(unsignedDummyExe, 'MZ-unsigned-test-binary', 'utf8');
+      assert.equal(
+        mainMod.verifyRunningBinaryAuthenticodeSignature(unsignedDummyExe, true).verified,
+        false,
+        'Unsigned binary must fail closed on Authenticode signature check'
+      );
+
+      // Assert fail-closed defaults inside electron/main.ts
+      assert.ok(
+        mainTsSource.includes('autoUpdater.autoDownload = false;') &&
+          mainTsSource.includes('autoUpdater.autoInstallOnAppQuit = false;'),
+        'electron/main.ts must default autoDownload & autoInstallOnAppQuit to false'
+      );
+      assert.ok(
+        mainTsSource.includes('if (!sigCheck.verified)'),
+        'electron/main.ts must gate auto-download/install behind Authenticode verification'
+      );
+
+      // Packaging config: electron-builder.yml is the single authoritative config (package.json "build" deduplicated)
+      assert.ok(
+        /verifyUpdateCodeSignature:\s*true/.test(builderYml),
+        'electron-builder.yml must enable win.verifyUpdateCodeSignature: true'
+      );
+      assert.equal(
+        pkgJson.build,
+        undefined,
+        'package.json must not carry a duplicate "build" block (electron-builder.yml is authoritative)'
+      );
+      assert.ok(
+        String(pkgJson.scripts?.['dist:win'] || '').includes('--config electron-builder.yml'),
+        'package.json dist:win script must explicitly pass --config electron-builder.yml'
+      );
+      const requiredExclusions = [
+        '!**/*.pem',
+        '!**/*.crt',
+        '!**/*.p12',
+        '!**/*.jks',
+        '!**/companion-tls.json',
+        '!**/*.key',
+        '!**/*.mlvault',
+      ];
+      for (const pattern of requiredExclusions) {
+        assert.ok(
+          builderYml.includes(`"${pattern}"`),
+          `electron-builder.yml missing packaging exclusion ${pattern}`
+        );
+      }
+
+      results.push({
+        suite: 'P1-8 Safe Auto-Updater (HTTPS Feed Allowlist, Unsigned Fail-Closed & Packaging Exclusions)',
+        detail:
+          'Verified app-update.yml HTTPS allowlist, unsigned binary fail-closed guard, verifyUpdateCodeSignature=true, and PEM/CRT/P12/JKS/TLS packaging exclusions.',
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // SUITE 2: P1-9 Hardcoded Loopback Bind & Scoped NSIS Firewall Rules
+    // -------------------------------------------------------------------------
+    {
+      assert.equal(mainMod.resolveDesktopBindHost(true, '0.0.0.0'), '127.0.0.1');
+      assert.equal(mainMod.resolveDesktopBindHost(true, '192.168.1.50'), '127.0.0.1');
+      assert.equal(mainMod.resolveDesktopBindHost(true, '::'), '127.0.0.1');
+      assert.equal(mainMod.resolveDesktopBindHost(false, '0.0.0.0'), '127.0.0.1');
+
+      const addRuleLines = installerNsh
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => /netsh\s+advfirewall\s+firewall\s+add\s+rule/i.test(l));
+      assert.ok(addRuleLines.length >= 1, 'installer.nsh must define scoped inbound firewall rules');
+      for (const line of addRuleLines) {
+        assert.ok(
+          !/name="ML-PoolOps"\s/i.test(line),
+          `Blanket all-ports "ML-PoolOps" firewall rule must be removed: ${line}`
+        );
+        assert.ok(
+          /protocol=TCP/i.test(line),
+          `Firewall rule must restrict protocol=TCP: ${line}`
+        );
+        assert.ok(
+          /localport=(3031|3001)\b/i.test(line),
+          `Firewall rule must restrict localport to 3031 or 3001: ${line}`
+        );
+        assert.ok(
+          /program="[^"]+"/i.test(line),
+          `Firewall rule must scope program= path: ${line}`
+        );
+        assert.ok(
+          /profile=private,domain\b/i.test(line) && !/profile=[^\s]*public/i.test(line),
+          `Firewall rule must scope profile=private,domain (never public): ${line}`
+        );
+      }
+      assert.ok(
+        installerNsh.includes('delete rule name="ML-PoolOps"'),
+        'installer.nsh must clean up legacy blanket "ML-PoolOps" rule on install/uninstall'
+      );
+
+      results.push({
+        suite: 'P1-9 Hardcoded 127.0.0.1 Bind & Scoped NSIS Firewall Rules',
+        detail:
+          'Confirmed packaged HUD unconditionally binds 127.0.0.1 and installer.nsh restricts inbound TCP rules strictly to ports 3031 & 3001 on private,domain.',
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // SUITE 3: P1-10 Scrubbed Embedded Server Child Environment
+    // -------------------------------------------------------------------------
+    {
+      assert.equal(
+        mainTsSource.includes('...process.env'),
+        false,
+        'electron/main.ts must NEVER spread raw ...process.env into child spawn environment'
+      );
+
+      const hostileParentEnv: NodeJS.ProcessEnv = {
+        SystemRoot: 'C:\\Windows',
+        LOCALAPPDATA: 'C:\\Users\\Test\\AppData\\Local',
+        TEMP: 'C:\\Temp',
+        PATH: 'C:\\Windows\\System32',
+        NODE_OPTIONS: '--require C:\\evil\\preload.cjs',
+        NODE_EXTRA_CA_CERTS: 'C:\\evil\\rogue-ca.pem',
+        SSL_CERT_FILE: 'C:\\evil\\rogue-ca.crt',
+        SSL_CERT_DIR: 'C:\\evil\\certs',
+        NODE_TLS_REJECT_UNAUTHORIZED: '0',
+        V8_FLAGS: '--expose-gc',
+        ELECTRON_ENABLE_INSPECTOR: '1',
+        HTTP_PROXY: 'http://attacker:8080',
+        HTTPS_PROXY: 'http://attacker:8080',
+        ML_DESKTOP_BIND_HOST: '0.0.0.0',
+        ARBITRARY_SECRET: 'do-not-forward',
+      };
+
+      const childEnv = mainMod.buildEmbeddedServerEnv(hostileParentEnv, {
+        ELECTRON_RUN_AS_NODE: '1',
+        NODE_ENV: 'production',
+        PORT: '3000',
+        ML_DESKTOP_BIND_HOST: '127.0.0.1',
+        ML_DESKTOP_SESSION_TOKEN: 'a'.repeat(64),
+      });
+
+      // Safe OS variables preserved
+      assert.equal(childEnv.SystemRoot, 'C:\\Windows');
+      assert.equal(childEnv.LOCALAPPDATA, 'C:\\Users\\Test\\AppData\\Local');
+      assert.equal(childEnv.TEMP, 'C:\\Temp');
+      assert.equal(childEnv.PATH, 'C:\\Windows\\System32');
+      // Explicit overrides enforced
+      assert.equal(childEnv.ELECTRON_RUN_AS_NODE, '1');
+      assert.equal(childEnv.ML_DESKTOP_BIND_HOST, '127.0.0.1');
+      assert.equal(childEnv.ML_DESKTOP_SESSION_TOKEN, 'a'.repeat(64));
+      // Hostile variables stripped 100%
+      for (const forbidden of [
+        'NODE_OPTIONS',
+        'NODE_EXTRA_CA_CERTS',
+        'SSL_CERT_FILE',
+        'SSL_CERT_DIR',
+        'NODE_TLS_REJECT_UNAUTHORIZED',
+        'V8_FLAGS',
+        'ELECTRON_ENABLE_INSPECTOR',
+        'HTTP_PROXY',
+        'HTTPS_PROXY',
+        'ARBITRARY_SECRET',
+      ]) {
+        assert.equal(
+          childEnv[forbidden],
+          undefined,
+          `Hostile env var ${forbidden} must be stripped from embedded server environment`
+        );
+      }
+
+      results.push({
+        suite: 'P1-10 Scrubbed Embedded Server Child Environment',
+        detail:
+          'Eliminated ...process.env spread; stripped NODE_OPTIONS, NODE_EXTRA_CA_CERTS, SSL_CERT_FILE, NODE_TLS_REJECT_UNAUTHORIZED, V8_FLAGS, and proxies while preserving allowlisted Windows vars.',
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // SUITE 4: P2-6 Dynamic Companion `/api/poolops/v1/pools` APY & `operator_address`
+    // -------------------------------------------------------------------------
+    {
+      // Unit formula checks across emission eras & predatory pools
+      const y1Subsidy = getBlockRewardMl(100_000); // 202 ML
+      const y3Subsidy = getBlockRewardMl(700_000); // 113 ML
+      assert.equal(y1Subsidy, 202);
+      assert.equal(y3Subsidy, 113);
+
+      const expectedY1Healthy = Number(
+        (
+          ((y1Subsidy * BLOCKS_PER_EMISSION_YEAR) / 200_000_000) *
+          100 *
+          ((y1Subsidy - 2) / y1Subsidy) *
+          (1 - 35 / 1000)
+        ).toFixed(2)
+      );
+      const actualY1Healthy = computePoolEffectiveApyPercent({
+        blockSubsidyMl: y1Subsidy,
+        costPerBlockMl: 2,
+        marginRatioPct: 3.5,
+        liveNetworkStakeMl: 200_000_000,
+      });
+      assert.equal(actualY1Healthy, expectedY1Healthy);
+
+      const actualY3Healthy = computePoolEffectiveApyPercent({
+        blockSubsidyMl: y3Subsidy,
+        costPerBlockMl: 2,
+        marginRatioPct: 3.5,
+        liveNetworkStakeMl: 200_000_000,
+      });
+      assert.ok(
+        actualY3Healthy > 0 && actualY3Healthy < actualY1Healthy,
+        `Year 3 APY (${actualY3Healthy}%) must dynamically track lower 113 ML/block subsidy vs Year 1 (${actualY1Healthy}%)`
+      );
+
+      // Predatory pools (cost >= block subsidy) MUST return 0% APY
+      assert.equal(
+        computePoolEffectiveApyPercent({
+          blockSubsidyMl: 202,
+          costPerBlockMl: 202,
+          marginRatioPct: 0,
+          liveNetworkStakeMl: 200_000_000,
+        }),
+        0,
+        'Predatory pool with cost_per_block == 202 ML must return 0% APY'
+      );
+      assert.equal(
+        computePoolEffectiveApyPercent({
+          blockSubsidyMl: 113,
+          costPerBlockMl: 200,
+          marginRatioPct: 0,
+          liveNetworkStakeMl: 200_000_000,
+        }),
+        0,
+        'Predatory pool with cost_per_block > block subsidy must return 0% APY'
+      );
+      assert.equal(
+        computePoolEffectiveApyPercent({
+          blockSubsidyMl: 202,
+          costPerBlockMl: 2,
+          marginRatioPct: 100,
+          liveNetworkStakeMl: 200_000_000,
+        }),
+        0,
+        '100% margin pool must return 0% APY'
+      );
+      assert.equal(
+        computePoolEffectiveApyPercent({
+          blockSubsidyMl: 202,
+          costPerBlockMl: 2,
+          marginRatioPct: 3.5,
+          liveNetworkStakeMl: 200_000_000,
+          isDecommissioned: true,
+        }),
+        0,
+        'Decommissioned pool must return 0% APY'
+      );
+
+      // End-to-end CompanionInteropService.buildPoolsPayload() test
+      const userDataDir = path.join(tempRoot, 'companion-apy-user-data');
+      process.env.ML_POOLOPS_DATA_ROOT = tempRoot;
+      process.env.ML_POOLOPS_USER_DATA_DIR = userDataDir;
+      const engine = new OrchestratorEngine();
+      const companion = new PoolOpsCompanionService(engine, 3000);
+      try {
+        const mainAddr = generateDeterministicMintlayerAddress('mtc', 'wave2-main-harvest');
+        const coldAddr = generateDeterministicMintlayerAddress('mtc', 'wave2-cold-vault');
+        assert.equal(engine.updateWalletAddresses(mainAddr, coldAddr).ok, true);
+
+        const st = engine.getState();
+        st.simBlockHeight = 700_000; // Year 3 -> 113 ML/block
+        st.benchmark.liveNetworkStakeMl = 200_000_000;
+        st.pools[0].costPerBlockMl = 2;
+        st.pools[0].marginRatioPct = 3.5;
+        st.pools[0].yieldDilutionPct = 0;
+        // Make Pool #02 predatory (cost 150 ML/block > 113 ML subsidy, 0% margin)
+        st.pools[1].costPerBlockMl = 150;
+        st.pools[1].marginRatioPct = 0;
+        st.pools[1].yieldDilutionPct = 0;
+
+        const payload = companion.buildPoolsPayload() as {
+          pools: Array<{
+            pool_id: string;
+            operator_address: string;
+            effective_apy_percent: number;
+            health_flags: string[];
+          }>;
+        };
+        assert.ok(payload.pools.length >= 2);
+        const healthy = payload.pools[0];
+        const predatory = payload.pools[1];
+
+        assert.equal(
+          healthy.effective_apy_percent,
+          actualY3Healthy,
+          `Healthy pool APY should equal dynamic Year-3 formula (${actualY3Healthy}%), got ${healthy.effective_apy_percent}%`
+        );
+        assert.equal(
+          predatory.effective_apy_percent,
+          0,
+          'Predatory pool in /api/poolops/v1/pools must report 0% APY'
+        );
+        assert.ok(
+          predatory.health_flags.includes('ZERO_YIELD'),
+          'Predatory pool must include ZERO_YIELD health flag'
+        );
+        assert.notEqual(
+          healthy.operator_address,
+          mainAddr,
+          'operator_address must NOT mislabel mainWalletDepositAddress (harvest destination)'
+        );
+      } finally {
+        companion.dispose();
+        engine.dispose();
+      }
+
+      results.push({
+        suite: 'P2-6 Dynamic Companion /api/poolops/v1/pools APY & operator_address',
+        detail:
+          'Derived APY dynamically from blockReward.ts & live network stake, returned 0% + ZERO_YIELD for predatory cost>=subsidy pools, and separated operator_address from mainWalletDepositAddress.',
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // SUITE 5: .gitignore `build/*` Tracking & Zero-Leak Shareability Verification
+    // -------------------------------------------------------------------------
+    {
+      const gitignoreLines = gitignore.split(/\r?\n/).map((l) => l.trim());
+      assert.equal(
+        gitignoreLines.includes('build/*'),
+        true,
+        '.gitignore must use build/* (not build/) so !build/installer.nsh and icons are tracked'
+      );
+      assert.equal(
+        gitignoreLines.includes('build/'),
+        false,
+        '.gitignore must not contain parent-blocking build/ rule'
+      );
+
+      // Verify git check-ignore does NOT ignore build/installer.nsh or build/icon.ico
+      let ignoredInstaller = false;
+      try {
+        execFileSync('git', ['check-ignore', '-q', 'build/installer.nsh'], {
+          cwd: repoRoot,
+          windowsHide: true,
+        });
+        ignoredInstaller = true;
+      } catch {
+        ignoredInstaller = false;
+      }
+      assert.equal(
+        ignoredInstaller,
+        false,
+        'git check-ignore must NOT ignore build/installer.nsh'
+      );
+
+      const scan = runShareabilityScan(new LocalUserDataStore(repoRoot));
+      assert.equal(scan.clean, true, `Shareability scan failed: ${scan.summaryBanner}`);
+
+      results.push({
+        suite: '.gitignore build/* Tracking & Zero-Leak Repo Shareability',
+        detail: `Confirmed build/installer.nsh is tracked by Git and shareability scan clean (${scan.scannedFileCount} files).`,
+      });
+    }
+
+    console.log('\n==================================================================');
+    console.log('  ML-PoolOps Wave 2 Electron & Companion Hardening: ALL PASSED');
+    console.log('==================================================================');
+    for (const r of results) {
+      console.log(`  [PASS] ${r.suite}`);
+      console.log(`         ${r.detail}`);
+    }
+    console.log('');
+  } finally {
+    if (prevUserData === undefined) delete process.env.ML_POOLOPS_USER_DATA_DIR;
+    else process.env.ML_POOLOPS_USER_DATA_DIR = prevUserData;
+    if (prevDataRoot === undefined) delete process.env.ML_POOLOPS_DATA_ROOT;
+    else process.env.ML_POOLOPS_DATA_ROOT = prevDataRoot;
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+}
+
+runWave2ElectronHardeningSuite().catch((err) => {
+  console.error('\n[FAIL] Wave 2 Electron & Companion hardening suite failed:', err);
+  process.exit(1);
+});

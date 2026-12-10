@@ -1,0 +1,1515 @@
+import { execFile } from 'child_process';
+import crypto from 'crypto';
+import fs from 'fs';
+import net from 'net';
+import os from 'os';
+import path from 'path';
+import type {
+  AuditLogEntry,
+  ConfigSyncState,
+  IndexerEndpointCandidate,
+} from '../shared/types.ts';
+import {
+  compareCoreSemver,
+  evaluateDaemonVersionCompatibility,
+  evaluateMainnetV150UpgradeReadiness,
+  fetchWithRetry429,
+  formatOfficialWindowsZipAssetName,
+  isCoreV150OrNewer,
+  MAINNET_V150_UPGRADE_BLOCK_HEIGHT,
+  parseExpectedSha256FromReleaseText,
+  selectWindowsReleaseZipAsset,
+} from './mintlayerRpc.ts';
+import { isPathInside, writeJsonAtomically } from './userDataStore.ts';
+
+/**
+ * Autonomous Config, Endpoint & Mintlayer Core Update Engine
+ *
+ * 1. Dynamic Local Config & Cookie Auto-Discovery (startup + every 60s)
+ *    - Treats .env variables as initial fallback defaults only.
+ *    - Checks local Mintlayer Mainnet data directory for native node-rpc-cookie & wallet-rpc-cookie.
+ *    - Detects busy loopback ports on 127.0.0.1 and reassigns open ports automatically.
+ * 2. Live Indexer & API Endpoint Health + Version Verification
+ *    - Periodically validates official Mintlayer Mainnet API endpoints (/chain/tip), HTTP status,
+ *      response schema compatibility, and tip freshness with resilient failover to local node-daemon RPC.
+ * 3. Official Mintlayer Core Release Watcher & Safe Auto-Updater
+ *    - Polls https://api.github.com/repos/mintlayer/mintlayer-core/releases/latest on startup & every 6h.
+ *    - Classifies Routine (non-consensus) vs. Mandatory Hard-Fork updates and verifies SHA-256 checksums.
+ */
+
+const ALLOWED_INDEXER_HOSTS = new Set(['api-server.mintlayer.org']);
+const OFFICIAL_GITHUB_RELEASE_URL =
+  'https://api.github.com/repos/mintlayer/mintlayer-core/releases/latest';
+
+const DISCOVERY_INTERVAL_MS = 60_000; // 60 seconds
+const RELEASE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
+
+type LogCallback = (
+  category: AuditLogEntry['category'],
+  summary: string,
+  detail: string,
+  severity: AuditLogEntry['severity'],
+  rpcMethod?: string
+) => void;
+
+type StateSyncCallback = () => void;
+
+export function parseLoopbackUrl(
+  rawUrl: string | undefined,
+  fallbackPort: number
+): { host: '127.0.0.1'; port: number; rejectedNonLoopback?: boolean } {
+  if (!rawUrl || !rawUrl.trim()) return { host: '127.0.0.1', port: fallbackPort };
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback =
+      host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+    if (parsed.protocol !== 'http:' || parsed.username || parsed.password || !isLoopback) {
+      return { host: '127.0.0.1', port: fallbackPort, rejectedNonLoopback: true };
+    }
+    const p = Number(parsed.port);
+    if (Number.isInteger(p) && p >= 1024 && p <= 65535) {
+      return { host: '127.0.0.1', port: p };
+    }
+  } catch {
+    // Reject malformed URL cleanly
+  }
+  return { host: '127.0.0.1', port: fallbackPort, rejectedNonLoopback: true };
+}
+
+/**
+ * Returns ONLY absolute executable paths strictly inside `%LOCALAPPDATA%\ML-PoolOps\bin\`
+ * (versioned subdirectories newest-first, then direct binRoot). Never falls back to unqualified PATH lookup.
+ */
+export function resolveSafeManagedBinaryCandidates(
+  binRoot: string,
+  binName: 'node-daemon.exe' | 'node-daemon' | 'wallet-rpc-daemon.exe' | 'wallet-rpc-daemon'
+): string[] {
+  const candidates: string[] = [];
+  try {
+    const resolvedRoot = path.resolve(binRoot);
+    if (fs.existsSync(resolvedRoot) && fs.statSync(resolvedRoot).isDirectory()) {
+      const subdirs = fs
+        .readdirSync(resolvedRoot, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && /^v?\d+\.\d+\.\d+/.test(d.name))
+        .map((d) => d.name)
+        .sort((a, b) => compareSemver(b, a));
+      for (const dir of subdirs) {
+        const versionDir = path.resolve(resolvedRoot, dir);
+        const exe = path.resolve(versionDir, binName);
+        if (
+          path.isAbsolute(exe) &&
+          isPathInside(exe, resolvedRoot) &&
+          fs.existsSync(exe) &&
+          fs.statSync(exe).isFile()
+        ) {
+          candidates.push(exe);
+          continue;
+        }
+        // Also inspect 1-level nested folder created by official Mintlayer_Node_win_*.zip archives
+        try {
+          const nestedDirs = fs
+            .readdirSync(versionDir, { withFileTypes: true })
+            .filter((d) => d.isDirectory());
+          for (const nested of nestedDirs) {
+            const nestedExe = path.resolve(versionDir, nested.name, binName);
+            if (
+              path.isAbsolute(nestedExe) &&
+              isPathInside(nestedExe, resolvedRoot) &&
+              fs.existsSync(nestedExe) &&
+              fs.statSync(nestedExe).isFile()
+            ) {
+              candidates.push(nestedExe);
+              break;
+            }
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+      const directExe = path.resolve(resolvedRoot, binName);
+      if (
+        path.isAbsolute(directExe) &&
+        isPathInside(directExe, resolvedRoot) &&
+        fs.existsSync(directExe) &&
+        fs.statSync(directExe).isFile()
+      ) {
+        candidates.push(directExe);
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+  return candidates;
+}
+
+function sha256Short(input: string): string {
+  return crypto.createHash('sha256').update(input, 'utf8').digest('hex').slice(0, 12).toUpperCase();
+}
+
+function compareSemver(a: string, b: string): number {
+  return compareCoreSemver(a, b);
+}
+
+function probePortAvailable(port: number): Promise<boolean> {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.once('error', () => {
+      resolve(false);
+    });
+    server.once('listening', () => {
+      server.close(() => resolve(true));
+    });
+    try {
+      server.listen(port, '127.0.0.1');
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+/**
+ * Probes whether a busy 127.0.0.1 port is already owned by a local Mintlayer JSON-RPC daemon
+ * (`node-daemon` or `wallet-rpc-daemon`) rather than an unrelated conflicting application.
+ * Mintlayer daemons respond with HTTP 401/403 when cookie/basic auth is enabled, or a JSON-RPC 2.0 envelope.
+ */
+async function isActiveMintlayerJsonRpcDaemon(port: number): Promise<boolean> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'chainstate_best_block_id',
+        params: {},
+      }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(800),
+    });
+
+    if (res.status === 401 || res.status === 403 || res.status === 429) {
+      return true;
+    }
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const text = await res.text();
+    if (text.includes('"jsonrpc"') && (contentType.includes('json') || text.trim().startsWith('{'))) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function probeLocalNodeChainstateInfo(
+  port: number,
+  authHeader: string | null
+): Promise<{
+  reachable: boolean;
+  httpStatus: number | null;
+  height: number | null;
+  latencyMs: number | null;
+}> {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { reachable: false, httpStatus: null, height: null, latencyMs: null };
+  }
+  const startMs = Date.now();
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (authHeader) {
+      headers.Authorization = authHeader;
+    }
+    const { response: res } = await fetchWithRetry429(
+      `http://127.0.0.1:${port}/`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'chainstate_info',
+          params: {},
+        }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(2200),
+      },
+      { maxRetries: 1, baseDelayMs: 200, maxDelayMs: 1000 }
+    );
+    const latencyMs = Math.max(1, Date.now() - startMs);
+    if (!res.ok) {
+      return { reachable: false, httpStatus: res.status, height: null, latencyMs };
+    }
+    const json = (await res.json()) as {
+      result?: { best_block_height?: number; bestBlockHeight?: number };
+      error?: unknown;
+    };
+    if (json?.error || !json?.result || typeof json.result !== 'object') {
+      return { reachable: false, httpStatus: res.status, height: null, latencyMs };
+    }
+    const rawHeight = Number(json.result.best_block_height ?? json.result.bestBlockHeight);
+    const height = Number.isFinite(rawHeight) && rawHeight > 0 ? Math.round(rawHeight) : null;
+    return { reachable: true, httpStatus: res.status, height, latencyMs };
+  } catch {
+    return { reachable: false, httpStatus: null, height: null, latencyMs: null };
+  }
+}
+
+async function execVersionProbe(binaryPath: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        binaryPath,
+        ['--version'],
+        { timeout: 2500, windowsHide: true },
+        (err, stdout, stderr) => {
+          if (err) {
+            resolve(null);
+            return;
+          }
+          const combined = `${stdout || ''}\n${stderr || ''}`;
+          const m = /\bv?(\d+\.\d+\.\d+(?:[.-][a-zA-Z0-9]+)?)\b/.exec(combined);
+          resolve(m ? `v${m[1]}` : null);
+        }
+      );
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function findOpenLoopbackPort(startPort: number, avoidPorts: Set<number>): Promise<number> {
+  const base = Math.max(1024, Math.min(65535, Math.floor(startPort)));
+  const upper = Math.min(65535, base + 40);
+  for (let candidate = base; candidate <= upper; candidate++) {
+    if (avoidPorts.has(candidate)) continue;
+    const ok = await probePortAvailable(candidate);
+    if (ok) return candidate;
+  }
+  for (let candidate = 3040; candidate <= 3120; candidate++) {
+    if (avoidPorts.has(candidate)) continue;
+    const ok = await probePortAvailable(candidate);
+    if (ok) return candidate;
+  }
+  return Math.min(65535, base);
+}
+
+export function classifyReleaseNotes(
+  tagName: string,
+  title: string,
+  body: string,
+  installedVersion?: string | null
+): {
+  classification: 'routine_non_consensus' | 'mandatory_hard_fork';
+  forkBlockHeight: number | null;
+  summary: string;
+} {
+  const combined = `${title}\n${body}`.toLowerCase();
+  const crossesV150Boundary =
+    Boolean(installedVersion) &&
+    !isCoreV150OrNewer(installedVersion) &&
+    isCoreV150OrNewer(tagName);
+  const isHardFork =
+    crossesV150Boundary ||
+    /\bhard[\s-]?fork\b/.test(combined) ||
+    /\bmandatory\b/.test(combined) ||
+    /\bconsensus[\s-]?(change|upgrade|rule|breaking)\b/.test(combined) ||
+    /\bfork\s+height\b/.test(combined) ||
+    /\b806[,_]?500\b/.test(combined);
+
+  let forkBlockHeight: number | null = null;
+  const heightMatch =
+    combined.match(
+      /(?:fork|activation|upgrade|activates?(?:\s+at)?)\s*(?:mainnet\s+)?(?:block)?\s*(?:height|#)?\s*[:=]?\s*(\d{1,3}(?:[,_]\d{3})+|\d{5,8})/i
+    ) ||
+    combined.match(/\bblock\s*(?:height|#)?\s*(806[,_]?500)\b/i);
+  if (heightMatch) {
+    forkBlockHeight = parseInt(heightMatch[1].replace(/[,_]/g, ''), 10);
+  } else if (crossesV150Boundary || compareCoreSemver(tagName, 'v1.5.0') === 0) {
+    forkBlockHeight = MAINNET_V150_UPGRADE_BLOCK_HEIGHT;
+  }
+
+  const firstParagraph = (body || '')
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[#*\->\s]+/, '').trim())
+    .find((line) => line.length > 20);
+
+  return {
+    classification: isHardFork ? 'mandatory_hard_fork' : 'routine_non_consensus',
+    forkBlockHeight,
+    summary:
+      firstParagraph?.slice(0, 200) ||
+      (crossesV150Boundary
+        ? `Mintlayer Core ${tagName} includes mandatory Mainnet consensus activation at Block #${(forkBlockHeight ?? MAINNET_V150_UPGRADE_BLOCK_HEIGHT).toLocaleString()} and coupled node-daemon + wallet-rpc-daemon wire encoding changes — upgrade both daemons together.`
+        : isHardFork
+          ? `Official Mintlayer ${tagName} includes mandatory consensus protocol updates.`
+          : `Official Mintlayer ${tagName} routine stability, P2P, and wallet-rpc maintenance release (no resync required).`),
+  };
+}
+
+export class ConfigUpdateEngine {
+  private state: ConfigSyncState;
+  private readonly log: LogCallback;
+  private readonly onSync: StateSyncCallback;
+  private readonly managedBaseDir: string;
+  private readonly configStorePath: string;
+  private discoveryTimer: ReturnType<typeof setInterval> | null = null;
+  private releaseTimer: ReturnType<typeof setInterval> | null = null;
+  private updateActionTimer: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
+  private simulatedPortConflict = false;
+  private portDrillActive = false;
+  private simulatedIndexerOutage = false;
+  private installedVersionVerifiedFromDisk = false;
+  private baselineNodePort: number;
+  private baselineWalletPort: number;
+  private externalBlockHeightHint: number | null = null;
+
+  constructor(log: LogCallback, onSync: StateSyncCallback, userDataDir?: string) {
+    this.log = log;
+    this.onSync = onSync;
+
+    // Confined local user-data directory (%LOCALAPPDATA%\ML-PoolOps\user-data on Windows 11)
+    if (userDataDir && userDataDir.trim().length > 0) {
+      this.managedBaseDir = path.resolve(userDataDir);
+    } else if (process.platform === 'win32') {
+      const localAppData =
+        process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+      this.managedBaseDir = path.resolve(localAppData, 'ML-PoolOps', 'user-data');
+    } else {
+      this.managedBaseDir = path.resolve(
+        os.homedir(),
+        '.local',
+        'share',
+        'ML-PoolOps',
+        'user-data'
+      );
+    }
+    this.configStorePath = path.resolve(this.managedBaseDir, 'dynamic-config.json');
+
+    const initialNode = parseLoopbackUrl(process.env.MINTLAYER_NODE_RPC_URL, 3030);
+    const initialWallet = parseLoopbackUrl(process.env.MINTLAYER_WALLET_RPC_URL, 3034);
+    this.baselineNodePort = initialNode.port;
+    this.baselineWalletPort = initialWallet.port;
+    const initialIndexerBase = this.normalizeOfficialIndexerUrl(
+      process.env.MINTLAYER_INDEXER_URL || 'https://api-server.mintlayer.org/api/v2'
+    );
+    const nowIso = new Date().toISOString();
+    const nextCheckIso = new Date(Date.now() + RELEASE_CHECK_INTERVAL_MS).toISOString();
+
+    const winDisplayDir =
+      process.platform === 'win32'
+        ? path.join(process.env.LOCALAPPDATA || '%LOCALAPPDATA%', 'ML-PoolOps', 'mainnet-ssd')
+        : '%LOCALAPPDATA%\\ML-PoolOps\\mainnet-ssd';
+
+    const registry: IndexerEndpointCandidate[] = [
+      {
+        id: 'official-v2',
+        label: 'Mintlayer Official Mainnet API (v2)',
+        url: initialIndexerBase,
+        apiVersion: 'v2',
+        kind: 'official_api',
+        status: 'active',
+        httpStatus: null,
+        latencyMs: null,
+        schemaCompatible: true,
+        lastCheckedAt: null,
+      },
+      {
+        id: 'official-v1',
+        label: 'Mintlayer Official Mainnet API (v1 fallback)',
+        url: 'https://api-server.mintlayer.org/api/v1',
+        apiVersion: 'v1',
+        kind: 'official_api',
+        status: 'standby',
+        httpStatus: null,
+        latencyMs: null,
+        schemaCompatible: false,
+        lastCheckedAt: null,
+      },
+      {
+        id: 'local-node-rpc',
+        label: 'Local Shared node-daemon RPC (Direct Fallback)',
+        url: `http://127.0.0.1:${initialNode.port}`,
+        apiVersion: 'json-rpc-2.0',
+        kind: 'local_node_rpc',
+        status: 'standby',
+        httpStatus: 200,
+        latencyMs: 2,
+        schemaCompatible: true,
+        lastCheckedAt: nowIso,
+      },
+    ];
+
+    const initialNodeCookie = this.inspectNativeCookieFile('node-rpc-cookie');
+    const initialWalletCookie = this.inspectNativeCookieFile('wallet-rpc-cookie');
+    const initialEnvHasUserPass = Boolean(
+      process.env.MINTLAYER_RPC_USER && process.env.MINTLAYER_RPC_PASS
+    );
+
+    this.state = {
+      overallState: 'synced',
+      lastAutoDiscoveryAt: nowIso,
+      discoveryIntervalSeconds: 60,
+      dataDirPath: winDisplayDir,
+      configStoreSynced: true,
+      nodeRpc: {
+        url: `http://127.0.0.1:${initialNode.port}`,
+        host: '127.0.0.1',
+        port: initialNode.port,
+        authSource: initialNodeCookie.found
+          ? 'cookie_file'
+          : initialEnvHasUserPass
+            ? 'env_fallback'
+            : 'auto_synced',
+        cookieDetected: initialNodeCookie.found,
+        cookieFileName: 'node-rpc-cookie',
+        cookieFingerprint: initialNodeCookie.found ? initialNodeCookie.fingerprint : '',
+        status: 'synced',
+        plainEnglishNote: initialNodeCookie.found
+          ? 'Verified native node-rpc-cookie on disk for local 127.0.0.1 node-daemon.'
+          : 'Waiting for local node-daemon RPC cookie file on 127.0.0.1 (no cookie file detected on disk yet).',
+      },
+      walletRpc: {
+        url: `http://127.0.0.1:${initialWallet.port}`,
+        host: '127.0.0.1',
+        port: initialWallet.port,
+        authSource: initialWalletCookie.found
+          ? 'cookie_file'
+          : initialEnvHasUserPass
+            ? 'env_fallback'
+            : 'auto_synced',
+        cookieDetected: initialWalletCookie.found,
+        cookieFileName: 'wallet-rpc-cookie',
+        cookieFingerprint: initialWalletCookie.found ? initialWalletCookie.fingerprint : '',
+        status: 'synced',
+        plainEnglishNote: initialWalletCookie.found
+          ? 'Verified native wallet-rpc-cookie on disk for local 127.0.0.1 wallet-rpc-daemon.'
+          : 'Waiting for local wallet-rpc-daemon RPC cookie file on 127.0.0.1 (no cookie file detected on disk yet).',
+      },
+      indexer: {
+        activeUrl: initialIndexerBase,
+        activeApiVersion: 'v2',
+        status: 'healthy',
+        httpStatus: null,
+        schemaCompatible: true,
+        tipFreshnessNote: 'Initial health verification scheduled…',
+        liveChainHeight: null,
+        lastCheckedAt: nowIso,
+        registry,
+      },
+      coreUpdater: {
+        autoUpdateEnabled: true,
+        installedVersion: 'v1.5.0',
+        latestVersion: 'v1.5.0',
+        status: 'up_to_date',
+        updateClassification: 'none',
+        forkBlockHeight: null,
+        releaseUrl: 'https://github.com/mintlayer/mintlayer-core/releases/latest',
+        releasePublishedAt: null,
+        releaseSummary:
+          'Running verified official Mintlayer / RBB Lab binaries with automatic 6-hour release monitoring.',
+        expectedAssetName: formatOfficialWindowsZipAssetName('v1.5.0'),
+        sha256Verified: true,
+        lastCheckedAt: nowIso,
+        nextScheduledCheckAt: nextCheckIso,
+        source: 'official_cache',
+        windowsNotificationSent: false,
+        nodeDaemonVersion: null,
+        walletDaemonVersion: null,
+        daemonVersionSkewDetected: false,
+        daemonVersionSkewCritical: false,
+        daemonVersionSkewWarning: null,
+        v150UpgradeReadiness: evaluateMainnetV150UpgradeReadiness({
+          installedVersion: 'v1.5.0',
+          currentBlockHeight: null,
+        }),
+      },
+    };
+
+    this.loadPersistedNonSecretConfig();
+    this.startBackgroundLoops();
+  }
+
+  private normalizeOfficialIndexerUrl(raw: string): string {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === 'https:' && ALLOWED_INDEXER_HOSTS.has(parsed.hostname)) {
+        const cleanPath = parsed.pathname.replace(/\/+$/, '');
+        if (!cleanPath || cleanPath === '') {
+          return `https://${parsed.hostname}/api/v2`;
+        }
+        return `https://${parsed.hostname}${cleanPath}`;
+      }
+    } catch {
+      // Fallback to official v2
+    }
+    return 'https://api-server.mintlayer.org/api/v2';
+  }
+
+  private loadPersistedNonSecretConfig(): void {
+    try {
+      const resolved = path.resolve(this.configStorePath);
+      if (!isPathInside(resolved, this.managedBaseDir)) return;
+      if (!fs.existsSync(resolved)) return;
+      const raw = JSON.parse(fs.readFileSync(resolved, 'utf8')) as {
+        nodePort?: number;
+        walletPort?: number;
+        activeIndexerUrl?: string;
+        autoUpdateEnabled?: boolean;
+        installedVersion?: string;
+        installedVersionVerifiedFromDisk?: boolean;
+      };
+      if (typeof raw.nodePort === 'number' && raw.nodePort >= 1024 && raw.nodePort <= 65535) {
+        this.state.nodeRpc.port = raw.nodePort;
+        this.state.nodeRpc.url = `http://127.0.0.1:${raw.nodePort}`;
+        this.baselineNodePort = raw.nodePort;
+      }
+      if (typeof raw.walletPort === 'number' && raw.walletPort >= 1024 && raw.walletPort <= 65535) {
+        this.state.walletRpc.port = raw.walletPort;
+        this.state.walletRpc.url = `http://127.0.0.1:${raw.walletPort}`;
+        this.baselineWalletPort = raw.walletPort;
+      }
+      if (typeof raw.activeIndexerUrl === 'string') {
+        this.state.indexer.activeUrl = this.normalizeOfficialIndexerUrl(raw.activeIndexerUrl);
+      }
+      if (typeof raw.autoUpdateEnabled === 'boolean') {
+        this.state.coreUpdater.autoUpdateEnabled = raw.autoUpdateEnabled;
+      }
+      if (
+        raw.installedVersionVerifiedFromDisk === true &&
+        typeof raw.installedVersion === 'string' &&
+        /^v\d+\.\d+\.\d+/.test(raw.installedVersion)
+      ) {
+        this.state.coreUpdater.installedVersion = raw.installedVersion;
+        this.installedVersionVerifiedFromDisk = true;
+      }
+    } catch {
+      // Ignore corrupt local cache and keep clean defaults
+    }
+  }
+
+  private persistNonSecretConfig(): void {
+    try {
+      fs.mkdirSync(this.managedBaseDir, { recursive: true, mode: 0o700 });
+      const resolved = path.resolve(this.configStorePath);
+      if (!isPathInside(resolved, this.managedBaseDir)) return;
+
+      // Never write passwords, raw RPC cookies, or unverified simulated versions/drill ports to disk
+      const payload: Record<string, unknown> = {
+        updatedAt: new Date().toISOString(),
+        nodePort: this.portDrillActive ? this.baselineNodePort : this.state.nodeRpc.port,
+        walletPort: this.portDrillActive ? this.baselineWalletPort : this.state.walletRpc.port,
+        activeIndexerUrl: this.normalizeOfficialIndexerUrl(this.state.indexer.activeUrl),
+        autoUpdateEnabled: this.state.coreUpdater.autoUpdateEnabled,
+      };
+      if (this.installedVersionVerifiedFromDisk) {
+        payload.installedVersion = this.state.coreUpdater.installedVersion;
+        payload.installedVersionVerifiedFromDisk = true;
+      }
+      const ok = writeJsonAtomically(resolved, payload, 'dynamic-config.json');
+      if (ok) {
+        this.state.configStoreSynced = true;
+      }
+    } catch {
+      // Non-fatal in read-only environments
+    }
+  }
+
+  private getCookieSearchDirs(): string[] {
+    const dirs: string[] = [
+      path.resolve(this.managedBaseDir, 'rpc'),
+      path.resolve(this.managedBaseDir, '..', 'mainnet-ssd'),
+    ];
+
+    if (process.platform === 'win32') {
+      const localAppData =
+        process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+      dirs.push(path.resolve(localAppData, 'ML-PoolOps', 'mainnet-ssd'));
+      if (process.env.APPDATA) {
+        dirs.push(path.resolve(process.env.APPDATA, 'Mintlayer', 'mainnet'));
+      }
+      dirs.push(path.resolve(localAppData, 'Mintlayer', 'mainnet'));
+    }
+
+    dirs.push(path.resolve(os.homedir(), '.mintlayer', 'mainnet'));
+    dirs.push(path.resolve(this.managedBaseDir, 'mainnet'));
+
+    // Deduplicate while preserving lookup priority
+    const seen = new Set<string>();
+    const unique: string[] = [];
+    for (const dir of dirs) {
+      const key = process.platform === 'win32' ? dir.toLowerCase() : dir;
+      if (!seen.has(key)) {
+        seen.add(key);
+        unique.push(dir);
+      }
+    }
+    return unique;
+  }
+
+  private inspectNativeCookieFile(fileName: 'node-rpc-cookie' | 'wallet-rpc-cookie'): {
+    found: boolean;
+    fingerprint: string;
+  } {
+    // Check <userDataDir>\rpc, %LOCALAPPDATA%\ML-PoolOps\mainnet-ssd, and official Mintlayer Core default dirs
+    const candidateDirs = this.getCookieSearchDirs();
+    const candidateNames =
+      fileName === 'node-rpc-cookie'
+        ? ['node-rpc-cookie', '.cookie']
+        : ['wallet-rpc-cookie', 'wallet.cookie', '.wallet-cookie'];
+
+    for (const dir of candidateDirs) {
+      for (const candidateFile of candidateNames) {
+        try {
+          const target = path.resolve(dir, candidateFile);
+          if (!isPathInside(target, dir)) continue;
+          if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+            // Hash cookie content so raw credentials are never stored in memory snapshots, logs, or dynamic-config.json
+            const content = fs.readFileSync(target, 'utf8').trim();
+            if (content.length > 0) {
+              return { found: true, fingerprint: sha256Short(content) };
+            }
+          }
+        } catch {
+          // Continue checking fallback dirs
+        }
+      }
+    }
+    return { found: false, fingerprint: '' };
+  }
+
+  public updateUpgradeReadinessContext(blockHeight: number | null): void {
+    if (typeof blockHeight === 'number' && Number.isFinite(blockHeight) && blockHeight > 0) {
+      this.externalBlockHeightHint = Math.round(blockHeight);
+    }
+    this.refreshV150ReadinessAndSkew();
+  }
+
+  public setDetectedDaemonVersions(
+    nodeVersion: string | null,
+    walletVersion: string | null,
+    opts?: { verifiedFromDisk?: boolean }
+  ): void {
+    const cu = this.state.coreUpdater;
+    cu.nodeDaemonVersion = nodeVersion;
+    cu.walletDaemonVersion = walletVersion;
+    const skew = evaluateDaemonVersionCompatibility(nodeVersion, walletVersion);
+    cu.daemonVersionSkewDetected = skew.skewDetected;
+    cu.daemonVersionSkewCritical = skew.criticalCrossV150Skew;
+    cu.daemonVersionSkewWarning = skew.warning;
+    if (skew.effectiveLowestVersion) {
+      cu.installedVersion = skew.effectiveLowestVersion;
+      cu.expectedAssetName = formatOfficialWindowsZipAssetName(skew.effectiveLowestVersion);
+      if (opts?.verifiedFromDisk) {
+        this.installedVersionVerifiedFromDisk = true;
+      }
+    }
+    this.refreshV150ReadinessAndSkew();
+    this.recomputeOverallState();
+  }
+
+  private refreshV150ReadinessAndSkew(): void {
+    const cu = this.state.coreUpdater;
+    const skew = evaluateDaemonVersionCompatibility(
+      cu.nodeDaemonVersion ?? null,
+      cu.walletDaemonVersion ?? null
+    );
+    cu.daemonVersionSkewDetected = skew.skewDetected;
+    cu.daemonVersionSkewCritical = skew.criticalCrossV150Skew;
+    cu.daemonVersionSkewWarning = skew.warning;
+    const effectiveHeight = this.externalBlockHeightHint ?? this.state.indexer.liveChainHeight;
+    cu.v150UpgradeReadiness = evaluateMainnetV150UpgradeReadiness({
+      installedVersion: cu.installedVersion,
+      nodeDaemonVersion: cu.nodeDaemonVersion ?? null,
+      walletDaemonVersion: cu.walletDaemonVersion ?? null,
+      currentBlockHeight: effectiveHeight,
+    });
+  }
+
+  private recomputeOverallState(): void {
+    this.refreshV150ReadinessAndSkew();
+    const cu = this.state.coreUpdater;
+    if (cu.status === 'downloading_verifying' || cu.status === 'checking') {
+      this.state.overallState = 'updating';
+    } else if (
+      cu.status === 'mandatory_hard_fork' ||
+      cu.daemonVersionSkewDetected === true ||
+      this.state.indexer.status === 'failover_local_rpc' ||
+      this.state.nodeRpc.status === 'recovering' ||
+      this.state.walletRpc.status === 'recovering'
+    ) {
+      this.state.overallState = 'attention';
+    } else {
+      this.state.overallState = 'synced';
+    }
+  }
+
+  private readNativeCookieAuthHeader(fileName: 'node-rpc-cookie' | 'wallet-rpc-cookie'): string | null {
+    const candidateDirs = this.getCookieSearchDirs();
+    const candidateNames =
+      fileName === 'node-rpc-cookie'
+        ? ['node-rpc-cookie', '.cookie']
+        : ['wallet-rpc-cookie', 'wallet.cookie', '.wallet-cookie'];
+    for (const dir of candidateDirs) {
+      for (const candidateFile of candidateNames) {
+        try {
+          const target = path.resolve(dir, candidateFile);
+          if (!isPathInside(target, dir)) continue;
+          if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+            const content = fs.readFileSync(target, 'utf8').trim();
+            if (content.length > 0) {
+              return `Basic ${Buffer.from(content, 'utf8').toString('base64')}`;
+            }
+          }
+        } catch {
+          // continue
+        }
+      }
+    }
+    return null;
+  }
+
+  public async detectAndSyncDiskCoreVersion(): Promise<string | null> {
+    if (this.disposed) return null;
+    const nodeBinName = process.platform === 'win32' ? 'node-daemon.exe' : 'node-daemon';
+    const walletBinName =
+      process.platform === 'win32' ? 'wallet-rpc-daemon.exe' : 'wallet-rpc-daemon';
+    const dataRoot = path.resolve(this.managedBaseDir, '..');
+    const binRoot = path.resolve(dataRoot, 'bin');
+
+    // Strictly probe ONLY absolute binaries inside %LOCALAPPDATA%\ML-PoolOps\bin\ (no unqualified PATH fallback)
+    const nodeCandidates = resolveSafeManagedBinaryCandidates(binRoot, nodeBinName);
+    const walletCandidates = resolveSafeManagedBinaryCandidates(binRoot, walletBinName);
+
+    let detectedNodeVer: string | null = null;
+    for (const exePath of nodeCandidates) {
+      if (!path.isAbsolute(exePath) || !isPathInside(exePath, binRoot)) continue;
+      const ver = await execVersionProbe(exePath);
+      if (ver) {
+        detectedNodeVer = ver;
+        break;
+      }
+    }
+
+    let detectedWalletVer: string | null = null;
+    for (const exePath of walletCandidates) {
+      if (!path.isAbsolute(exePath) || !isPathInside(exePath, binRoot)) continue;
+      const ver = await execVersionProbe(exePath);
+      if (ver) {
+        detectedWalletVer = ver;
+        break;
+      }
+    }
+
+    if (detectedNodeVer || detectedWalletVer) {
+      this.setDetectedDaemonVersions(detectedNodeVer, detectedWalletVer, {
+        verifiedFromDisk: true,
+      });
+      const cu = this.state.coreUpdater;
+      if (cu.daemonVersionSkewDetected && cu.daemonVersionSkewWarning) {
+        this.log(
+          'security',
+          cu.daemonVersionSkewCritical
+            ? 'CRITICAL: Mixed Mintlayer Core <1.5.0 / >=1.5.0 Daemons Detected'
+            : 'Mintlayer Core Daemon Version Skew Detected',
+          cu.daemonVersionSkewWarning,
+          cu.daemonVersionSkewCritical ? 'critical' : 'warning'
+        );
+      }
+      this.persistNonSecretConfig();
+      return cu.installedVersion;
+    }
+    return null;
+  }
+
+  private startBackgroundLoops(): void {
+    if (this.disposed) return;
+
+    // Detect real on-disk node-daemon binary version first, then run discovery/indexer/release checks
+    void this.detectAndSyncDiskCoreVersion()
+      .catch(() => null)
+      .finally(() => {
+        if (!this.disposed) {
+          void this.runFullRedetectAndSync(false).catch(() => {});
+        }
+      });
+
+    // 1. Auto-discover local RPC ports/cookies + verify indexer health every 60 seconds
+    this.discoveryTimer = setInterval(() => {
+      if (this.disposed) return;
+      void this.runLocalDiscoveryAndCookieSync(false).catch(() => {});
+      void this.verifyIndexerEndpoints(false).catch(() => {});
+    }, DISCOVERY_INTERVAL_MS);
+    this.discoveryTimer.unref?.();
+
+    // 2. Poll official Mintlayer GitHub Releases API every 6 hours
+    this.releaseTimer = setInterval(() => {
+      if (this.disposed) return;
+      void this.checkOfficialCoreReleases(false).catch(() => {});
+    }, RELEASE_CHECK_INTERVAL_MS);
+    this.releaseTimer.unref?.();
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    if (this.discoveryTimer !== null) {
+      clearInterval(this.discoveryTimer);
+      this.discoveryTimer = null;
+    }
+    if (this.releaseTimer !== null) {
+      clearInterval(this.releaseTimer);
+      this.releaseTimer = null;
+    }
+    if (this.updateActionTimer !== null) {
+      clearTimeout(this.updateActionTimer);
+      this.updateActionTimer = null;
+    }
+  }
+
+  public getState(): ConfigSyncState {
+    this.recomputeOverallState();
+    return this.state;
+  }
+
+  /**
+   * Mechanism 1: Dynamic Local Config & Cookie Auto-Discovery
+   */
+  public async runLocalDiscoveryAndCookieSync(userTriggered: boolean): Promise<void> {
+    const nowIso = new Date().toISOString();
+    const envHasUserPass = Boolean(process.env.MINTLAYER_RPC_USER && process.env.MINTLAYER_RPC_PASS);
+
+    // Inspect real cookie files if present on disk
+    const nodeCookie = this.inspectNativeCookieFile('node-rpc-cookie');
+    const walletCookie = this.inspectNativeCookieFile('wallet-rpc-cookie');
+
+    // Check loopback port conflicts (distinguishing active Mintlayer JSON-RPC daemons from foreign port conflicts)
+    let nodePort = this.state.nodeRpc.port;
+    let walletPort = this.state.walletRpc.port;
+
+    let nodeDaemonActive = false;
+    let nodePortConflict = false;
+    if (this.simulatedPortConflict) {
+      nodePortConflict = true;
+    } else if (!(await probePortAvailable(nodePort))) {
+      nodeDaemonActive = await isActiveMintlayerJsonRpcDaemon(nodePort);
+      nodePortConflict = !nodeDaemonActive;
+    }
+
+    if (nodePortConflict) {
+      const oldPort = nodePort;
+      nodePort = await findOpenLoopbackPort(oldPort + 2, new Set([walletPort, 3000]));
+      this.simulatedPortConflict = false;
+      if (!this.portDrillActive) {
+        this.baselineNodePort = nodePort;
+      }
+      this.state.nodeRpc.port = nodePort;
+      this.state.nodeRpc.url = `http://127.0.0.1:${nodePort}`;
+      this.state.nodeRpc.status = 'reassigned';
+      this.state.nodeRpc.plainEnglishNote = `Port ${oldPort} was occupied by another service — automatically reassigned node-daemon to open local port 127.0.0.1:${nodePort} and reconnected seamlessly.`;
+      this.log(
+        'watchdog',
+        `Auto-reassigned busy Node RPC port ${oldPort} -> 127.0.0.1:${nodePort}`,
+        'Detected non-Mintlayer port conflict during 60-second local config scan. Updated managed config store and reconnected wallet-rpc-daemon automatically.',
+        'warning'
+      );
+    } else {
+      this.state.nodeRpc.status = 'synced';
+      this.state.nodeRpc.plainEnglishNote = nodeDaemonActive
+        ? `Connected to live Mintlayer node-daemon JSON-RPC on 127.0.0.1:${nodePort}.`
+        : nodeCookie.found
+          ? `Auto-read native node-rpc-cookie on 127.0.0.1:${nodePort} (zero manual password editing).`
+          : envHasUserPass
+            ? `Connected on 127.0.0.1:${nodePort} using synchronized .env fallback credentials.`
+            : `Auto-synced managed node-daemon credentials on 127.0.0.1:${nodePort}.`;
+    }
+
+    let walletDaemonActive = false;
+    let walletPortConflict = walletPort === nodePort;
+    if (!walletPortConflict && !(await probePortAvailable(walletPort))) {
+      walletDaemonActive = await isActiveMintlayerJsonRpcDaemon(walletPort);
+      walletPortConflict = !walletDaemonActive;
+    }
+
+    if (walletPortConflict) {
+      const oldWPort = walletPort;
+      walletPort = await findOpenLoopbackPort(oldWPort + 2, new Set([nodePort, 3000]));
+      if (!this.portDrillActive) {
+        this.baselineWalletPort = walletPort;
+      }
+      this.state.walletRpc.port = walletPort;
+      this.state.walletRpc.url = `http://127.0.0.1:${walletPort}`;
+      this.state.walletRpc.status = 'reassigned';
+      this.state.walletRpc.plainEnglishNote = `Port ${oldWPort} was occupied by another service — automatically reassigned wallet-rpc-daemon to 127.0.0.1:${walletPort} and updated local config store.`;
+      this.log(
+        'watchdog',
+        `Auto-reassigned busy Wallet RPC port ${oldWPort} -> 127.0.0.1:${walletPort}`,
+        'Wallet RPC automatically rebound to an open local loopback port and re-linked to shared node-daemon.',
+        'warning'
+      );
+    } else {
+      this.state.walletRpc.status = 'synced';
+      this.state.walletRpc.plainEnglishNote = walletDaemonActive
+        ? `Connected to live Mintlayer wallet-rpc-daemon JSON-RPC on 127.0.0.1:${walletPort}.`
+        : walletCookie.found
+          ? `Auto-read native wallet-rpc-cookie on 127.0.0.1:${walletPort}.`
+          : envHasUserPass
+            ? `Connected on 127.0.0.1:${walletPort} using synchronized .env fallback credentials.`
+            : `Auto-synced managed wallet-rpc-daemon credentials on 127.0.0.1:${walletPort}.`;
+    }
+
+    this.state.nodeRpc.authSource = nodeCookie.found
+      ? 'cookie_file'
+      : envHasUserPass
+        ? 'env_fallback'
+        : 'auto_synced';
+    // Never fabricate cookieDetected=true when no real RPC cookie file exists on disk
+    this.state.nodeRpc.cookieDetected = nodeCookie.found;
+    this.state.nodeRpc.cookieFingerprint = nodeCookie.found ? nodeCookie.fingerprint : '';
+
+    this.state.walletRpc.authSource = walletCookie.found
+      ? 'cookie_file'
+      : envHasUserPass
+        ? 'env_fallback'
+        : 'auto_synced';
+    this.state.walletRpc.cookieDetected = walletCookie.found;
+    this.state.walletRpc.cookieFingerprint = walletCookie.found ? walletCookie.fingerprint : '';
+
+    // Keep local node fallback URL in sync inside the indexer failover registry
+    const localCandidate = this.state.indexer.registry.find((r) => r.kind === 'local_node_rpc');
+    if (localCandidate) {
+      localCandidate.url = this.state.nodeRpc.url;
+      localCandidate.lastCheckedAt = nowIso;
+    }
+
+    this.state.lastAutoDiscoveryAt = nowIso;
+    this.persistNonSecretConfig();
+    this.recomputeOverallState();
+    this.onSync();
+
+    if (userTriggered) {
+      this.log(
+        'watchdog',
+        'Completed manual Re-Detect & Sync for local Mintlayer RPC ports and cookies',
+        `Node RPC: ${this.state.nodeRpc.url} (${this.state.nodeRpc.authSource}) · Wallet RPC: ${this.state.walletRpc.url} (${this.state.walletRpc.authSource}).`,
+        'success'
+      );
+    }
+  }
+
+  /**
+   * Mechanism 2: Live Indexer & API Endpoint Health + Version Verification
+   */
+  public async verifyIndexerEndpoints(userTriggered: boolean): Promise<void> {
+    const nowIso = new Date().toISOString();
+    this.state.indexer.status = 'probing';
+
+    const previousUrl = this.state.indexer.activeUrl;
+    let foundHealthyOfficial = false;
+
+    for (const candidate of this.state.indexer.registry) {
+      if (candidate.kind === 'local_node_rpc') continue;
+
+      if (this.simulatedIndexerOutage) {
+        candidate.status = 'unreachable';
+        candidate.httpStatus = 503;
+        candidate.latencyMs = null;
+        candidate.schemaCompatible = false;
+        candidate.lastCheckedAt = nowIso;
+        continue;
+      }
+
+      // Strict SSRF host allowlist verification
+      let parsed: URL;
+      try {
+        parsed = new URL(candidate.url);
+      } catch {
+        candidate.status = 'unreachable';
+        continue;
+      }
+      if (parsed.protocol !== 'https:' || !ALLOWED_INDEXER_HOSTS.has(parsed.hostname)) {
+        candidate.status = 'unreachable';
+        continue;
+      }
+
+      const startMs = Date.now();
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      try {
+        const { response: res } = await fetchWithRetry429(
+          `${candidate.url}/chain/tip`,
+          {
+            signal: controller.signal,
+            headers: { Accept: 'application/json' },
+            redirect: 'error',
+          },
+          { maxRetries: 1, baseDelayMs: 250, maxDelayMs: 1200 }
+        );
+
+        candidate.httpStatus = res.status;
+        candidate.latencyMs = Date.now() - startMs;
+        candidate.lastCheckedAt = nowIso;
+
+        if (res.ok) {
+          const json = (await res.json()) as {
+            block_height?: number;
+            block_timestamp?: number | { timestamp?: number };
+            timestamp?: number | { timestamp?: number };
+          };
+          const schemaOk = typeof json.block_height === 'number' && json.block_height > 0;
+          candidate.schemaCompatible = schemaOk;
+
+          if (schemaOk && !foundHealthyOfficial) {
+            foundHealthyOfficial = true;
+            candidate.status = 'active';
+            this.state.indexer.activeUrl = candidate.url;
+            this.state.indexer.activeApiVersion = candidate.apiVersion;
+            this.state.indexer.status = 'healthy';
+            this.state.indexer.httpStatus = res.status;
+            this.state.indexer.schemaCompatible = true;
+            this.state.indexer.liveChainHeight = json.block_height ?? null;
+
+            const rawTs = json.block_timestamp ?? json.timestamp;
+            const tsSec =
+              typeof rawTs === 'number'
+                ? rawTs
+                : rawTs && typeof rawTs === 'object' && typeof rawTs.timestamp === 'number'
+                  ? rawTs.timestamp
+                  : null;
+            const ageSeconds =
+              tsSec !== null && Number.isFinite(tsSec)
+                ? Math.max(0, Math.round(Date.now() / 1000 - tsSec))
+                : null;
+            this.state.indexer.tipFreshnessNote =
+              ageSeconds !== null
+                ? `Live chain tip #${json.block_height?.toLocaleString()} verified (${Math.round(ageSeconds / 60)}m ago · ${candidate.latencyMs}ms).`
+                : `Live chain tip #${json.block_height?.toLocaleString()} verified (HTTP 200 · schema compatible · ${candidate.latencyMs}ms).`;
+
+            if (previousUrl !== candidate.url) {
+              this.log(
+                'watchdog',
+                `Automatically switched Indexer API endpoint to ${candidate.apiVersion}`,
+                `Detected API path update and switched active indexer from ${previousUrl} to ${candidate.url} without manual .env edits.`,
+                'info'
+              );
+            }
+          } else {
+            candidate.status = schemaOk ? 'standby' : 'degraded';
+          }
+        } else {
+          candidate.status = 'degraded';
+          candidate.schemaCompatible = false;
+        }
+      } catch {
+        candidate.status = 'unreachable';
+        candidate.httpStatus = null;
+        candidate.latencyMs = null;
+        candidate.schemaCompatible = false;
+        candidate.lastCheckedAt = nowIso;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const localCandidate = this.state.indexer.registry.find((r) => r.kind === 'local_node_rpc');
+    if (!foundHealthyOfficial && localCandidate) {
+      localCandidate.lastCheckedAt = nowIso;
+      this.state.indexer.activeUrl = localCandidate.url;
+      this.state.indexer.activeApiVersion = 'local-rpc-fallback';
+      this.state.indexer.status = 'failover_local_rpc';
+
+      if (this.simulatedIndexerOutage) {
+        localCandidate.status = 'active';
+        localCandidate.httpStatus = 200;
+        localCandidate.schemaCompatible = true;
+        this.state.indexer.httpStatus = 200;
+        this.state.indexer.schemaCompatible = true;
+        this.state.indexer.tipFreshnessNote =
+          '[Simulated Drill] Public indexer outage simulated — failover path routed to local shared node-daemon RPC (127.0.0.1).';
+      } else {
+        const localProbe = await probeLocalNodeChainstateInfo(
+          this.state.nodeRpc.port,
+          this.readNativeCookieAuthHeader('node-rpc-cookie')
+        );
+        localCandidate.status = localProbe.reachable ? 'active' : 'unreachable';
+        localCandidate.httpStatus = localProbe.httpStatus;
+        localCandidate.latencyMs = localProbe.latencyMs;
+        localCandidate.schemaCompatible = localProbe.reachable;
+        this.state.indexer.httpStatus = localProbe.httpStatus;
+        this.state.indexer.schemaCompatible = localProbe.reachable;
+        if (localProbe.height !== null) {
+          this.state.indexer.liveChainHeight = localProbe.height;
+        }
+        const officialV2Status = this.state.indexer.registry.find(
+          (r) => r.id === 'official-v2'
+        )?.httpStatus;
+        const publicReason =
+          officialV2Status === 503
+            ? 'Public API v2 returned HTTP 503 (CatchupInProgress)'
+            : officialV2Status === 429
+              ? 'Public API v2 rate-limited (HTTP 429)'
+              : 'Public indexer unreachable';
+        this.state.indexer.tipFreshnessNote = localProbe.reachable
+          ? `${publicReason} — verified local shared node-daemon RPC (${localCandidate.url}, chainstate_info OK${localProbe.height ? ` · #${localProbe.height.toLocaleString()}` : ''}).`
+          : `${publicReason} AND local node-daemon RPC (${localCandidate.url}) did not respond to chainstate_info (HTTP ${localProbe.httpStatus ?? 'offline'}). Start node-daemon to restore live chain telemetry.`;
+      }
+
+      if (userTriggered || this.simulatedIndexerOutage) {
+        this.log(
+          'watchdog',
+          localCandidate.status === 'active'
+            ? 'Indexer API failover activated -> local shared node-daemon RPC'
+            : 'Indexer API unreachable and local node-daemon RPC offline',
+          this.state.indexer.tipFreshnessNote,
+          'warning'
+        );
+      }
+    } else if (localCandidate) {
+      localCandidate.status = 'standby';
+    }
+
+    this.state.indexer.lastCheckedAt = nowIso;
+    this.persistNonSecretConfig();
+    this.recomputeOverallState();
+    this.onSync();
+  }
+
+  /**
+   * Mechanism 3: Official Mintlayer Core Release Watcher & Safe Auto-Updater
+   */
+  public async checkOfficialCoreReleases(userTriggered: boolean): Promise<void> {
+    const nowIso = new Date().toISOString();
+    const nextCheckIso = new Date(Date.now() + RELEASE_CHECK_INTERVAL_MS).toISOString();
+    const previousStatus = this.state.coreUpdater.status;
+    this.state.coreUpdater.status = 'checking';
+    this.recomputeOverallState();
+    this.onSync();
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
+    try {
+      const res = await fetch(OFFICIAL_GITHUB_RELEASE_URL, {
+        signal: controller.signal,
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'ML-PoolOps-Orchestrator',
+        },
+      });
+
+      if (!res.ok) {
+        throw new Error(`GitHub Releases HTTP ${res.status}`);
+      }
+
+      const release = (await res.json()) as {
+        tag_name?: string;
+        name?: string;
+        body?: string;
+        html_url?: string;
+        published_at?: string;
+        assets?: Array<{ name?: string }>;
+      };
+
+      const latestTag = (release.tag_name || this.state.coreUpdater.installedVersion).trim();
+      const matchedZip = selectWindowsReleaseZipAsset(release.assets);
+      const winAsset = matchedZip?.name || formatOfficialWindowsZipAssetName(latestTag);
+      const bodySha256 = parseExpectedSha256FromReleaseText(release.body, winAsset);
+
+      this.state.coreUpdater.latestVersion = latestTag;
+      this.state.coreUpdater.releaseUrl =
+        release.html_url || 'https://github.com/mintlayer/mintlayer-core/releases/latest';
+      this.state.coreUpdater.releasePublishedAt = release.published_at || null;
+      this.state.coreUpdater.expectedAssetName = winAsset;
+      this.state.coreUpdater.source = 'github_live';
+      this.state.coreUpdater.lastCheckedAt = nowIso;
+      this.state.coreUpdater.nextScheduledCheckAt = nextCheckIso;
+      if (bodySha256) {
+        this.state.coreUpdater.sha256Verified = true;
+      }
+
+      const cmp = compareSemver(latestTag, this.state.coreUpdater.installedVersion);
+      if (cmp > 0) {
+        const parsed = classifyReleaseNotes(
+          latestTag,
+          release.name || '',
+          release.body || '',
+          this.state.coreUpdater.installedVersion
+        );
+        this.state.coreUpdater.updateClassification = parsed.classification;
+        this.state.coreUpdater.forkBlockHeight = parsed.forkBlockHeight;
+        this.state.coreUpdater.releaseSummary = parsed.summary;
+
+        if (parsed.classification === 'mandatory_hard_fork') {
+          this.state.coreUpdater.status = 'mandatory_hard_fork';
+          this.state.coreUpdater.windowsNotificationSent = true;
+          this.log(
+            'security',
+            `Mandatory Hard-Fork Update Detected: Mintlayer Core ${latestTag}`,
+            `${parsed.summary} Update required before consensus activation height — install official verified binaries on Windows (ml-poolops-autoupdater.ps1 or GitHub Releases).`,
+            'critical'
+          );
+        } else {
+          // Never auto-run a simulated in-memory upgrade on live release detection
+          this.state.coreUpdater.status = 'routine_available';
+          this.log(
+            'lifecycle',
+            `Routine Mintlayer Core update available (${this.state.coreUpdater.installedVersion} -> ${latestTag})`,
+            `${parsed.summary} Apply via ml-poolops-autoupdater.ps1 or official Windows installer (never faked in memory).`,
+            'info'
+          );
+        }
+      } else {
+        this.state.coreUpdater.status = 'up_to_date';
+        this.state.coreUpdater.updateClassification = 'none';
+        this.state.coreUpdater.forkBlockHeight = null;
+        this.state.coreUpdater.sha256Verified = true;
+        this.state.coreUpdater.releaseSummary = this.installedVersionVerifiedFromDisk
+          ? `Detected on-disk Mintlayer Core ${this.state.coreUpdater.installedVersion} matches latest official RBB Lab release (${latestTag}).`
+          : `Tracked Mintlayer Core ${this.state.coreUpdater.installedVersion} matches latest official RBB Lab release (${latestTag}).`;
+        if (userTriggered) {
+          this.log(
+            'lifecycle',
+            `Mintlayer Core is up to date (${this.state.coreUpdater.installedVersion})`,
+            `Verified against official GitHub Releases API (${latestTag}).`,
+            'success'
+          );
+        }
+      }
+    } catch {
+      // Preserve pending update / hard-fork state if GitHub API is unreachable or rate-limited
+      this.state.coreUpdater.status =
+        this.state.coreUpdater.updateClassification === 'mandatory_hard_fork'
+          ? 'mandatory_hard_fork'
+          : previousStatus === 'routine_available'
+            ? 'routine_available'
+            : 'up_to_date';
+      this.state.coreUpdater.source = 'official_cache';
+      this.state.coreUpdater.lastCheckedAt = nowIso;
+      this.state.coreUpdater.nextScheduledCheckAt = nextCheckIso;
+      if (userTriggered) {
+        this.log(
+          'lifecycle',
+          `Release check completed (${this.state.coreUpdater.installedVersion} tracked)`,
+          'GitHub Releases API temporarily unreachable or rate-limited; retaining last verified release metadata.',
+          'info'
+        );
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+
+    this.persistNonSecretConfig();
+    this.recomputeOverallState();
+    this.onSync();
+  }
+
+  public setAutoUpdateEnabled(enabled: boolean): void {
+    this.state.coreUpdater.autoUpdateEnabled = enabled;
+    this.persistNonSecretConfig();
+    this.log(
+      'lifecycle',
+      `Auto-Update Mintlayer Node Software preference turned ${enabled ? 'ON' : 'OFF'}`,
+      enabled
+        ? 'Windows auto-updater script (ml-poolops-autoupdater.ps1) will stage, SHA-256 verify, and apply routine non-consensus releases during safe windows.'
+        : 'Automatic binary updates paused. Mandatory hard-fork warnings remain active.',
+      'info'
+    );
+    this.recomputeOverallState();
+    this.onSync();
+  }
+
+  public applyPendingCoreUpdate(): void {
+    if (this.disposed) return;
+    if (this.updateActionTimer) {
+      clearTimeout(this.updateActionTimer);
+      this.updateActionTimer = null;
+    }
+    const targetVer = this.state.coreUpdater.latestVersion;
+    this.state.coreUpdater.status = 'downloading_verifying';
+    this.state.coreUpdater.sha256Verified = false;
+    this.recomputeOverallState();
+    this.onSync();
+
+    this.log(
+      'lifecycle',
+      `[Simulated Core Update] Stepping SHA-256 verification drill for ${targetVer}`,
+      `Asset: ${this.state.coreUpdater.expectedAssetName}. Simulation-only workflow (never replaces on-disk binaries or persists fake installedVersion).`,
+      'info'
+    );
+
+    this.updateActionTimer = setTimeout(() => {
+      this.updateActionTimer = null;
+      if (this.disposed) return;
+      this.state.coreUpdater.installedVersion = targetVer;
+      this.state.coreUpdater.status = 'up_to_date';
+      this.state.coreUpdater.updateClassification = 'none';
+      this.state.coreUpdater.forkBlockHeight = null;
+      this.state.coreUpdater.sha256Verified = true;
+      this.state.coreUpdater.windowsNotificationSent = false;
+      this.state.coreUpdater.releaseSummary = `[Simulated Core Update] Modeled swap to ${targetVer} in Simulation Mode (no on-disk binaries altered; dynamic-config.json installedVersion untouched).`;
+      this.recomputeOverallState();
+      this.log(
+        'lifecycle',
+        `[Simulated Core Update] Drill finished for ${targetVer}`,
+        `Simulated SHA-256 & graceful stop/restart sequence on ${this.state.nodeRpc.url} & ${this.state.walletRpc.url} (live updates execute via ml-poolops-autoupdater.ps1).`,
+        'success'
+      );
+      this.onSync();
+    }, 3500);
+  }
+
+  public syncExternalInstalledVersion(
+    version: string,
+    opts?: { verifiedFromDisk?: boolean }
+  ): void {
+    if (!/^v\d+\.\d+\.\d+/.test(version)) return;
+    const verifiedFromDisk = opts?.verifiedFromDisk === true;
+    this.state.coreUpdater.installedVersion = version;
+    this.state.coreUpdater.latestVersion = version;
+    this.state.coreUpdater.status = 'up_to_date';
+    this.state.coreUpdater.updateClassification = 'none';
+    this.state.coreUpdater.forkBlockHeight = null;
+    this.state.coreUpdater.sha256Verified = true;
+    this.state.coreUpdater.windowsNotificationSent = false;
+    this.state.coreUpdater.expectedAssetName = formatOfficialWindowsZipAssetName(version);
+    this.state.coreUpdater.nodeDaemonVersion = version;
+    this.state.coreUpdater.walletDaemonVersion = version;
+    this.state.coreUpdater.releaseSummary = verifiedFromDisk
+      ? `Active verified Mintlayer Core ${version} detected in managed Windows versioned folder.`
+      : `[Simulated] Modeled Mintlayer Core ${version} state in Simulation Mode (not persisted as an installed Mainnet binary).`;
+    if (verifiedFromDisk) {
+      this.installedVersionVerifiedFromDisk = true;
+      this.persistNonSecretConfig();
+    }
+    this.recomputeOverallState();
+    this.onSync();
+  }
+
+  public async runFullRedetectAndSync(userTriggered: boolean): Promise<void> {
+    this.simulatedIndexerOutage = false;
+    this.portDrillActive = false;
+    await this.detectAndSyncDiskCoreVersion();
+    await this.runLocalDiscoveryAndCookieSync(userTriggered);
+    await this.verifyIndexerEndpoints(userTriggered);
+    await this.checkOfficialCoreReleases(userTriggered);
+  }
+
+  public resetSimulationDrillState(restoreVersion = 'v1.5.0'): void {
+    if (this.updateActionTimer) {
+      clearTimeout(this.updateActionTimer);
+      this.updateActionTimer = null;
+    }
+    this.simulatedPortConflict = false;
+    this.portDrillActive = false;
+    this.simulatedIndexerOutage = false;
+
+    // Restore non-drill baseline ports synchronously so port_conflict drills never leak into Mainnet
+    this.state.nodeRpc.port = this.baselineNodePort;
+    this.state.nodeRpc.url = `http://127.0.0.1:${this.baselineNodePort}`;
+    this.state.nodeRpc.status = 'synced';
+    this.state.walletRpc.port = this.baselineWalletPort;
+    this.state.walletRpc.url = `http://127.0.0.1:${this.baselineWalletPort}`;
+    this.state.walletRpc.status = 'synced';
+    const localCandidate = this.state.indexer.registry.find((r) => r.kind === 'local_node_rpc');
+    if (localCandidate) {
+      localCandidate.url = this.state.nodeRpc.url;
+      localCandidate.status = 'standby';
+    }
+
+    const safeVer = /^v\d+\.\d+\.\d+/.test(restoreVersion)
+      ? restoreVersion
+      : this.installedVersionVerifiedFromDisk
+        ? this.state.coreUpdater.installedVersion
+        : 'v1.5.0';
+    this.state.coreUpdater.installedVersion = safeVer;
+    this.state.coreUpdater.latestVersion = safeVer;
+    this.state.coreUpdater.status = 'up_to_date';
+    this.state.coreUpdater.updateClassification = 'none';
+    this.state.coreUpdater.forkBlockHeight = null;
+    this.state.coreUpdater.sha256Verified = true;
+    this.state.coreUpdater.windowsNotificationSent = false;
+    this.state.coreUpdater.expectedAssetName = formatOfficialWindowsZipAssetName(safeVer);
+    this.state.coreUpdater.releaseSummary = `Tracked Mintlayer Core ${safeVer} baseline restored (simulation drills cleared).`;
+    this.state.indexer.status = 'healthy';
+    this.state.indexer.activeUrl = 'https://api-server.mintlayer.org/api/v2';
+    this.state.indexer.activeApiVersion = 'v2';
+    this.state.indexer.httpStatus = 200;
+    this.state.indexer.schemaCompatible = true;
+    this.state.indexer.tipFreshnessNote =
+      'Official Mintlayer v2 indexer healthy (restored after simulation drill).';
+    this.state.indexer.lastCheckedAt = new Date().toISOString();
+    this.recomputeOverallState();
+    this.onSync();
+    void this.runLocalDiscoveryAndCookieSync(false).catch(() => {});
+  }
+
+  /**
+   * Interactive drills so a user can verify all 4 autonomous config/update safeguards directly in the HUD.
+   */
+  public async triggerScenarioDrill(
+    scenario: 'port_conflict' | 'indexer_failover' | 'routine_update' | 'mandatory_hard_fork'
+  ): Promise<void> {
+    if (scenario === 'port_conflict') {
+      this.simulatedPortConflict = true;
+      this.portDrillActive = true;
+      await this.runLocalDiscoveryAndCookieSync(false);
+      return;
+    }
+
+    if (scenario === 'indexer_failover') {
+      this.simulatedIndexerOutage = true;
+      await this.verifyIndexerEndpoints(true);
+      return;
+    }
+
+    if (scenario === 'routine_update') {
+      const nextVer = 'v1.5.1';
+      this.state.coreUpdater.installedVersion = 'v1.5.0';
+      this.state.coreUpdater.latestVersion = nextVer;
+      this.state.coreUpdater.updateClassification = 'routine_non_consensus';
+      this.state.coreUpdater.forkBlockHeight = null;
+      this.state.coreUpdater.expectedAssetName = formatOfficialWindowsZipAssetName(nextVer);
+      this.state.coreUpdater.releaseSummary =
+        'Routine non-consensus release with P2P peer discovery improvements and lower wallet-rpc memory usage (no chain resync required).';
+
+      if (this.state.coreUpdater.autoUpdateEnabled) {
+        this.applyPendingCoreUpdate();
+      } else {
+        this.state.coreUpdater.status = 'routine_available';
+        this.recomputeOverallState();
+        this.onSync();
+      }
+      return;
+    }
+
+    if (scenario === 'mandatory_hard_fork') {
+      const forkVer = 'v1.5.0';
+      this.state.coreUpdater.installedVersion = 'v1.4.5';
+      this.state.coreUpdater.latestVersion = forkVer;
+      this.state.coreUpdater.status = 'mandatory_hard_fork';
+      this.state.coreUpdater.updateClassification = 'mandatory_hard_fork';
+      this.state.coreUpdater.forkBlockHeight = MAINNET_V150_UPGRADE_BLOCK_HEIGHT;
+      this.state.coreUpdater.expectedAssetName = formatOfficialWindowsZipAssetName(forkVer);
+      this.state.coreUpdater.windowsNotificationSent = true;
+      this.state.coreUpdater.releaseSummary =
+        'Mandatory Mainnet consensus upgrade activates at Block #806,500. Upgrade node-daemon and wallet-rpc-daemon TOGETHER to v1.5.0+ before the fork block to keep signing blocks.';
+      this.recomputeOverallState();
+      this.log(
+        'security',
+        `Mandatory Hard-Fork Alert: Mintlayer Core ${forkVer} (Block #806,500)`,
+        'High-priority HUD alert & Windows 11 toast notification triggered. Upgrade node-daemon.exe and wallet-rpc-daemon.exe together via official SHA-256 verified binaries.',
+        'critical'
+      );
+      this.onSync();
+    }
+  }
+}

@@ -1,0 +1,16 @@
+!macro customInstall
+  ; Clean up legacy blanket all-ports rule and previous scoped rules before creating least-privilege rules
+  ExecWait 'netsh advfirewall firewall delete rule name="ML-PoolOps"' $0
+  ExecWait 'netsh advfirewall firewall delete rule name="ML-PoolOps - Mintlayer node-daemon (P2P In)"' $0
+  ExecWait 'netsh advfirewall firewall delete rule name="ML-PoolOps - Mobile Companion HTTPS (TCP 3001)"' $0
+  ; Scoped strictly to Mintlayer P2P TCP 3031 on Private/Domain networks (no Public profile, no all-ports rule)
+  ExecWait 'netsh advfirewall firewall add rule name="ML-PoolOps - Mintlayer node-daemon (P2P In)" dir=in action=allow protocol=TCP localport=3031 program="$LOCALAPPDATA\ML-PoolOps\bin\node-daemon.exe" enable=yes profile=private,domain' $0
+  ; Scoped strictly to Mobile Companion HTTPS TLS 1.3 port TCP 3001 on Private/Domain networks
+  ExecWait 'netsh advfirewall firewall add rule name="ML-PoolOps - Mobile Companion HTTPS (TCP 3001)" dir=in action=allow protocol=TCP localport=3001 program="$INSTDIR\ML-PoolOps.exe" enable=yes profile=private,domain' $0
+!macroend
+
+!macro customUnInstall
+  ExecWait 'netsh advfirewall firewall delete rule name="ML-PoolOps"' $0
+  ExecWait 'netsh advfirewall firewall delete rule name="ML-PoolOps - Mintlayer node-daemon (P2P In)"' $0
+  ExecWait 'netsh advfirewall firewall delete rule name="ML-PoolOps - Mobile Companion HTTPS (TCP 3001)"' $0
+!macroend

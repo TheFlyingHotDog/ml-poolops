@@ -1,0 +1,627 @@
+import {
+  Activity,
+  ArrowRight,
+  BookOpen,
+  CheckCircle2,
+  Compass,
+  Cpu,
+  FileText,
+  KeyRound,
+  Lock,
+  Search,
+  Shield,
+  ShieldCheck,
+  SlidersHorizontal,
+  Smartphone,
+  Wallet,
+  Wrench,
+  X,
+} from 'lucide-react';
+import { useMemo, useState } from 'react';
+import type { OrchestratorState } from '../shared/types';
+import type { HudTabId } from './OnboardingModal';
+
+interface UserGuideProps {
+  state: OrchestratorState;
+  noviceMode: boolean;
+  onNavigateTab: (tab: HudTabId) => void;
+  onOpenWizard: () => void;
+}
+
+type GuideCategoryId =
+  | 'all'
+  | 'getting_started'
+  | 'wallets_keys'
+  | 'autonomous_staking'
+  | 'cold_decommission'
+  | 'mobile_watchdog'
+  | 'tax_troubleshooting';
+
+interface GuideSection {
+  id: string;
+  stepNumber: number;
+  category: Exclude<GuideCategoryId, 'all'>;
+  categoryLabel: string;
+  title: string;
+  subtitle: string;
+  overview: string;
+  stepsTitle: string;
+  steps: string[];
+  keyNote: string;
+  targetTab: HudTabId;
+  actionLabel: string;
+}
+
+const CATEGORIES: Array<{ id: GuideCategoryId; label: string }> = [
+  { id: 'all', label: 'All Steps (12)' },
+  { id: 'getting_started', label: 'Getting Started' },
+  { id: 'wallets_keys', label: 'Wallets & Keys' },
+  { id: 'autonomous_staking', label: 'Autonomous Staking' },
+  { id: 'cold_decommission', label: 'Cold Decommission' },
+  { id: 'mobile_watchdog', label: 'Mobile & Watchdog' },
+  { id: 'tax_troubleshooting', label: 'Tax & Troubleshooting' },
+];
+
+const GUIDE_SECTIONS: GuideSection[] = [
+  {
+    id: 'step-1-simulation',
+    stepNumber: 1,
+    category: 'getting_started',
+    categoryLabel: 'Getting Started',
+    title: 'Step 1 — Practice Safely in Simulation Mode (simML Sandbox)',
+    subtitle: 'Learn every control with virtual simML before touching real Mainnet coins',
+    overview:
+      'ML-PoolOps launches in Simulation Mode by default using synthetic simML balances and clearly labeled demo addresses. Your Simulation pool list is completely isolated from Live Mainnet — switching modes swaps cleanly between sandbox pools and real Mainnet pools so nothing is ever mixed.',
+    stepsTitle: 'HOW TO TEST IN SIMULATION',
+    steps: [
+      'Confirm the top bar switch is set to Simulation (simML) and explore the Command Center and 3D Fleet Topology.',
+      'Use the speed controls (1x, 100x, 1,000x) to watch simulated pools produce blocks, accumulate rewards, trigger harvest/sweep thresholds, and hit oversaturation hold timers in minutes.',
+      'Practice adjusting Cost per Block, Margin Ratio %, Hold Duration, and Strategy Modes (Sweep to Main Wallet vs Hold & Accumulate) until you are comfortable with how Autopilot responds.',
+      'All personal data lives privately under %LOCALAPPDATA%\\ML-PoolOps\\user-data\\ — never inside the application install folder.',
+    ],
+    keyNote:
+      'Simulation Mode never sends live JSON-RPC transactions to wallet-rpc-daemon and never touches real Mainnet ML.',
+    targetTab: 'topology',
+    actionLabel: 'Open 3D Fleet Topology',
+  },
+  {
+    id: 'step-2-core-sync',
+    stepNumber: 2,
+    category: 'getting_started',
+    categoryLabel: 'Getting Started',
+    title: 'Step 2 — Verify & Sync Local Mintlayer Core (node-daemon & wallet-rpc-daemon)',
+    subtitle: 'Strictly 127.0.0.1 loopback RPC with SHA-256 verified official binaries',
+    overview:
+      'Real Mainnet staking runs through one shared local Mintlayer node-daemon (127.0.0.1:3030) and wallet-rpc-daemon (127.0.0.1:3034) on your Windows 11 PC. All of your staking pools share this single node so you only store one copy of the blockchain.',
+    stepsTitle: 'GETTING YOUR LOCAL DAEMONS READY',
+    steps: [
+      'Open PC & VPN Protection and inspect the Startup Controller & Full-Stack Update Engine cards to confirm node-daemon and wallet-rpc-daemon binaries pass SHA-256 verification.',
+      'Verify your local RPC endpoints resolve strictly on 127.0.0.1:3030 (node-daemon) and 127.0.0.1:3034 (wallet-rpc-daemon) using automatic cookie file authentication (.cookie).',
+      'Wait for node-daemon sync progress to reach 100% and match the live Mintlayer Mainnet block height reported by api-server.mintlayer.org. Never force-kill node-daemon during Initial Block Download (IBD) — Core v1.5.0+ is launched with --enable-db-reckless-mode-in-ibd false for LMDB crash safety.',
+      'If a port conflict or stale cookie occurs, click Re-Detect Local Daemons & Cookies or Graceful Restart inside PC & VPN Protection.',
+    ],
+    keyNote:
+      'Because both daemons bind strictly to 127.0.0.1 loopback, ML-PoolOps stays connected even if your VPN kill-switch triggers.',
+    targetTab: 'protection',
+    actionLabel: 'Open PC & VPN Protection',
+  },
+  {
+    id: 'step-3-hot-wallet',
+    stepNumber: 3,
+    category: 'wallets_keys',
+    categoryLabel: 'Wallets & Keys',
+    title: 'Step 3 — Create, Back Up & Unlock Your PC Hot Staking Wallet',
+    subtitle: 'Managed directly inside local wallet-rpc-daemon with on-demand seed recovery',
+    overview:
+      'Your PC Hot Staking & Harvester Wallet is stored in %LOCALAPPDATA%\\ML-PoolOps\\user-data\\mainnet-hot-wallet.sqlite and managed natively by wallet-rpc-daemon. It holds your pool funding reserve, signs PoS blocks 24/7, owns your pools\' self-delegations, and sweeps unlocked rewards automatically.',
+    stepsTitle: 'CREATING, BACKING UP & UNLOCKING YOUR HOT WALLET',
+    steps: [
+      'Open Wallets & Keys Vault and scroll to Live PC Hot Staking & Harvester Wallet (127.0.0.1 wallet-rpc-daemon). Click Probe Daemon Wallet to confirm the daemon is online.',
+      'Enter a strong wallet encryption password (minimum 8 characters) in the password box, then click Create Hot Wallet (or click Recover Seed to restore an existing 12- or 24-word hot staking seed).',
+      'Back Up Your 24-Word Recovery Seed: Use Copy Seed (SHA-256 Verified · 30s Auto-Clear) to paste into a password manager, or click Download Recovery .txt (Offline / USB) and move that file to offline/USB storage. You can view it again anytime via Reveal Recovery Seed after entering your wallet password.',
+      'Optional Hardening: Once your recovery phrase is safely backed up offline, you may click Purge Seed from PC DB (wallet_purge_seed_phrase) to erase the mnemonic copy from SQLite while staking continues uninterrupted.',
+      'Before going live (and after any PC reboot), enter your wallet password and click Unlock for Staking so wallet-rpc-daemon can sign blocks and harvest rewards.',
+    ],
+    keyNote:
+      'Mintlayer Core generates a 24-word BIP-39 phrase natively. Both Mintlayer AIO (Android) and Mintlayer Core restore 12-word and 24-word seeds cleanly. Never paste your Cold Decommission Vault seed into the PC hot wallet.',
+    targetTab: 'vault',
+    actionLabel: 'Open Wallets & Keys Vault',
+  },
+  {
+    id: 'step-4-mobile-addresses',
+    stepNumber: 4,
+    category: 'wallets_keys',
+    categoryLabel: 'Wallets & Keys',
+    title: 'Step 4 — Bind Your Mintlayer AIO Main Wallet & Cold Decommission Vault',
+    subtitle: 'Public mtc1… addresses only — zero mobile private keys ever touch your PC',
+    overview:
+      'ML-PoolOps uses a streamlined 2-address external custody layout paired with Mintlayer AIO on your phone: harvested staking rewards sweep directly to your Main Wallet (saving an extra transaction fee), while every 40,000+ ML pool pledge is locked to your isolated Cold Decommission Vault.',
+    stepsTitle: 'CONNECTING YOUR TWO EXTERNAL ADDRESSES',
+    steps: [
+      'On your phone, open Mintlayer AIO -> Stake -> Pool Operator Vaults.',
+      'Copy your Main Wallet mtc1… payout address from the Streamlined Pool Payouts card and paste it into ML-PoolOps -> External Destination Addresses -> Main Wallet Deposit Address.',
+      'In Mintlayer AIO, create (or select) your dedicated isolated Cold Decommission Vault, back up its recovery phrase offline, copy its mtc1… address, and paste it into ML-PoolOps -> Cold Decommission Address.',
+      'Verify the green Valid Mainnet (mtc1) Bech32m checksum badges and prefix/suffix previews on both fields, then click Save Destination Addresses.',
+    ],
+    keyNote:
+      'Mainnet mode strictly rejects tmt1… testnet addresses and blocks accidentally pasting a recovery phrase or private key into any address box.',
+    targetTab: 'vault',
+    actionLabel: 'Configure External Addresses',
+  },
+  {
+    id: 'step-5-fund-and-strategy',
+    stepNumber: 5,
+    category: 'autonomous_staking',
+    categoryLabel: 'Autonomous Staking',
+    title: 'Step 5 — Fund Account 0 & Configure Your Autonomous Profit Strategy',
+    subtitle: 'Send ML to your PC Hot Wallet and set how Autopilot manages pledges and rewards',
+    overview:
+      'Once your PC Hot Wallet is created and your external addresses are saved, fund Account 0 with enough ML for your pool pledge plus self-delegation and fees, then tune your strategy settings so ML-PoolOps runs your pools exactly to your rules.',
+    stepsTitle: 'FUNDING & STRATEGY CONFIGURATION',
+    steps: [
+      'In Wallets & Keys Vault, copy your Real Mainnet PC Funding Address (Account 0) — you can also click + New Addr or expand All Account 0 Addresses anytime.',
+      'From Mintlayer AIO, send your pool capital to that Account 0 mtc1… address: at least 40,000 ML protocol minimum pledge + your chosen self-delegation + 25 ML fee buffer (e.g., 40,125 ML or 51,790 ML). Wait for on-chain confirmation.',
+      'Open Profit & Fee Optimizer to inspect live staked supply, estimated APY, and pool saturation, and set your default Pledge, Self-Delegation, Cost per Block, and Margin Ratio %.',
+      'Open Command Center -> Autonomous Reward Strategy and choose your mode: Sweep to Main Wallet (payouts go straight to Mintlayer AIO) or Hold & Accumulate to Launch Next Pool (auto-spawns Pool #2, #3… up to Max Pool Cap).',
+      'Set your Harvest Threshold, Sweep Threshold, Launch Threshold, and choose Auto-Launch Ready Pools vs Manual Approval Before Launch.',
+    ],
+    keyNote:
+      'Only send real Mainnet ML to the real wallet-rpc-daemon Account 0 address shown in the green Live PC Hot Staking card — never send real ML to simulated sandbox addresses.',
+    targetTab: 'optimizer',
+    actionLabel: 'Open Profit & Fee Optimizer',
+  },
+  {
+    id: 'step-6-go-live-autopilot',
+    stepNumber: 6,
+    category: 'autonomous_staking',
+    categoryLabel: 'Autonomous Staking',
+    title: 'Step 6 — Switch to Live Mainnet & Enable Autopilot (Full Pool Lifecycle)',
+    subtitle: 'Autonomous pool creation, block signing, self-delegation top-ups, harvesting & sweeping',
+    overview:
+      'When your Pre-Flight Checks are green, switch the top toggle to Live Mainnet and turn Autopilot: ON. Every 30 seconds, ML-PoolOps runs a deterministic Mainnet orchestration pass against your local wallet-rpc-daemon and the Mintlayer indexer.',
+    stepsTitle: 'WHAT AUTOPILOT MANAGES AUTOMATICALLY ON MAINNET',
+    steps: [
+      'Pre-Flight Gate: Verify node-daemon sync is 100%, your hot wallet is Open & Unlocked, and both Main Wallet and Cold Decommission mtc1… addresses are saved.',
+      'Switch to Live Mainnet in the top header bar and click Enable Autopilot (turns green: Autopilot: ON).',
+      'Pool Creation & Staking Start: When your confirmed Account 0 spendable balance reaches your launch threshold (and pool count is below Max Pool Cap), Autopilot executes staking_create_pool (binding your Cold Decommission Vault), immediately calls staking_start on Account 0, creates a self-delegation (delegation_create owned by Account 0), and stakes it (delegation_stake).',
+      'Live Top-Ups & Reward Harvesting: Raising a pool\'s self-delegation policy automatically stakes the delta. When accrued self-delegation rewards pass your Harvest Threshold, Autopilot calls delegation_withdraw (initiating the 7,200-block maturity window).',
+      'Reward Sweeping vs Auto-Spawning: Once harvested rewards unlock into confirmed Account 0 spendable ML, Sweep to Main Wallet sends them straight to your Mintlayer AIO Main Wallet via address_send / address_sweep_spendable (always keeping a fee reserve), while Hold & Accumulate retains them in your staging reserve to launch your next pool automatically.',
+    ],
+    keyNote:
+      'Live Mainnet pool metadata is persisted separately in mainnet-pools.json under %LOCALAPPDATA%\\ML-PoolOps\\user-data\\ so restarts resume cleanly without losing hold timers or pool IDs.',
+    targetTab: 'command',
+    actionLabel: 'Open Command Center',
+  },
+  {
+    id: 'step-7-oversaturation-decomm',
+    stepNumber: 7,
+    category: 'cold_decommission',
+    categoryLabel: 'Cold Decommission',
+    title: 'Step 7 — Oversaturation Hold Rules & Cold Decommission Signing (PC <-> Phone)',
+    subtitle: 'Protect yield during stake surges and decommission safely with phone biometric approval',
+    overview:
+      'If delegators push a pool above your oversaturation threshold, yield per ML drops. ML-PoolOps tracks a real wall-clock hold grace timer so brief spikes do not trigger hasty exits — and because your Cold Decommission key lives only on your phone, no PC malware can ever decommission or steal your 40,000+ ML pledge.',
+    stepsTitle: 'HOW OVERSATURATION & COLD DECOMMISSION WORK',
+    steps: [
+      'Open Oversaturation & Hold to set your Saturation Threshold (e.g., 105%) and Hold Grace Policy (3, 7, or 14 days, or Indefinite) globally or per pool.',
+      'If a pool stays oversaturated past its hold timer (or you manually trigger Decommission), ML-PoolOps automatically prepares an unsigned PartiallySignedTransaction via staking_decommission_pool_request and displays a QR code and hex payload in Wallets & Keys Vault.',
+      'Open Mintlayer AIO on your phone -> Stake -> Pool Operator Vaults -> Sign Decommission Request (HEX / QR) and scan the QR code (or paste the unsigned hex).',
+      'Mintlayer AIO decodes the transaction natively so you can verify the exact mpool1… pool ID and your destination mtc1… address before approving with your fingerprint/PIN.',
+      'Tap Sign & Broadcast directly from Mintlayer AIO (or return the signed hex to ML-PoolOps for node_submit_transaction). ML-PoolOps detects the broadcast on-chain and tracks the 7,200-block (~10-day) unbonding lock automatically until funds unlock.',
+    ],
+    keyNote:
+      'Decommissioning a pool is permanent on Mintlayer. Your 40,000+ ML pledge returns strictly to the Cold Decommission destination after the 7,200-block consensus maturity window.',
+    targetTab: 'oversaturation',
+    actionLabel: 'Open Oversaturation & Hold',
+  },
+  {
+    id: 'step-8-mobile-companion',
+    stepNumber: 8,
+    category: 'mobile_watchdog',
+    categoryLabel: 'Mobile & Watchdog',
+    title: 'Step 8 — Pair Mintlayer AIO Mobile Companion (Wi-Fi QR, 6-Digit Code & Tailscale)',
+    subtitle: 'Check node sync, active pools, and real-time alerts from your phone with zero port-forwarding',
+    overview:
+      'You can link Mintlayer AIO on Android to your desktop ML-PoolOps instance in 10 seconds as a scoped, read-only mobile monitor. Your desktop HUD and wallet vault remain locked to 127.0.0.1.',
+    stepsTitle: 'PAIRING YOUR PHONE TO YOUR PC',
+    steps: [
+      'Open Wallets & Keys Vault -> Mintlayer AIO Mobile Companion and click Enable Mobile Companion (starts instantly with zero app restart).',
+      'Option A — QR Code (Fastest): In Mintlayer AIO -> Stake -> Pair PoolOps Node -> Scan QR Code and point your camera at the QR displayed on your PC.',
+      'Option B — Home Wi-Fi 6-Digit Code: In Mintlayer AIO, tap the Wi-Fi Code tab to auto-discover your PC on local Wi-Fi and enter the single-use 6-digit code shown on ML-PoolOps.',
+      'Away-From-Home Monitoring (Tailscale): If Tailscale is installed on both your PC and phone, select your 100.x.y.z Tailscale address chip in ML-PoolOps before scanning the QR so live alerts work over cellular without opening any router ports.',
+    ],
+    keyNote:
+      'The companion Bearer token is read-only, stored in Android Keystore, and never exposes your hot wallet seed or private keys. You can revoke or rotate it in 1 click anytime.',
+    targetTab: 'vault',
+    actionLabel: 'Open Mobile Companion Pairing',
+  },
+  {
+    id: 'step-9-pc-vpn-protection',
+    stepNumber: 9,
+    category: 'mobile_watchdog',
+    categoryLabel: 'Mobile & Watchdog',
+    title: 'Step 9 — Windows 11 Watchdog, VPN Drop Guard & PC Resource Protection',
+    subtitle: 'Prevent missed PoS blocks from Windows sleep, overnight updates, VPN switches, or clock drift',
+    overview:
+      'Proof-of-Stake validators lose block rewards if the PC sleeps, loses peers after a VPN reconnect, drifts > 2 seconds from network time, or runs out of SSD space. PC & VPN Protection automates all of these safeguards.',
+    stepsTitle: 'ESSENTIAL UPTIME SAFEGUARDS TO ENABLE',
+    steps: [
+      'Turn on Auto-Resume After Windows Reboot, Keep PC Awake While Staking (SetThreadExecutionState), Minimize to System Tray on Close, and VPN Drop Guard (works with ExpressVPN, NordVPN, Proton VPN, Mullvad, Surfshark, WireGuard, etc.).',
+      'Complete the 3-step VPN Checkup Card (auto-connect on startup, pin one nearby city, match split-tunneling rules) and run a 4-second live recovery drill to verify peer reconnection.',
+      'Check the System Clock Drift PoS Guard (keeps Windows NTP within ±2.0s of Mintlayer slot time) and Low-Disk Emergency Brake (alerts below 15 GB and halts safely below 5 GB free SSD space).',
+      'Choose your PC Safety Scaling Tier inside PC Resource Guard: Conservative (default daily-driver headroom, up to 50), Balanced (mixed-use staking PC, up to 120), High Capacity (dedicated shared-daemon staking PC, up to 250), or Unrestricted Custom Override (with live 95% RAM pressure & 5 GB SSD brakes).',
+      'Enable 3D Eco Mode (especially above 50 pools) for near-zero GPU usage while leaving ML-PoolOps running 24/7 in the background or system tray.',
+    ],
+    keyNote:
+      'Always keep ML-PoolOps minimized to the Windows System Tray instead of quitting so your local node-daemon and 30s Mainnet autopilot stay active continuously.',
+    targetTab: 'protection',
+    actionLabel: 'Open PC & VPN Protection',
+  },
+  {
+    id: 'step-10-audit-tax',
+    stepNumber: 10,
+    category: 'tax_troubleshooting',
+    categoryLabel: 'Tax & Troubleshooting',
+    title: 'Step 10 — Audit Logs, 7,200-Block Unbonding Tracker & Tax CSV/JSON Exports',
+    subtitle: 'Full visibility into every RPC call, security action, unbonding lock, and historical USD valuation',
+    overview:
+      'Every pool launch, self-delegation top-up, reward harvest, Main Wallet sweep, cold decommission request, and security event is recorded locally so you have an exact operational and accounting trail.',
+    stepsTitle: 'USING AUDIT LOGS & TAX EXPORTS',
+    steps: [
+      'Open Audit & Unbonding Logs to watch live block countdowns on any pool or delegation currently inside the 7,200-block (~10-day) Mintlayer maturity lock.',
+      'Filter the operational log by RPC, Security, Watchdog, or Lifecycle events to verify every automated action taken by Autopilot.',
+      'Use the Tax & Accounting Ledger panel to review pool creations, reward harvests, and Main Wallet sweeps stamped with ML amount, fee, tx hash, block height, and historical USD value at event time.',
+      'Click Export Tax CSV or Export Tax JSON anytime to save clean spreadsheets for tax preparation or personal record-keeping.',
+    ],
+    keyNote:
+      'Security audit logs record only masked SHA-256 fingerprints — seed phrases and wallet passwords are never written to any log file.',
+    targetTab: 'audit',
+    actionLabel: 'Open Audit & Unbonding Logs',
+  },
+  {
+    id: 'step-11-updates',
+    stepNumber: 11,
+    category: 'tax_troubleshooting',
+    categoryLabel: 'Tax & Troubleshooting',
+    title: 'Step 11 — Mintlayer Core & ML-PoolOps Updates (SHA-256 + Auto-Rollback)',
+    subtitle: 'Safe automated routine updates with explicit human approval before hard forks',
+    overview:
+      'ML-PoolOps monitors official Mintlayer Core releases and keeps your previous verified binary on disk. Routine non-consensus updates can swap safely with health checks, while consensus hard forks always pause for your explicit approval.',
+    stepsTitle: 'HOW SAFE UPDATES WORK',
+    steps: [
+      'Check the Core version badge in the top header bar or open PC & VPN Protection -> Full-Stack Update Engine.',
+      'Every downloaded Mintlayer Core archive (e.g. Mintlayer_Node_win_1.5.0.zip) is verified against its official SHA-256 checksum from the GitHub release; mismatched downloads are immediately rejected and deleted.',
+      'During an upgrade, ML-PoolOps waits for IBD and in-flight transactions to clear, swaps BOTH node-daemon.exe and wallet-rpc-daemon.exe together (required across Core v1.5.0 due to TimestampSearchData encoding and Mainnet Block #806,500 consensus activation), restarts in sync order, and verifies staking_status within 90 seconds.',
+      'When installing a newer ML-PoolOps Windows Setup .exe, your %LOCALAPPDATA%\\ML-PoolOps\\user-data\\ folder (wallet DB, saved addresses, mainnet-pools.json, and settings) is always preserved intact.',
+    ],
+    keyNote:
+      'Mandatory consensus upgrades (such as Core v1.5.0 before Mainnet Block #806,500) display a high-priority notice and require upgrading node-daemon and wallet-rpc-daemon together. Note: Core v1.5.0 also replaced Lovelace testnet with the Babbage testnet (which requires a fresh testnet datadir if testing outside Mainnet).',
+    targetTab: 'protection',
+    actionLabel: 'Inspect Update Engine',
+  },
+  {
+    id: 'step-12-troubleshooting',
+    stepNumber: 12,
+    category: 'tax_troubleshooting',
+    categoryLabel: 'Tax & Troubleshooting',
+    title: 'Step 12 — Troubleshooting, 12- vs 24-Word Seed FAQ & Privacy Scanner',
+    subtitle: 'Quick answers to common setup issues and pre-share privacy verification',
+    overview:
+      'Most startup issues trace back to one of four quick checks: locked hot wallet, offline local daemon, insufficient spendable ML fee buffer, or unsynced Windows clock.',
+    stepsTitle: 'QUICK DIAGNOSTICS & FAQ',
+    steps: [
+      'Badge says WALLET LOCKED: Enter your encryption password in Wallets & Keys Vault -> Live PC Hot Staking Wallet and click Unlock for Staking. (Unlock is required once after every PC reboot.)',
+      'Badge says DAEMON OFFLINE: Open PC & VPN Protection and verify node-daemon (127.0.0.1:3030) and wallet-rpc-daemon (127.0.0.1:3034) are running, then click Probe Daemon Wallet.',
+      'Why is my PC Hot Wallet 24 words while Mintlayer AIO / Mojito default to 12 words? Mintlayer Core wallet-rpc-daemon generates 24-word (256-bit) BIP-39 seeds by default, while Mintlayer AIO defaults to 12 words (128-bit). Both Mintlayer AIO and Mintlayer Core restore either 12-word or 24-word phrases seamlessly.',
+      'Pool did not auto-launch: Verify Autopilot: ON, mode is Live Mainnet, active pools < Max Pool Cap, launch behavior is Auto-Launch, and confirmed Account 0 balance >= pledge + self-delegation + 25 ML fee buffer.',
+      'Run Clean & Shareable Privacy Scan in Wallets & Keys Vault anytime to confirm zero personal addresses, wallet DBs, or secrets ever exist inside the app directory.',
+    ],
+    keyNote:
+      'Need a quick guided refresh? Click Launch 5-Step Setup Wizard at the top of this page or toggle Hover Help: ON in the header bar for live tooltips on every control.',
+    targetTab: 'vault',
+    actionLabel: 'Open Wallets & Privacy Check',
+  },
+];
+
+export function UserGuide({ state, noviceMode, onNavigateTab, onOpenWizard }: UserGuideProps) {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState<GuideCategoryId>('all');
+
+  const filteredSections = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return GUIDE_SECTIONS.filter((sec) => {
+      if (selectedCategory !== 'all' && sec.category !== selectedCategory) return false;
+      if (!q) return true;
+      return (
+        sec.title.toLowerCase().includes(q) ||
+        sec.subtitle.toLowerCase().includes(q) ||
+        sec.overview.toLowerCase().includes(q) ||
+        sec.keyNote.toLowerCase().includes(q) ||
+        sec.steps.some((s) => s.toLowerCase().includes(q))
+      );
+    });
+  }, [searchQuery, selectedCategory]);
+
+  const checklist = state.onboardingChecklist;
+  const completedCount = [
+    checklist.simulatedTestRunDone,
+    checklist.keyBackupAndSpotCheckDone,
+    checklist.walletsConfiguredDone,
+    checklist.pcAndVpnCheckupDone,
+  ].filter(Boolean).length;
+
+  return (
+    <div className="space-y-6">
+      {/* Header Hero */}
+      <section className="rounded-xl border border-emerald-500/30 bg-[#111827] p-5 lg:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-800 pb-4">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-500/40 bg-emerald-500/15 text-emerald-300">
+              <BookOpen className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="font-display text-xl font-bold text-white">
+                  ML-PoolOps Complete Operator User Guide
+                </h1>
+                <span className="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-300">
+                  Start-to-Finish Walkthrough
+                </span>
+              </div>
+              <p className="mt-1 max-w-3xl text-xs leading-relaxed text-slate-300">
+                Everything you need to go from a fresh Windows 11 install to fully autonomous Mintlayer
+                Mainnet staking pools — covering local daemon sync, PC Hot Wallet creation &amp; on-demand
+                seed recovery backup, Mintlayer AIO Main Wallet &amp; Cold Decommission Vault setup, Autopilot strategies,
+                oversaturation hold rules, mobile companion pairing, VPN protection, and tax exports.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded-lg border border-slate-700 bg-[#0b1120] px-3 py-1.5 font-mono text-xs text-slate-300">
+              Checklist: <strong className="text-emerald-400">{completedCount}/4</strong>
+            </span>
+            <button
+              type="button"
+              onClick={onOpenWizard}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+            >
+              <Compass className="h-3.5 w-3.5" />
+              <span>Launch 5-Step Setup Wizard</span>
+            </button>
+          </div>
+        </div>
+
+        {/* 3-Wallet Architecture At-a-Glance Card */}
+        <div className="mt-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-sky-300">
+              How ML-PoolOps (PC) &amp; Mintlayer AIO (Phone) Divide Wallet Duties — Zero Redundancy
+            </h2>
+            {noviceMode && (
+              <span className="text-[11px] text-slate-400">
+                Each role has one clear job so your 40,000+ ML pledges stay cold while staking runs 24/7.
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className="rounded-lg border border-emerald-500/35 bg-[#0b1120] p-3.5">
+              <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+                <KeyRound className="h-4 w-4 shrink-0" />
+                <span>1. PC Hot Staking &amp; Harvester Wallet</span>
+              </div>
+              <div className="mt-1 font-mono text-[10px] text-slate-400">
+                Lives on PC · wallet-rpc-daemon (Account 0)
+              </div>
+              <p className="mt-2 text-xs leading-relaxed text-slate-300">
+                Creates pools, signs PoS blocks 24/7, owns pool self-delegations, harvests rewards, and sweeps
+                unlocked ML to your Main Wallet. Backed up with your 24-word seed (copyable or exportable
+                anytime via <strong>Reveal Seed</strong>).
+              </p>
+            </div>
+
+            <div className="rounded-lg border border-sky-500/35 bg-[#0b1120] p-3.5">
+              <div className="flex items-center gap-2 text-xs font-semibold text-sky-300">
+                <Wallet className="h-4 w-4 shrink-0" />
+                <span>2. Mintlayer AIO Main Wallet</span>
+              </div>
+              <div className="mt-1 font-mono text-[10px] text-slate-400">
+                Lives on Phone · Public mtc1… Address in PoolOps
+              </div>
+              <p className="mt-2 text-xs leading-relaxed text-slate-300">
+                Your everyday Mintlayer wallet on Mintlayer AIO. Funds your PC Hot Wallet initially and receives
+                harvested staking rewards directly with zero extra intermediate sweep fees.
+              </p>
+            </div>
+
+            <div className="rounded-lg border border-amber-500/35 bg-[#0b1120] p-3.5">
+              <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
+                <Lock className="h-4 w-4 shrink-0" />
+                <span>3. Mintlayer AIO Cold Decommission Vault</span>
+              </div>
+              <div className="mt-1 font-mono text-[10px] text-slate-400">
+                Lives on Phone Only · Isolated Key + Biometric Sign
+              </div>
+              <p className="mt-2 text-xs leading-relaxed text-slate-300">
+                Protects every 40,000+ ML pool pledge. Its private keys never touch your PC. When retiring a
+                pool, scan the PC QR code in Mintlayer AIO to inspect and biometrically sign the decommission.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Search & Category Filter Bar */}
+      <section className="space-y-3 rounded-xl border border-slate-800 bg-[#111827] p-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="relative min-w-[240px] flex-1">
+            <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search guide steps (e.g. seed, 24-word, oversaturation, Tailscale, unlock, tax, 7,200 blocks)…"
+              className="w-full rounded-lg border border-slate-700 bg-[#0b1120] py-2 pr-9 pl-9 text-xs text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear search"
+                className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+          <span className="font-mono text-xs text-slate-400">
+            Showing <strong className="text-white">{filteredSections.length}</strong> of{' '}
+            {GUIDE_SECTIONS.length} sections
+          </span>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          {CATEGORIES.map((cat) => {
+            const active = selectedCategory === cat.id;
+            return (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => setSelectedCategory(cat.id)}
+                className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                  active
+                    ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                    : 'border-slate-700/80 bg-[#0b1120] text-slate-400 hover:border-slate-600 hover:text-slate-200'
+                }`}
+              >
+                {cat.label}
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Guide Step Cards */}
+      {filteredSections.length === 0 ? (
+        <div className="rounded-xl border border-slate-800 bg-[#111827] p-8 text-center">
+          <p className="text-sm font-medium text-white">No guide sections matched &ldquo;{searchQuery}&rdquo;.</p>
+          <p className="mt-1 text-xs text-slate-400">
+            Try clearing your search or switching back to All Steps.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setSearchQuery('');
+              setSelectedCategory('all');
+            }}
+            className="mt-3 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3.5 py-1.5 text-xs font-semibold text-sky-300 hover:bg-sky-500/25"
+          >
+            Reset Filters
+          </button>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {filteredSections.map((sec) => {
+            const CategoryIcon =
+              sec.category === 'getting_started'
+                ? Cpu
+                : sec.category === 'wallets_keys'
+                  ? KeyRound
+                  : sec.category === 'autonomous_staking'
+                    ? SlidersHorizontal
+                    : sec.category === 'cold_decommission'
+                      ? Activity
+                      : sec.category === 'mobile_watchdog'
+                        ? sec.stepNumber === 8
+                          ? Smartphone
+                          : Shield
+                        : sec.stepNumber === 10
+                          ? FileText
+                          : Wrench;
+
+            return (
+              <article
+                key={sec.id}
+                className="rounded-xl border border-slate-800 bg-[#111827] p-5 transition-colors hover:border-slate-700"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800/90 pb-3.5">
+                  <div className="flex items-start gap-3">
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-500/35 bg-emerald-500/10 font-mono text-xs font-bold text-emerald-300">
+                      {String(sec.stepNumber).padStart(2, '0')}
+                    </div>
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="font-display text-base font-semibold text-white">{sec.title}</h3>
+                        <span className="inline-flex items-center gap-1 rounded-full border border-slate-700 bg-[#0b1120] px-2 py-0.5 text-[10px] font-medium text-slate-300">
+                          <CategoryIcon className="h-3 w-3 text-sky-400" />
+                          <span>{sec.categoryLabel}</span>
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-xs text-sky-300/90">{sec.subtitle}</p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => onNavigateTab(sec.targetTab)}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-300 hover:bg-sky-500/25"
+                  >
+                    <span>{sec.actionLabel}</span>
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <p className="mt-3 text-xs leading-relaxed text-slate-300">{sec.overview}</p>
+
+                <div className="mt-4 rounded-lg border border-slate-800 bg-[#0b1120] p-4">
+                  <div className="mb-2.5 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                    {sec.stepsTitle}
+                  </div>
+                  <ol className="space-y-2.5">
+                    {sec.steps.map((stepText, idx) => (
+                      <li key={idx} className="flex items-start gap-2.5 text-xs leading-relaxed text-slate-200">
+                        <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-emerald-500/40 bg-emerald-500/10 font-mono text-[10px] font-semibold text-emerald-300">
+                          {idx + 1}
+                        </span>
+                        <span>{stepText}</span>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+
+                <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-950/20 px-3.5 py-2.5 text-xs text-amber-100/90">
+                  <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                  <div>
+                    <strong className="text-amber-300">Key Safety &amp; Protocol Note: </strong>
+                    <span>{sec.keyNote}</span>
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Footer Quick Checklist Card */}
+      <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-950/15 p-4 text-xs">
+        <div className="flex items-center gap-2.5 text-emerald-100">
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+          <span>
+            Ready to launch? Complete all 4 sidebar checklist items, fund Account 0, switch to{' '}
+            <strong className="text-white">Live Mainnet</strong>, and enable{' '}
+            <strong className="text-white">Autopilot</strong>.
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => onNavigateTab('command')}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+        >
+          <span>Go to Command Center</span>
+          <ArrowRight className="h-3.5 w-3.5" />
+        </button>
+      </section>
+    </div>
+  );
+}
