@@ -2,7 +2,11 @@ import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { readPoolOpsPackageVersion, SUPPORTED_CORE_RANGE_LABEL } from './mintlayerRpc.ts';
+import {
+  readPoolOpsPackageVersion,
+  RECOMMENDED_CORE_VERSION,
+  SUPPORTED_CORE_RANGE_LABEL,
+} from './mintlayerRpc.ts';
 import { hardenWindowsDirectoryAcl, isPathInside } from './userDataStore.ts';
 
 export type UpdateTier = 'hot_config' | 'versioned_binary' | 'asar_bundle' | 'full_installer';
@@ -63,7 +67,7 @@ export class ComponentUpdateRegistry {
 
   constructor(
     initialAppVersion = `v${readPoolOpsPackageVersion()}`,
-    initialCoreVersion = 'v1.5.0'
+    initialCoreVersion = RECOMMENDED_CORE_VERSION
   ) {
     const dataRoot = resolveDataRoot();
     this.configDir = path.join(dataRoot, 'config');
@@ -172,7 +176,7 @@ export class ComponentUpdateRegistry {
         stagedDir: stagingRoot,
         computedSha256: '',
         expectedSha256,
-        message: 'Invalid version format (expected semantic version such as v1.5.0).',
+        message: 'Invalid version format (expected semantic version such as v1.5.1).',
       };
     }
 

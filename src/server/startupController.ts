@@ -10,6 +10,7 @@ import {
   buildNodeDaemonLaunchArgs,
   formatOfficialWindowsZipAssetName,
   isCoreV150OrNewer,
+  RECOMMENDED_CORE_VERSION,
 } from './mintlayerRpc.ts';
 
 /**
@@ -100,7 +101,7 @@ export class StartupController {
     this.getEndpoints = getEndpoints;
     this.onChanged = onChanged;
 
-    const initialVersion = 'v1.5.0';
+    const initialVersion = RECOMMENDED_CORE_VERSION;
     const archiveName = formatOfficialWindowsZipAssetName(initialVersion);
     const expectedSha = computeDeterministicOfficialHash(initialVersion, archiveName);
     const liveRpc = this.isLiveDaemonRpcVerified();
@@ -204,7 +205,7 @@ export class StartupController {
     const ep = this.getEndpoints();
     const isMainnet = ep.mode === 'mainnet';
     const liveRpc = Boolean(ep.liveDaemonRpcVerified);
-    const version = ep.version || this.state.binaryInstaller.version || 'v1.5.0';
+    const version = ep.version || this.state.binaryInstaller.version || RECOMMENDED_CORE_VERSION;
     const archiveName = formatOfficialWindowsZipAssetName(version);
     const expectedSha = isMainnet
       ? ep.expectedSha256FromRelease || ''
@@ -585,7 +586,7 @@ export class StartupController {
       return;
     }
 
-    const version = ep.version || 'v1.5.0';
+    const version = ep.version || RECOMMENDED_CORE_VERSION;
     const archiveName = formatOfficialWindowsZipAssetName(version);
     const expectedSha = computeDeterministicOfficialHash(version, archiveName);
 

@@ -2662,7 +2662,7 @@ async function startServer() {
   app.post('/api/updates/rollback-now', (_req, res) => {
     if (rejectDrillIfMainnet(res)) return;
     const fu = engine.fullStackUpdateEngine.getState();
-    const prev = fu.coreBinaryUpdate.previousVersion || 'v1.4.5';
+    const prev = fu.coreBinaryUpdate.previousVersion || 'v1.5.0';
     engine.fullStackUpdateEngine.performRollbackToPrevious(
       `Manual operator rollback requested — restoring verified Mintlayer Core ${prev} from preserved binary folder.`
     );

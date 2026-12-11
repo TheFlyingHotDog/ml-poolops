@@ -15,9 +15,11 @@ import {
   isAllowedGitHubAssetDownloadUrl,
   isCorePrereleaseVersion,
   MAINNET_V150_UPGRADE_BLOCK_HEIGHT,
+  MIN_SUPPORTED_CORE_VERSION,
   parseExpectedSha256FromReleaseText,
   performExternalFetch,
   readPoolOpsPackageVersion,
+  RECOMMENDED_CORE_VERSION,
   sanitizeAllowedGitHubReleaseUrl,
   selectPoolOpsReleaseAssets,
   SUPPORTED_CORE_RANGE_LABEL,
@@ -131,7 +133,7 @@ export class FullStackUpdateEngine {
     this.onChanged = onChanged;
 
     const cs = this.configUpdateEngine.getState();
-    const installedVer = sanitizeVersionTag(cs.coreUpdater.installedVersion, 'v1.5.0');
+    const installedVer = sanitizeVersionTag(cs.coreUpdater.installedVersion, RECOMMENDED_CORE_VERSION);
     const appVersion = `v${readPoolOpsPackageVersion()}`;
     this.componentRegistry = new ComponentUpdateRegistry(appVersion, installedVer);
     const nowIso = new Date().toISOString();
@@ -416,7 +418,7 @@ export class FullStackUpdateEngine {
       core.phase !== 'paused_hard_fork' &&
       !activeSwapDrillPhases.has(core.phase)
     ) {
-      const forkVer = sanitizeVersionTag(cs.coreUpdater.latestVersion, 'v1.5.0');
+      const forkVer = sanitizeVersionTag(cs.coreUpdater.latestVersion, RECOMMENDED_CORE_VERSION);
       core.latestVersion = forkVer;
       core.stagedVersion = forkVer;
       core.stagingDir = `%LOCALAPPDATA%\\ML-PoolOps\\updates\\staging\\${forkVer}`;
@@ -529,7 +531,7 @@ export class FullStackUpdateEngine {
       isLive
         ? `3. Upgrade node-daemon.exe and wallet-rpc-daemon.exe TOGETHER ${heightText} using official SHA-256 verified binaries (never mix <v1.5.0 and >=v1.5.0 due to TimestampSearchData wire encoding). Stop wallet-rpc-daemon first, then node-daemon, then relaunch via ml-poolops-watchdog.ps1.`
         : `3. In Live Mainnet, upgrade node-daemon.exe and wallet-rpc-daemon.exe TOGETHER ${heightText} from official SHA-256 verified binaries (or click the Simulation drill button below to test the shutdown/relaunch workflow safely).`,
-      `4. Keep your previous ${this.state.coreBinaryUpdate.installedVersion} binary folder intact in %LOCALAPPDATA%\\ML-PoolOps\\bin\\ for rollback if needed.`,
+      `4. Keep your previous ${this.state.coreBinaryUpdate.installedVersion} binary folder intact in %LOCALAPPDATA%\\ML-PoolOps\\bin\\ for rollback if needed (note: if you manually added v1.5.0/v1.5.1 config.toml keys such as [logging], pos_seal_activation_gate, or [rpc] local_scanner_catch_up, remove them before downgrading node-daemon).`,
     ];
   }
 
@@ -912,7 +914,7 @@ export class FullStackUpdateEngine {
 
     // If a mandatory hard fork was detected, pause automatic swap cleanly
     if (cs.coreUpdater.status === 'mandatory_hard_fork') {
-      const forkVer = sanitizeVersionTag(cs.coreUpdater.latestVersion, 'v1.5.0');
+      const forkVer = sanitizeVersionTag(cs.coreUpdater.latestVersion, RECOMMENDED_CORE_VERSION);
       this.state.coreBinaryUpdate.latestVersion = forkVer;
       this.state.coreBinaryUpdate.stagedVersion = forkVer;
       this.state.coreBinaryUpdate.phase = 'paused_hard_fork';
@@ -931,7 +933,7 @@ export class FullStackUpdateEngine {
       cs.coreUpdater.status === 'routine_available' ||
       cs.coreUpdater.status === 'downloading_verifying'
     ) {
-      const targetVer = sanitizeVersionTag(cs.coreUpdater.latestVersion, 'v1.5.1');
+      const targetVer = sanitizeVersionTag(cs.coreUpdater.latestVersion, RECOMMENDED_CORE_VERSION);
       this.state.coreBinaryUpdate.hardForkPausedAutoSwap = false;
       this.state.coreBinaryUpdate.hardForkInstructions = [];
       this.componentRegistry.recordCheck('mintlayer_core_binaries', targetVer);
@@ -1014,7 +1016,7 @@ export class FullStackUpdateEngine {
 
     const core = this.state.coreBinaryUpdate;
     const prevVer = core.installedVersion;
-    const targetVer = sanitizeVersionTag(rawTargetVersion, 'v1.5.0');
+    const targetVer = sanitizeVersionTag(rawTargetVersion, RECOMMENDED_CORE_VERSION);
 
     // Never simulate live binary swaps via setTimeout in Mainnet / live-disk mode
     if (this.isLiveExecutionMode()) {
@@ -1184,7 +1186,10 @@ export class FullStackUpdateEngine {
     const token = ++this.sequenceToken;
 
     const core = this.state.coreBinaryUpdate;
-    const rollbackTarget = sanitizeVersionTag(core.previousVersion || 'v1.4.5', 'v1.4.5');
+    const rollbackTarget = sanitizeVersionTag(
+      core.previousVersion || MIN_SUPPORTED_CORE_VERSION,
+      MIN_SUPPORTED_CORE_VERSION
+    );
     const failedVer = core.installedVersion;
 
     if (this.isLiveExecutionMode()) {
@@ -1368,7 +1373,7 @@ export class FullStackUpdateEngine {
     const core = this.state.coreBinaryUpdate;
 
     if (drill === 'routine_core_swap') {
-      const nextVer = core.installedVersion === 'v1.5.0' ? 'v1.5.1' : 'v1.5.0';
+      const nextVer = core.installedVersion === RECOMMENDED_CORE_VERSION ? 'v1.5.2' : RECOMMENDED_CORE_VERSION;
       this.executeSafeCoreBinarySwap(nextVer, {
         simulateHealthTimeout: false,
         reason: 'Simulated routine Mintlayer Core non-consensus swap drill',
@@ -1388,7 +1393,7 @@ export class FullStackUpdateEngine {
     if (drill === 'hard_fork_pause') {
       this.clearTimers();
       ++this.sequenceToken;
-      const forkVer = 'v1.5.0';
+      const forkVer = RECOMMENDED_CORE_VERSION;
       core.latestVersion = forkVer;
       core.stagedVersion = forkVer;
       core.stagingDir = `%LOCALAPPDATA%\\ML-PoolOps\\updates\\staging\\${forkVer}`;
@@ -1433,10 +1438,10 @@ export class FullStackUpdateEngine {
     }
   }
 
-  public resetSimulationDrillState(restoreVersion = 'v1.5.0'): void {
+  public resetSimulationDrillState(restoreVersion = RECOMMENDED_CORE_VERSION): void {
     this.clearTimers();
     ++this.sequenceToken;
-    const safeVer = sanitizeVersionTag(restoreVersion, 'v1.5.0');
+    const safeVer = sanitizeVersionTag(restoreVersion, RECOMMENDED_CORE_VERSION);
     const cs = this.configUpdateEngine.getState();
     const core = this.state.coreBinaryUpdate;
     const diskVerified = cs.coreUpdater.installedVersionVerifiedFromDisk === true;

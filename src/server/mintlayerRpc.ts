@@ -41,6 +41,7 @@ const ATOMS_PER_ML = 100_000_000_000n;
 const OPTIMAL_POOL_SATURATION_CAP_ML = 599_990.8;
 
 export const MINTLAYER_CORE_V150_VERSION = 'v1.5.0';
+export const RECOMMENDED_CORE_VERSION = 'v1.5.1';
 export const MIN_SUPPORTED_CORE_VERSION = 'v1.5.0';
 export const MAX_TESTED_CORE_VERSION_EXCLUSIVE = 'v1.6.0';
 export const SUPPORTED_CORE_RANGE_LABEL = 'v1.5.x (>=1.5.0 <1.6.0)';
@@ -53,14 +54,14 @@ export const MAINNET_V150_UPGRADE_BLOCK_HEIGHT = 806_500;
 export const MAX_API_V2_OFFSET = 1_000_000;
 export const BLOCKS_PER_DAY_MAINNET = 720;
 export const BABBAGE_TESTNET_DATADIR_NOTE =
-  'Mintlayer Core v1.5.0 replaced the legacy Lovelace testnet with the Babbage testnet; testnet operators must use a fresh datadir separate from legacy Lovelace data (Mainnet datadir and mtc1... addresses are unaffected).';
+  'Mintlayer Core v1.5.0 replaced the legacy Lovelace testnet with the Babbage testnet, and Core v1.5.1 refreshed Babbage with a new genesis timestamp (1796939400 / 2026-12-10T21:50:00Z) and genesis ID (ACF37A3F1745238C45DB2E4A6E0F087989E4BFCC1C431DBE31028299F485CD97) while keeping network magic 0xBABB1871 unchanged; testnet operators moving from Lovelace or v1.5.0 Babbage to v1.5.1 must use a fresh testnet datadir and wallet (Mainnet datadir and mtc1... addresses are unaffected).';
 
 /**
  * Safely reads the current ML-PoolOps package version, checking `ML_POOLOPS_APP_VERSION`
  * (forwarded by Electron main for packaged builds) before reading `package.json` or fallback.
  */
 export function readPoolOpsPackageVersion(): string {
-  const fallback = '1.5.0';
+  const fallback = '1.5.1';
   const envVer = (process.env.ML_POOLOPS_APP_VERSION || '').trim().replace(/^v/i, '');
   if (/^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?$/.test(envVer)) {
     return envVer;
@@ -93,9 +94,10 @@ export function readPoolOpsPackageVersion(): string {
 }
 
 /**
- * Mintlayer Core v1.5.0 (`node-lib/src/options.rs`) changed all `Option<bool>` CLI flags
+ * Mintlayer Core v1.5.0 / v1.5.1 (`node-lib/src/options.rs`) changed `Option<bool>` CLI flags
  * on `node-daemon` to `clap::ArgAction::Set`, requiring an explicit `true` or `false` value.
- * Bare value-less flags will cause `node-daemon.exe` v1.5.0 to fail on startup.
+ * Bare value-less flags will cause `node-daemon.exe` v1.5.x to fail on startup.
+ * Note: `--rpc-local-scanner-catch-up` was added in Core v1.5.1 (requires loopback + RPC auth).
  */
 export const NODE_DAEMON_V150_EXPLICIT_BOOL_FLAGS = [
   '--create-datadir-if-missing',
@@ -103,10 +105,14 @@ export const NODE_DAEMON_V150_EXPLICIT_BOOL_FLAGS = [
   '--log-source-location',
   '--log-thread-info',
   '--blockprod-skip-ibd-check',
+  '--blockprod-use-current-time-if-non-pos',
   '--enable-db-reckless-mode-in-ibd',
   '--p2p-networking-enabled',
   '--p2p-enable-mdns',
+  '--p2p-disable-noise',
+  '--p2p-force-dns-query-if-no-global-addresses-known',
   '--rpc-enabled',
+  '--rpc-local-scanner-catch-up',
   '--enable-chainstate-heavy-checks',
   '--allow-checkpoints-mismatch',
 ] as const;
@@ -133,6 +139,11 @@ export function compareCoreSemver(a: string, b: string): number {
 export function isCoreV150OrNewer(version: string | null | undefined): boolean {
   if (!version || !/\d+\.\d+\.\d+/.test(version)) return false;
   return compareCoreSemver(version, MINTLAYER_CORE_V150_VERSION) >= 0;
+}
+
+export function isCoreV151OrNewer(version: string | null | undefined): boolean {
+  if (!version || !/\d+\.\d+\.\d+/.test(version)) return false;
+  return compareCoreSemver(version, RECOMMENDED_CORE_VERSION) >= 0;
 }
 
 export function isCorePrereleaseVersion(version: string | null | undefined): boolean {
@@ -333,10 +344,12 @@ export function buildPowerShellGetFileHashCommand(
 
 /**
  * Formats the official Windows portable ZIP filename published by `mintlayer/mintlayer-core`
- * GitHub Releases (e.g. `Mintlayer_Node_win_1.5.0.zip`).
+ * GitHub Releases (e.g. `Mintlayer_Node_win_1.5.1.zip`).
  */
 export function formatOfficialWindowsZipAssetName(versionTag: string): string {
-  const clean = (versionTag || '1.5.0').trim().replace(/^v/i, '');
+  const clean = (versionTag || RECOMMENDED_CORE_VERSION.replace(/^v/i, ''))
+    .trim()
+    .replace(/^v/i, '');
   return `Mintlayer_Node_win_${clean}.zip`;
 }
 
@@ -385,6 +398,39 @@ export function parseExpectedSha256FromReleaseText(
     }
   }
   return null;
+}
+
+/**
+ * Parses a GitHub Release API `assets[].digest` string (`sha256:<64-hex>`) into a normalized
+ * lowercase 64-character SHA-256 hex string.
+ */
+export function parseGitHubAssetSha256Digest(digest: string | null | undefined): string | null {
+  if (!digest || typeof digest !== 'string') return null;
+  const match = /^sha256:([a-f0-9]{64})$/i.exec(digest.trim());
+  return match ? match[1].toLowerCase() : null;
+}
+
+/**
+ * Resolves the expected SHA-256 digest for a release asset from release body text and/or
+ * GitHub API `assets[].digest`. Fails closed (`mismatch: true`, `sha256: null`) if both
+ * sources provide valid hashes that disagree.
+ */
+export function resolveExpectedAssetSha256(opts: {
+  releaseBody?: string | null;
+  assetName: string;
+  assetDigest?: string | null;
+}): { sha256: string | null; mismatch: boolean; source: 'body_and_digest' | 'body' | 'digest' | 'none' } {
+  const bodySha = parseExpectedSha256FromReleaseText(opts.releaseBody, opts.assetName);
+  const digestSha = parseGitHubAssetSha256Digest(opts.assetDigest);
+  if (bodySha && digestSha) {
+    if (bodySha !== digestSha) {
+      return { sha256: null, mismatch: true, source: 'none' };
+    }
+    return { sha256: bodySha, mismatch: false, source: 'body_and_digest' };
+  }
+  if (bodySha) return { sha256: bodySha, mismatch: false, source: 'body' };
+  if (digestSha) return { sha256: digestSha, mismatch: false, source: 'digest' };
+  return { sha256: null, mismatch: false, source: 'none' };
 }
 
 /**
@@ -498,7 +544,10 @@ export function evaluateDaemonVersionCompatibility(
 }
 
 /**
- * Evaluates Mintlayer Core v1.5.0 & Mainnet Block `806,500` consensus upgrade readiness.
+ * Evaluates Mintlayer Core v1.5.x (v1.5.1 recommended) & Mainnet Block `806,500` consensus upgrade readiness.
+ * Note: `targetVersion` stays `'v1.5.0'` when an already-compatible `v1.5.0` node is detected so
+ * backwards-compatible clients (such as shipped Mintlayer AIO v2.1.6) never mislabel a `v1.5.0`
+ * node as `"CORE v1.5.1 READY"`, while `recommendedVersion` always exposes `'v1.5.1'`.
  */
 export function evaluateMainnetV150UpgradeReadiness(opts: {
   installedVersion?: string | null;
@@ -508,8 +557,9 @@ export function evaluateMainnetV150UpgradeReadiness(opts: {
 }): CoreV150UpgradeReadiness {
   const skew = evaluateDaemonVersionCompatibility(opts.nodeDaemonVersion, opts.walletDaemonVersion);
   const effectiveVersion =
-    skew.effectiveLowestVersion || opts.installedVersion?.trim() || MINTLAYER_CORE_V150_VERSION;
+    skew.effectiveLowestVersion || opts.installedVersion?.trim() || RECOMMENDED_CORE_VERSION;
   const isV150 = isCoreV150OrNewer(effectiveVersion) && !skew.criticalCrossV150Skew;
+  const isV151 = isCoreV151OrNewer(effectiveVersion) && !skew.criticalCrossV150Skew;
   const height =
     typeof opts.currentBlockHeight === 'number' &&
     Number.isFinite(opts.currentBlockHeight) &&
@@ -522,19 +572,26 @@ export function evaluateMainnetV150UpgradeReadiness(opts: {
     blocksRemaining !== null ? Number((blocksRemaining / BLOCKS_PER_DAY_MAINNET).toFixed(1)) : null;
 
   if (isV150) {
+    const targetVersion = isV151 ? RECOMMENDED_CORE_VERSION : MINTLAYER_CORE_V150_VERSION;
+    const patchNote = isV151
+      ? ''
+      : ` Recommended maintenance release ${RECOMMENDED_CORE_VERSION} is available on GitHub Releases.`;
     return {
-      targetVersion: MINTLAYER_CORE_V150_VERSION,
+      targetVersion,
+      recommendedVersion: RECOMMENDED_CORE_VERSION,
       activationBlockHeight: MAINNET_V150_UPGRADE_BLOCK_HEIGHT,
       blocksRemaining,
       estimatedDaysRemaining,
       isCoreV150OrNewer: true,
       upgradeRequired: false,
       severity: 'ok',
-      headline: `Mintlayer Core ${effectiveVersion} ready for Mainnet Block #${MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()} consensus rules`,
+      headline: isV151
+        ? `Mintlayer Core ${effectiveVersion} ready for Mainnet Block #${MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()} consensus rules`
+        : `Mintlayer Core ${effectiveVersion} ready for Mainnet Block #${MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()} consensus rules (${RECOMMENDED_CORE_VERSION} available)`,
       detail:
         blocksRemaining !== null
-          ? `Both daemons meet Core v1.5.0+ requirements (${blocksRemaining.toLocaleString()} blocks / ~${estimatedDaysRemaining} days until Block #${MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()}).`
-          : `Running Core ${effectiveVersion} (>= v1.5.0), compatible with Block #${MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()} consensus activation.`,
+          ? `Both daemons meet Core v1.5.0+ Mainnet consensus requirements (${blocksRemaining.toLocaleString()} blocks / ~${estimatedDaysRemaining} days until Block #${MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()}).${patchNote}`
+          : `Running Core ${effectiveVersion} (>= v1.5.0), compatible with Block #${MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()} consensus activation.${patchNote}`,
     };
   }
 
@@ -550,7 +607,8 @@ export function evaluateMainnetV150UpgradeReadiness(opts: {
       : `activates at Mainnet Block #${MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()}`;
 
   return {
-    targetVersion: MINTLAYER_CORE_V150_VERSION,
+    targetVersion: RECOMMENDED_CORE_VERSION,
+    recommendedVersion: RECOMMENDED_CORE_VERSION,
     activationBlockHeight: MAINNET_V150_UPGRADE_BLOCK_HEIGHT,
     blocksRemaining,
     estimatedDaysRemaining,
@@ -559,29 +617,90 @@ export function evaluateMainnetV150UpgradeReadiness(opts: {
     severity: isCritical ? 'critical' : 'warning',
     headline: skew.criticalCrossV150Skew
       ? `Action Needed: Mixed Core <1.5.0 / >=1.5.0 Daemons Detected`
-      : `Core v1.5.0 Upgrade Required Before Block #${MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()}`,
+      : `Core v1.5.x (${RECOMMENDED_CORE_VERSION}) Upgrade Required Before Block #${MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()}`,
     detail: skew.criticalCrossV150Skew
-      ? skew.warning || 'Upgrade node-daemon.exe and wallet-rpc-daemon.exe together to v1.5.0.'
-      : `Running Mintlayer Core ${effectiveVersion} (${remainingLabel}). Upgrade node-daemon.exe and wallet-rpc-daemon.exe TOGETHER to v1.5.0+ (coupled TimestampSearchData encoding & Block #806,500 consensus enforcement: kernel/PoS pool ID match, zero-amount token transfer rejection, metadata URI rules).`,
+      ? skew.warning ||
+        `Upgrade node-daemon.exe and wallet-rpc-daemon.exe together to ${RECOMMENDED_CORE_VERSION}.`
+      : `Running Mintlayer Core ${effectiveVersion} (${remainingLabel}). Upgrade node-daemon.exe and wallet-rpc-daemon.exe TOGETHER to v1.5.x (${RECOMMENDED_CORE_VERSION} recommended; coupled TimestampSearchData encoding & Block #806,500 consensus enforcement: kernel/PoS pool ID match, zero-amount token transfer rejection, metadata URI rules).`,
   };
 }
 
 /**
- * Validates that a `config.toml` payload does not inject v1.5.0-only `[logging]` settings
- * when targeting `< 1.5.0` nodes (which reject unknown `[logging]` config sections).
+ * Validates `config.toml` version-specific keys against Mintlayer Core's strict
+ * `#[serde(deny_unknown_fields)]` parsing:
+ *  - `[logging]` and `[chainstate] pos_seal_activation_gate` require `>= v1.5.0`.
+ *  - `[rpc] local_scanner_catch_up` requires `>= v1.5.1` (must be removed before downgrading
+ *    to `v1.5.0` or `< v1.5.0`) and refuses startup unless bound to loopback with RPC auth.
  */
 export function validateNodeConfigTomlForVersion(
   tomlContent: string,
   coreVersion: string | null | undefined
-): { ok: boolean; warnings: string[] } {
+): { ok: boolean; warnings: string[]; advisories: string[] } {
   const warnings: string[] = [];
-  const hasLoggingSection = /^\s*\[logging(?:\.[^\]]+)?\]/m.test(tomlContent || '');
+  const advisories: string[] = [];
+  const content = tomlContent || '';
+  const hasLoggingSection = /^\s*\[logging(?:\.[^\]]+)?\]/m.test(content);
   if (hasLoggingSection && !isCoreV150OrNewer(coreVersion)) {
     warnings.push(
       `config.toml contains a Mintlayer Core v1.5.0+ [logging] section, which is rejected by older node-daemon versions (${coreVersion || '< v1.5.0'}).`
     );
   }
-  return { ok: warnings.length === 0, warnings };
+  const hasPosSealGate = /^\s*pos_seal_activation_gate\s*=/m.test(content);
+  if (hasPosSealGate && !isCoreV150OrNewer(coreVersion)) {
+    warnings.push(
+      `config.toml sets pos_seal_activation_gate (introduced in Core v1.5.0; ChainstateConfigFile uses deny_unknown_fields), which is rejected by older node-daemon versions (${coreVersion || '< v1.5.0'}).`
+    );
+  }
+  const hasScannerCatchUp = /^\s*local_scanner_catch_up\s*=/m.test(content);
+  const scannerCatchUpEnabled = /^\s*local_scanner_catch_up\s*=\s*true\b/im.test(content);
+  if (hasScannerCatchUp && !isCoreV151OrNewer(coreVersion)) {
+    warnings.push(
+      `config.toml sets [rpc] local_scanner_catch_up (introduced in Core v1.5.1 with strict deny_unknown_fields); remove local_scanner_catch_up before running or downgrading to ${coreVersion || '< v1.5.1'}.`
+    );
+  }
+  if (scannerCatchUpEnabled) {
+    const rpcSectionMatch = /\[rpc\]([\s\S]*?)(?:\r?\n\s*\[|$)/i.exec(content);
+    const rpcSection = rpcSectionMatch ? rpcSectionMatch[1] : content;
+    const bindMatch = /^\s*(?:http_bind_address|bind_address)\s*=\s*["']([^"']+)["']/im.exec(
+      rpcSection
+    );
+    const authDisabled =
+      /^\s*no_authentication\s*=\s*true\b/im.test(rpcSection) ||
+      /^\s*rpc_enabled\s*=\s*false\b/im.test(rpcSection);
+    if (bindMatch) {
+      const bindVal = bindMatch[1].trim();
+      const bracketMatch = /^\[([^\]]+)\](?::\d+)?$/.exec(bindVal);
+      const rawHost = (
+        bracketMatch
+          ? bracketMatch[1]
+          : bindVal.toLowerCase() === '::1'
+            ? '::1'
+            : bindVal.split(':')[0]
+      ).toLowerCase();
+      const isIpv4Loopback =
+        /^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(rawHost) &&
+        rawHost.split('.').every((octet) => Number.parseInt(octet, 10) <= 255);
+      const isLoopback =
+        isIpv4Loopback ||
+        rawHost === '::1' ||
+        rawHost === '0:0:0:0:0:0:0:1' ||
+        rawHost === 'localhost';
+      if (!isLoopback) {
+        warnings.push(
+          `config.toml enables local_scanner_catch_up = true with non-loopback RPC bind "${bindMatch[1]}"; Core v1.5.1 refuses startup ("Local scanner catch-up requires an authenticated loopback RPC listener").`
+        );
+      }
+    }
+    if (authDisabled) {
+      warnings.push(
+        'config.toml enables local_scanner_catch_up = true while RPC authentication is disabled; Core v1.5.1 refuses startup ("Local scanner catch-up requires an authenticated loopback RPC listener").'
+      );
+    }
+    advisories.push(
+      'Core v1.5.1 local_scanner_catch_up = true requires an authenticated loopback RPC listener (cookie or user/pass on 127.0.0.1/::1), should be disabled after catch-up, and must be removed before downgrading below v1.5.1.'
+    );
+  }
+  return { ok: warnings.length === 0, warnings, advisories };
 }
 
 /**
@@ -606,9 +725,10 @@ export function clampApiV2Offset(offset: number): number {
 }
 
 /**
- * Unwraps Explorer API v2 v1.5.0 listing responses that return EITHER:
+ * Unwraps Explorer API v2 v1.5.x listing responses that return EITHER:
  *  - a plain JSON array `[...]` when <= 1,000 rows exist, OR
- *  - `{ "items": [...], "truncated": true }` when capped at 1,000 rows.
+ *  - an object carrying `truncated: true` wrapping the rows array (e.g. `{ "items": [...], "truncated": true }`
+ *    or an endpoint-specific array field such as `utxos` / `delegations` / `results` / `data`).
  */
 export function parseApiV2ListingResponse<T = unknown>(raw: unknown): {
   items: T[];
@@ -619,13 +739,32 @@ export function parseApiV2ListingResponse<T = unknown>(raw: unknown): {
     return { items: raw as T[], truncated: false, valid: true };
   }
   if (raw && typeof raw === 'object') {
-    const obj = raw as { items?: unknown; truncated?: unknown };
+    const obj = raw as Record<string, unknown>;
     if (Array.isArray(obj.items)) {
       return {
         items: obj.items as T[],
         truncated: obj.truncated === true,
         valid: true,
       };
+    }
+    if (typeof obj.truncated === 'boolean') {
+      for (const key of ['utxos', 'delegations', 'results', 'data', 'entries', 'rows']) {
+        if (Array.isArray(obj[key])) {
+          return {
+            items: obj[key] as T[],
+            truncated: obj.truncated === true,
+            valid: true,
+          };
+        }
+      }
+      const arrayValues = Object.values(obj).filter((v) => Array.isArray(v));
+      if (arrayValues.length === 1) {
+        return {
+          items: arrayValues[0] as T[],
+          truncated: obj.truncated === true,
+          valid: true,
+        };
+      }
     }
   }
   return { items: [], truncated: false, valid: false };
@@ -1014,10 +1153,11 @@ export async function performExternalFetch(
 /**
  * Performs an HTTP request with bounded retry/backoff on HTTP `429 Too Many Requests`
  * (honoring `Retry-After` and applying bounded jitter on exponential backoff), supporting
- * Mintlayer Core v1.5.0's local RPC rate limiter (512 burst / 128 req/s) and Explorer API v2's
- * per-IP rate limiter (600 burst / 100 req/s).
+ * Mintlayer Core v1.5.x's local RPC rate limiter (default 512 burst / 128 req/s; v1.5.1 adds
+ * opt-in `--rpc-local-scanner-catch-up true` raising the method bucket to 1024 burst / 512 req/s)
+ * and Explorer API v2's per-IP rate limiter (600 burst / 100 req/s).
  * Defaults to `redirect: 'error'` so captive portals cannot redirect API calls, and never
- * injects a browser `Origin` header (which API v2 v1.5.0 rejects with HTTP `403`).
+ * injects a browser `Origin` header (which API v2 v1.5.x rejects with HTTP `403`).
  */
 export async function fetchWithRetry429(
   url: string,
@@ -2301,6 +2441,14 @@ function Resolve-ExpectedSha256([string]$ChecksumPath, [string]$TargetFileName) 
   return Resolve-ExpectedSha256FromText -Text ([string]$rawText) -TargetFileName $TargetFileName
 }
 
+function Resolve-GitHubAssetSha256Digest([string]$Digest) {
+  if ([string]::IsNullOrWhiteSpace($Digest)) { return "" }
+  if ($Digest.Trim() -match '^(?i)sha256:([a-f0-9]{64})$') {
+    return $Matches[1].ToLower()
+  }
+  return ""
+}
+
 function Compare-CoreSemver([string]$A, [string]$B) {
   $aMatch = [regex]::Match(([string]$A).Trim(), '(?i)^v?(\\d+)\\.(\\d+)\\.(\\d+)')
   $bMatch = [regex]::Match(([string]$B).Trim(), '(?i)^v?(\\d+)\\.(\\d+)\\.(\\d+)')
@@ -2591,6 +2739,14 @@ function Install-VerifiedMintlayerBinaries {
   if (-not $expectedHash) {
     # Mintlayer Core v1.5.0+ publishes SHA-256 digests directly in the GitHub release body (2 spaces between hash & filename)
     $expectedHash = Resolve-ExpectedSha256FromText -Text ([string]$release.body) -TargetFileName $zipName
+  }
+  $assetDigestHash = Resolve-GitHubAssetSha256Digest ([string]$zipAsset.digest)
+  if ($expectedHash -and $assetDigestHash -and ($expectedHash -ne $assetDigestHash)) {
+    Remove-Item -Force -LiteralPath $zipPath -ErrorAction SilentlyContinue
+    throw "SHA-256 metadata mismatch between release checksum text ($expectedHash) and GitHub asset digest ($assetDigestHash)! Aborted execution."
+  }
+  if (-not $expectedHash -and $assetDigestHash) {
+    $expectedHash = $assetDigestHash
   }
   $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.Trim().ToLower()
 
@@ -3518,6 +3674,14 @@ function Resolve-ExpectedSha256([string]$ChecksumPath, [string]$TargetFileName) 
   return Resolve-ExpectedSha256FromText -Text ([string]$rawText) -TargetFileName $TargetFileName
 }
 
+function Resolve-GitHubAssetSha256Digest([string]$Digest) {
+  if ([string]::IsNullOrWhiteSpace($Digest)) { return "" }
+  if ($Digest.Trim() -match '^(?i)sha256:([a-f0-9]{64})$') {
+    return $Matches[1].ToLower()
+  }
+  return ""
+}
+
 function Compare-CoreSemver([string]$A, [string]$B) {
   $aMatch = [regex]::Match(([string]$A).Trim(), '(?i)^v?(\\d+)\\.(\\d+)\\.(\\d+)')
   $bMatch = [regex]::Match(([string]$B).Trim(), '(?i)^v?(\\d+)\\.(\\d+)\\.(\\d+)')
@@ -4017,6 +4181,14 @@ function Invoke-SafeMintlayerCoreUpdate {
   if (-not $expectedHash) {
     # Mintlayer Core v1.5.0+ publishes SHA-256 checksums directly in the GitHub release body
     $expectedHash = Resolve-ExpectedSha256FromText -Text ([string]$release.body) -TargetFileName $zipName
+  }
+  $assetDigestHash = Resolve-GitHubAssetSha256Digest ([string]$zipAsset.digest)
+  if ($expectedHash -and $assetDigestHash -and ($expectedHash -ne $assetDigestHash)) {
+    Remove-Item -Force -Recurse -LiteralPath $stageDir -ErrorAction SilentlyContinue
+    throw "SHA-256 metadata mismatch between release checksum text ($expectedHash) and GitHub asset digest ($assetDigestHash) on $nextVer! Deleted staged download; active daemons untouched."
+  }
+  if (-not $expectedHash -and $assetDigestHash) {
+    $expectedHash = $assetDigestHash
   }
   $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.Trim().ToLower()
   if (($expectedHash -notmatch '^[a-f0-9]{64}$') -or ($actualHash -notmatch '^[a-f0-9]{64}$') -or ($actualHash -ne $expectedHash)) {

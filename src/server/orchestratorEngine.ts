@@ -88,6 +88,7 @@ import {
   probeMainnetPoolAndDelegationIndexer,
   probeMainnetTransactionIndexer,
   probeMintlayerMainnetIndexer,
+  RECOMMENDED_CORE_VERSION,
   testOutboundProxyConnectivity,
 } from './mintlayerRpc.ts';
 import { ConfigUpdateEngine } from './configUpdateEngine.ts';
@@ -1261,7 +1262,7 @@ export class OrchestratorEngine {
       simElapsedSeconds: 0,
       simBlockHeight: 742_000,
       sharedNodeDaemon: {
-        version: 'mintlayer-core v1.5.0 (RBB Lab Official)',
+        version: `mintlayer-core ${RECOMMENDED_CORE_VERSION} (RBB Lab Official)`,
         binarySha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
         syncProgressPct: 100,
         chainHeight: 742_000,
@@ -3423,7 +3424,7 @@ export class OrchestratorEngine {
           status === 401 || status === 403
             ? ' RPC authentication failed — verify your wallet-rpc-cookie in %LOCALAPPDATA%\\ML-PoolOps\\mainnet-ssd\\ or check RPC credentials.'
             : status === 429
-              ? ' Local daemon RPC rate limit reached (Core v1.5.0: 512 burst / 128 req/s) — automatic retry backoff exhausted.'
+              ? ' Local daemon RPC rate limit reached (Core v1.5.x default: 512 burst / 128 req/s; v1.5.1 adds opt-in --rpc-local-scanner-catch-up true for 1024 / 512 req/s) — automatic retry backoff exhausted.'
               : '';
         const errMsg = `Local ${daemonName} at ${endpoint} returned HTTP ${status} for ${method}.${authHint} No simulated state was modified.`;
         recordRpcLatency(false, errMsg);
@@ -4551,8 +4552,8 @@ export class OrchestratorEngine {
         severity: v150Upgrade.severity === 'critical' ? 'critical' : 'warning',
         title:
           v150Upgrade.blocksRemaining !== null
-            ? `Core v1.5.0 Upgrade Needed (${v150Upgrade.blocksRemaining.toLocaleString()} blocks to #806,500)`
-            : 'Core v1.5.0 Upgrade Needed Before Block #806,500',
+            ? `Core v1.5.x (${RECOMMENDED_CORE_VERSION}) Upgrade Needed (${v150Upgrade.blocksRemaining.toLocaleString()} blocks to #806,500)`
+            : `Core v1.5.x (${RECOMMENDED_CORE_VERSION}) Upgrade Needed Before Block #806,500`,
         detail: v150Upgrade.detail,
         targetTab: 'protection',
       });
@@ -11736,7 +11737,7 @@ export class OrchestratorEngine {
 
     // Snapshot baseline simulation settings so we always restore clean defaults
     const prevInstalledVersion =
-      this.configUpdateEngine.getState().coreUpdater.installedVersion || 'v1.5.0';
+      this.configUpdateEngine.getState().coreUpdater.installedVersion || RECOMMENDED_CORE_VERSION;
     const prevLowDiskBrakeEnabled = this.pcResourceGuard.getState().config.lowDiskBrakeEnabled;
     const prevPeerCount = this.state.watchdogStatus.peerCount;
 

@@ -30,6 +30,7 @@ import {
   generateWindows11Artifacts,
   isAllowedGitHubAssetDownloadUrl,
   isCoreV150OrNewer,
+  isCoreV151OrNewer,
   MAINNET_V150_UPGRADE_BLOCK_HEIGHT,
   MAX_TESTED_CORE_VERSION_EXCLUSIVE,
   MIN_SUPPORTED_CORE_VERSION,
@@ -38,12 +39,15 @@ import {
   parseApiV2Confirmations,
   parseApiV2ListingResponse,
   parseExpectedSha256FromReleaseText,
+  parseGitHubAssetSha256Digest,
   parseRetryAfterMs,
   probeMainnetAddressIndexer,
   probeMainnetFeerateIndexer,
   probeMainnetPoolDelegationsIndexer,
   probeMainnetTransactionIndexer,
   readPoolOpsPackageVersion,
+  RECOMMENDED_CORE_VERSION,
+  resolveExpectedAssetSha256,
   sanitizeAllowedGitHubReleaseUrl,
   selectPoolOpsReleaseAssets,
   selectWindowsReleaseZipAsset,
@@ -70,6 +74,21 @@ Upgrade node-daemon and wallet-rpc-daemon together.
 ${REAL_V150_SHA256}  ${REAL_V150_ZIP_NAME}
 1111111111111111111111111111111111111111111111111111111111111111  Mintlayer_Node_win_1.5.0_Setup.exe
 \`\`\`
+`;
+
+const REAL_V151_SHA256 = '33b934cf90a66b23b62894d688d3243fa1f241c8489c6d006e5db50f21a9c356';
+const REAL_V151_ZIP_NAME = 'Mintlayer_Node_win_1.5.1.zip';
+const REAL_V151_BOILERPLATE_RELEASE_BODY = `Release version 1.5.1
+
+Please download the appropriate package for your system.
+
+Docker Images
+Find docker images in the docker hub:
+https://hub.docker.com/u/mintlayer
+
+File Hashes (SHA256):
+${REAL_V151_SHA256}  ${REAL_V151_ZIP_NAME}
+2222222222222222222222222222222222222222222222222222222222222222  Mintlayer_Node_linux_1.5.1.tar.gz
 `;
 
 function walkSourceFiles(dir: string): string[] {
@@ -122,6 +141,23 @@ async function runCoreV150CompatAudit(): Promise<void> {
     // SUITE 1: Breaking node-daemon v1.5.0 Boolean CLI Options & Safe IBD Flag
     // -------------------------------------------------------------------------
     {
+      assert.equal(
+        NODE_DAEMON_V150_EXPLICIT_BOOL_FLAGS.length,
+        15,
+        'NODE_DAEMON_V150_EXPLICIT_BOOL_FLAGS must track all 15 v1.5.0/v1.5.1 Option<bool> flags'
+      );
+      for (const requiredFlag of [
+        '--rpc-local-scanner-catch-up',
+        '--blockprod-use-current-time-if-non-pos',
+        '--p2p-disable-noise',
+        '--p2p-force-dns-query-if-no-global-addresses-known',
+      ]) {
+        assert.ok(
+          (NODE_DAEMON_V150_EXPLICIT_BOOL_FLAGS as readonly string[]).includes(requiredFlag),
+          `NODE_DAEMON_V150_EXPLICIT_BOOL_FLAGS must include ${requiredFlag}`
+        );
+      }
+
       for (const flag of NODE_DAEMON_V150_EXPLICIT_BOOL_FLAGS) {
         const bareCheck = validateNodeDaemonCliArgs(['mainnet', flag, '--datadir', 'C:\\data']);
         assert.equal(
@@ -209,7 +245,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
       results.push({
         suite: 'V150-1 node-daemon Boolean CLI Options & Safe IBD Flag Gating',
         detail:
-          'Verified all 11 Option<bool> flags require explicit true/false, v1.5.0+ appends --enable-db-reckless-mode-in-ibd false, and v1.4.x omits it cleanly.',
+          'Verified all 15 v1.5.0/v1.5.1 Option<bool> flags (including --rpc-local-scanner-catch-up) require explicit true/false, v1.5.0+ appends --enable-db-reckless-mode-in-ibd false, and v1.4.x omits it cleanly.',
       });
     }
 
@@ -242,8 +278,11 @@ async function runCoreV150CompatAudit(): Promise<void> {
           `${label} must extend wait to 180s and refuse Stop-Process -Force on node-daemon during IBD`
         );
         assert.ok(
-          script.includes('Resolve-ExpectedSha256FromText') && script.includes('$release.body'),
-          `${label} must parse SHA-256 digests from GitHub release body when no separate checksum asset exists`
+          script.includes('Resolve-ExpectedSha256FromText') &&
+            script.includes('$release.body') &&
+            script.includes('Resolve-GitHubAssetSha256Digest') &&
+            script.includes('$zipAsset.digest'),
+          `${label} must parse SHA-256 digests from GitHub release body and cross-check/fallback to assets[].digest`
         );
         assert.ok(
           script.includes('Invoke-MintlayerJsonRpc') && script.includes('$statusCode -eq 429'),
@@ -304,10 +343,14 @@ async function runCoreV150CompatAudit(): Promise<void> {
 
         const fnMatch = updater.match(/function Resolve-ExpectedSha256FromText[\s\S]*?\n\}/);
         assert.ok(fnMatch, 'Resolve-ExpectedSha256FromText function missing from updater');
+        const digestFnMatch = updater.match(/function Resolve-GitHubAssetSha256Digest[\s\S]*?\n\}/);
+        assert.ok(digestFnMatch, 'Resolve-GitHubAssetSha256Digest function missing from updater');
+        const bodyV151Path = path.join(tempRoot, 'v151-release-body.txt');
+        fs.writeFileSync(bodyV151Path, REAL_V151_BOILERPLATE_RELEASE_BODY, 'utf8');
         const psHarnessPath = path.join(tempRoot, 'test-sha256-parser.ps1');
         fs.writeFileSync(
           psHarnessPath,
-          `${fnMatch[0]}\n$body = Get-Content -Raw -Path '${bodyPath.replace(/'/g, "''")}'\n$hash = Resolve-ExpectedSha256FromText -Text $body -TargetFileName '${REAL_V150_ZIP_NAME}'\nWrite-Output $hash\n`,
+          `${fnMatch[0]}\n${digestFnMatch[0]}\n$body = Get-Content -Raw -Path '${bodyPath.replace(/'/g, "''")}'\n$hash150 = Resolve-ExpectedSha256FromText -Text $body -TargetFileName '${REAL_V150_ZIP_NAME}'\n$body151 = Get-Content -Raw -Path '${bodyV151Path.replace(/'/g, "''")}'\n$hash151 = Resolve-ExpectedSha256FromText -Text $body151 -TargetFileName '${REAL_V151_ZIP_NAME}'\n$dig151 = Resolve-GitHubAssetSha256Digest -Digest 'sha256:${REAL_V151_SHA256.toUpperCase()}'\n$digBad = Resolve-GitHubAssetSha256Digest -Digest 'md5:deadbeef'\nWrite-Output "$hash150|$hash151|$dig151|$([string]::IsNullOrEmpty($digBad))"\n`,
           'utf8'
         );
         const psHash = execFileSync(
@@ -317,8 +360,8 @@ async function runCoreV150CompatAudit(): Promise<void> {
         ).trim();
         assert.equal(
           psHash,
-          REAL_V150_SHA256,
-          'PowerShell Resolve-ExpectedSha256FromText must extract exact v1.5.0 SHA-256 from 2-space release body'
+          `${REAL_V150_SHA256}|${REAL_V151_SHA256}|${REAL_V151_SHA256}|True`,
+          'PowerShell SHA-256 parsers must extract exact v1.5.0/v1.5.1 body hashes and parse assets[].digest'
         );
       }
 
@@ -347,10 +390,47 @@ async function runCoreV150CompatAudit(): Promise<void> {
       ]);
       assert.equal(selected?.name, REAL_V150_ZIP_NAME);
       assert.equal(formatOfficialWindowsZipAssetName('v1.5.0'), REAL_V150_ZIP_NAME);
+      assert.equal(formatOfficialWindowsZipAssetName('v1.5.1'), REAL_V151_ZIP_NAME);
+      assert.equal(formatOfficialWindowsZipAssetName(''), REAL_V151_ZIP_NAME);
 
       assert.equal(
         parseExpectedSha256FromReleaseText(REAL_V150_RELEASE_BODY, REAL_V150_ZIP_NAME),
         REAL_V150_SHA256
+      );
+      assert.equal(
+        parseExpectedSha256FromReleaseText(REAL_V151_BOILERPLATE_RELEASE_BODY, REAL_V151_ZIP_NAME),
+        REAL_V151_SHA256
+      );
+      assert.equal(
+        parseGitHubAssetSha256Digest(`sha256:${REAL_V151_SHA256.toUpperCase()}`),
+        REAL_V151_SHA256
+      );
+      assert.equal(parseGitHubAssetSha256Digest('sha256:nothex'), null);
+      assert.equal(parseGitHubAssetSha256Digest(null), null);
+
+      assert.deepEqual(
+        resolveExpectedAssetSha256({
+          releaseBody: REAL_V151_BOILERPLATE_RELEASE_BODY,
+          assetName: REAL_V151_ZIP_NAME,
+          assetDigest: `sha256:${REAL_V151_SHA256}`,
+        }),
+        { sha256: REAL_V151_SHA256, mismatch: false, source: 'body_and_digest' }
+      );
+      assert.deepEqual(
+        resolveExpectedAssetSha256({
+          releaseBody: '',
+          assetName: REAL_V151_ZIP_NAME,
+          assetDigest: `sha256:${REAL_V151_SHA256}`,
+        }),
+        { sha256: REAL_V151_SHA256, mismatch: false, source: 'digest' }
+      );
+      assert.deepEqual(
+        resolveExpectedAssetSha256({
+          releaseBody: REAL_V151_BOILERPLATE_RELEASE_BODY,
+          assetName: REAL_V151_ZIP_NAME,
+          assetDigest: `sha256:${'f'.repeat(64)}`,
+        }),
+        { sha256: null, mismatch: true, source: 'none' }
       );
       assert.equal(
         parseExpectedSha256FromReleaseText(
@@ -418,6 +498,8 @@ async function runCoreV150CompatAudit(): Promise<void> {
         currentBlockHeight: 742_000,
       });
       assert.equal(warnReadiness.upgradeRequired, true);
+      assert.equal(warnReadiness.targetVersion, 'v1.5.1');
+      assert.equal(warnReadiness.recommendedVersion, 'v1.5.1');
       assert.equal(warnReadiness.activationBlockHeight, MAINNET_V150_UPGRADE_BLOCK_HEIGHT);
       assert.equal(warnReadiness.blocksRemaining, 64_500);
       assert.equal(warnReadiness.severity, 'warning');
@@ -436,7 +518,19 @@ async function runCoreV150CompatAudit(): Promise<void> {
       });
       assert.equal(okReadiness.upgradeRequired, false);
       assert.equal(okReadiness.isCoreV150OrNewer, true);
+      assert.equal(okReadiness.targetVersion, 'v1.5.0');
+      assert.equal(okReadiness.recommendedVersion, 'v1.5.1');
       assert.equal(okReadiness.severity, 'ok');
+
+      const okReadinessV151 = evaluateMainnetV150UpgradeReadiness({
+        installedVersion: 'v1.5.1',
+        currentBlockHeight: 742_000,
+      });
+      assert.equal(okReadinessV151.upgradeRequired, false);
+      assert.equal(okReadinessV151.isCoreV150OrNewer, true);
+      assert.equal(okReadinessV151.targetVersion, 'v1.5.1');
+      assert.equal(okReadinessV151.recommendedVersion, 'v1.5.1');
+      assert.equal(okReadinessV151.severity, 'ok');
 
       const classified = classifyReleaseNotes(
         'v1.5.0',
@@ -446,6 +540,38 @@ async function runCoreV150CompatAudit(): Promise<void> {
       );
       assert.equal(classified.classification, 'mandatory_hard_fork');
       assert.equal(classified.forkBlockHeight, 806_500);
+
+      // Boilerplate GitHub v1.5.1 release body must never emit "Release version 1.5.1" or "Please download..." as summary
+      const classifiedV151From145 = classifyReleaseNotes(
+        'v1.5.1',
+        'Release v1.5.1',
+        REAL_V151_BOILERPLATE_RELEASE_BODY,
+        'v1.4.5'
+      );
+      assert.equal(classifiedV151From145.classification, 'mandatory_hard_fork');
+      assert.equal(classifiedV151From145.forkBlockHeight, 806_500);
+      assert.ok(
+        classifiedV151From145.summary.includes('806,500'),
+        'v1.4.5 -> v1.5.1 summary must highlight Block #806,500 consensus boundary'
+      );
+      assert.equal(
+        /Release version|Please download|Docker Images|File Hashes/i.test(classifiedV151From145.summary),
+        false,
+        `v1.4.5 -> v1.5.1 summary must filter GitHub boilerplate (got: ${classifiedV151From145.summary})`
+      );
+
+      const classifiedV151From150 = classifyReleaseNotes(
+        'v1.5.1',
+        'Release v1.5.1',
+        REAL_V151_BOILERPLATE_RELEASE_BODY,
+        'v1.5.0'
+      );
+      assert.equal(classifiedV151From150.classification, 'routine_non_consensus');
+      assert.equal(
+        /Release version|Please download|Docker Images|File Hashes/i.test(classifiedV151From150.summary),
+        false,
+        `v1.5.0 -> v1.5.1 summary must filter GitHub boilerplate (got: ${classifiedV151From150.summary})`
+      );
 
       // Verify OrchestratorEngine surfaces critical pre-flight + anomaly on cross-1.5.0 daemon skew
       process.env.ML_POOLOPS_DATA_ROOT = path.join(tempRoot, 'orch-skew-root');
@@ -467,24 +593,68 @@ async function runCoreV150CompatAudit(): Promise<void> {
         // Verify companion /api/poolops/v1/health exposes core_upgrade & is_initial_block_download cleanly
         const companion = new PoolOpsCompanionService(engine, 39991);
         try {
-          const health = companion.buildHealthPayload() as {
+          type HealthShape = {
             sync: { is_initial_block_download: boolean };
             telemetry: {
               core_upgrade: {
+                installed_version: string;
                 activation_block_height: number;
                 target_version: string;
+                recommended_version: string;
+                status: string;
                 daemon_version_skew: boolean;
                 daemon_version_skew_critical: boolean;
                 upgrade_required: boolean;
+                headline: string;
+                detail: string;
+                warning: string;
               };
             };
           };
-          assert.equal(typeof health.sync.is_initial_block_download, 'boolean');
-          assert.equal(health.telemetry.core_upgrade.activation_block_height, 806_500);
-          assert.equal(health.telemetry.core_upgrade.target_version, 'v1.5.0');
-          assert.equal(health.telemetry.core_upgrade.daemon_version_skew, true);
-          assert.equal(health.telemetry.core_upgrade.daemon_version_skew_critical, true);
-          assert.equal(health.telemetry.core_upgrade.upgrade_required, true);
+          const healthSkew = companion.buildHealthPayload() as HealthShape;
+          assert.equal(typeof healthSkew.sync.is_initial_block_download, 'boolean');
+          assert.equal(healthSkew.telemetry.core_upgrade.activation_block_height, 806_500);
+          assert.equal(healthSkew.telemetry.core_upgrade.target_version, 'v1.5.1');
+          assert.equal(healthSkew.telemetry.core_upgrade.recommended_version, 'v1.5.1');
+          assert.ok(healthSkew.telemetry.core_upgrade.status.length > 0);
+          assert.ok(healthSkew.telemetry.core_upgrade.detail.length > 0);
+          assert.ok(healthSkew.telemetry.core_upgrade.warning.length > 0);
+          assert.equal(healthSkew.telemetry.core_upgrade.daemon_version_skew, true);
+          assert.equal(healthSkew.telemetry.core_upgrade.daemon_version_skew_critical, true);
+          assert.equal(healthSkew.telemetry.core_upgrade.upgrade_required, true);
+
+          // Backwards-compat interop check for installed v1.5.0 (shipped AIO v2.1.6 contract)
+          engine.configUpdateEngine.setDetectedDaemonVersions('v1.5.0', 'v1.5.0');
+          const health150 = companion.buildHealthPayload() as HealthShape;
+          assert.equal(health150.telemetry.core_upgrade.installed_version, 'v1.5.0');
+          assert.equal(health150.telemetry.core_upgrade.target_version, 'v1.5.0');
+          assert.equal(health150.telemetry.core_upgrade.recommended_version, 'v1.5.1');
+          assert.equal(
+            health150.telemetry.core_upgrade.status,
+            'CORE v1.5.0 COMPATIBLE (v1.5.1 AVAILABLE)'
+          );
+          assert.equal(health150.telemetry.core_upgrade.upgrade_required, false);
+          assert.ok(health150.telemetry.core_upgrade.detail.length > 0);
+          assert.notEqual(
+            health150.telemetry.core_upgrade.detail,
+            health150.telemetry.core_upgrade.headline
+          );
+          assert.equal(health150.telemetry.core_upgrade.warning, '');
+
+          // Check installed v1.5.1 ready contract
+          engine.configUpdateEngine.setDetectedDaemonVersions('v1.5.1', 'v1.5.1');
+          const health151 = companion.buildHealthPayload() as HealthShape;
+          assert.equal(health151.telemetry.core_upgrade.installed_version, 'v1.5.1');
+          assert.equal(health151.telemetry.core_upgrade.target_version, 'v1.5.1');
+          assert.equal(health151.telemetry.core_upgrade.recommended_version, 'v1.5.1');
+          assert.equal(health151.telemetry.core_upgrade.status, 'CORE v1.5.1 READY');
+          assert.equal(health151.telemetry.core_upgrade.upgrade_required, false);
+          assert.ok(health151.telemetry.core_upgrade.detail.length > 0);
+          assert.notEqual(
+            health151.telemetry.core_upgrade.detail,
+            health151.telemetry.core_upgrade.headline
+          );
+          assert.equal(health151.telemetry.core_upgrade.warning, '');
         } finally {
           companion.dispose();
         }
@@ -624,7 +794,35 @@ async function runCoreV150CompatAudit(): Promise<void> {
         truncated: true,
         valid: true,
       });
+      assert.deepEqual(parseApiV2ListingResponse({ utxos: [{ id: 'u1' }], truncated: true }), {
+        items: [{ id: 'u1' }],
+        truncated: true,
+        valid: true,
+      });
+      assert.deepEqual(parseApiV2ListingResponse({ custom_rows: [{ id: 'r1' }], truncated: true }), {
+        items: [{ id: 'r1' }],
+        truncated: true,
+        valid: true,
+      });
       assert.equal(parseApiV2ListingResponse('corrupt').valid, false);
+
+      // Verify retired /api/v1 fallback endpoint is removed from indexer registry (direct v2 -> local-node-rpc)
+      const cfgIdxCheck = new ConfigUpdateEngine(
+        () => {},
+        () => {},
+        path.join(tempRoot, 'cfg-idx-registry-check')
+      );
+      try {
+        const regIds = cfgIdxCheck.getState().indexer.registry.map((e) => e.id);
+        assert.deepEqual(regIds, ['official-v2', 'local-node-rpc']);
+        assert.equal(
+          cfgIdxCheck.getState().indexer.registry.some((e) => e.url.includes('/api/v1')),
+          false,
+          'Retired /api/v1 endpoint must not appear in indexer registry'
+        );
+      } finally {
+        cfgIdxCheck.dispose();
+      }
 
       assert.equal(parseApiV2AddressResponse({ transaction_history: ['tx1'], truncated: true }).truncated, true);
       assert.equal(parseApiV2Confirmations('0'), 0);
@@ -741,6 +939,75 @@ async function runCoreV150CompatAudit(): Promise<void> {
       const okToml = validateNodeConfigTomlForVersion('[logging]\nlevel = "info"\n', 'v1.5.0');
       assert.equal(okToml.ok, true);
 
+      const badPosSeal = validateNodeConfigTomlForVersion(
+        '[chainstate]\npos_seal_activation_gate = "test"\n',
+        'v1.4.5'
+      );
+      assert.equal(badPosSeal.ok, false);
+      assert.ok(badPosSeal.warnings[0]?.includes('pos_seal_activation_gate'));
+      assert.equal(
+        validateNodeConfigTomlForVersion('[chainstate]\npos_seal_activation_gate = "test"\n', 'v1.5.0').ok,
+        true
+      );
+
+      const badCatchUp150 = validateNodeConfigTomlForVersion(
+        '[rpc]\nlocal_scanner_catch_up = true\n',
+        'v1.5.0'
+      );
+      assert.equal(badCatchUp150.ok, false);
+      assert.ok(badCatchUp150.warnings[0]?.includes('local_scanner_catch_up'));
+
+      const okCatchUp151 = validateNodeConfigTomlForVersion(
+        '[rpc]\nhttp_bind_address = "127.0.0.1:3030"\nlocal_scanner_catch_up = true\n',
+        'v1.5.1'
+      );
+      assert.equal(okCatchUp151.ok, true);
+      assert.ok(
+        okCatchUp151.advisories.some((a) => a.includes('loopback')),
+        'v1.5.1 local_scanner_catch_up = true must emit authenticated loopback advisory'
+      );
+
+      const okCatchUpIpv6Loopback = validateNodeConfigTomlForVersion(
+        '[rpc]\nbind_address = "[::1]:3030"\nlocal_scanner_catch_up = true\n',
+        'v1.5.1'
+      );
+      assert.equal(
+        okCatchUpIpv6Loopback.ok,
+        true,
+        'v1.5.1 local_scanner_catch_up = true must accept IPv6 loopback [::1]:3030'
+      );
+
+      const okCatchUp127Subnet = validateNodeConfigTomlForVersion(
+        '[rpc]\nhttp_bind_address = "127.0.0.2:3030"\nlocal_scanner_catch_up = true\n',
+        'v1.5.1'
+      );
+      assert.equal(
+        okCatchUp127Subnet.ok,
+        true,
+        'v1.5.1 local_scanner_catch_up = true must accept 127.0.0.0/8 loopback binds'
+      );
+
+      const badCatchUpIpv6Any = validateNodeConfigTomlForVersion(
+        '[rpc]\nbind_address = "[::]:3030"\nlocal_scanner_catch_up = true\n',
+        'v1.5.1'
+      );
+      assert.equal(badCatchUpIpv6Any.ok, false);
+      assert.ok(badCatchUpIpv6Any.warnings.some((w) => w.includes('non-loopback')));
+
+      const badCatchUpBind = validateNodeConfigTomlForVersion(
+        '[rpc]\nhttp_bind_address = "0.0.0.0:3030"\nlocal_scanner_catch_up = true\n',
+        'v1.5.1'
+      );
+      assert.equal(badCatchUpBind.ok, false);
+      assert.ok(badCatchUpBind.warnings.some((w) => w.includes('non-loopback')));
+
+      const badCatchUpNoAuth = validateNodeConfigTomlForVersion(
+        '[rpc]\nno_authentication = true\nlocal_scanner_catch_up = true\n',
+        'v1.5.1'
+      );
+      assert.equal(badCatchUpNoAuth.ok, false);
+      assert.ok(badCatchUpNoAuth.warnings.some((w) => w.includes('authentication is disabled')));
+
       // Confirm ML-PoolOps never writes config.toml directly
       const srcFiles = walkSourceFiles(path.join(repoRoot, 'src'));
       for (const file of srcFiles) {
@@ -757,15 +1024,41 @@ async function runCoreV150CompatAudit(): Promise<void> {
         '2027-03-02T05:04:03Z',
         'RFC 3339 timestamp must be zero-padded YYYY-MM-DDTHH:MM:SSZ'
       );
+      assert.equal(RECOMMENDED_CORE_VERSION, 'v1.5.1');
       assert.equal(isCoreV150OrNewer('v1.5.0'), true);
       assert.equal(isCoreV150OrNewer('v1.4.5'), false);
+      assert.equal(isCoreV151OrNewer('v1.5.1'), true);
+      assert.equal(isCoreV151OrNewer('v1.5.0'), false);
       assert.ok(BABBAGE_TESTNET_DATADIR_NOTE.includes('Babbage'));
+      assert.ok(
+        BABBAGE_TESTNET_DATADIR_NOTE.includes('v1.5.1') &&
+          BABBAGE_TESTNET_DATADIR_NOTE.includes('ACF37A3F'),
+        'BABBAGE_TESTNET_DATADIR_NOTE must document v1.5.1 Babbage genesis refresh'
+      );
 
       const userGuideSrc = fs.readFileSync(
         path.join(repoRoot, 'src', 'components', 'UserGuide.tsx'),
         'utf8'
       );
-      assert.ok(userGuideSrc.includes('Babbage'), 'UserGuide must note Babbage testnet fresh datadir');
+      assert.ok(
+        userGuideSrc.includes('Babbage') && userGuideSrc.includes('v1.5.1'),
+        'UserGuide must note v1.5.1 Babbage testnet fresh datadir'
+      );
+
+      // Recovery CLI sheet must use positional `wallet-cli mainnet` (never `--network mainnet`)
+      const vaultCryptoSrc = fs.readFileSync(
+        path.join(repoRoot, 'src', 'server', 'vaultCrypto.ts'),
+        'utf8'
+      );
+      assert.equal(
+        /wallet-cli\s+--network\s+mainnet/i.test(vaultCryptoSrc),
+        false,
+        'vaultCrypto.ts must not use invalid wallet-cli --network mainnet flag'
+      );
+      assert.ok(
+        vaultCryptoSrc.includes('wallet-cli mainnet --wallet-file recovered.dat'),
+        'vaultCrypto.ts must use valid positional wallet-cli mainnet --wallet-file recovered.dat syntax'
+      );
 
       results.push({
         suite: 'V150-6 config.toml [logging] Guard, RFC 3339 Timestamps & Babbage Testnet',
@@ -880,8 +1173,8 @@ async function runCoreV150CompatAudit(): Promise<void> {
             };
           };
           assert.ok(
-            String(health160.poolops_version || '').includes('1.5.0'),
-            `Companion poolops_version must dynamically report 1.5.0 (got ${health160.poolops_version})`
+            String(health160.poolops_version || '').includes('1.5.1'),
+            `Companion poolops_version must dynamically report 1.5.1 (got ${health160.poolops_version})`
           );
           assert.equal(health160.telemetry.core_upgrade.supported_core_range, SUPPORTED_CORE_RANGE_LABEL);
           assert.equal(health160.telemetry.core_upgrade.compatibility_status, 'unsupported_newer_core');
@@ -926,19 +1219,19 @@ async function runCoreV150CompatAudit(): Promise<void> {
     // SUITE 8: Live TheFlyingHotDog/ml-poolops GitHub Release Checker & SHA256SUMS
     // -------------------------------------------------------------------------
     {
-      assert.equal(readPoolOpsPackageVersion(), '1.5.0');
+      assert.equal(readPoolOpsPackageVersion(), '1.5.1');
 
       // URL allowlist & SSRF hardening
       assert.equal(
         sanitizeAllowedGitHubReleaseUrl(
-          'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.5.1',
+          'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.5.2',
           'TheFlyingHotDog/ml-poolops'
         ),
-        'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.5.1'
+        'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.5.2'
       );
       assert.equal(
         sanitizeAllowedGitHubReleaseUrl(
-          'https://evil.example.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.5.1',
+          'https://evil.example.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.5.2',
           'TheFlyingHotDog/ml-poolops'
         ),
         APP_GITHUB_RELEASES_URL
@@ -952,7 +1245,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
       );
       assert.equal(
         isAllowedGitHubAssetDownloadUrl(
-          'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.5.1/SHA256SUMS.txt',
+          'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.5.2/SHA256SUMS.txt',
           'TheFlyingHotDog/ml-poolops'
         ),
         true
@@ -973,21 +1266,21 @@ async function runCoreV150CompatAudit(): Promise<void> {
       );
       assert.equal(
         isAllowedGitHubAssetDownloadUrl(
-          'http://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.5.1/SHA256SUMS.txt',
+          'http://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.5.2/SHA256SUMS.txt',
           'TheFlyingHotDog/ml-poolops'
         ),
         false
       );
 
       const assetsSel = selectPoolOpsReleaseAssets([
-        { name: 'ML-PoolOps-Setup-1.5.1-x64.exe', browser_download_url: 'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.5.1/ML-PoolOps-Setup-1.5.1-x64.exe' },
-        { name: 'SHA256SUMS.txt', browser_download_url: 'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.5.1/SHA256SUMS.txt' },
+        { name: 'ML-PoolOps-Setup-1.5.2-x64.exe', browser_download_url: 'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.5.2/ML-PoolOps-Setup-1.5.2-x64.exe' },
+        { name: 'SHA256SUMS.txt', browser_download_url: 'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.5.2/SHA256SUMS.txt' },
       ]);
-      assert.equal(assetsSel.installerAsset?.name, 'ML-PoolOps-Setup-1.5.1-x64.exe');
+      assert.equal(assetsSel.installerAsset?.name, 'ML-PoolOps-Setup-1.5.2-x64.exe');
       assert.equal(assetsSel.checksumAsset?.name, 'SHA256SUMS.txt');
       assert.equal(
-        buildPowerShellGetFileHashCommand('ML-PoolOps-Setup-1.5.1-x64.exe'),
-        'Get-FileHash .\\ML-PoolOps-Setup-1.5.1-x64.exe -Algorithm SHA256'
+        buildPowerShellGetFileHashCommand('ML-PoolOps-Setup-1.5.2-x64.exe'),
+        'Get-FileHash .\\ML-PoolOps-Setup-1.5.2-x64.exe -Algorithm SHA256'
       );
       assert.equal(buildPowerShellGetFileHashCommand('bad;calc.exe'), null);
 
@@ -1001,41 +1294,41 @@ async function runCoreV150CompatAudit(): Promise<void> {
         if (url === 'https://api.github.com/repos/TheFlyingHotDog/ml-poolops/releases/latest') {
           return new Response(
             JSON.stringify({
-              tag_name: 'v1.5.1',
-              name: 'ML-PoolOps v1.5.1',
+              tag_name: 'v1.5.2',
+              name: 'ML-PoolOps v1.5.2',
               body: 'Adds support for Mintlayer Core v1.6.x and improved compatibility checks.',
-              html_url: 'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.5.1',
-              published_at: '2026-12-10T00:00:00Z',
+              html_url: 'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.5.2',
+              published_at: '2026-12-12T00:00:00Z',
               draft: false,
               prerelease: false,
               assets: [
                 {
-                  name: 'ML-PoolOps-Setup-1.5.1-x64.exe',
+                  name: 'ML-PoolOps-Setup-1.5.2-x64.exe',
                   browser_download_url:
-                    'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.5.1/ML-PoolOps-Setup-1.5.1-x64.exe',
+                    'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.5.2/ML-PoolOps-Setup-1.5.2-x64.exe',
                 },
                 {
                   name: 'SHA256SUMS.txt',
                   browser_download_url:
-                    'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.5.1/SHA256SUMS.txt',
+                    'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.5.2/SHA256SUMS.txt',
                 },
               ],
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } }
           );
         }
-        if (url === 'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.5.1/SHA256SUMS.txt') {
+        if (url === 'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.5.2/SHA256SUMS.txt') {
           return new Response(null, {
             status: 302,
             headers: {
               Location: redirectToAttacker
                 ? 'https://attacker.example.com/SHA256SUMS.txt'
-                : 'https://objects.githubusercontent.com/ml-poolops/v1.5.1/SHA256SUMS.txt',
+                : 'https://objects.githubusercontent.com/ml-poolops/v1.5.2/SHA256SUMS.txt',
             },
           });
         }
-        if (url === 'https://objects.githubusercontent.com/ml-poolops/v1.5.1/SHA256SUMS.txt') {
-          return new Response(`${MOCK_APP_SHA256}  ML-PoolOps-Setup-1.5.1-x64.exe\n`, {
+        if (url === 'https://objects.githubusercontent.com/ml-poolops/v1.5.2/SHA256SUMS.txt') {
+          return new Response(`${MOCK_APP_SHA256}  ML-PoolOps-Setup-1.5.2-x64.exe\n`, {
             status: 200,
             headers: { 'Content-Type': 'text/plain' },
           });
@@ -1057,25 +1350,25 @@ async function runCoreV150CompatAudit(): Promise<void> {
           fetchImpl: mockFetch,
         });
         const appSt = appRelEngine.fullStackUpdateEngine.getState();
-        assert.equal(appSt.appSelfUpdate.currentAppVersion, 'v1.5.0');
-        assert.equal(appSt.appSelfUpdate.latestAppVersion, 'v1.5.1');
+        assert.equal(appSt.appSelfUpdate.currentAppVersion, 'v1.5.1');
+        assert.equal(appSt.appSelfUpdate.latestAppVersion, 'v1.5.2');
         assert.equal(appSt.appSelfUpdate.updateAvailable, true);
         assert.equal(appSt.appSelfUpdate.status, 'update_available');
         assert.equal(appSt.appSelfUpdate.releaseApiSource, 'github_live');
         assert.equal(appSt.appSelfUpdate.deliveryMode, 'manual_github_verified');
         assert.equal(appSt.appSelfUpdate.signatureVerified, false);
         assert.equal(appSt.appSelfUpdate.sha256Verified, false);
-        assert.equal(appSt.appSelfUpdate.installerAssetName, 'ML-PoolOps-Setup-1.5.1-x64.exe');
+        assert.equal(appSt.appSelfUpdate.installerAssetName, 'ML-PoolOps-Setup-1.5.2-x64.exe');
         assert.equal(appSt.appSelfUpdate.checksumAssetName, 'SHA256SUMS.txt');
         assert.equal(appSt.appSelfUpdate.expectedInstallerSha256, MOCK_APP_SHA256);
         assert.equal(appSt.appSelfUpdate.packageSha256, MOCK_APP_SHA256);
         assert.equal(
           appSt.appSelfUpdate.verifyHashCommand,
-          'Get-FileHash .\\ML-PoolOps-Setup-1.5.1-x64.exe -Algorithm SHA256'
+          'Get-FileHash .\\ML-PoolOps-Setup-1.5.2-x64.exe -Algorithm SHA256'
         );
         assert.equal(
           appSt.appSelfUpdate.releasePageUrl,
-          'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.5.1'
+          'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.5.2'
         );
         assert.equal(appSt.hudBadgeState, 'app_update_available');
         assert.ok(
@@ -1116,7 +1409,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
       results.push({
         suite: 'V150-8 Live TheFlyingHotDog/ml-poolops GitHub Checker, SHA256SUMS & Zero Placeholder URLs',
         detail:
-          'Verified v1.5.0 package version, allowlisted GitHub release + SHA256SUMS redirect fetch, Get-FileHash command, signatureVerified=false, hostile-redirect block, and zero releases.mintlayer-poolops.org references.',
+          'Verified v1.5.1 package version, allowlisted GitHub release + SHA256SUMS redirect fetch, Get-FileHash command, signatureVerified=false, hostile-redirect block, and zero releases.mintlayer-poolops.org references.',
       });
     }
 
@@ -1378,7 +1671,7 @@ foreach ($c in $cases) {
       );
 
       const readmeSrc = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
-      assert.ok(readmeSrc.includes('ML-PoolOps-Setup-1.5.0-x64.exe'), 'README.md must reference v1.5.0 installer');
+      assert.ok(readmeSrc.includes('ML-PoolOps-Setup-1.5.1-x64.exe'), 'README.md must reference v1.5.1 installer');
       assert.ok(
         readmeSrc.includes('Updates & Mintlayer Core Compatibility'),
         'README.md must include Updates & Mintlayer Core Compatibility section'
@@ -1403,7 +1696,7 @@ foreach ($c in $cases) {
       const pkgJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as {
         version?: string;
       };
-      assert.equal(pkgJson.version, '1.5.0', 'package.json version must be 1.5.0');
+      assert.equal(pkgJson.version, '1.5.1', 'package.json version must be 1.5.1');
 
       // Verify every data-help="..." and <NoviceTerm termKey="..."> across src/ resolves cleanly
       const helpKeys = new Set(Object.keys(HOVER_HELP_CATALOG));
@@ -1448,7 +1741,7 @@ foreach ($c in $cases) {
       results.push({
         suite: 'V150-10 PowerShell Range Execution, Offline Boot, swap.lock, UTF-8 Task XML & Honest Copy',
         detail:
-          'Verified live PowerShell Test-CoreVersionSupportedRange (8 cases), local-first watchdog boot, autoupdater auto-detection & swap.lock, valid UTF-8 LogonTrigger XML, 100% valid data-help/NoviceTerm keys, and honest v1.5.0 UI/README copy.',
+          'Verified live PowerShell Test-CoreVersionSupportedRange (8 cases), local-first watchdog boot, autoupdater auto-detection & swap.lock, valid UTF-8 LogonTrigger XML, 100% valid data-help/NoviceTerm keys, and honest v1.5.1 UI/README copy.',
       });
     }
 
@@ -1556,21 +1849,50 @@ foreach ($c in $cases) {
         assert.equal(clearEngine.getState().fullStackUpdater.coreBinaryUpdate.hardForkPausedAutoSwap, true);
         assert.ok(clearEngine.getState().fullStackUpdater.coreBinaryUpdate.hardForkInstructions.length > 0);
 
-        // Return to up_to_date (v1.5.0)
+        // Return to up_to_date (v1.5.1 default baseline) with real GitHub boilerplate body + matching digest
         clearEngine.configUpdateEngine.applyEvaluatedCoreRelease({
-          tag_name: 'v1.5.0',
-          name: 'Mintlayer Core v1.5.0',
-          body: 'Current stable release',
-          html_url: 'https://github.com/mintlayer/mintlayer-core/releases/tag/v1.5.0',
-          assets: [{ name: 'Mintlayer_Node_win_1.5.0.zip' }],
+          tag_name: 'v1.5.1',
+          name: 'Release v1.5.1',
+          body: REAL_V151_BOILERPLATE_RELEASE_BODY,
+          html_url: 'https://github.com/mintlayer/mintlayer-core/releases/tag/v1.5.1',
+          assets: [
+            {
+              name: REAL_V151_ZIP_NAME,
+              digest: `sha256:${REAL_V151_SHA256}`,
+            },
+          ],
         });
         const clearedUpToDate = clearEngine.getState().fullStackUpdater;
         assert.equal(clearedUpToDate.coreBinaryUpdate.phase, 'idle_up_to_date');
         assert.equal(clearedUpToDate.coreBinaryUpdate.hardForkPausedAutoSwap, false);
         assert.equal(clearedUpToDate.coreBinaryUpdate.hardForkInstructions.length, 0);
         assert.equal(clearedUpToDate.hudBadgeState, 'up_to_date');
+        assert.equal(
+          clearEngine.getState().configSync.coreUpdater.expectedSha256FromRelease,
+          REAL_V151_SHA256
+        );
 
-        // Trigger v1.6.0 again, then return to routine_available (v1.5.1)
+        // Fail-closed check when release body SHA-256 disagrees with assets[].digest
+        clearEngine.configUpdateEngine.applyEvaluatedCoreRelease({
+          tag_name: 'v1.5.1',
+          name: 'Release v1.5.1',
+          body: REAL_V151_BOILERPLATE_RELEASE_BODY,
+          html_url: 'https://github.com/mintlayer/mintlayer-core/releases/tag/v1.5.1',
+          assets: [
+            {
+              name: REAL_V151_ZIP_NAME,
+              digest: `sha256:${'e'.repeat(64)}`,
+            },
+          ],
+        });
+        assert.equal(
+          clearEngine.getState().configSync.coreUpdater.expectedSha256FromRelease,
+          null,
+          'Body vs assets[].digest SHA-256 mismatch must fail closed to null'
+        );
+        assert.equal(clearEngine.getState().configSync.coreUpdater.sha256Verified, false);
+
+        // Trigger v1.6.0 again, then return to routine_available (v1.5.2) with digest-only fallback
         clearEngine.configUpdateEngine.applyEvaluatedCoreRelease({
           tag_name: 'v1.6.0',
           name: 'Mintlayer Core v1.6.0',
@@ -1580,17 +1902,40 @@ foreach ($c in $cases) {
         });
         assert.equal(clearEngine.getState().fullStackUpdater.coreBinaryUpdate.hardForkPausedAutoSwap, true);
         clearEngine.configUpdateEngine.applyEvaluatedCoreRelease({
-          tag_name: 'v1.5.1',
-          name: 'Mintlayer Core v1.5.1',
-          body: 'Compatible maintenance patch release.',
-          html_url: 'https://github.com/mintlayer/mintlayer-core/releases/tag/v1.5.1',
-          assets: [{ name: 'Mintlayer_Node_win_1.5.1.zip' }],
+          tag_name: 'v1.5.2',
+          name: 'Mintlayer Core v1.5.2',
+          body: 'Release version 1.5.2\n\nPlease download the appropriate package for your system.\n',
+          html_url: 'https://github.com/mintlayer/mintlayer-core/releases/tag/v1.5.2',
+          assets: [{ name: 'Mintlayer_Node_win_1.5.2.zip', digest: `sha256:${'a'.repeat(64)}` }],
         });
         const clearedRoutine = clearEngine.getState().fullStackUpdater;
         assert.equal(clearEngine.getState().configSync.coreUpdater.status, 'routine_available');
+        assert.equal(
+          clearEngine.getState().configSync.coreUpdater.expectedSha256FromRelease,
+          'a'.repeat(64),
+          'assets[].digest must act as SHA-256 fallback when release body lacks File Hashes'
+        );
         assert.equal(clearedRoutine.coreBinaryUpdate.phase, 'idle_up_to_date');
         assert.equal(clearedRoutine.coreBinaryUpdate.hardForkPausedAutoSwap, false);
         assert.equal(clearedRoutine.coreBinaryUpdate.hardForkInstructions.length, 0);
+
+        // Verify v1.5.0 installed -> v1.5.1 available resolves as routine_available with non-boilerplate summary
+        clearEngine.configUpdateEngine.setDetectedDaemonVersions('v1.5.0', 'v1.5.0');
+        clearEngine.configUpdateEngine.applyEvaluatedCoreRelease({
+          tag_name: 'v1.5.1',
+          name: 'Release v1.5.1',
+          body: REAL_V151_BOILERPLATE_RELEASE_BODY,
+          html_url: 'https://github.com/mintlayer/mintlayer-core/releases/tag/v1.5.1',
+          assets: [{ name: REAL_V151_ZIP_NAME, digest: `sha256:${REAL_V151_SHA256}` }],
+        });
+        assert.equal(clearEngine.getState().configSync.coreUpdater.status, 'routine_available');
+        assert.equal(
+          /Please download|Release version/i.test(
+            clearEngine.getState().configSync.coreUpdater.releaseSummary
+          ),
+          false,
+          'releaseSummary for v1.5.1 must filter GitHub boilerplate'
+        );
       } finally {
         clearEngine.dispose();
       }
@@ -1668,7 +2013,7 @@ foreach ($c in $cases) {
     }
 
     console.log('\n==================================================================');
-    console.log('  ML-PoolOps Mintlayer Core v1.5.0 Compatibility Suite: ALL PASSED');
+    console.log('  ML-PoolOps Mintlayer Core v1.5.x (v1.5.1) Compat Suite: ALL PASSED');
     console.log('==================================================================');
     for (const r of results) {
       console.log(`  [PASS] ${r.suite}`);

@@ -733,6 +733,7 @@ export interface IndexerEndpointCandidate {
 
 export interface CoreV150UpgradeReadiness {
   targetVersion: string;
+  recommendedVersion?: string;
   activationBlockHeight: number;
   blocksRemaining: number | null;
   estimatedDaysRemaining: number | null;

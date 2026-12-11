@@ -2007,7 +2007,7 @@ export class VaultCryptoManager {
             '        24-word BIP-39 mnemonic generated directly by Mintlayer Core wallet-cli / wallet-rpc-daemon.',
             '   C) Emergency CLI Recovery (Official Mintlayer Core wallet-cli):',
             '      - Download official Mintlayer Core from https://github.com/mintlayer/mintlayer-core',
-            '      - Run: wallet-cli --network mainnet --wallet-file recovered.dat',
+            '      - Run: wallet-cli mainnet --wallet-file recovered.dat',
             '      - Restore with your official Mintlayer Core 24-word BIP-39 mnemonic: wallet-recover-mnemonic "<your BIP-39 words>"',
             '      - To exit a pool cleanly: staking-decommission-pool <pool_id> (7,200 blocks / ~10 days unbonding to Cold Decommission Address).',
           ]
@@ -2028,7 +2028,7 @@ export class VaultCryptoManager {
             '       pool registry, Main Wallet & Cold Decommission destination routing, and vault checksum.',
             '     - Test the file anytime inside ML-PoolOps -> Wallets & Vault -> Verify .mlvault.',
             '   Step C — Real Mainnet Emergency Recovery (Official Mintlayer Core Only):',
-            '     - Use `wallet-cli --network mainnet --wallet-file recovered.dat` and `wallet-recover-mnemonic`',
+            '     - Use `wallet-cli mainnet --wallet-file recovered.dat` and `wallet-recover-mnemonic`',
             '       ONLY with the official BIP-39 mnemonic issued by Mintlayer Core — never with this practice phrase.',
           ];
 

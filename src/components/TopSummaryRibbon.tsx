@@ -295,7 +295,7 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
                                           : hardForkBlocked
                                             ? `Hard-Fork Notice — Check ML-PoolOps Releases · ${activePeers} Peers`
                                             : v150Critical
-                                              ? `Core v1.5.0 Upgrade Needed (Block #806,500) · ${activePeers} Peers`
+                                              ? `Core v1.5.x (v1.5.1) Upgrade Needed (Block #806,500) · ${activePeers} Peers`
                                               : !meetsMinimumRam
                                                 ? `Below Minimum RAM (${state.resourceGuard.metrics.ramTotalGb.toFixed(1)} GB < ${state.resourceGuard.hardwareLimit.minimumRequiredRamGb} GB) · ${activePeers} Peers`
                                                 : cpuCritical
@@ -332,7 +332,7 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
                     : pendingWindowsReboot
                       ? `Windows Update Reboot Pending — Hot Wallet Will Lock · ${activePeers} Peers`
                       : v150Warning
-                        ? `Attention: Core v1.5.0 Upgrade Upcoming · ${activePeers} Peers`
+                        ? `Attention: Core v1.5.x (v1.5.1) Upgrade Upcoming · ${activePeers} Peers`
                         : lowPeers
                           ? `Low Peers (${activePeers}/4 min) — Check Firewall / VPN`
                           : clockDriftAmber

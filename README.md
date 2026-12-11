@@ -11,7 +11,7 @@
 Ready-to-run Windows installers are published on the [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases) page.
 
 1. Open the latest release under [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases).
-2. Download `ML-PoolOps-Setup-<version>-x64.exe` (e.g., `ML-PoolOps-Setup-1.5.0-x64.exe`) and `SHA256SUMS.txt`.
+2. Download `ML-PoolOps-Setup-<version>-x64.exe` (e.g., `ML-PoolOps-Setup-1.5.1-x64.exe`) and `SHA256SUMS.txt`.
 3. Verify the file checksum in PowerShell before running:
    ```powershell
    Get-FileHash .\ML-PoolOps-Setup-<version>-x64.exe -Algorithm SHA256
@@ -32,7 +32,7 @@ ML-PoolOps separates **automatic local monitoring** from **software upgrades tha
   - When ML-PoolOps notifies you of a new version, download the new `ML-PoolOps-Setup-<version>-x64.exe` and `SHA256SUMS.txt` from [**TheFlyingHotDog/ml-poolops Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases), verify the checksum with `Get-FileHash -Algorithm SHA256`, and run the installer.
   - Your private data in `%LOCALAPPDATA%\ML-PoolOps\user-data\` (hot wallet DB, saved `mtc1...` addresses, `mainnet-pools.json`, DPAPI-sealed manifests/snapshots, logs, and settings) is always preserved across installer upgrades.
 - **Mintlayer Core compatibility (`v1.5.x`, `>=1.5.0 <1.6.0`):**
-  - ML-PoolOps is tested and validated for **Mintlayer Core `v1.5.x` (`>=1.5.0 <1.6.0`)**.
+  - ML-PoolOps is tested and validated for **Mintlayer Core `v1.5.x` (`>=1.5.0 <1.6.0`; `v1.5.1` recommended)**.
   - **ML-PoolOps cannot automatically adapt to breaking Mintlayer Core updates** — including new minor/major series (such as `v1.6.0+` or `v2.0.0+`), consensus hard forks, CLI flag renames, JSON-RPC schema changes, or Indexer API changes.
   - The in-app UI never swaps live Mainnet `node-daemon.exe` or `wallet-rpc-daemon.exe` binaries directly. The optional exported Windows PowerShell script (`ml-poolops-autoupdater.ps1`) only auto-swaps SHA-256-verified **patch releases within the tested `v1.5.x` range** and blocks minor/major/hard-fork releases.
   - **Before upgrading Mintlayer Core across any new minor, major, or consensus hard-fork release**, always check [**TheFlyingHotDog/ml-poolops Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases) first for a compatible ML-PoolOps update, then upgrade `node-daemon.exe` and `wallet-rpc-daemon.exe` together.

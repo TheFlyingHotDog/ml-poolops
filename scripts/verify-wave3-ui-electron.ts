@@ -69,7 +69,7 @@ function loadCompiledElectronMainWithMock(repoRoot: string): CompiledElectronMai
       quit: () => {},
       on: () => {},
       whenReady: () => Promise.resolve(),
-      getVersion: () => '1.5.0',
+      getVersion: () => '1.5.1',
       getPath: () => os.tmpdir(),
       getAppPath: () => repoRoot,
     },

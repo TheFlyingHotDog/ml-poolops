@@ -20,8 +20,9 @@ import {
   formatOfficialWindowsZipAssetName,
   isCoreV150OrNewer,
   MAINNET_V150_UPGRADE_BLOCK_HEIGHT,
-  parseExpectedSha256FromReleaseText,
   performExternalFetch,
+  RECOMMENDED_CORE_VERSION,
+  resolveExpectedAssetSha256,
   sanitizeAllowedGitHubReleaseUrl,
   selectWindowsReleaseZipAsset,
   SUPPORTED_CORE_RANGE_LABEL,
@@ -536,6 +537,8 @@ export function classifyReleaseNotes(
     Boolean(installedVersion) &&
     !isCoreV150OrNewer(installedVersion) &&
     isCoreV150OrNewer(tagName);
+  // Only treat v1.5.0 itself (not v1.5.1+) as an implicit hard-fork tag when installedVersion is omitted,
+  // so v1.5.0 -> v1.5.1 stays routine_non_consensus while <1.5.0 -> v1.5.1 triggers crossesV150Boundary.
   const isV150Release = compareCoreSemver(tagName, 'v1.5.0') === 0;
   const mentionsV150ActivationHeight =
     (crossesV150Boundary || isV150Release) &&
@@ -574,19 +577,29 @@ export function classifyReleaseNotes(
     };
   }
 
+  const isBoilerplateLine = (line: string): boolean =>
+    /^release(?:\s+version)?\s+v?\d+\.\d+\.\d+\b/i.test(line) ||
+    /^please download the appropriate package/i.test(line) ||
+    /^docker images\b/i.test(line) ||
+    /^find docker images\b/i.test(line) ||
+    /^https?:\/\//i.test(line) ||
+    /^file hashes\b/i.test(line) ||
+    /^[a-f0-9]{64}\s+/i.test(line);
+
   const firstParagraph = (body || '')
     .split(/\r?\n/)
-    .map((line) => line.replace(/^[#*\->\s]+/, '').trim())
-    .find((line) => line.length > 20);
+    .map((line) => line.replace(/^[#*\->\s`]+/, '').replace(/[`]+$/, '').trim())
+    .find((line) => line.length > 20 && !isBoilerplateLine(line));
+
+  const crossingSummary = `Mintlayer Core ${tagName} includes mandatory Mainnet consensus activation at Block #${(forkBlockHeight ?? MAINNET_V150_UPGRADE_BLOCK_HEIGHT).toLocaleString()} and coupled node-daemon + wallet-rpc-daemon wire encoding changes — upgrade both daemons together.`;
 
   return {
     classification: isHardFork ? 'mandatory_hard_fork' : 'routine_non_consensus',
     forkBlockHeight,
-    summary:
-      firstParagraph?.slice(0, 200) ||
-      (crossesV150Boundary
-        ? `Mintlayer Core ${tagName} includes mandatory Mainnet consensus activation at Block #${(forkBlockHeight ?? MAINNET_V150_UPGRADE_BLOCK_HEIGHT).toLocaleString()} and coupled node-daemon + wallet-rpc-daemon wire encoding changes — upgrade both daemons together.`
-        : isHardFork
+    summary: crossesV150Boundary
+      ? crossingSummary
+      : firstParagraph?.slice(0, 200) ||
+        (isHardFork
           ? `Official Mintlayer ${tagName} includes mandatory consensus protocol updates.`
           : `Official Mintlayer ${tagName} compatible patch release (${SUPPORTED_CORE_RANGE_LABEL}; no resync required).`),
   };
@@ -660,18 +673,6 @@ export class ConfigUpdateEngine {
         httpStatus: null,
         latencyMs: null,
         schemaCompatible: true,
-        lastCheckedAt: null,
-      },
-      {
-        id: 'official-v1',
-        label: 'Mintlayer Official Mainnet API (v1 fallback)',
-        url: 'https://api-server.mintlayer.org/api/v1',
-        apiVersion: 'v1',
-        kind: 'official_api',
-        status: 'standby',
-        httpStatus: null,
-        latencyMs: null,
-        schemaCompatible: false,
         lastCheckedAt: null,
       },
       {
@@ -749,20 +750,20 @@ export class ConfigUpdateEngine {
       },
       coreUpdater: {
         autoUpdateEnabled: true,
-        installedVersion: 'v1.5.0',
+        installedVersion: RECOMMENDED_CORE_VERSION,
         installedVersionVerifiedFromDisk: false,
-        latestVersion: 'v1.5.0',
+        latestVersion: RECOMMENDED_CORE_VERSION,
         status: 'up_to_date',
         updateClassification: 'none',
         forkBlockHeight: null,
         releaseUrl: `${CORE_GITHUB_RELEASES_URL}/latest`,
         releasePublishedAt: null,
-        releaseSummary: `Tracking Mintlayer Core ${SUPPORTED_CORE_RANGE_LABEL} compatibility baseline. Local on-disk daemon binaries have not been verified yet; release monitor checks GitHub every 6 hours.`,
-        expectedAssetName: formatOfficialWindowsZipAssetName('v1.5.0'),
+        releaseSummary: `Tracking Mintlayer Core ${SUPPORTED_CORE_RANGE_LABEL} compatibility baseline (${RECOMMENDED_CORE_VERSION} recommended). Local on-disk daemon binaries have not been verified yet; release monitor checks GitHub every 6 hours.`,
+        expectedAssetName: formatOfficialWindowsZipAssetName(RECOMMENDED_CORE_VERSION),
         expectedSha256FromRelease: null,
         sha256Verified: false,
         supportedCoreRangeLabel: SUPPORTED_CORE_RANGE_LABEL,
-        coreCompatibility: evaluateCoreVersionCompatibility('v1.5.0'),
+        coreCompatibility: evaluateCoreVersionCompatibility(RECOMMENDED_CORE_VERSION),
         lastCheckedAt: nowIso,
         nextScheduledCheckAt: nextCheckIso,
         source: 'official_cache',
@@ -773,7 +774,7 @@ export class ConfigUpdateEngine {
         daemonVersionSkewCritical: false,
         daemonVersionSkewWarning: null,
         v150UpgradeReadiness: evaluateMainnetV150UpgradeReadiness({
-          installedVersion: 'v1.5.0',
+          installedVersion: RECOMMENDED_CORE_VERSION,
           currentBlockHeight: null,
         }),
       },
@@ -788,7 +789,7 @@ export class ConfigUpdateEngine {
       const parsed = new URL(raw);
       if (parsed.protocol === 'https:' && ALLOWED_INDEXER_HOSTS.has(parsed.hostname)) {
         const cleanPath = parsed.pathname.replace(/\/+$/, '');
-        if (!cleanPath || cleanPath === '') {
+        if (!cleanPath || cleanPath === '' || cleanPath.toLowerCase() === '/api/v1') {
           return `https://${parsed.hostname}/api/v2`;
         }
         return `https://${parsed.hostname}${cleanPath}`;
@@ -1620,7 +1621,7 @@ export class ConfigUpdateEngine {
       html_url?: string;
       published_at?: string;
       prerelease?: boolean;
-      assets?: Array<{ name?: string }>;
+      assets?: Array<{ name?: string; digest?: string }>;
     },
     opts: { userTriggered?: boolean; source?: 'github_live' | 'official_cache' } = {}
   ): void {
@@ -1629,7 +1630,19 @@ export class ConfigUpdateEngine {
     const latestTag = (release.tag_name || this.state.coreUpdater.installedVersion).trim();
     const matchedZip = selectWindowsReleaseZipAsset(release.assets);
     const winAsset = matchedZip?.name || formatOfficialWindowsZipAssetName(latestTag);
-    const bodySha256 = parseExpectedSha256FromReleaseText(release.body, winAsset);
+    const shaResolution = resolveExpectedAssetSha256({
+      releaseBody: release.body,
+      assetName: winAsset,
+      assetDigest: matchedZip?.digest,
+    });
+    if (shaResolution.mismatch) {
+      this.log(
+        'security',
+        `SHA-256 metadata mismatch on GitHub release ${latestTag}`,
+        `Release body checksum and GitHub API assets[].digest disagreed for ${winAsset}; rejected expected hash (fail-closed).`,
+        'critical'
+      );
+    }
 
     this.state.coreUpdater.latestVersion = latestTag;
     this.state.coreUpdater.releaseUrl = sanitizeAllowedGitHubReleaseUrl(
@@ -1638,7 +1651,7 @@ export class ConfigUpdateEngine {
     );
     this.state.coreUpdater.releasePublishedAt = release.published_at || null;
     this.state.coreUpdater.expectedAssetName = winAsset;
-    this.state.coreUpdater.expectedSha256FromRelease = bodySha256;
+    this.state.coreUpdater.expectedSha256FromRelease = shaResolution.sha256;
     // Never mark sha256Verified=true solely from reading a release body; real verification hashes downloaded disk files
     this.state.coreUpdater.sha256Verified = false;
     this.state.coreUpdater.source = opts.source ?? 'github_live';
@@ -1792,7 +1805,7 @@ export class ConfigUpdateEngine {
         html_url?: string;
         published_at?: string;
         prerelease?: boolean;
-        assets?: Array<{ name?: string }>;
+        assets?: Array<{ name?: string; digest?: string }>;
       };
 
       this.applyEvaluatedCoreRelease(release, {
@@ -1937,7 +1950,7 @@ export class ConfigUpdateEngine {
     await this.checkOfficialCoreReleases(userTriggered);
   }
 
-  public resetSimulationDrillState(restoreVersion = 'v1.5.0'): void {
+  public resetSimulationDrillState(restoreVersion = RECOMMENDED_CORE_VERSION): void {
     if (this.updateActionTimer) {
       clearTimeout(this.updateActionTimer);
       this.updateActionTimer = null;
@@ -1965,7 +1978,7 @@ export class ConfigUpdateEngine {
       ? restoreVersion
       : this.installedVersionVerifiedFromDisk
         ? this.state.coreUpdater.installedVersion
-        : 'v1.5.0';
+        : RECOMMENDED_CORE_VERSION;
     this.state.coreUpdater.installedVersion = safeVer;
     this.state.coreUpdater.installedVersionVerifiedFromDisk = this.installedVersionVerifiedFromDisk;
     this.state.coreUpdater.latestVersion = safeVer;
@@ -2012,14 +2025,14 @@ export class ConfigUpdateEngine {
     }
 
     if (scenario === 'routine_update') {
-      const nextVer = 'v1.5.1';
-      this.state.coreUpdater.installedVersion = 'v1.5.0';
+      const nextVer = 'v1.5.2';
+      this.state.coreUpdater.installedVersion = RECOMMENDED_CORE_VERSION;
       this.state.coreUpdater.latestVersion = nextVer;
       this.state.coreUpdater.updateClassification = 'routine_non_consensus';
       this.state.coreUpdater.forkBlockHeight = null;
       this.state.coreUpdater.expectedAssetName = formatOfficialWindowsZipAssetName(nextVer);
       this.state.coreUpdater.releaseSummary =
-        'Routine non-consensus release with P2P peer discovery improvements and lower wallet-rpc memory usage (no chain resync required).';
+        'Simulated routine non-consensus patch release within the tested v1.5.x range (no Mainnet chain resync required).';
 
       if (this.state.coreUpdater.autoUpdateEnabled) {
         this.applyPendingCoreUpdate();
@@ -2032,7 +2045,7 @@ export class ConfigUpdateEngine {
     }
 
     if (scenario === 'mandatory_hard_fork') {
-      const forkVer = 'v1.5.0';
+      const forkVer = RECOMMENDED_CORE_VERSION;
       this.state.coreUpdater.installedVersion = 'v1.4.5';
       this.state.coreUpdater.latestVersion = forkVer;
       this.state.coreUpdater.status = 'mandatory_hard_fork';
@@ -2041,7 +2054,7 @@ export class ConfigUpdateEngine {
       this.state.coreUpdater.expectedAssetName = formatOfficialWindowsZipAssetName(forkVer);
       this.state.coreUpdater.windowsNotificationSent = true;
       this.state.coreUpdater.releaseSummary =
-        'Mandatory Mainnet consensus upgrade activates at Block #806,500. Upgrade node-daemon and wallet-rpc-daemon TOGETHER to v1.5.0+ before the fork block to keep signing blocks.';
+        `Mandatory Mainnet consensus upgrade activates at Block #806,500. Upgrade node-daemon and wallet-rpc-daemon TOGETHER to v1.5.x (${RECOMMENDED_CORE_VERSION} recommended) before the fork block to keep signing blocks.`;
       this.recomputeOverallState();
       this.log(
         'security',

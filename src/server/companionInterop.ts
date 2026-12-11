@@ -10,7 +10,10 @@ import path from 'path';
 import QRCode from 'qrcode';
 import { BLOCKS_PER_EMISSION_YEAR, getBlockRewardMl } from '../shared/blockReward.ts';
 import {
+  isCoreV151OrNewer,
+  MINTLAYER_CORE_V150_VERSION,
   readPoolOpsPackageVersion,
+  RECOMMENDED_CORE_VERSION,
   SUPPORTED_CORE_RANGE_LABEL,
 } from './mintlayerRpc.ts';
 import {
@@ -2665,31 +2668,63 @@ export class PoolOpsCompanionService {
           detail: a.detail,
           pool_id: a.poolId || '',
         })),
-        core_upgrade: {
-          installed_version: st.configSync?.coreUpdater?.installedVersion ?? rawNodeVer,
-          node_daemon_version: st.configSync?.coreUpdater?.nodeDaemonVersion ?? null,
-          wallet_daemon_version: st.configSync?.coreUpdater?.walletDaemonVersion ?? null,
-          target_version:
-            st.configSync?.coreUpdater?.v150UpgradeReadiness?.targetVersion ?? 'v1.5.0',
-          activation_block_height:
-            st.configSync?.coreUpdater?.v150UpgradeReadiness?.activationBlockHeight ?? 806_500,
-          blocks_remaining:
-            st.configSync?.coreUpdater?.v150UpgradeReadiness?.blocksRemaining ?? null,
-          upgrade_required:
-            st.configSync?.coreUpdater?.v150UpgradeReadiness?.upgradeRequired ?? false,
-          is_core_v150_compatible:
-            st.configSync?.coreUpdater?.v150UpgradeReadiness?.isCoreV150OrNewer ?? true,
-          supported_core_range:
-            st.configSync?.coreUpdater?.supportedCoreRangeLabel ?? SUPPORTED_CORE_RANGE_LABEL,
-          compatibility_status:
-            st.configSync?.coreUpdater?.coreCompatibility?.status ?? 'compatible',
-          requires_poolops_update:
-            st.configSync?.coreUpdater?.coreCompatibility?.requiresPoolOpsUpdate ?? false,
-          daemon_version_skew: st.configSync?.coreUpdater?.daemonVersionSkewDetected ?? false,
-          daemon_version_skew_critical:
-            st.configSync?.coreUpdater?.daemonVersionSkewCritical ?? false,
-          headline: st.configSync?.coreUpdater?.v150UpgradeReadiness?.headline ?? '',
-        },
+        core_upgrade: (() => {
+          const cu = st.configSync?.coreUpdater;
+          const readiness = cu?.v150UpgradeReadiness;
+          const compat = cu?.coreCompatibility;
+          const installedVer = cu?.installedVersion ?? rawNodeVer;
+          const upgradeRequired = readiness?.upgradeRequired ?? false;
+          const isV150Compat = readiness?.isCoreV150OrNewer ?? true;
+          const isV151OrNewer = isCoreV151OrNewer(installedVer) && !cu?.daemonVersionSkewCritical;
+          const skewDetected = cu?.daemonVersionSkewDetected ?? false;
+          const skewCritical = cu?.daemonVersionSkewCritical ?? false;
+          const recommendedVer = readiness?.recommendedVersion ?? RECOMMENDED_CORE_VERSION;
+          // Backwards-compatible target_version for shipped Mintlayer AIO v2.1.6:
+          // keep 'v1.5.0' when installed is v1.5.0 (compatible) so AIO v2.1.6 does not falsely
+          // display "CORE v1.5.1 READY"; emit 'v1.5.1' when <1.5.0 (upgrade required) or >=1.5.1.
+          const targetVer =
+            readiness?.targetVersion ??
+            (!upgradeRequired && isV150Compat && !isV151OrNewer
+              ? MINTLAYER_CORE_V150_VERSION
+              : recommendedVer);
+          const headline = readiness?.headline ?? '';
+          const detail = readiness?.detail ?? '';
+          const warning =
+            cu?.daemonVersionSkewWarning ||
+            (compat?.requiresPoolOpsUpdate ? compat.detail : '') ||
+            (upgradeRequired ? detail : '');
+          const explicitStatus = skewCritical
+            ? 'ACTION NEEDED — DAEMON VERSION MISMATCH'
+            : compat?.status === 'prerelease_blocked'
+              ? 'ACTION NEEDED — PRE-RELEASE CORE BLOCKED'
+              : compat?.status === 'unsupported_newer_core'
+                ? 'ACTION NEEDED — UPDATE ML-POOLOPS FIRST'
+                : upgradeRequired
+                  ? `UPGRADE REQUIRED (${recommendedVer})`
+                  : isV151OrNewer
+                    ? `CORE ${installedVer} READY`
+                    : `CORE ${installedVer} COMPATIBLE (${recommendedVer} AVAILABLE)`;
+          return {
+            installed_version: installedVer,
+            node_daemon_version: cu?.nodeDaemonVersion ?? null,
+            wallet_daemon_version: cu?.walletDaemonVersion ?? null,
+            target_version: targetVer,
+            recommended_version: recommendedVer,
+            status: explicitStatus,
+            activation_block_height: readiness?.activationBlockHeight ?? 806_500,
+            blocks_remaining: readiness?.blocksRemaining ?? null,
+            upgrade_required: upgradeRequired,
+            is_core_v150_compatible: isV150Compat,
+            supported_core_range: cu?.supportedCoreRangeLabel ?? SUPPORTED_CORE_RANGE_LABEL,
+            compatibility_status: compat?.status ?? 'compatible',
+            requires_poolops_update: compat?.requiresPoolOpsUpdate ?? false,
+            daemon_version_skew: skewDetected,
+            daemon_version_skew_critical: skewCritical,
+            headline,
+            detail,
+            warning,
+          };
+        })(),
       },
       status,
     };

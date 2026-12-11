@@ -42,7 +42,7 @@ jobs:
       - name: Build Vite frontend bundle
         run: npm run build
 
-      - name: Run Mintlayer Core v1.5.0 compatibility suite
+      - name: Run Mintlayer Core v1.5.x (v1.5.1) compatibility suite
         run: npx tsx scripts/verify-core-v150-compat.ts
 
       - name: Run Wave 1 companion & server security suite
