@@ -5,6 +5,7 @@ import {
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
+import { useState } from 'react';
 import type { StartupControllerState, WalletRpcAuthMode } from '../shared/types';
 
 interface StartupControllerCardProps {
@@ -20,6 +21,22 @@ export function StartupControllerCard({
   compact = false,
   onSetAuthMode,
 }: StartupControllerCardProps) {
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const handleAuthModeChange = async (mode: WalletRpcAuthMode) => {
+    if (authBusy || controller.walletPhase.authMode === mode) return;
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await onSetAuthMode(mode);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Failed to update wallet RPC auth mode.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
   const isError = controller.phase === 'error_hash_mismatch';
   const isBusy =
     controller.phase === 'verifying_binaries' ||
@@ -181,14 +198,20 @@ export function StartupControllerCard({
 
             <div className="space-y-2.5 rounded-lg border border-slate-800 bg-[#0b1120] p-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold text-white">
-                  Wallet RPC Authentication Mode (Strictly Non-Conflicting)
-                </span>
+                <div>
+                  <span className="font-semibold text-white">
+                    Wallet RPC Authentication Mode (Strictly Non-Conflicting)
+                  </span>
+                  <div className="mt-0.5 font-mono text-[10px] text-emerald-300/90">
+                    Persisted in user-profile.json · Wired into exported ml-poolops-watchdog.ps1
+                  </div>
+                </div>
                 <div className="inline-flex rounded-md border border-slate-700 bg-[#111827] p-0.5">
                   <button
                     type="button"
-                    onClick={() => void onSetAuthMode('cookie_file')}
-                    className={`rounded px-2.5 py-1 text-[11px] font-medium whitespace-nowrap ${
+                    disabled={authBusy}
+                    onClick={() => void handleAuthModeChange('cookie_file')}
+                    className={`rounded px-2.5 py-1 text-[11px] font-medium whitespace-nowrap disabled:opacity-50 ${
                       controller.walletPhase.authMode === 'cookie_file'
                         ? 'bg-emerald-600 text-white'
                         : 'text-slate-400 hover:text-white'
@@ -198,8 +221,9 @@ export function StartupControllerCard({
                   </button>
                   <button
                     type="button"
-                    onClick={() => void onSetAuthMode('user_pass')}
-                    className={`rounded px-2.5 py-1 text-[11px] font-medium whitespace-nowrap ${
+                    disabled={authBusy}
+                    onClick={() => void handleAuthModeChange('user_pass')}
+                    className={`rounded px-2.5 py-1 text-[11px] font-medium whitespace-nowrap disabled:opacity-50 ${
                       controller.walletPhase.authMode === 'user_pass'
                         ? 'bg-sky-600 text-white'
                         : 'text-slate-400 hover:text-white'
@@ -209,8 +233,15 @@ export function StartupControllerCard({
                   </button>
                 </div>
               </div>
+              {authError && (
+                <div className="rounded border border-rose-500/40 bg-rose-950/25 px-2.5 py-1.5 text-[11px] text-rose-200">
+                  {authError}
+                </div>
+              )}
               <p className="text-[11px] leading-relaxed text-slate-400">
-                Configures the generated <span className="font-mono text-slate-300">ml-poolops-watchdog.ps1</span> launcher script and CLI preview below (ML-PoolOps does not spawn live daemons directly from the UI). Uses either cookie-file flags OR username/password flags — never both simultaneously. Omits{' '}
+                Persisted across restarts and written directly into the exported{' '}
+                <span className="font-mono text-slate-300">ml-poolops-watchdog.ps1</span> and{' '}
+                <span className="font-mono text-slate-300">ml-poolops-autoupdater.ps1</span> launcher scripts plus the CLI preview below (ML-PoolOps does not spawn live daemons directly from the UI). Uses either cookie-file flags OR username/password env flags — never both simultaneously. Omits{' '}
                 <span className="font-mono text-slate-300">--start-staking-for-account</span> on CLI launch and triggers{' '}
                 <span className="font-mono text-emerald-300">staking_start</span> RPC only after both node and wallet reach 100% sync.
               </p>
@@ -236,12 +267,26 @@ export function StartupControllerCard({
               <span className="font-medium text-slate-200">
                 wallet-rpc-daemon stops cleanly first -&gt; node-daemon stops second
               </span>
-              {controller.lastShutdownOrder.nodeStoppedSecondAt && (
+              {controller.lastShutdownOrder.daemonsActuallyStopped &&
+              controller.lastShutdownOrder.verifiedCleanFlush ? (
                 <span className="ml-2 font-mono text-emerald-400">
-                  (Verified flush at{' '}
-                  {new Date(controller.lastShutdownOrder.nodeStoppedSecondAt).toLocaleTimeString()})
+                  (Verified clean daemon flush
+                  {controller.lastShutdownOrder.nodeStoppedSecondAt
+                    ? ` at ${new Date(controller.lastShutdownOrder.nodeStoppedSecondAt).toLocaleTimeString()}`
+                    : ''}
+                  )
                 </span>
-              )}
+              ) : controller.lastShutdownOrder.mode === 'hud_only' ||
+                controller.lastShutdownOrder.summary ||
+                controller.lastShutdownOrder.walletStoppedFirstAt ||
+                controller.lastShutdownOrder.nodeStoppedSecondAt ? (
+                <span className="ml-2 font-mono text-sky-300">
+                  (
+                  {controller.lastShutdownOrder.summary ||
+                    'HUD closed cleanly (daemons left running)'}
+                  )
+                </span>
+              ) : null}
             </div>
           </div>
         </div>

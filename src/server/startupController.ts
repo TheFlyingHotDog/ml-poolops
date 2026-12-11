@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import type {
   AuditLogEntry,
+  ShutdownMode,
   StartupControllerState,
   StartupStepView,
   WalletRpcAuthMode,
@@ -48,7 +49,30 @@ type SyncEndpointsProvider = () => {
   isInitialBlockDownload?: boolean | null;
   liveWalletOpen?: boolean;
   liveStakingActive?: boolean;
+  livePeerCount?: number | null;
 };
+
+export interface CleanShutdownOptions {
+  mode?: ShutdownMode;
+  stakingStoppedViaRpc?: boolean;
+  nodeShutdownViaRpc?: boolean;
+  daemonsActuallyStopped?: boolean;
+  walletStoppedFirstAt?: string | null;
+  nodeStoppedSecondAt?: string | null;
+  error?: string;
+}
+
+export interface CleanShutdownRecord {
+  mode: ShutdownMode;
+  daemonsActuallyStopped: boolean;
+  stakingStoppedViaRpc: boolean;
+  nodeShutdownViaRpc: boolean;
+  walletStoppedFirstAt: string | null;
+  nodeStoppedSecondAt: string | null;
+  verifiedCleanFlush: boolean;
+  summary: string;
+  shutdownAt: string;
+}
 
 type StateChangedCallback = () => void;
 
@@ -131,7 +155,10 @@ export class StartupController {
       lastShutdownOrder: {
         walletStoppedFirstAt: null,
         nodeStoppedSecondAt: null,
-        verifiedCleanFlush: true,
+        verifiedCleanFlush: false,
+        daemonsActuallyStopped: false,
+        stakingStoppedViaRpc: false,
+        nodeShutdownViaRpc: false,
       },
     };
 
@@ -198,7 +225,8 @@ export class StartupController {
       checksumAssetName: `${archiveName} (GitHub Release SHA-256)`,
       expectedSha256: expectedSha,
       actualSha256: isMainnet ? null : expectedSha,
-      verificationStatus: 'verified',
+      verificationStatus:
+        isMainnet && !ep.installedVersionVerifiedFromDisk ? 'verifying_hash' : 'verified',
       corruptedFileDeleted: false,
       errorMessage: null,
       extractedBinaries:
@@ -206,7 +234,17 @@ export class StartupController {
           ? []
           : ['node-daemon.exe', 'wallet-rpc-daemon.exe'],
     };
+    if (typeof ep.dataDir === 'string' && ep.dataDir.trim().length > 0) {
+      this.state.nodePhase.dataDir = ep.dataDir.trim();
+    }
     this.state.nodePhase.running = isMainnet ? Boolean(ep.nodeDaemonReachable) : true;
+    this.state.nodePhase.peerCount = isMainnet
+      ? ep.nodeDaemonReachable &&
+        typeof ep.livePeerCount === 'number' &&
+        Number.isFinite(ep.livePeerCount)
+        ? Math.max(0, Math.round(ep.livePeerCount))
+        : 0
+      : 14;
     this.state.nodePhase.syncProgressPct = isMainnet
       ? ep.nodeDaemonReachable && ep.isInitialBlockDownload === false
         ? 100
@@ -280,6 +318,12 @@ export class StartupController {
 
     if (isMainnet) {
       this.state.nodePhase.running = liveNodeReachable;
+      this.state.nodePhase.peerCount =
+        liveNodeReachable &&
+        typeof ep.livePeerCount === 'number' &&
+        Number.isFinite(ep.livePeerCount)
+          ? Math.max(0, Math.round(ep.livePeerCount))
+          : 0;
       this.state.nodePhase.syncedToTip = liveNodeReachable && liveIbd === false;
       this.state.nodePhase.syncProgressPct = liveNodeReachable
         ? liveIbd === false
@@ -310,20 +354,26 @@ export class StartupController {
       : `%LOCALAPPDATA%\\ML-PoolOps\\bin\\${version}`;
     this.state.binaryInstaller.archiveName = archiveName;
     this.state.binaryInstaller.checksumAssetName = `${archiveName} (GitHub Release SHA-256)`;
-    if (this.state.binaryInstaller.verificationStatus === 'verified') {
-      if (isMainnet) {
-        this.state.binaryInstaller.expectedSha256 = ep.expectedSha256FromRelease || '';
-        this.state.binaryInstaller.actualSha256 = null;
-        this.state.binaryInstaller.extractedBinaries = diskVerified
-          ? ['node-daemon.exe', 'wallet-rpc-daemon.exe']
-          : [];
-      } else {
-        const sha = computeDeterministicOfficialHash(version, archiveName);
-        this.state.binaryInstaller.expectedSha256 = sha;
-        this.state.binaryInstaller.actualSha256 = sha;
+    if (isMainnet) {
+      if (this.state.binaryInstaller.verificationStatus !== 'hash_mismatch_aborted') {
+        this.state.binaryInstaller.verificationStatus = diskVerified
+          ? 'verified'
+          : 'verifying_hash';
       }
+      this.state.binaryInstaller.expectedSha256 = ep.expectedSha256FromRelease || '';
+      this.state.binaryInstaller.actualSha256 = null;
+      this.state.binaryInstaller.extractedBinaries = diskVerified
+        ? ['node-daemon.exe', 'wallet-rpc-daemon.exe']
+        : [];
+    } else if (this.state.binaryInstaller.verificationStatus === 'verified') {
+      const sha = computeDeterministicOfficialHash(version, archiveName);
+      this.state.binaryInstaller.expectedSha256 = sha;
+      this.state.binaryInstaller.actualSha256 = sha;
     }
 
+    if (typeof ep.dataDir === 'string' && ep.dataDir.trim().length > 0) {
+      this.state.nodePhase.dataDir = ep.dataDir.trim();
+    }
     this.state.nodePhase.bindAddress = ep.nodeBind;
     this.state.nodePhase.safeIbdModeFlagApplied = isCoreV150OrNewer(version);
     this.state.nodePhase.cliPreview = this.buildNodeCliPreview(
@@ -481,6 +531,16 @@ export class StartupController {
   public getState(): StartupControllerState {
     this.refreshDynamicPreviewsAndSteps();
     return this.state;
+  }
+
+  public getAuthMode(): WalletRpcAuthMode {
+    return this.state.walletPhase.authMode;
+  }
+
+  public hydrateAuthMode(authMode: WalletRpcAuthMode): void {
+    if (authMode !== 'cookie_file' && authMode !== 'user_pass') return;
+    this.state.walletPhase.authMode = authMode;
+    this.refreshDynamicPreviewsAndSteps();
   }
 
   public setAuthMode(authMode: WalletRpcAuthMode): void {
@@ -707,67 +767,167 @@ export class StartupController {
   }
 
   /**
-   * Graceful Desktop Shutdown (Electron quit):
+   * Honest Desktop Shutdown recorder (C2):
    *   1. Invalidates all pending startup/restart timers so no new startup sequence can launch.
-   *   2. Records strict wallet-first, node-second shutdown state cleanly and idempotently.
+   *   2. In live/Mainnet mode, NEVER fabricates daemon stop timestamps or `verifiedCleanFlush: true`
+   *      when `mode === 'hud_only'` or `daemonsActuallyStopped !== true`.
+   *   3. Preserves backward compatibility when called with no args in Simulation Mode drills.
    */
-  public prepareGracefulShutdown(): {
-    walletStoppedFirstAt: string;
-    nodeStoppedSecondAt: string;
-    verifiedCleanFlush: boolean;
-  } {
+  public recordCleanShutdown(options?: CleanShutdownOptions): CleanShutdownRecord {
     this.dispose();
-    const liveRpc = this.isLiveDaemonRpcVerified();
-    const alreadyShuttingDown =
-      this.state.phase === 'shutting_down' &&
-      this.state.lastShutdownOrder.verifiedCleanFlush &&
-      this.state.lastShutdownOrder.walletStoppedFirstAt !== null &&
-      this.state.lastShutdownOrder.nodeStoppedSecondAt !== null;
+    const nowIso = new Date().toISOString();
+    const isLive = this.isLiveExecutionMode();
 
-    if (alreadyShuttingDown) {
-      return {
-        walletStoppedFirstAt: this.state.lastShutdownOrder.walletStoppedFirstAt!,
-        nodeStoppedSecondAt: this.state.lastShutdownOrder.nodeStoppedSecondAt!,
-        verifiedCleanFlush: true,
-      };
+    const mode: ShutdownMode =
+      options?.mode ?? (isLive ? 'hud_only' : 'stop_staking_and_daemons');
+    const explicitError =
+      typeof options?.error === 'string' && options.error.trim().length > 0
+        ? options.error.trim()
+        : null;
+
+    let daemonsActuallyStopped = false;
+    let stakingStoppedViaRpc = false;
+    let nodeShutdownViaRpc = false;
+    let walletStoppedFirstAt: string | null = null;
+    let nodeStoppedSecondAt: string | null = null;
+    let verifiedCleanFlush = false;
+    let summary = '';
+
+    if (isLive) {
+      stakingStoppedViaRpc = mode === 'stop_staking_and_daemons' && Boolean(options?.stakingStoppedViaRpc);
+      nodeShutdownViaRpc = mode === 'stop_staking_and_daemons' && Boolean(options?.nodeShutdownViaRpc);
+      daemonsActuallyStopped =
+        mode === 'stop_staking_and_daemons' && options?.daemonsActuallyStopped === true;
+      verifiedCleanFlush = daemonsActuallyStopped && !explicitError;
+
+      if (mode === 'hud_only') {
+        walletStoppedFirstAt = null;
+        nodeStoppedSecondAt = null;
+        verifiedCleanFlush = false;
+        daemonsActuallyStopped = false;
+        summary = explicitError
+          ? `HUD closed cleanly; Mintlayer daemons remain running in background (${explicitError})`
+          : 'HUD closed cleanly; Mintlayer daemons remain running in background';
+      } else if (verifiedCleanFlush) {
+        walletStoppedFirstAt = options?.walletStoppedFirstAt ?? nowIso;
+        nodeStoppedSecondAt = options?.nodeStoppedSecondAt ?? nowIso;
+        summary =
+          'Verified clean daemon flush: wallet-rpc-daemon stopped first, node-daemon stopped second';
+      } else {
+        walletStoppedFirstAt = stakingStoppedViaRpc
+          ? (options?.walletStoppedFirstAt ?? nowIso)
+          : null;
+        nodeStoppedSecondAt = nodeShutdownViaRpc
+          ? (options?.nodeStoppedSecondAt ?? nowIso)
+          : null;
+        summary = explicitError
+          ? `Daemon shutdown incomplete (${explicitError}); verify node-daemon and wallet-rpc-daemon status before rebooting`
+          : 'HUD closed cleanly; Mintlayer daemons were not confirmed stopped via RPC and may still be running in background';
+      }
+    } else {
+      // Simulation Mode: honor explicit hud_only / daemonsActuallyStopped:false honestly,
+      // while remaining backward-compatible when called with no args for simulation drills.
+      if (mode === 'hud_only' || options?.daemonsActuallyStopped === false) {
+        daemonsActuallyStopped = false;
+        stakingStoppedViaRpc = Boolean(options?.stakingStoppedViaRpc);
+        nodeShutdownViaRpc = Boolean(options?.nodeShutdownViaRpc);
+        walletStoppedFirstAt = null;
+        nodeStoppedSecondAt = null;
+        verifiedCleanFlush = false;
+        summary = explicitError
+          ? `HUD closed cleanly; Mintlayer daemons remain running in background (${explicitError})`
+          : 'HUD closed cleanly; Mintlayer daemons remain running in background';
+      } else {
+        daemonsActuallyStopped = options?.daemonsActuallyStopped ?? true;
+        stakingStoppedViaRpc = Boolean(options?.stakingStoppedViaRpc);
+        nodeShutdownViaRpc = Boolean(options?.nodeShutdownViaRpc);
+        verifiedCleanFlush = daemonsActuallyStopped && !explicitError;
+        walletStoppedFirstAt = options?.walletStoppedFirstAt ?? nowIso;
+        nodeStoppedSecondAt = options?.nodeStoppedSecondAt ?? nowIso;
+        summary = verifiedCleanFlush
+          ? 'Verified clean daemon flush: wallet-rpc-daemon stopped first, node-daemon stopped second'
+          : `Simulated shutdown incomplete (${explicitError ?? 'daemons not confirmed stopped'})`;
+      }
     }
 
-    const walletStoppedFirstAt = new Date().toISOString();
-    const nodeStoppedSecondAt = new Date().toISOString();
-
     this.state.phase = 'shutting_down';
-    this.state.stakingPhase.stakingStatusResult = 'NotStaking';
-    this.state.stakingPhase.verifiedActive = false;
-    this.state.walletPhase.running = false;
-    this.state.walletPhase.walletSynced = false;
-    this.state.nodePhase.running = false;
-    this.state.nodePhase.syncedToTip = false;
-    this.state.nodePhase.syncProgressPct = 0;
+    if (daemonsActuallyStopped) {
+      this.state.stakingPhase.stakingStatusResult = 'NotStaking';
+      this.state.stakingPhase.verifiedActive = false;
+      this.state.walletPhase.running = false;
+      this.state.walletPhase.walletSynced = false;
+      this.state.nodePhase.running = false;
+      this.state.nodePhase.syncedToTip = false;
+      this.state.nodePhase.syncProgressPct = 0;
+    }
+
     this.state.lastShutdownOrder = {
       walletStoppedFirstAt,
       nodeStoppedSecondAt,
-      verifiedCleanFlush: true,
+      verifiedCleanFlush,
+      mode,
+      daemonsActuallyStopped,
+      stakingStoppedViaRpc,
+      nodeShutdownViaRpc,
+      summary,
     };
-    this.state.statusHeadline = liveRpc
-      ? 'Graceful desktop shutdown recorded: wallet-rpc-daemon stopped first, node-daemon stopped second — all timers disposed.'
-      : 'Graceful desktop shutdown recorded (wallet-first, node-second) — all timers disposed without restarting.';
+    this.state.statusHeadline = summary;
     this.refreshDynamicPreviewsAndSteps();
+    // Preserve truthful shutdown headline after refreshDynamicPreviewsAndSteps() in Mainnet mode
+    this.state.statusHeadline = summary;
 
     this.log(
       'lifecycle',
-      liveRpc
-        ? 'Desktop Graceful Shutdown: Recorded wallet-first, node-second shutdown and disposed timers'
-        : 'Desktop Graceful Shutdown: Recorded clean shutdown state and disposed all orchestrator timers',
-      'Stopped wallet-rpc-daemon state before node-daemon and cleared all startup/background timers cleanly while quitting (no restart scheduled).',
-      'info'
+      verifiedCleanFlush
+        ? 'Desktop Graceful Shutdown: Verified clean daemon flush (wallet first, node second)'
+        : mode === 'hud_only'
+          ? 'Desktop HUD Quit: Closed HUD cleanly (Mintlayer daemons left running)'
+          : 'Desktop Graceful Shutdown: Daemon stop not fully confirmed',
+      summary,
+      explicitError ? 'warning' : 'info'
     );
     this.onChanged();
 
     return {
+      mode,
+      daemonsActuallyStopped,
+      stakingStoppedViaRpc,
+      nodeShutdownViaRpc,
       walletStoppedFirstAt,
       nodeStoppedSecondAt,
-      verifiedCleanFlush: true,
+      verifiedCleanFlush,
+      summary,
+      shutdownAt: nowIso,
     };
+  }
+
+  /**
+   * Backward-compatible wrapper around `recordCleanShutdown()`.
+   * Prefer calling `recordCleanShutdown(options)` directly.
+   */
+  public prepareGracefulShutdown(): {
+    mode: ShutdownMode;
+    daemonsActuallyStopped: boolean;
+    stakingStoppedViaRpc: boolean;
+    nodeShutdownViaRpc: boolean;
+    walletStoppedFirstAt: string;
+    nodeStoppedSecondAt: string;
+    verifiedCleanFlush: boolean;
+    summary: string;
+    shutdownAt: string;
+  };
+  public prepareGracefulShutdown(options: CleanShutdownOptions): CleanShutdownRecord;
+  public prepareGracefulShutdown(options?: CleanShutdownOptions): CleanShutdownRecord {
+    const rec = this.recordCleanShutdown(options);
+    if (options === undefined) {
+      return {
+        ...rec,
+        // Keep legacy string contract non-null without fabricating fake stop timestamps
+        walletStoppedFirstAt: rec.walletStoppedFirstAt ?? '',
+        nodeStoppedSecondAt: rec.nodeStoppedSecondAt ?? '',
+      };
+    }
+    return rec;
   }
 
   /**

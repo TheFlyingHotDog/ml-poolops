@@ -4,7 +4,11 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { generateWindows11Artifacts } from './src/server/mintlayerRpc.ts';
+import {
+  generateWindows11Artifacts,
+  toStructuredWindows11Artifacts,
+  validateLoopbackProxyHostPort,
+} from './src/server/mintlayerRpc.ts';
 import {
   buildColdDecommissionDeepLink,
   isAllowedCompanionHostHeader,
@@ -12,13 +16,29 @@ import {
   renderQrDataUrlSafe,
   sanitizeCompanionBaseUrl,
 } from './src/server/companionInterop.ts';
+import { validateBackupGuardConfigPartial } from './src/server/backupGuard.ts';
+import { validateBinaryIntegrityConfigPartial } from './src/server/binaryIntegrityGuard.ts';
 import { OrchestratorEngine } from './src/server/orchestratorEngine.ts';
+import { validateWalletSpendCanaryConfigPartial } from './src/server/walletSpendCanaryGuard.ts';
 import {
   MAX_GLOBAL_FLEET_POOLS,
+  type AlertNotifierConfigUpdatePayload,
+  type AlertNotifierProvider,
+  type DesktopPowerEventPayload,
+  type DesktopPowerEventType,
   type HoldDurationOption,
+  type HudSecurityConfig,
   type OperatingMode,
+  type OutboundProxyConfig,
+  type OutboundProxyMode,
+  type PersistedSafeguardsPreferences,
   type ResourceGuardScalingTier,
+  type ShutdownMode,
   type SimSpeed,
+  type SsdSmartGuardConfig,
+  type ThermalGuardConfig,
+  type UpsPowerGuardConfig,
+  type VpnNetworkGuardConfig,
   type WatchdogConfig,
 } from './src/shared/types.ts';
 
@@ -147,6 +167,13 @@ const enforcePoolDecommActionRateLimit = createRouteRateLimiter({
   maxRequests: 6,
   windowMs: 60_000,
   label: 'permanent pool decommission',
+});
+
+// Rate limiter for OS-process-spawning & external-probe routes (M16)
+const enforceOsProbeRateLimit = createRouteRateLimiter({
+  maxRequests: 10,
+  windowMs: 60_000,
+  label: 'system probe',
 });
 
 function timingSafeTokenMatch(expected: string, supplied: string): boolean {
@@ -278,6 +305,7 @@ async function startServer() {
 
   const companionService = registerPoolOpsCompanionRoutes(app, engine, PORT);
   engine.setCompanionCallbackBaseUrlResolver(() => companionService.getPreferredExternalBaseUrl());
+  engine.setOperationalEventPublisher((ev) => companionService.publishOperationalEvent(ev));
 
   // 1. Full Orchestrator State Snapshot
   app.get('/api/state', (_req, res) => {
@@ -1318,6 +1346,8 @@ async function startServer() {
     return h >= start || h < end;
   }
 
+  engine.setMaintenanceWindowProvider(() => ({ ...maintenanceWindow }));
+
   engine.fullStackUpdateEngine.setMaintenanceWindowChecker(() => ({
     enabled: maintenanceWindow.enabled,
     isOpenNow: isWithinMaintenanceWindow(),
@@ -1335,27 +1365,66 @@ async function startServer() {
   });
 
   app.post('/api/maintenance-window', (req, res) => {
-    const body = req.body || {};
-    if (typeof body.enabled === 'boolean') maintenanceWindow.enabled = body.enabled;
-    if (
-      typeof body.startHour === 'number' &&
-      Number.isInteger(body.startHour) &&
-      body.startHour >= 0 &&
-      body.startHour <= 23
-    ) {
-      maintenanceWindow.startHour = body.startHour;
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ ok: false, error: 'Maintenance window payload must be a JSON object.' });
+      return;
     }
-    if (
-      typeof body.endHour === 'number' &&
-      Number.isInteger(body.endHour) &&
-      body.endHour >= 0 &&
-      body.endHour <= 23
-    ) {
-      maintenanceWindow.endHour = body.endHour;
+
+    let nextEnabled = maintenanceWindow.enabled;
+    let nextStartHour = maintenanceWindow.startHour;
+    let nextEndHour = maintenanceWindow.endHour;
+    let nextUrgentOverride = maintenanceWindow.allowUrgentOverride;
+
+    if (body.enabled !== undefined) {
+      if (typeof body.enabled !== 'boolean') {
+        res.status(400).json({ ok: false, error: 'enabled must be a boolean.' });
+        return;
+      }
+      nextEnabled = body.enabled;
     }
-    if (typeof body.allowUrgentOverride === 'boolean') {
-      maintenanceWindow.allowUrgentOverride = body.allowUrgentOverride;
+    if (body.startHour !== undefined) {
+      if (
+        typeof body.startHour !== 'number' ||
+        !Number.isInteger(body.startHour) ||
+        body.startHour < 0 ||
+        body.startHour > 23
+      ) {
+        res.status(400).json({
+          ok: false,
+          error: 'startHour must be an integer between 0 and 23.',
+        });
+        return;
+      }
+      nextStartHour = body.startHour;
     }
+    if (body.endHour !== undefined) {
+      if (
+        typeof body.endHour !== 'number' ||
+        !Number.isInteger(body.endHour) ||
+        body.endHour < 0 ||
+        body.endHour > 23
+      ) {
+        res.status(400).json({
+          ok: false,
+          error: 'endHour must be an integer between 0 and 23.',
+        });
+        return;
+      }
+      nextEndHour = body.endHour;
+    }
+    if (body.allowUrgentOverride !== undefined) {
+      if (typeof body.allowUrgentOverride !== 'boolean') {
+        res.status(400).json({ ok: false, error: 'allowUrgentOverride must be a boolean.' });
+        return;
+      }
+      nextUrgentOverride = body.allowUrgentOverride;
+    }
+
+    maintenanceWindow.enabled = nextEnabled;
+    maintenanceWindow.startHour = nextStartHour;
+    maintenanceWindow.endHour = nextEndHour;
+    maintenanceWindow.allowUrgentOverride = nextUrgentOverride;
     persistMaintenanceWindow();
     res.json({
       ok: true,
@@ -1401,25 +1470,53 @@ async function startServer() {
     res.send(csv);
   });
 
+  app.get('/api/safeguards/exposure-audit', (_req, res) => {
+    res.json({
+      ok: true,
+      audit: engine.getHostExposureAudit(),
+    });
+  });
+
+  app.post(
+    '/api/safeguards/exposure-audit',
+    enforceOsProbeRateLimit,
+    asyncHandler(async (_req, res) => {
+      const audit = await engine.runHostExposureAudit();
+      res.json({
+        ok: !audit.probeError,
+        audit,
+        state: engine.getState(),
+      });
+    })
+  );
+
   app.post('/api/safeguards/config', (req, res) => {
-    const body = req.body || {};
-    const partial: {
-      autoConsolidateEnabled?: boolean;
-      fragmentThresholdCount?: number;
-      clockAutoSyncEnabled?: boolean;
-    } = {};
-    if (typeof body.autoConsolidateEnabled === 'boolean') {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ error: 'Safeguards config payload must be a JSON object.' });
+      return;
+    }
+    const partial: PersistedSafeguardsPreferences = {};
+    if (body.autoConsolidateEnabled !== undefined) {
+      if (typeof body.autoConsolidateEnabled !== 'boolean') {
+        res.status(400).json({ error: 'autoConsolidateEnabled must be a boolean.' });
+        return;
+      }
       partial.autoConsolidateEnabled = body.autoConsolidateEnabled;
     }
     if (body.fragmentThresholdCount !== undefined) {
       const v = Number(body.fragmentThresholdCount);
-      if (!Number.isFinite(v) || v < 2 || v > 500) {
-        res.status(400).json({ error: 'fragmentThresholdCount must be a finite number between 2 and 500.' });
+      if (!Number.isFinite(v)) {
+        res.status(400).json({ error: 'fragmentThresholdCount must be a finite number (4–50).' });
         return;
       }
-      partial.fragmentThresholdCount = Math.round(v);
+      partial.fragmentThresholdCount = Math.min(50, Math.max(4, Math.round(v)));
     }
-    if (typeof body.clockAutoSyncEnabled === 'boolean') {
+    if (body.clockAutoSyncEnabled !== undefined) {
+      if (typeof body.clockAutoSyncEnabled !== 'boolean') {
+        res.status(400).json({ error: 'clockAutoSyncEnabled must be a boolean.' });
+        return;
+      }
       partial.clockAutoSyncEnabled = body.clockAutoSyncEnabled;
     }
     engine.updateSafeguardsConfig(partial);
@@ -1433,6 +1530,7 @@ async function startServer() {
 
   app.post(
     '/api/safeguards/clock-check',
+    enforceOsProbeRateLimit,
     asyncHandler(async (_req, res) => {
       await engine.checkClockDriftNow();
       res.json(engine.getState());
@@ -1441,15 +1539,795 @@ async function startServer() {
 
   app.post(
     '/api/safeguards/clock-sync',
+    enforceOsProbeRateLimit,
     asyncHandler(async (_req, res) => {
       const result = await engine.syncWindowsClockNow();
-      res.json({ ...result, state: engine.getState() });
+      res.json({
+        ok: result.ok,
+        message: result.message,
+        requiresElevation: result.requiresElevation,
+        remediationCommand: result.remediationCommand ?? null,
+        state: engine.getState(),
+      });
     })
   );
 
-  app.post('/api/safeguards/firewall-check', (_req, res) => {
-    engine.verifyPeerFirewallNow();
-    res.json(engine.getState());
+  app.post(
+    '/api/safeguards/firewall-check',
+    enforceOsProbeRateLimit,
+    asyncHandler(async (_req, res) => {
+      await engine.verifyPeerFirewallNow();
+      res.json(engine.getState());
+    })
+  );
+
+  // 6c. Real VPN & Network Guard Routes (C1, H1, Tier 1 #1, Tier 2 #10)
+  app.get('/api/vpn-guard/status', (_req, res) => {
+    const snap = engine.getVpnGuardStatus();
+    res.json({
+      ok: true,
+      config: snap.config,
+      status: snap.status,
+    });
+  });
+
+  app.post('/api/vpn-guard/config', (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ error: 'VPN Guard config payload must be a JSON object.' });
+      return;
+    }
+    const partial: Partial<VpnNetworkGuardConfig> = {};
+    const boolKeys = [
+      'requireVpnForStaking',
+      'autoPauseStakingOnVpnDrop',
+      'egressIpAlertEnabled',
+      'egressIpProbeEnabled',
+      'killSwitchPolicyInstalled',
+      'manualResumeRequired',
+    ] as const;
+    for (const key of boolKeys) {
+      if (body[key] !== undefined) {
+        if (typeof body[key] !== 'boolean') {
+          res.status(400).json({ error: `${key} must be a boolean.` });
+          return;
+        }
+        partial[key] = body[key];
+      }
+    }
+    if (body.pinnedAdapterName !== undefined) {
+      if (body.pinnedAdapterName === null) {
+        partial.pinnedAdapterName = null;
+      } else if (typeof body.pinnedAdapterName === 'string') {
+        const clean = body.pinnedAdapterName.trim().slice(0, 128);
+        partial.pinnedAdapterName = clean.length > 0 ? clean : null;
+      } else {
+        res.status(400).json({ error: 'pinnedAdapterName must be a string or null.' });
+        return;
+      }
+    }
+    if (body.dropHysteresisSamples !== undefined) {
+      const n = Number(body.dropHysteresisSamples);
+      if (!Number.isFinite(n) || n < 1 || n > 20) {
+        res.status(400).json({ error: 'dropHysteresisSamples must be a number between 1 and 20.' });
+        return;
+      }
+      partial.dropHysteresisSamples = Math.round(n);
+    }
+    res.json(engine.updateVpnGuardConfig(partial));
+  });
+
+  app.post(
+    '/api/vpn-guard/probe',
+    enforceOsProbeRateLimit,
+    asyncHandler(async (req, res) => {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      if (body.checkEgressIp !== undefined && typeof body.checkEgressIp !== 'boolean') {
+        res.status(400).json({ ok: false, error: 'checkEgressIp must be a boolean.' });
+        return;
+      }
+      const result = await engine.probeVpnGuardNow({
+        checkEgressIp: body.checkEgressIp === true,
+      });
+      res.json(result);
+    })
+  );
+
+  app.post(
+    '/api/vpn-guard/leak-check',
+    enforceOsProbeRateLimit,
+    asyncHandler(async (_req, res) => {
+      const result = await engine.runVpnLeakDiagnostics();
+      res.json(result);
+    })
+  );
+
+  app.post(
+    '/api/vpn-guard/resume-staking',
+    asyncHandler(async (req, res) => {
+      if (req.body?.confirmResume !== true) {
+        res.status(400).json({
+          ok: false,
+          message: 'Explicit confirmation (confirmResume: true) is required.',
+          error: 'Explicit confirmation (confirmResume: true) is required.',
+          state: engine.getState(),
+        });
+        return;
+      }
+      const result = await engine.resumeVpnGuardStaking(true);
+      res.json(result);
+    })
+  );
+
+  // 6c-2. Tier 3 #15 Opt-In Outbound Tor / SOCKS5h Proxy Routes
+  app.get('/api/vpn-guard/proxy', (_req, res) => {
+    res.json({
+      ok: true,
+      config: engine.getOutboundProxyConfig(),
+      status: engine.getOutboundProxyStatus(),
+    });
+  });
+
+  app.post('/api/vpn-guard/proxy/config', (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ error: 'Outbound proxy config payload must be a JSON object.' });
+      return;
+    }
+    const partial: Partial<OutboundProxyConfig> = {};
+    for (const key of [
+      'enabled',
+      'applyToIndexer',
+      'applyToReleaseChecks',
+      'failClosedWhenProxyDown',
+    ] as const) {
+      if (body[key] !== undefined) {
+        if (typeof body[key] !== 'boolean') {
+          res.status(400).json({ error: `${key} must be a boolean.` });
+          return;
+        }
+        partial[key] = body[key];
+      }
+    }
+    if (body.mode !== undefined) {
+      if (body.mode !== 'direct' && body.mode !== 'socks5h') {
+        res.status(400).json({ error: 'mode must be "direct" or "socks5h".' });
+        return;
+      }
+      partial.mode = body.mode as OutboundProxyMode;
+    }
+    if (body.host !== undefined) {
+      if (typeof body.host !== 'string') {
+        res.status(400).json({ error: 'host must be a loopback IP string ("127.0.0.1" or "::1").' });
+        return;
+      }
+      const hostCheck = validateLoopbackProxyHostPort(body.host, 9050);
+      if (!hostCheck.ok || !hostCheck.host) {
+        res.status(400).json({ error: hostCheck.error || 'Proxy host must be loopback ("127.0.0.1" or "::1").' });
+        return;
+      }
+      partial.host = hostCheck.host;
+    }
+    if (body.port !== undefined) {
+      if (
+        typeof body.port !== 'number' ||
+        !Number.isInteger(body.port) ||
+        body.port < 1 ||
+        body.port > 65535
+      ) {
+        res.status(400).json({ error: 'port must be an integer between 1 and 65535.' });
+        return;
+      }
+      partial.port = body.port;
+    }
+    try {
+      res.json(engine.updateOutboundProxyConfig(partial));
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Invalid outbound proxy configuration.',
+      });
+    }
+  });
+
+  app.post(
+    '/api/vpn-guard/proxy/test',
+    enforceOsProbeRateLimit,
+    asyncHandler(async (req, res) => {
+      const rawBody = req.body;
+      if (
+        rawBody !== undefined &&
+        (rawBody === null || typeof rawBody !== 'object' || Array.isArray(rawBody))
+      ) {
+        res.status(400).json({ ok: false, error: 'Proxy test payload must be a JSON object.' });
+        return;
+      }
+      const body = (rawBody ?? {}) as Record<string, unknown>;
+      const override: { host?: '127.0.0.1' | '::1'; port?: number } = {};
+      let hasOverride = false;
+
+      if (body.host !== undefined) {
+        if (typeof body.host !== 'string') {
+          res.status(400).json({
+            ok: false,
+            error: 'host must be a loopback IP string ("127.0.0.1" or "::1").',
+          });
+          return;
+        }
+        const hostCheck = validateLoopbackProxyHostPort(body.host, 9050);
+        if (!hostCheck.ok || !hostCheck.host) {
+          res.status(400).json({
+            ok: false,
+            error: hostCheck.error || 'Proxy host must be loopback ("127.0.0.1" or "::1").',
+          });
+          return;
+        }
+        override.host = hostCheck.host;
+        hasOverride = true;
+      }
+
+      if (body.port !== undefined) {
+        if (
+          typeof body.port !== 'number' ||
+          !Number.isInteger(body.port) ||
+          body.port < 1 ||
+          body.port > 65535
+        ) {
+          res.status(400).json({
+            ok: false,
+            error: 'port must be an integer between 1 and 65535.',
+          });
+          return;
+        }
+        override.port = body.port;
+        hasOverride = true;
+      }
+
+      const result = await engine.testOutboundProxyNow(hasOverride ? override : undefined);
+      res.json(result);
+    })
+  );
+
+  // 6d. Windows Update Guard, UPS/Battery Power Guard, Out-of-Band Alerting & HUD Security Routes
+  app.get('/api/pc-guard/windows-update', (_req, res) => {
+    res.json({
+      ok: true,
+      status: engine.getWindowsUpdateGuardStatus(),
+    });
+  });
+
+  app.post(
+    '/api/pc-guard/windows-update/check',
+    enforceOsProbeRateLimit,
+    asyncHandler(async (_req, res) => {
+      const status = await engine.checkWindowsUpdateGuard();
+      res.json({
+        ok: !status.probeError,
+        status,
+        state: engine.getState(),
+      });
+    })
+  );
+
+  app.get('/api/pc-guard/ups-power', (_req, res) => {
+    res.json({
+      ok: true,
+      status: engine.getUpsPowerStatus(),
+    });
+  });
+
+  app.post('/api/pc-guard/ups-power/config', (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ error: 'UPS power config payload must be a JSON object.' });
+      return;
+    }
+    const partial: Partial<UpsPowerGuardConfig> = {};
+    if (body.criticalPowerThresholdPct !== undefined) {
+      const pct = Number(body.criticalPowerThresholdPct);
+      if (!Number.isFinite(pct) || pct < 5 || pct > 50) {
+        res.status(400).json({
+          error: 'criticalPowerThresholdPct must be a number between 5 and 50.',
+        });
+        return;
+      }
+      partial.criticalPowerThresholdPct = Math.round(pct);
+    }
+    if (body.criticalRuntimeMinutes !== undefined) {
+      const mins = Number(body.criticalRuntimeMinutes);
+      if (!Number.isFinite(mins) || mins < 1 || mins > 60) {
+        res.status(400).json({
+          error: 'criticalRuntimeMinutes must be a number between 1 and 60.',
+        });
+        return;
+      }
+      partial.criticalRuntimeMinutes = Math.round(mins);
+    }
+    if (body.autoQuiesceOnCriticalPower !== undefined) {
+      if (typeof body.autoQuiesceOnCriticalPower !== 'boolean') {
+        res.status(400).json({ error: 'autoQuiesceOnCriticalPower must be a boolean.' });
+        return;
+      }
+      partial.autoQuiesceOnCriticalPower = body.autoQuiesceOnCriticalPower;
+    }
+    res.json(engine.updateUpsPowerConfig(partial));
+  });
+
+  // 6d-2. Tier 3 #14 Thermal & CPU Throttling Guard Routes
+  app.get('/api/pc-guard/thermal', (_req, res) => {
+    res.json({
+      ok: true,
+      status: engine.getThermalGuardStatus(),
+    });
+  });
+
+  app.post('/api/pc-guard/thermal/config', (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ error: 'Thermal guard config payload must be a JSON object.' });
+      return;
+    }
+    const partial: Partial<ThermalGuardConfig> = {};
+    if (body.enabled !== undefined) partial.enabled = body.enabled;
+    if (body.warnTempC !== undefined) partial.warnTempC = body.warnTempC;
+    if (body.criticalTempC !== undefined) partial.criticalTempC = body.criticalTempC;
+    if (body.autoEcoModeOnThermalWarn !== undefined) {
+      partial.autoEcoModeOnThermalWarn = body.autoEcoModeOnThermalWarn;
+    }
+    try {
+      res.json(engine.updateThermalGuardConfig(partial));
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Invalid thermal guard configuration.',
+      });
+    }
+  });
+
+  app.post(
+    '/api/pc-guard/thermal/check',
+    enforceOsProbeRateLimit,
+    asyncHandler(async (_req, res) => {
+      const status = await engine.checkThermalGuardNow();
+      res.json({
+        ok: !status.probeError,
+        status,
+        state: engine.getState(),
+      });
+    })
+  );
+
+  // 6d-2b. Tier 2 #11 SSD / NVMe SMART Health & Chain-Data Growth Forecasting Routes
+  app.get('/api/pc-guard/ssd-smart', (_req, res) => {
+    res.json({
+      ok: true,
+      status: engine.getSsdSmartForecastStatus(),
+    });
+  });
+
+  app.post('/api/pc-guard/ssd-smart/config', (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ error: 'SSD SMART guard config payload must be a JSON object.' });
+      return;
+    }
+    const partial: Partial<SsdSmartGuardConfig> = {};
+    if (body.enabled !== undefined) partial.enabled = body.enabled;
+    if (body.wearWarnPct !== undefined) partial.wearWarnPct = body.wearWarnPct;
+    if (body.forecastWarnDays !== undefined) partial.forecastWarnDays = body.forecastWarnDays;
+    if (body.logBloatThresholdMb !== undefined) {
+      partial.logBloatThresholdMb = body.logBloatThresholdMb;
+    }
+    try {
+      res.json(engine.updateSsdSmartGuardConfig(partial));
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Invalid SSD SMART guard configuration.',
+      });
+    }
+  });
+
+  app.post(
+    '/api/pc-guard/ssd-smart/check',
+    enforceOsProbeRateLimit,
+    asyncHandler(async (_req, res) => {
+      const status = await engine.checkSsdSmartForecastNow();
+      res.json({
+        ok: !status.probeError,
+        status,
+        state: engine.getState(),
+      });
+    })
+  );
+
+  // 6d-3. Tier 3 #16 Out-of-Band Unauthorized Wallet Spend & Ransomware Canary Guard Routes
+  app.get('/api/security/spend-canary', (_req, res) => {
+    res.json({
+      ok: true,
+      status: engine.getWalletSpendCanaryStatus(),
+    });
+  });
+
+  app.post('/api/security/spend-canary/config', (req, res) => {
+    const validation = validateWalletSpendCanaryConfigPartial(req.body);
+    if (!validation.ok || !validation.value) {
+      res.status(400).json({
+        error: validation.error || 'Invalid wallet spend & canary guard configuration.',
+      });
+      return;
+    }
+    res.json(engine.updateWalletSpendCanaryConfig(validation.value));
+  });
+
+  app.post(
+    '/api/security/spend-canary/check',
+    enforceOsProbeRateLimit,
+    asyncHandler(async (_req, res) => {
+      const status = await engine.checkWalletSpendCanaryNow();
+      res.json({
+        ok: true,
+        status,
+        state: engine.getState(),
+      });
+    })
+  );
+
+  app.post('/api/security/spend-canary/acknowledge', (req, res) => {
+    const rawBody = req.body;
+    if (
+      rawBody !== undefined &&
+      (rawBody === null || typeof rawBody !== 'object' || Array.isArray(rawBody))
+    ) {
+      res.status(400).json({ error: 'Acknowledge payload must be a JSON object.' });
+      return;
+    }
+    const body = (rawBody ?? {}) as Record<string, unknown>;
+    if (body.clearSpendAlert !== undefined && typeof body.clearSpendAlert !== 'boolean') {
+      res.status(400).json({ error: 'clearSpendAlert must be a boolean.' });
+      return;
+    }
+    if (body.reinitializeCanary !== undefined && typeof body.reinitializeCanary !== 'boolean') {
+      res.status(400).json({ error: 'reinitializeCanary must be a boolean.' });
+      return;
+    }
+    const result = engine.acknowledgeWalletSpendCanary({
+      ...(body.clearSpendAlert !== undefined ? { clearSpendAlert: body.clearSpendAlert } : {}),
+      ...(body.reinitializeCanary !== undefined
+        ? { reinitializeCanary: body.reinitializeCanary }
+        : {}),
+    });
+    res.json(result);
+  });
+
+  // 6d-4. Tier 2 #12 Continuous Runtime Binary Integrity Verification Routes
+  app.get('/api/security/binary-integrity', (_req, res) => {
+    res.json({
+      ok: true,
+      status: engine.getBinaryIntegrityStatus(),
+    });
+  });
+
+  app.post('/api/security/binary-integrity/config', (req, res) => {
+    const validation = validateBinaryIntegrityConfigPartial(req.body);
+    if (!validation.ok || !validation.value) {
+      res.status(400).json({
+        error: validation.error || 'Invalid binary integrity configuration.',
+      });
+      return;
+    }
+    res.json(engine.updateBinaryIntegrityConfig(validation.value));
+  });
+
+  app.post(
+    '/api/security/binary-integrity/verify',
+    enforceOsProbeRateLimit,
+    asyncHandler(async (_req, res) => {
+      const status = await engine.verifyBinaryIntegrityNow();
+      res.json({
+        ok: status.status !== 'mismatch',
+        status,
+        state: engine.getState(),
+      });
+    })
+  );
+
+  app.post(
+    '/api/security/binary-integrity/baseline',
+    enforceOsProbeRateLimit,
+    asyncHandler(async (req, res) => {
+      const rawBody = req.body;
+      if (
+        rawBody !== undefined &&
+        (rawBody === null || typeof rawBody !== 'object' || Array.isArray(rawBody))
+      ) {
+        res.status(400).json({
+          error: 'Binary integrity baseline payload must be a JSON object.',
+        });
+        return;
+      }
+      const body = (rawBody ?? {}) as Record<string, unknown>;
+      if (body.confirmOverwrite !== undefined && typeof body.confirmOverwrite !== 'boolean') {
+        res.status(400).json({ error: 'confirmOverwrite must be a boolean.' });
+        return;
+      }
+      const status = await engine.baselineBinaryIntegrityNow(
+        body.confirmOverwrite !== undefined
+          ? { confirmOverwrite: body.confirmOverwrite }
+          : undefined
+      );
+      res.json({
+        ok: status.status !== 'mismatch',
+        status,
+        state: engine.getState(),
+      });
+    })
+  );
+
+  // 6d-5. Tier 2 #13 Backup Drift Detection, Scheduled Integrity Checks & Config Snapshots Routes
+  app.get('/api/security/backup-guard', (_req, res) => {
+    res.json({
+      ok: true,
+      status: engine.getBackupGuardStatus(),
+    });
+  });
+
+  app.post('/api/security/backup-guard/config', (req, res) => {
+    const validation = validateBackupGuardConfigPartial(req.body);
+    if (!validation.ok || !validation.value) {
+      res.status(400).json({
+        error: validation.error || 'Invalid backup guard configuration.',
+      });
+      return;
+    }
+    res.json(engine.updateBackupGuardConfig(validation.value));
+  });
+
+  app.post(
+    '/api/security/backup-guard/check',
+    enforceOsProbeRateLimit,
+    asyncHandler(async (_req, res) => {
+      const status = await engine.runBackupGuardCheckNow();
+      res.json({
+        ok: status.lastIntegrityOk !== false && !status.cloudScanError,
+        status,
+        state: engine.getState(),
+      });
+    })
+  );
+
+  app.post(
+    '/api/security/backup-guard/snapshot',
+    enforceOsProbeRateLimit,
+    asyncHandler(async (_req, res) => {
+      const snapshot = await engine.createBackupConfigSnapshotNow();
+      const status = engine.getBackupGuardStatus();
+      res.json({
+        ok: snapshot !== null,
+        snapshot,
+        status,
+        state: engine.getState(),
+      });
+    })
+  );
+
+  app.post(
+    '/api/desktop/power-event',
+    asyncHandler(async (req, res) => {
+      const body = req.body;
+      const validEvents = new Set<DesktopPowerEventType>([
+        'on-battery',
+        'on-ac',
+        'suspend',
+        'resume',
+        'shutdown',
+        'lock-screen',
+        'unlock-screen',
+      ]);
+      if (
+        !body ||
+        typeof body !== 'object' ||
+        Array.isArray(body) ||
+        typeof body.event !== 'string' ||
+        !validEvents.has(body.event as DesktopPowerEventType)
+      ) {
+        res.status(400).json({
+          ok: false,
+          error:
+            'Invalid power event. Expected one of on-battery, on-ac, suspend, resume, shutdown, lock-screen, unlock-screen.',
+        });
+        return;
+      }
+      const payload: DesktopPowerEventPayload = {
+        event: body.event as DesktopPowerEventType,
+        ...(typeof body.timestampIso === 'string' ? { timestampIso: body.timestampIso } : {}),
+        ...(typeof body.onBattery === 'boolean' ? { onBattery: body.onBattery } : {}),
+        ...(body.batteryPercent === null ||
+        (typeof body.batteryPercent === 'number' && Number.isFinite(body.batteryPercent))
+          ? { batteryPercent: body.batteryPercent }
+          : {}),
+        ...(body.estimatedRuntimeMinutes === null ||
+        (typeof body.estimatedRuntimeMinutes === 'number' &&
+          Number.isFinite(body.estimatedRuntimeMinutes))
+          ? { estimatedRuntimeMinutes: body.estimatedRuntimeMinutes }
+          : {}),
+      };
+      const result = await engine.handleDesktopPowerEvent(payload);
+      res.json(result);
+    })
+  );
+
+  app.post('/api/desktop/runtime-status', (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ ok: false, error: 'Desktop runtime status payload must be a JSON object.' });
+      return;
+    }
+    const clean: {
+      powerBlockerActive?: boolean | null;
+      openAtLogin?: boolean | null;
+      trayActive?: boolean | null;
+      webRtcHardened?: boolean | null;
+    } = {};
+    for (const key of [
+      'powerBlockerActive',
+      'openAtLogin',
+      'trayActive',
+      'webRtcHardened',
+    ] as const) {
+      if (body[key] !== undefined) {
+        if (typeof body[key] !== 'boolean' && body[key] !== null) {
+          res.status(400).json({ ok: false, error: `${key} must be a boolean or null.` });
+          return;
+        }
+        clean[key] = body[key];
+      }
+    }
+    const watchdogStatus = engine.syncDesktopRuntimeTelemetry(clean);
+    res.json({ ok: true, watchdogStatus, state: engine.getState() });
+  });
+
+  app.get('/api/alerts/config', (_req, res) => {
+    res.json({
+      ok: true,
+      status: engine.getAlertNotifierStatus(),
+    });
+  });
+
+  app.post('/api/alerts/config', (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ ok: false, error: 'Alert config payload must be a JSON object.' });
+      return;
+    }
+    const payload: AlertNotifierConfigUpdatePayload = {};
+    const validProviders = new Set<AlertNotifierProvider>(['none', 'webhook', 'telegram', 'discord']);
+
+    if (body.enabled !== undefined) {
+      if (typeof body.enabled !== 'boolean') {
+        res.status(400).json({ ok: false, error: 'enabled must be a boolean.' });
+        return;
+      }
+      payload.enabled = body.enabled;
+    }
+    if (body.provider !== undefined) {
+      if (typeof body.provider !== 'string' || !validProviders.has(body.provider as AlertNotifierProvider)) {
+        res.status(400).json({
+          ok: false,
+          error: 'provider must be one of none, webhook, telegram, or discord.',
+        });
+        return;
+      }
+      payload.provider = body.provider as AlertNotifierProvider;
+    }
+    if (body.secretUrlOrToken !== undefined) {
+      if (typeof body.secretUrlOrToken !== 'string' || body.secretUrlOrToken.length > 2048) {
+        res.status(400).json({
+          ok: false,
+          error: 'secretUrlOrToken must be a string (<= 2048 chars).',
+        });
+        return;
+      }
+      payload.secretUrlOrToken = body.secretUrlOrToken;
+    }
+    if (body.clearSecret !== undefined) {
+      if (typeof body.clearSecret !== 'boolean') {
+        res.status(400).json({ ok: false, error: 'clearSecret must be a boolean.' });
+        return;
+      }
+      payload.clearSecret = body.clearSecret;
+    }
+    if (body.telegramChatId !== undefined) {
+      if (typeof body.telegramChatId !== 'string' || body.telegramChatId.length > 64) {
+        res.status(400).json({ ok: false, error: 'telegramChatId must be a string (<= 64 chars).' });
+        return;
+      }
+      payload.telegramChatId = body.telegramChatId;
+    }
+    if (body.cooldownSeconds !== undefined) {
+      const cd = Number(body.cooldownSeconds);
+      if (!Number.isFinite(cd) || cd < 0 || cd > 86_400) {
+        res.status(400).json({
+          ok: false,
+          error: 'cooldownSeconds must be a number between 0 and 86400.',
+        });
+        return;
+      }
+      payload.cooldownSeconds = Math.round(cd);
+    }
+    for (const bKey of [
+      'respectQuietHours',
+      'urgentOverrideQuietHours',
+      'redactAddressesAndBalances',
+    ] as const) {
+      if (body[bKey] !== undefined) {
+        if (typeof body[bKey] !== 'boolean') {
+          res.status(400).json({ ok: false, error: `${bKey} must be a boolean.` });
+          return;
+        }
+        payload[bKey] = body[bKey];
+      }
+    }
+    if (body.subscribedEvents !== undefined) {
+      if (!Array.isArray(body.subscribedEvents)) {
+        res.status(400).json({ ok: false, error: 'subscribedEvents must be an array of strings.' });
+        return;
+      }
+      payload.subscribedEvents = body.subscribedEvents.map((e: unknown) => String(e));
+    }
+
+    const result = engine.updateAlertNotifierConfig(payload);
+    if (!result.ok) {
+      res.status(400).json({
+        ok: false,
+        error: result.error || 'Failed to update alert configuration.',
+        status: result.status,
+        state: result.state,
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      status: result.status,
+      state: result.state,
+    });
+  });
+
+  app.post(
+    '/api/alerts/test',
+    enforceOsProbeRateLimit,
+    asyncHandler(async (_req, res) => {
+      const result = await engine.sendTestAlert();
+      res.json(result);
+    })
+  );
+
+  app.post('/api/hud-security/config', (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ error: 'HUD security config payload must be a JSON object.' });
+      return;
+    }
+    const partial: Partial<HudSecurityConfig> = {};
+    for (const key of [
+      'contentProtectionEnabled',
+      'lockOnWindowsLockScreen',
+      'closeToTrayOnClose',
+    ] as const) {
+      if (body[key] !== undefined) {
+        if (typeof body[key] !== 'boolean') {
+          res.status(400).json({ error: `${key} must be a boolean.` });
+          return;
+        }
+        partial[key] = body[key];
+      }
+    }
+    if (body.idleLockMinutes !== undefined) {
+      const mins = Number(body.idleLockMinutes);
+      if (!Number.isFinite(mins) || mins < 0 || mins > 1440) {
+        res.status(400).json({ error: 'idleLockMinutes must be a number between 0 and 1440.' });
+        return;
+      }
+      partial.idleLockMinutes = Math.round(mins);
+    }
+    res.json(engine.updateHudSecurityConfig(partial));
   });
 
   app.post('/api/safeguards/drill', (req, res) => {
@@ -1539,8 +2417,11 @@ async function startServer() {
       autoResumeAfterReboot: state.watchdogConfig.autoResumeAfterReboot,
       keepPcAwakeWhileStaking: state.watchdogConfig.keepPcAwakeWhileStaking,
       expressVpnDropGuard: state.watchdogConfig.expressVpnDropGuard,
+      vpnDropGuard: state.watchdogConfig.vpnDropGuard ?? state.watchdogConfig.expressVpnDropGuard,
       nodeRpcBind: state.sharedNodeDaemon.rpcBindAddress,
       walletRpcBind: state.sharedNodeDaemon.walletRpcBindAddress,
+      hudBindAddress: `${BIND_HOST}:${PORT}`,
+      hudPort: PORT,
       authMode: state.startupController.walletPhase.authMode,
       autoInstallUpdates: state.fullStackUpdater.autoInstallEnabled,
       autoRollbackOnFailure: state.fullStackUpdater.autoRollbackOnFailure,
@@ -1549,13 +2430,24 @@ async function startServer() {
       minSupportedCoreVersion: coreUpdater.coreCompatibility?.minSupportedVersion,
       maxTestedCoreVersionExclusive: coreUpdater.coreCompatibility?.maxTestedVersionExclusive,
       supportedCoreRangeLabel: coreUpdater.supportedCoreRangeLabel,
+      pinnedVpnAdapterName: state.vpnGuardConfig?.pinnedAdapterName ?? null,
+      maintenanceWindow: {
+        enabled: maintenanceWindow.enabled,
+        startHour: maintenanceWindow.startHour,
+        endHour: maintenanceWindow.endHour,
+      },
     });
-    res.json({ artifacts });
+    const structured = toStructuredWindows11Artifacts(artifacts);
+    res.json({ artifacts, structured });
   });
 
   // 7b. PC Resource Guard Routes (Live Telemetry, Tiered Scaling, 3D Eco Mode & Low-Disk Emergency Brake)
   app.post('/api/resource-guard/config', (req, res) => {
-    const body = req.body || {};
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ error: 'Resource guard config payload must be a JSON object.' });
+      return;
+    }
     const partial: {
       ecoModeEnabled?: boolean;
       belowNormalDuringSync?: boolean;
@@ -1563,6 +2455,7 @@ async function startServer() {
       scalingTier?: ResourceGuardScalingTier;
       customPoolCap?: number;
       lowDiskBrakeEnabled?: boolean;
+      autoQuiesceOnCriticalDisk?: boolean;
     } = {};
 
     const boolKeys = [
@@ -1570,6 +2463,7 @@ async function startServer() {
       'belowNormalDuringSync',
       'autoEnforceHardwareLimit',
       'lowDiskBrakeEnabled',
+      'autoQuiesceOnCriticalDisk',
     ] as const;
 
     for (const key of boolKeys) {
@@ -1613,6 +2507,20 @@ async function startServer() {
       partial.customPoolCap = Math.round(cap);
     }
 
+    // L6: Enforce Unrestricted tier Low-Disk Emergency Brake lock cleanly server-side
+    const currentTier = engine.getState().resourceGuard.config.scalingTier;
+    const effectiveTier = partial.scalingTier ?? currentTier;
+    if (effectiveTier === 'unrestricted' && partial.lowDiskBrakeEnabled === false) {
+      if (partial.scalingTier === undefined) {
+        res.status(400).json({
+          error:
+            'Low-Disk Emergency Brake (< 5 GB) is locked ON while Unrestricted scaling tier is active.',
+        });
+        return;
+      }
+      partial.lowDiskBrakeEnabled = true;
+    }
+
     engine.updateResourceGuardConfig(partial);
     res.json(engine.getState());
   });
@@ -1625,6 +2533,7 @@ async function startServer() {
       'high_ram_warning',
       'low_disk_warning',
       'low_disk_emergency_brake',
+      'critical_disk_quiesce',
       'heavy_initial_sync',
       'simulate_8gb_pc',
     ]);
@@ -1639,6 +2548,7 @@ async function startServer() {
   // 8. Autonomous Config, Endpoint & Mintlayer Core Update Engine Routes
   app.post(
     '/api/config-sync/redetect',
+    enforceOsProbeRateLimit,
     asyncHandler(async (_req, res) => {
       await engine.configUpdateEngine.runFullRedetectAndSync(true);
       res.json(engine.getState());
@@ -1686,7 +2596,7 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid authMode. Allowed: "cookie_file" or "user_pass".' });
       return;
     }
-    engine.startupController.setAuthMode(authMode);
+    engine.setStartupAuthMode(authMode);
     res.json(engine.getState());
   });
 
@@ -1720,7 +2630,7 @@ async function startServer() {
       }
       partial.autoRollbackOnFailure = body.autoRollbackOnFailure;
     }
-    engine.fullStackUpdateEngine.updateSettings(partial);
+    engine.updateFullStackUpdateSettings(partial);
     res.json(engine.getState());
   });
 
@@ -1795,7 +2705,7 @@ async function startServer() {
     }
     if (server) {
       const srv = server;
-      const forceExitTimer = setTimeout(() => process.exit(0), 600);
+      const forceExitTimer = setTimeout(() => process.exit(0), 5_000);
       forceExitTimer.unref?.();
       try {
         srv.closeAllConnections?.();
@@ -1811,21 +2721,36 @@ async function startServer() {
     }
   };
 
-  // 11. Windows 11 Electron Desktop Safe Shutdown Hook
-  app.post('/api/desktop/graceful-shutdown', (_req, res) => {
-    const shutdown = engine.prepareGracefulShutdown();
-    companionService.dispose();
-    res.once('finish', () => {
-      setTimeout(() => finalizeServerShutdown(), 40).unref?.();
-    });
-    res.json({
-      ok: true,
-      shutdownOrder: shutdown.shutdownOrder,
-      shutdownAt: shutdown.shutdownAt,
-      timersDisposed: shutdown.timersDisposed,
-      verifiedCleanFlush: shutdown.verifiedCleanFlush,
-    });
-  });
+  // 11. Windows 11 Electron Desktop Honest Safe Shutdown Hook (C2, M16)
+  app.post(
+    '/api/desktop/graceful-shutdown',
+    asyncHandler(async (req, res) => {
+      const rawMode = req.body?.mode;
+      if (
+        rawMode !== undefined &&
+        rawMode !== 'hud_only' &&
+        rawMode !== 'stop_staking_and_daemons'
+      ) {
+        res.status(400).json({
+          ok: false,
+          error: 'Invalid shutdown mode. Expected "hud_only" or "stop_staking_and_daemons".',
+        });
+        return;
+      }
+      const mode: ShutdownMode =
+        rawMode === 'stop_staking_and_daemons' ? 'stop_staking_and_daemons' : 'hud_only';
+      const shutdownResult = await engine.executeGracefulShutdown(mode);
+      try {
+        companionService.dispose();
+      } catch {
+        // Non-fatal
+      }
+      res.once('finish', () => {
+        setTimeout(() => finalizeServerShutdown(), 150).unref?.();
+      });
+      res.json(shutdownResult);
+    })
+  );
 
   // Fail closed on unknown or removed /api/* routes so they never fall through to the SPA catch-all without CSP
   app.use('/api', (_req, res) => {
@@ -1874,8 +2799,16 @@ async function startServer() {
     process.exit(1);
   });
 
-  process.once('SIGINT', finalizeServerShutdown);
-  process.once('SIGTERM', finalizeServerShutdown);
+  const handleSignalShutdown = () => {
+    if (shutdownInitiated) return;
+    void engine
+      .executeGracefulShutdown('hud_only')
+      .catch(() => undefined)
+      .finally(() => finalizeServerShutdown());
+  };
+
+  process.once('SIGINT', handleSignalShutdown);
+  process.once('SIGTERM', handleSignalShutdown);
 }
 
 startServer().catch((err) => {

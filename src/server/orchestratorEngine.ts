@@ -9,37 +9,75 @@ import {
 } from '../shared/bech32.ts';
 import {
   MAX_GLOBAL_FLEET_POOLS,
+  type AlertNotifierConfigUpdatePayload,
+  type AlertNotifierStatus,
+  type AlertTestResult,
   type AuditLogEntry,
+  type BackupGuardConfig,
+  type BackupGuardStatus,
+  type BinaryIntegrityConfig,
+  type BinaryIntegrityStatus,
+  type ConfigSnapshotSummary,
   type DashboardAnomalyItem,
   type DashboardTelemetryState,
+  type DesktopPowerEventPayload,
   type HarvestThresholdPreset,
   type HoldDurationOption,
+  type HostExposureAudit,
+  type HudSecurityConfig,
   type LaunchThresholdPreset,
   type LiveDaemonWalletState,
   type OperatingMode,
   type OrchestratorState,
+  type OutboundProxyConfig,
+  type OutboundProxyStatus,
   type PcResourceGuardState,
   type PendingColdDecommissionRequest,
+  type PersistedSafeguardsPreferences,
   type PoolLaunchBehavior,
+  type PoolOpsSseEventType,
   type PoolWalletRegistryState,
   type PreFlightCheckItem,
   type RewardStrategyMode,
+  type SafeShutdownResult,
+  type ShutdownMode,
   type SimSpeed,
   type SmokeTestCheckResult,
   type SmokeTestReport,
+  type SsdSmartForecastStatus,
+  type SsdSmartGuardConfig,
   type StakingPool,
   type TaxLedgerEvent,
+  type ThermalGuardConfig,
+  type ThermalGuardStatus,
+  type UpsPowerGuardConfig,
+  type UpsPowerStatus,
   type VaultBundleVerificationResult,
   type VaultIntegrityReport,
+  type VpnLeakDiagnostics,
+  type VpnNetworkGuardConfig,
+  type VpnNetworkGuardStatus,
+  type WalletRpcAuthMode,
+  type WalletSpendCanaryConfig,
+  type WalletSpendCanaryState,
+  type WatchdogStatus,
+  type WindowsUpdateGuardStatus,
 } from '../shared/types.ts';
+import { AlertNotifier } from './alertNotifier.ts';
+import { BackupGuard } from './backupGuard.ts';
+import { BinaryIntegrityGuard } from './binaryIntegrityGuard.ts';
 import {
   buildColdDecommissionDeepLink,
+  type PoolOpsSseEventV1,
   renderQrDataUrlSafe,
 } from './companionInterop.ts';
 import {
   buildDefaultBenchmark,
   buildMintlayerRpcPayload,
+  configureOutboundProxy,
   fetchWithRetry429,
+  getOutboundProxyConfig,
+  getOutboundProxyStatus,
   MAINNET_V150_UPGRADE_BLOCK_HEIGHT,
   type MintlayerRpcMethod,
   parseApiV2Confirmations,
@@ -50,6 +88,7 @@ import {
   probeMainnetPoolAndDelegationIndexer,
   probeMainnetTransactionIndexer,
   probeMintlayerMainnetIndexer,
+  testOutboundProxyConnectivity,
 } from './mintlayerRpc.ts';
 import { ConfigUpdateEngine } from './configUpdateEngine.ts';
 import { FullStackUpdateEngine } from './fullStackUpdateEngine.ts';
@@ -61,8 +100,18 @@ import {
   StakingSafeguardsManager,
 } from './stakingSafeguards.ts';
 import { StartupController } from './startupController.ts';
-import { LocalUserDataStore, writeJsonAtomically } from './userDataStore.ts';
+import {
+  LocalUserDataStore,
+  type PersistedMaintenanceWindow,
+  type PersistedUserProfile,
+  writeJsonAtomically,
+} from './userDataStore.ts';
 import { VaultCryptoManager } from './vaultCrypto.ts';
+import { VpnNetworkGuard } from './vpnNetworkGuard.ts';
+import {
+  WalletSpendCanaryGuard,
+  type WalletSpendCanaryAcknowledgeOptions,
+} from './walletSpendCanaryGuard.ts';
 
 export const ML_ATOM_DECIMALS = 11;
 export const ATOMS_PER_ML = 100_000_000_000n;
@@ -534,9 +583,26 @@ export class OrchestratorEngine {
   public readonly fullStackUpdateEngine: FullStackUpdateEngine;
   public readonly pcResourceGuard: PcResourceGuard;
   public readonly safeguards: StakingSafeguardsManager;
+  public readonly vpnNetworkGuard: VpnNetworkGuard;
+  public readonly alertNotifier: AlertNotifier;
+  public readonly walletSpendCanaryGuard: WalletSpendCanaryGuard;
+  public readonly binaryIntegrityGuard: BinaryIntegrityGuard;
+  public readonly backupGuard: BackupGuard;
   private state: OrchestratorState;
   private tickHandle: ReturnType<typeof setInterval> | null = null;
   private mainnetLoopHandle: ReturnType<typeof setInterval> | null = null;
+  private startupProbesTimer: ReturnType<typeof setTimeout> | null = null;
+  private upsPowerPollTimer: ReturnType<typeof setTimeout> | null = null;
+  private windowsUpdatePollTimer: ReturnType<typeof setInterval> | null = null;
+  private hostExposurePollTimer: ReturnType<typeof setInterval> | null = null;
+  private thermalGuardPollTimer: ReturnType<typeof setInterval> | null = null;
+  private ransomwareCanaryPollTimer: ReturnType<typeof setInterval> | null = null;
+  private ssdSmartPollTimer: ReturnType<typeof setInterval> | null = null;
+  private binaryIntegrityPollTimer: ReturnType<typeof setInterval> | null = null;
+  private backupGuardPollTimer: ReturnType<typeof setInterval> | null = null;
+  private lastPersistedEcoModeEnabled: boolean | null = null;
+  private disposed = false;
+  private lastUpsQuiesceAtMs = 0;
   private mainnetTickInFlight = false;
   private mainnetTxChain: Promise<void> = Promise.resolve();
   private modeEpoch = 0;
@@ -544,6 +610,45 @@ export class OrchestratorEngine {
   private confirmedSpendableAtoms = 0n;
   private readonly pendingColdDecommMeta = new Map<string, PersistedColdDecommMeta>();
   private companionCallbackBaseUrlResolver: (() => string | null | undefined) | null = null;
+  private operationalEventPublisher:
+    | ((ev: Omit<PoolOpsSseEventV1, 'schema_version' | 'event_id' | 'timestamp_ms'>) => void)
+    | null = null;
+  private maintenanceWindowProvider: (() => PersistedMaintenanceWindow | null) | null = null;
+  private hudSecurityConfig: HudSecurityConfig = {
+    contentProtectionEnabled: true,
+    idleLockMinutes: 0,
+    lockOnWindowsLockScreen: true,
+    closeToTrayOnClose: true,
+  };
+  private desktopRuntimeTelemetry: {
+    powerBlockerActive: boolean | null;
+    openAtLogin: boolean | null;
+    trayActive: boolean | null;
+    webRtcHardened: boolean | null;
+    updatedAt: string | null;
+  } = {
+    powerBlockerActive: null,
+    openAtLogin: null,
+    trayActive: null,
+    webRtcHardened: null,
+    updatedAt: null,
+  };
+  private peerCountStaleFromRpc = false;
+  private peerCountRpcError: string | null = null;
+  private activeWatchdogSimDrill: { reboot: boolean; vpn: boolean } = {
+    reboot: false,
+    vpn: false,
+  };
+  private stakingPausedByVpnGuardLocally = false;
+  private lastCriticalDiskQuiesceAtMs = 0;
+  private lastDiskProbeDir: string | null = null;
+  private prevAlertFlags = {
+    lowDiskBrake: false,
+    clockDrift: false,
+    walletLockedAfterReboot: false,
+    windowsRebootPending: false,
+    exposedRpcSocket: false,
+  };
   private readonly deferredSelfDelegationSweepPoolIds = new Set<string>();
   private readonly pendingSelfDelegationTxByPool = new Map<string, PendingSelfDelegationTxRecord>();
   private simulationPoolsBackup: StakingPool[] | null = null;
@@ -651,6 +756,9 @@ export class OrchestratorEngine {
           isInitialBlockDownload: this.isInitialBlockDownload,
           liveWalletOpen: this.state?.liveDaemonWallet?.walletOpen ?? false,
           liveStakingActive: this.state?.liveDaemonWallet?.stakingStatus === 'staking',
+          livePeerCount: this.nodeDaemonReachable
+            ? (this.state?.watchdogStatus?.peerCount ?? 0)
+            : 0,
         };
       },
       () => {
@@ -693,6 +801,12 @@ export class OrchestratorEngine {
           mode: this.state.mode,
           liveDiskInstallerVerified: this.configUpdateEngine.isInstalledVersionVerifiedFromDisk(),
           isInitialBlockDownload: this.isInitialBlockDownload,
+          vaultIntegrityVerified: Boolean(this.state.vault.lastIntegrityReport?.verified),
+          addressesConfigured: Boolean(
+            this.state.vault.mainWalletDepositAddress.trim() &&
+              this.state.vault.coldDecommissionAddress.trim()
+          ),
+          userProfilePersisted: this.userDataStore.isOutsideAppDir,
         };
       },
       () => {
@@ -713,9 +827,11 @@ export class OrchestratorEngine {
           : 3;
         const scPhase = this.startupController.getState().phase;
         const isHeavySyncing =
-          scPhase === 'syncing_node' ||
-          scPhase === 'recovering_node_crash' ||
-          scPhase === 'syncing_wallet';
+          this.state?.mode === 'mainnet'
+            ? this.isInitialBlockDownload === true
+            : scPhase === 'syncing_node' ||
+              scPhase === 'recovering_node_crash' ||
+              scPhase === 'syncing_wallet';
         return { activePoolCount, isHeavySyncing };
       },
       () => {
@@ -762,6 +878,369 @@ export class OrchestratorEngine {
     // Personal user settings are loaded strictly from isolated %LOCALAPPDATA%\ML-PoolOps\user-data\
     // (never from inside the project or installation directory).
     const savedProfile = this.userDataStore.loadUserProfile();
+
+    if (savedProfile?.outboundProxy) {
+      try {
+        configureOutboundProxy(savedProfile.outboundProxy);
+      } catch {
+        // Safely ignore invalid stored outbound proxy configuration
+      }
+    }
+
+    this.alertNotifier = new AlertNotifier({
+      userDataDir: this.userDataStore.userDataDir,
+      getMaintenanceWindow: () =>
+        this.maintenanceWindowProvider
+          ? this.maintenanceWindowProvider()
+          : this.userDataStore.loadMaintenanceWindow(),
+      log: (category, summary, detail, severity, rpcMethod) => {
+        if (this.state) {
+          this.appendLog(category, summary, detail, severity, rpcMethod);
+        }
+      },
+      initialConfig: savedProfile?.alertNotifier,
+    });
+
+    this.vpnNetworkGuard = new VpnNetworkGuard({
+      log: (category, summary, detail, severity, rpcMethod) => {
+        if (this.state) {
+          this.appendLog(category, summary, detail, severity, rpcMethod);
+        }
+      },
+      initialConfig: savedProfile?.vpnGuard,
+      onVpnDropTriggerStakingPause: async (reason, status) => {
+        this.emitOperationalAlertAndSse({
+          eventType: 'vpn_dropped',
+          severity: 'CRITICAL',
+          title: 'VPN Guard Paused Staking After Tunnel Loss',
+          message: reason || status.summary || 'VPN tunnel dropped or leaked past hysteresis threshold.',
+          urgent: true,
+          previousValue: 1,
+          newValue: 0,
+        });
+        if (this.state?.mode === 'mainnet') {
+          await this.withMainnetTxLock(async () => {
+            const rpc = await this.callLocalMintlayerRpc('wallet', 'staking_stop', { account: 0 }, 4_000);
+            if (rpc.ok) {
+              this.operatorPausedMainnetStaking = true;
+              this.stakingPausedByVpnGuardLocally = true;
+              this.state.liveDaemonWallet.stakingStatus = 'paused';
+              let pausedCount = 0;
+              for (const p of this.state.pools) {
+                if (p.state === 'STAKING_ACTIVE' || p.state === 'OVERSATURATED_HOLD') {
+                  p.state = 'PAUSED_MAINTENANCE';
+                  pausedCount += 1;
+                }
+              }
+              this.userDataStore.saveMainnetPools(this.state.pools);
+              this.appendLog(
+                'rpc',
+                `VPN Guard executed staking_stop on Account 0 (${pausedCount} pool(s) paused)`,
+                `${reason} Manual resume in PC & VPN Protection is required before staking restarts.`,
+                'critical',
+                'staking_stop'
+              );
+            } else {
+              this.appendLog(
+                'rpc',
+                'VPN Guard staking_stop RPC failed after VPN tunnel loss',
+                `${reason} RPC error: ${rpc.error || 'Local wallet-rpc-daemon unreachable.'}`,
+                'critical',
+                'staking_stop'
+              );
+            }
+          });
+        }
+        if (this.state) {
+          this.recomputeDerivedState();
+        }
+      },
+      onVpnStateChange: (prev, next, status) => {
+        if (this.state) {
+          this.state.vpnGuardStatus = status;
+          this.syncWatchdogDerivedStatus();
+          if (next === 'split_tunnel_leak' || (prev === 'detected' && next === 'not_detected')) {
+            const cfg = this.vpnNetworkGuard.getConfig();
+            const isCritical = next === 'split_tunnel_leak' || cfg.requireVpnForStaking;
+            this.appendLog(
+              'watchdog',
+              next === 'split_tunnel_leak'
+                ? 'VPN Split-Tunnel Leak Detected (node-daemon sockets off-VPN)'
+                : 'Active VPN Tunnel Dropped / Disconnected',
+              status.summary || `VPN link state transitioned from ${prev} to ${next}.`,
+              isCritical ? 'critical' : 'warning'
+            );
+            this.emitOperationalAlertAndSse({
+              eventType: 'vpn_dropped',
+              severity: isCritical ? 'CRITICAL' : 'HIGH',
+              title:
+                next === 'split_tunnel_leak'
+                  ? 'VPN Split-Tunnel Leak Detected'
+                  : 'VPN Tunnel Disconnected',
+              message: status.summary || `VPN state transitioned from ${prev} to ${next}.`,
+              urgent: isCritical,
+              previousValue: prev === 'detected' ? 1 : 0,
+              newValue: 0,
+            });
+          } else if (next === 'detected' && prev !== 'detected') {
+            this.appendLog(
+              'watchdog',
+              `VPN Tunnel Detected (${status.vendorHint || status.adapterName || 'VPN'})`,
+              status.summary || 'Active VPN tunnel interface verified.',
+              'success'
+            );
+          }
+        }
+      },
+      onEgressIpChanged: (prevIp, currIp, status) => {
+        if (this.state) {
+          this.state.vpnGuardStatus = status;
+          this.emitOperationalAlertAndSse({
+            eventType: 'vpn_dropped',
+            severity: 'HIGH',
+            title: 'VPN Egress IP Changed Unexpectedly',
+            message: `Host egress IP changed from baseline ${prevIp} to ${currIp}. Verify your pinned VPN server did not drop or hop.`,
+            urgent: false,
+          });
+        }
+      },
+    });
+
+    this.safeguards.setPeerProbeCallback(() => this.probeLiveNodePeerCount());
+
+    const activeChainDataDir = this.getActiveChainDataDir();
+    this.lastDiskProbeDir = activeChainDataDir;
+    this.pcResourceGuard.setUserDataDir(this.userDataStore.userDataDir);
+    this.pcResourceGuard.setDataDirProbePath(activeChainDataDir);
+    this.pcResourceGuard.setCriticalDiskCallback((info) => {
+      if (!this.state) return;
+      const isDrill = this.pcResourceGuard.getState().metrics.telemetrySource === 'drill_override';
+      if (!isDrill) {
+        this.emitOperationalAlertAndSse({
+          eventType: 'low_disk_brake',
+          severity: 'CRITICAL',
+          title: `CRITICAL SSD Free Space (< 2 GB): ${info.freeGb.toFixed(1)} GB left`,
+          message: info.reason,
+          urgent: true,
+          newValue: info.freeGb,
+        });
+      }
+      if (
+        info.autoQuiesceEnabled &&
+        this.state.mode === 'mainnet' &&
+        !isDrill &&
+        Date.now() - this.lastCriticalDiskQuiesceAtMs > 60_000
+      ) {
+        this.lastCriticalDiskQuiesceAtMs = Date.now();
+        void this.executeGracefulDaemonStop(
+          `Critical low SSD space (${info.freeGb.toFixed(1)} GB < 2 GB on ${info.probePath})`
+        );
+      }
+    });
+
+    this.pcResourceGuard.setThermalAlertCallback((status) => {
+      if (!this.state) return;
+      const nextResourceGuard = this.pcResourceGuard.getState();
+      this.state.thermalGuard = status;
+      this.state.resourceGuard = nextResourceGuard;
+      if (
+        status.ecoModeAutoEngaged &&
+        nextResourceGuard.config.ecoModeEnabled &&
+        this.lastPersistedEcoModeEnabled !== true
+      ) {
+        this.persistLocalUserProfile();
+      }
+      const isCritical = status.status === 'critical';
+      const maxStr = status.maxTempC !== null ? `${status.maxTempC}°C` : 'elevated';
+      this.appendLog(
+        'watchdog',
+        isCritical
+          ? `Thermal Guard CRITICAL Alert (${maxStr})`
+          : `Thermal Guard Warning (${maxStr})`,
+        status.summary,
+        isCritical ? 'critical' : 'warning'
+      );
+      this.emitOperationalAlertAndSse({
+        eventType: 'thermal_throttling',
+        severity: isCritical ? 'CRITICAL' : 'HIGH',
+        title: isCritical
+          ? `CRITICAL Host Thermal Throttling (${maxStr})`
+          : `Host Thermal Warning (${maxStr})`,
+        message: status.summary,
+        urgent: isCritical,
+        newValue: status.maxTempC,
+      });
+    });
+
+    this.pcResourceGuard.setSsdSmartAlertCallback((status) => {
+      if (!this.state) return;
+      this.state.ssdSmartForecast = status;
+      this.state.resourceGuard = this.pcResourceGuard.getState();
+      const isCritical = status.status === 'critical';
+      this.appendLog(
+        'watchdog',
+        isCritical
+          ? 'SSD / NVMe SMART CRITICAL Warning'
+          : 'SSD / NVMe SMART & Chain Growth Warning',
+        status.summary,
+        isCritical ? 'critical' : 'warning'
+      );
+      this.emitOperationalAlertAndSse({
+        eventType: 'ssd_smart_warning',
+        severity: isCritical ? 'CRITICAL' : 'HIGH',
+        title: isCritical
+          ? 'CRITICAL SSD / NVMe SMART or Storage Forecast Alert'
+          : 'SSD / NVMe SMART or Chain-Data Growth Warning',
+        message: status.summary,
+        urgent: isCritical,
+        newValue: status.maxWearPct ?? status.daysUntil5GbBrake,
+      });
+    });
+
+    this.binaryIntegrityGuard = new BinaryIntegrityGuard({
+      userDataDir: this.userDataStore.userDataDir,
+      managedRoot: this.configUpdateEngine.getManagedRoot(),
+      binRoot: this.configUpdateEngine.getManagedBinRoot(),
+      initialConfig: savedProfile?.binaryIntegrity,
+      log: (category, summary, detail, severity, rpcMethod) => {
+        if (this.state) {
+          this.appendLog(category, summary, detail, severity, rpcMethod);
+        }
+      },
+      onMismatchAlert: (status) => {
+        if (!this.state) return;
+        this.state.binaryIntegrity = status;
+        const filesLabel = status.mismatchedFiles.join(', ') || 'managed runtime binary';
+        this.appendLog(
+          'security',
+          `CRITICAL: Runtime Binary Integrity Mismatch (${filesLabel})`,
+          status.summary,
+          'critical'
+        );
+        this.emitOperationalAlertAndSse({
+          eventType: 'binary_integrity_alert',
+          severity: 'CRITICAL',
+          title: `CRITICAL: Binary Integrity Mismatch (${filesLabel})`,
+          message: status.summary,
+          urgent: true,
+          previousValue: 0,
+          newValue: status.mismatchedFiles.length || 1,
+        });
+      },
+    });
+    this.configUpdateEngine.setOnBinaryVerifiedCallback((kind, sha256, fileName, version) => {
+      const updated = this.binaryIntegrityGuard.recordVerifiedBinaryHash(
+        kind,
+        sha256,
+        fileName,
+        version
+      );
+      if (this.state) {
+        this.state.binaryIntegrity = updated;
+      }
+    });
+
+    this.backupGuard = new BackupGuard({
+      userDataDir: this.userDataStore.userDataDir,
+      appDir: this.userDataStore.appDir,
+      initialConfig: savedProfile?.backupGuard,
+      initialLastBackupMeta: savedProfile?.lastVaultBackupMeta ?? null,
+      runVaultIntegrityCheckFn: async () => {
+        if (!this.state) {
+          return { ok: false, detail: 'Orchestrator state not initialized yet.' };
+        }
+        const report = this.runVaultIntegrityCheck();
+        return {
+          ok: report.verified,
+          detail: report.summary,
+        };
+      },
+      log: (category, summary, detail, severity, rpcMethod) => {
+        if (this.state) {
+          this.appendLog(category, summary, detail, severity, rpcMethod);
+        }
+      },
+      onExposureAlert: (exposedFiles, status) => {
+        if (!this.state) return;
+        this.state.backupGuard = status;
+        const count = exposedFiles.length;
+        const sample = exposedFiles
+          .slice(0, 3)
+          .map((f) => `${f.fileName} (${f.folderCategory})`)
+          .join(', ');
+        const detail = `${count} sensitive backup or recovery file${count === 1 ? '' : 's'} detected in cloud-synced or public folder(s): ${sample}${count > 3 ? ` (+${count - 3} more)` : ''}. Move backups to offline encrypted storage.`;
+        this.appendLog(
+          'security',
+          `Cloud-Sync / Public Folder Backup Exposure Warning (${count} file${count === 1 ? '' : 's'})`,
+          detail,
+          'warning'
+        );
+        this.emitOperationalAlertAndSse({
+          eventType: 'backup_exposure_warning',
+          severity: 'HIGH',
+          title: `Sensitive Backup Files Exposed in Cloud-Sync / Public Folder (${count})`,
+          message: detail,
+          urgent: false,
+          previousValue: 0,
+          newValue: count,
+        });
+      },
+    });
+
+    this.walletSpendCanaryGuard = new WalletSpendCanaryGuard({
+      userDataDir: this.userDataStore.userDataDir,
+      appDir: this.userDataStore.appDir,
+      initialConfig: savedProfile?.walletSpendCanary,
+      log: (category, summary, detail, severity, rpcMethod) => {
+        if (this.state) {
+          this.appendLog(category, summary, detail, severity, rpcMethod);
+        }
+      },
+      onUnexpectedSpendAlert: (dropMlt, canaryState) => {
+        if (!this.state) return;
+        this.state.walletSpendCanary = canaryState;
+        this.appendLog(
+          'security',
+          `CRITICAL: Unexpected Out-of-Band Wallet Spend (${dropMlt.toFixed(2)} ML)`,
+          canaryState.spendGuard.summary,
+          'critical'
+        );
+        this.emitOperationalAlertAndSse({
+          eventType: 'unexpected_wallet_spend',
+          severity: 'CRITICAL',
+          title: `CRITICAL: Unexpected Wallet Spend (${dropMlt.toFixed(2)} ML)`,
+          message: canaryState.spendGuard.summary,
+          urgent: true,
+          previousValue: canaryState.spendGuard.baselineSpendableMlt,
+          newValue: canaryState.spendGuard.lastObservedSpendableMlt,
+        });
+      },
+      onCanaryTripped: (canaryStatus, canaryState) => {
+        if (!this.state) return;
+        this.state.walletSpendCanary = canaryState;
+        this.appendLog(
+          'security',
+          `CRITICAL: Ransomware Canary Tripped (${canaryStatus.status})`,
+          canaryStatus.detail,
+          'critical'
+        );
+        this.emitOperationalAlertAndSse({
+          eventType: 'ransomware_canary_tripped',
+          severity: 'CRITICAL',
+          title: `CRITICAL: Ransomware Canary Tripped (${canaryStatus.status})`,
+          message: canaryStatus.detail,
+          urgent: true,
+          previousValue: 0,
+          newValue: 1,
+        });
+      },
+      onAutoLockRequested: async (trigger, reason) => {
+        await this.executeSecurityGuardAutoLock(trigger, reason);
+      },
+    });
+    if (this.walletSpendCanaryGuard.getState().config.canaryEnabled) {
+      this.walletSpendCanaryGuard.initializeCanary(false);
+    }
     const initialMainWallet = savedProfile?.mainWalletDepositAddress || '';
     const initialColdDecommission = savedProfile?.coldDecommissionAddress || '';
     const activeVaultChecksum = this.vaultCrypto.getVaultChecksum();
@@ -786,8 +1265,8 @@ export class OrchestratorEngine {
         binarySha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
         syncProgressPct: 100,
         chainHeight: 742_000,
-        diskUsageGb: 18.4,
-        diskSavedBySharedNodeGb: 36.8,
+        diskUsageGb: 0,
+        diskSavedBySharedNodeGb: 0,
         rpcBindAddress: '127.0.0.1:3030',
         walletRpcBindAddress: '127.0.0.1:3034',
       },
@@ -924,24 +1403,42 @@ export class OrchestratorEngine {
         vpnDropGuard: true,
         minimizeToTrayOnClose: true,
         vpnCheckupCompleted: {
-          launchAndConnectOnStartup: true,
+          launchAndConnectOnStartup: false,
           pinnedSingleNearbyCity: false,
           matchedSplitTunneling: false,
         },
       },
       watchdogStatus: {
-        pcWatchdogState: 'protected',
+        pcWatchdogState: 'unverified',
         pcWatchdogTip:
-          'Windows 11 startup task active & idle sleep blocked via SetThreadExecutionState.',
-        vpnLinkState: 'stable',
+          'Preferences enabled — awaiting live Windows Desktop runtime confirmation for powerSaveBlocker & login auto-start.',
+        vpnLinkState: this.vpnNetworkGuard.getStatus().vpnLinkState,
         vpnLinkTip:
-          'Local RPC strictly bound to 127.0.0.1 (safe with any Windows 11 VPN kill switch). 14 peers connected.',
+          this.vpnNetworkGuard.getStatus().summary ||
+          'VPN tunnel status unverified — probing Windows network adapters.',
         loopbackBound: '127.0.0.1',
         peerCount: 14,
         indexerBackoffSeconds: 0,
         lastRebootRecoveryAt: null,
         lastVpnRecoveryAt: null,
+        vpnGuard: this.vpnNetworkGuard.getStatus(),
+        desktopPowerBlockerActive: null,
+        desktopOpenAtLogin: null,
+        desktopTrayActive: null,
       },
+      vpnGuardConfig: this.vpnNetworkGuard.getConfig(),
+      vpnGuardStatus: this.vpnNetworkGuard.getStatus(),
+      hostExposureAudit: this.safeguards.getState().hostExposure,
+      windowsUpdateGuard: this.pcResourceGuard.getWindowsUpdateGuardStatus(),
+      upsPower: this.pcResourceGuard.getUpsPowerStatus(),
+      thermalGuard: this.pcResourceGuard.getThermalGuardStatus(),
+      ssdSmartForecast: this.pcResourceGuard.getSsdSmartForecastStatus(),
+      binaryIntegrity: this.binaryIntegrityGuard.getStatus(),
+      backupGuard: this.backupGuard.getStatus(),
+      outboundProxy: getOutboundProxyStatus(),
+      walletSpendCanary: this.walletSpendCanaryGuard.getState(),
+      alertNotifier: this.alertNotifier.getStatus(),
+      hudSecurity: { ...this.hudSecurityConfig },
       preFlightChecks: [],
       preFlightPassed: false,
       benchmark: initialBenchmark,
@@ -1174,21 +1671,67 @@ export class OrchestratorEngine {
             : wcfg.expressVpnDropGuard;
         wcfg.vpnDropGuard = vpnGuardOn;
         wcfg.expressVpnDropGuard = vpnGuardOn;
-        this.state.watchdogStatus.pcWatchdogState =
-          wcfg.autoResumeAfterReboot && wcfg.keepPcAwakeWhileStaking ? 'protected' : 'disabled';
-        this.state.watchdogStatus.pcWatchdogTip =
-          this.state.watchdogStatus.pcWatchdogState === 'protected'
-            ? 'Windows 11 startup task active & idle sleep blocked via SetThreadExecutionState.'
-            : 'Enable both Auto-Resume and Keep PC Awake to prevent missed blocks during Windows updates or idle sleep.';
-        this.state.watchdogStatus.vpnLinkState = vpnGuardOn ? 'stable' : 'disabled';
-        this.state.watchdogStatus.vpnLinkTip = vpnGuardOn
-          ? `Local RPC strictly bound to 127.0.0.1 (safe with any Windows 11 VPN kill switch). ${this.state.watchdogStatus.peerCount} peers connected.`
-          : 'VPN Drop Guard (Any VPN) is disabled — VPN tunnel switches may leave node peers disconnected.';
+        this.hudSecurityConfig.closeToTrayOnClose = wcfg.minimizeToTrayOnClose;
       }
       if (savedProfile.resourceGuardConfig) {
         this.pcResourceGuard.hydrateConfig(savedProfile.resourceGuardConfig);
         this.state.resourceGuard = this.pcResourceGuard.getState();
       }
+      if (savedProfile.safeguards) {
+        this.safeguards.hydratePersistedConfig(savedProfile.safeguards);
+        this.state.safeguards = this.safeguards.getState();
+      }
+      if (savedProfile.authMode) {
+        this.startupController.hydrateAuthMode(savedProfile.authMode);
+        this.state.startupController = this.startupController.getState();
+      }
+      if (
+        typeof savedProfile.autoInstallEnabled === 'boolean' ||
+        typeof savedProfile.autoRollbackOnFailure === 'boolean'
+      ) {
+        this.fullStackUpdateEngine.hydratePersistedPrefs({
+          ...(typeof savedProfile.autoInstallEnabled === 'boolean'
+            ? { autoInstallEnabled: savedProfile.autoInstallEnabled }
+            : {}),
+          ...(typeof savedProfile.autoRollbackOnFailure === 'boolean'
+            ? { autoRollbackOnFailure: savedProfile.autoRollbackOnFailure }
+            : {}),
+        });
+        this.state.fullStackUpdater = this.fullStackUpdateEngine.getState();
+      }
+      if (savedProfile.vpnGuard) {
+        this.vpnNetworkGuard.hydratePersistedConfig(savedProfile.vpnGuard);
+        this.state.vpnGuardConfig = this.vpnNetworkGuard.getConfig();
+      }
+      if (savedProfile.alertNotifier) {
+        this.alertNotifier.hydratePersistedConfig(savedProfile.alertNotifier);
+        this.state.alertNotifier = this.alertNotifier.getStatus();
+      }
+      if (savedProfile.hudSecurity) {
+        this.hudSecurityConfig = {
+          ...this.hudSecurityConfig,
+          ...savedProfile.hudSecurity,
+        };
+        this.state.watchdogConfig.minimizeToTrayOnClose =
+          this.hudSecurityConfig.closeToTrayOnClose;
+        this.state.hudSecurity = { ...this.hudSecurityConfig };
+      }
+      if (savedProfile.upsPower) {
+        this.pcResourceGuard.hydrateUpsPowerConfig(savedProfile.upsPower);
+        this.state.upsPower = this.pcResourceGuard.getUpsPowerStatus();
+      }
+      if (savedProfile.thermalGuard) {
+        this.pcResourceGuard.hydrateThermalGuardConfig(savedProfile.thermalGuard);
+        this.state.thermalGuard = this.pcResourceGuard.getThermalGuardStatus();
+      }
+      if (savedProfile.ssdSmartGuard) {
+        this.pcResourceGuard.hydrateSsdSmartGuardConfig(savedProfile.ssdSmartGuard);
+        this.state.ssdSmartForecast = this.pcResourceGuard.getSsdSmartForecastStatus();
+      }
+      this.state.binaryIntegrity = this.binaryIntegrityGuard.getStatus();
+      this.state.backupGuard = this.backupGuard.getStatus();
+      this.state.outboundProxy = getOutboundProxyStatus();
+      this.state.walletSpendCanary = this.walletSpendCanaryGuard.getState();
     }
 
     // Seed 3 initial simulated pools showing healthy active, high-headroom, and near-saturation states
@@ -1271,11 +1814,113 @@ export class OrchestratorEngine {
       this.userDataStore.isOutsideAppDir,
       this.state.vault.encryptedAtRestPathDisplay
     );
+    this.fullStackUpdateEngine.markPreservedAssetsVerified(
+      Boolean(this.state.vault.lastIntegrityReport?.verified),
+      {
+        vault: Boolean(this.state.vault.lastIntegrityReport?.verified),
+        pools: true,
+        addresses: Boolean(
+          this.state.vault.mainWalletDepositAddress.trim() &&
+            this.state.vault.coldDecommissionAddress.trim()
+        ),
+        auditLogs: true,
+        settings: this.userDataStore.isOutsideAppDir,
+      }
+    );
 
     // Probe real Mintlayer Mainnet indexer & live ML/USD price asynchronously without blocking boot
     void this.refreshMainnetIndexer();
     void this.refreshLiveMlPrice(false);
     this.startTicker();
+
+    // Schedule non-blocking OS protection probes & periodic unref'd polling shortly after boot
+    this.startupProbesTimer = setTimeout(() => {
+      this.startupProbesTimer = null;
+      if (this.disposed) return;
+      this.vpnNetworkGuard.startPolling(30_000);
+      void this.runHostExposureAudit().catch(() => undefined);
+      void this.checkWindowsUpdateGuard().catch(() => undefined);
+      void this.pollUpsPowerStatus()
+        .catch(() => undefined)
+        .finally(() => this.scheduleNextUpsPowerPoll());
+
+      this.windowsUpdatePollTimer = setInterval(() => {
+        if (!this.disposed) {
+          void this.checkWindowsUpdateGuard().catch(() => undefined);
+        }
+      }, 30 * 60_000);
+      this.windowsUpdatePollTimer.unref?.();
+
+      this.hostExposurePollTimer = setInterval(() => {
+        if (!this.disposed) {
+          void this.runHostExposureAudit().catch(() => undefined);
+        }
+      }, 10 * 60_000);
+      this.hostExposurePollTimer.unref?.();
+
+      if (this.pcResourceGuard.getThermalGuardStatus().config.enabled) {
+        void this.checkThermalGuardNow().catch(() => undefined);
+      }
+      this.thermalGuardPollTimer = setInterval(() => {
+        if (!this.disposed && this.pcResourceGuard.getThermalGuardStatus().config.enabled) {
+          void this.checkThermalGuardNow().catch(() => undefined);
+        }
+      }, 2 * 60_000);
+      this.thermalGuardPollTimer.unref?.();
+
+      if (this.walletSpendCanaryGuard.getState().config.canaryEnabled) {
+        void this.walletSpendCanaryGuard
+          .verifyCanary()
+          .then(() => {
+            if (!this.disposed && this.state) {
+              this.state.walletSpendCanary = this.walletSpendCanaryGuard.getState();
+            }
+          })
+          .catch(() => undefined);
+      }
+      this.ransomwareCanaryPollTimer = setInterval(() => {
+        if (!this.disposed && this.walletSpendCanaryGuard.getState().config.canaryEnabled) {
+          void this.walletSpendCanaryGuard
+            .verifyCanary()
+            .then(() => {
+              if (!this.disposed && this.state) {
+                this.state.walletSpendCanary = this.walletSpendCanaryGuard.getState();
+              }
+            })
+            .catch(() => undefined);
+        }
+      }, 2 * 60_000);
+      this.ransomwareCanaryPollTimer.unref?.();
+
+      if (this.pcResourceGuard.getSsdSmartForecastStatus().config.enabled) {
+        void this.checkSsdSmartForecastNow().catch(() => undefined);
+      }
+      this.ssdSmartPollTimer = setInterval(() => {
+        if (!this.disposed && this.pcResourceGuard.getSsdSmartForecastStatus().config.enabled) {
+          void this.checkSsdSmartForecastNow().catch(() => undefined);
+        }
+      }, 60 * 60_000);
+      this.ssdSmartPollTimer.unref?.();
+
+      if (this.binaryIntegrityGuard.getStatus().config.enabled) {
+        void this.verifyBinaryIntegrityNow().catch(() => undefined);
+      }
+      this.binaryIntegrityPollTimer = setInterval(() => {
+        if (!this.disposed && this.binaryIntegrityGuard.getStatus().config.enabled) {
+          void this.verifyBinaryIntegrityNow().catch(() => undefined);
+        }
+      }, 15 * 60_000);
+      this.binaryIntegrityPollTimer.unref?.();
+
+      void this.runPeriodicBackupGuardSweep().catch(() => undefined);
+      this.backupGuardPollTimer = setInterval(() => {
+        if (!this.disposed) {
+          void this.runPeriodicBackupGuardSweep().catch(() => undefined);
+        }
+      }, 60 * 60_000);
+      this.backupGuardPollTimer.unref?.();
+    }, 1500);
+    this.startupProbesTimer.unref?.();
   }
 
   private async withMainnetTxLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -1478,6 +2123,312 @@ export class OrchestratorEngine {
     resolver: (() => string | null | undefined) | null
   ): void {
     this.companionCallbackBaseUrlResolver = resolver;
+  }
+
+  public setOperationalEventPublisher(
+    publisher:
+      | ((ev: Omit<PoolOpsSseEventV1, 'schema_version' | 'event_id' | 'timestamp_ms'>) => void)
+      | null
+  ): void {
+    this.operationalEventPublisher = publisher;
+  }
+
+  public setMaintenanceWindowProvider(
+    provider: (() => PersistedMaintenanceWindow | null) | null
+  ): void {
+    this.maintenanceWindowProvider = provider;
+  }
+
+  private getActiveChainDataDir(): string {
+    const raw = (this.configUpdateEngine?.getState()?.dataDirPath || '').trim();
+    if (raw) {
+      if (process.platform === 'win32' && /%LOCALAPPDATA%/i.test(raw)) {
+        const localAppData =
+          process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+        return path.resolve(raw.replace(/%LOCALAPPDATA%/gi, localAppData));
+      }
+      if (!raw.includes('%')) {
+        return path.resolve(raw);
+      }
+    }
+    return path.resolve(path.dirname(this.userDataStore.userDataDir), 'mainnet-ssd');
+  }
+
+  private emitOperationalAlertAndSse(opts: {
+    eventType: PoolOpsSseEventType;
+    severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'INFO';
+    title: string;
+    message: string;
+    urgent?: boolean;
+    previousValue?: number | null;
+    newValue?: number | null;
+  }): void {
+    try {
+      this.operationalEventPublisher?.({
+        event_type: opts.eventType,
+        severity: opts.severity,
+        pool_id: '',
+        wallet_address: '',
+        delegation_id: '',
+        tx_hash: '',
+        direction: '',
+        amount_ml: 0,
+        previous_value: opts.previousValue ?? null,
+        new_value: opts.newValue ?? null,
+        title: opts.title,
+        message: opts.message,
+      });
+    } catch {
+      // Non-fatal SSE broadcast failure
+    }
+    void this.alertNotifier
+      .dispatchAlert({
+        eventType: opts.eventType,
+        severity: opts.severity,
+        title: opts.title,
+        message: opts.message,
+        urgent: opts.urgent ?? opts.severity === 'CRITICAL',
+        timestampIso: new Date().toISOString(),
+      })
+      .catch(() => undefined);
+  }
+
+  private async executeSecurityGuardAutoLock(
+    trigger: 'unexpected_wallet_spend' | 'ransomware_canary_tripped',
+    reason: string
+  ): Promise<void> {
+    if (!this.state) return;
+    const label =
+      trigger === 'unexpected_wallet_spend'
+        ? 'Unexpected Wallet Spend Guard'
+        : 'Ransomware Canary Guard';
+
+    if (this.state.mode !== 'mainnet') {
+      this.appendLog(
+        'security',
+        `${label} auto-lock requested (Simulation Mode — no live Mainnet RPC executed)`,
+        reason,
+        'critical'
+      );
+      return;
+    }
+
+    await this.withMainnetTxLock(async () => {
+      if (!this.state || this.state.mode !== 'mainnet') return;
+      let stakingStopped = false;
+      let walletLocked = false;
+      const errors: string[] = [];
+
+      try {
+        const stopRpc = await this.callLocalMintlayerRpc(
+          'wallet',
+          'staking_stop',
+          { account: 0 },
+          4_000
+        );
+        if (stopRpc.ok) {
+          stakingStopped = true;
+        } else {
+          errors.push(`staking_stop: ${stopRpc.error || 'RPC failed'}`);
+        }
+      } catch (err) {
+        errors.push(`staking_stop: ${err instanceof Error ? err.message : String(err)}`);
+      }
+
+      try {
+        const lockRpc = await this.callLocalMintlayerRpc(
+          'wallet',
+          'wallet_lock_private_keys',
+          [],
+          4_000
+        );
+        if (lockRpc.ok) {
+          walletLocked = true;
+        } else {
+          errors.push(`wallet_lock_private_keys: ${lockRpc.error || 'RPC failed'}`);
+        }
+      } catch (err) {
+        errors.push(
+          `wallet_lock_private_keys: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+
+      this.operatorPausedMainnetStaking = true;
+      if (stakingStopped) {
+        this.state.liveDaemonWallet.stakingStatus = 'paused';
+      }
+      if (walletLocked) {
+        this.setWalletLockState('locked');
+      }
+
+      let pausedCount = 0;
+      for (const p of this.state.pools) {
+        if (p.state === 'STAKING_ACTIVE' || p.state === 'OVERSATURATED_HOLD') {
+          p.state = 'PAUSED_MAINTENANCE';
+          pausedCount += 1;
+        }
+      }
+      this.persistMainnetPoolsSafe();
+      this.appendLog(
+        'security',
+        `${label} executed emergency Mainnet auto-lock (${pausedCount} pool(s) paused)`,
+        `${reason} | staking_stop=${stakingStopped} · wallet_lock_private_keys=${walletLocked}${errors.length > 0 ? ` · errors: ${errors.join('; ')}` : ''}`,
+        'critical',
+        walletLocked ? 'wallet_lock_private_keys' : 'staking_stop'
+      );
+      this.recomputeDerivedState();
+    });
+  }
+
+  private async awaitMainnetTxMutexWithTimeout(timeoutMs = 5_000): Promise<{ drained: boolean }> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const drained = await Promise.race<boolean>([
+        this.mainnetTxChain.then(
+          () => true,
+          () => true
+        ),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), Math.max(100, timeoutMs));
+          timer.unref?.();
+        }),
+      ]);
+      return { drained };
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  private async probeLiveNodePeerCount(): Promise<{
+    ok: boolean;
+    peerCount?: number | null;
+    error?: string | null;
+  }> {
+    if (!this.state || this.state.mode !== 'mainnet') {
+      return {
+        ok: true,
+        peerCount: this.state?.watchdogStatus?.peerCount ?? 14,
+      };
+    }
+    const rpc = await this.callLocalMintlayerRpc('node', 'p2p_get_peer_count', [], 4_000);
+    if (rpc.ok && typeof rpc.result === 'number' && Number.isFinite(rpc.result)) {
+      const count = Math.max(0, Math.round(rpc.result));
+      this.state.watchdogStatus.peerCount = count;
+      this.peerCountStaleFromRpc = false;
+      this.peerCountRpcError = null;
+      return { ok: true, peerCount: count };
+    }
+    this.peerCountStaleFromRpc = true;
+    this.peerCountRpcError =
+      rpc.error || 'p2p_get_peer_count RPC failed on 127.0.0.1 — peer count may be stale.';
+    if (!this.nodeDaemonReachable) {
+      this.state.watchdogStatus.peerCount = 0;
+    }
+    return {
+      ok: false,
+      peerCount: null,
+      error: this.peerCountRpcError,
+    };
+  }
+
+  private syncWatchdogDerivedStatus(): void {
+    if (!this.state) return;
+    const wcfg = this.state.watchdogConfig;
+    const ws = this.state.watchdogStatus;
+    const vpnCfg = this.vpnNetworkGuard.getConfig();
+    const vpnStatus = this.vpnNetworkGuard.getStatus();
+
+    ws.vpnGuard = vpnStatus;
+    ws.desktopPowerBlockerActive = this.desktopRuntimeTelemetry.powerBlockerActive;
+    ws.desktopOpenAtLogin = this.desktopRuntimeTelemetry.openAtLogin;
+    ws.desktopTrayActive = this.desktopRuntimeTelemetry.trayActive;
+
+    // 1. Honest PC Watchdog enforcement status (H12) — never hardcoded 'protected' from toggles alone
+    if (!(this.state.mode === 'simulation' && this.activeWatchdogSimDrill.reboot)) {
+      const wantsAutoResume = wcfg.autoResumeAfterReboot;
+      const wantsKeepAwake = wcfg.keepPcAwakeWhileStaking;
+      if (!wantsAutoResume && !wantsKeepAwake) {
+        ws.pcWatchdogState = 'disabled';
+        ws.pcWatchdogTip =
+          'Auto-Resume on login and Keep PC Awake sleep guard are both turned off.';
+      } else if (this.desktopRuntimeTelemetry.updatedAt !== null) {
+        const autoResumeOk = !wantsAutoResume || this.desktopRuntimeTelemetry.openAtLogin === true;
+        const sleepGuardOk =
+          !wantsKeepAwake || this.desktopRuntimeTelemetry.powerBlockerActive === true;
+        if (wantsAutoResume && wantsKeepAwake && autoResumeOk && sleepGuardOk) {
+          ws.pcWatchdogState = 'protected';
+          ws.pcWatchdogTip =
+            'Desktop runtime confirmed: Keep-Awake powerSaveBlocker is active and Windows login auto-start is registered.';
+        } else if (
+          (wantsAutoResume && this.desktopRuntimeTelemetry.openAtLogin === true) ||
+          (wantsKeepAwake && this.desktopRuntimeTelemetry.powerBlockerActive === true)
+        ) {
+          ws.pcWatchdogState = 'partial';
+          const parts: string[] = [];
+          parts.push(
+            this.desktopRuntimeTelemetry.powerBlockerActive === true
+              ? 'Keep-Awake powerSaveBlocker active'
+              : wantsKeepAwake
+                ? 'Keep-Awake idle (paused or awaiting active staking)'
+                : 'Keep-Awake OFF'
+          );
+          parts.push(
+            this.desktopRuntimeTelemetry.openAtLogin === true
+              ? 'Windows login auto-start active'
+              : wantsAutoResume
+                ? 'Windows login auto-start not registered (requires packaged desktop app)'
+                : 'Login auto-start OFF'
+          );
+          ws.pcWatchdogTip = parts.join(' · ');
+        } else {
+          ws.pcWatchdogState = 'unverified';
+          ws.pcWatchdogTip =
+            'Desktop runtime reported sleep-guard and login auto-start are not currently active (packaged Windows desktop app & active staking required for enforcement).';
+        }
+      } else if (wantsAutoResume && wantsKeepAwake) {
+        ws.pcWatchdogState = 'unverified';
+        ws.pcWatchdogTip =
+          'Preferences enabled, awaiting live Windows Desktop runtime confirmation (powerSaveBlocker & login auto-start require the packaged Electron desktop app).';
+      } else {
+        ws.pcWatchdogState = 'partial';
+        ws.pcWatchdogTip =
+          'Only one of Auto-Resume / Keep PC Awake is enabled, and live desktop OS enforcement has not yet been confirmed.';
+      }
+    }
+
+    // 2. Honest VPN Link State (C1, H12) — derived from real VpnNetworkGuard probes, never hardcoded 'stable'
+    if (!(this.state.mode === 'simulation' && this.activeWatchdogSimDrill.vpn)) {
+      const vpnMonitoringOn = Boolean(wcfg.vpnDropGuard ?? wcfg.expressVpnDropGuard);
+      if (!vpnMonitoringOn && !vpnCfg.requireVpnForStaking) {
+        ws.vpnLinkState = 'disabled';
+        ws.vpnLinkTip =
+          'VPN Drop Guard is disabled — enable VPN Guard or probe your adapter to monitor VPN tunnel coherence.';
+      } else {
+        ws.vpnLinkState = vpnStatus.vpnLinkState;
+        if (vpnStatus.vpnLinkState === 'detected') {
+          const adapterLabel = vpnStatus.vendorHint || vpnStatus.adapterName || 'Active VPN';
+          const routeLabel =
+            vpnStatus.defaultRouteUsesVpn === true
+              ? 'default route via VPN'
+              : vpnStatus.defaultRouteUsesVpn === false
+                ? 'split-tunnel route'
+                : 'route unverified';
+          ws.vpnLinkTip = `VPN tunnel detected (${adapterLabel} · ${routeLabel}). Local RPC bound to 127.0.0.1 · ${ws.peerCount} peers.`;
+        } else if (vpnStatus.vpnLinkState === 'split_tunnel_leak') {
+          ws.vpnLinkTip =
+            vpnStatus.summary ||
+            'Split-tunnel leak detected: node-daemon.exe outbound sockets are bypassing the VPN tunnel.';
+        } else if (vpnStatus.vpnLinkState === 'not_detected') {
+          ws.vpnLinkTip = `${vpnStatus.summary || 'No active VPN tunnel adapter detected.'} Local RPC remains bound to 127.0.0.1.`;
+        } else {
+          ws.vpnLinkTip =
+            vpnStatus.summary ||
+            'VPN tunnel status unverified — click Probe VPN Now to inspect active Windows network adapters.';
+        }
+      }
+    }
   }
 
   public async setPendingColdDecommissionCallback(
@@ -1807,6 +2758,13 @@ export class OrchestratorEngine {
       (sweepRpc.result as Record<string, unknown> | undefined)?.tx_id || ''
     ).trim();
     const actualSweepFeeMl = await this.resolveActualMainnetTxFeeMl(sweepRpc.result, sweepTxId);
+    if (actualSweepFeeMl > 0) {
+      this.walletSpendCanaryGuard.recordKnownOutboundSpend(
+        actualSweepFeeMl,
+        `staking_sweep_delegation fee (${pool.label})`,
+        sweepTxId || null
+      );
+    }
     const pendingRewardsAtoms = mlToAtomsFloor(pool.selfDelegation.pendingRewardsMl);
     const pendingRewards = atomsToMlNumberFloor(pendingRewardsAtoms, 6);
     const sweptSelf = atomsToMlNumberFloor(
@@ -2087,11 +3045,66 @@ export class OrchestratorEngine {
     };
   }
 
-  private persistLocalUserProfile(): void {
+  private getSsdSmartLogDirs(): Array<{ dirPath: string; locationLabel: string }> {
+    const managedRoot = this.configUpdateEngine.getManagedRoot();
+    const dirs: Array<{ dirPath: string; locationLabel: string }> = [
+      { dirPath: this.userDataStore.userDataDir, locationLabel: 'User Data Directory' },
+      { dirPath: managedRoot, locationLabel: 'Managed Runtime Root' },
+      { dirPath: path.join(managedRoot, 'logs'), locationLabel: 'Managed Runtime Logs' },
+    ];
+    return dirs;
+  }
+
+  private collectBackupGuardPortfolioContext(): {
+    activePoolCount: number;
+    coldAddresses: string[];
+  } {
+    const activePools = this.state.pools.filter((p) => p.state !== 'SWEPT_COMPLETE');
+    const addrSet = new Set<string>();
+    const mainAddr = this.state.vault.mainWalletDepositAddress.trim();
+    const coldAddr = this.state.vault.coldDecommissionAddress.trim();
+    if (mainAddr && mainAddr !== SIM_DEMO_MAIN_WALLET) {
+      addrSet.add(mainAddr);
+    }
+    if (coldAddr && coldAddr !== SIM_DEMO_COLD_ADDRESS) {
+      addrSet.add(coldAddr);
+    }
+    for (const pool of activePools) {
+      const poolCold = (pool.coldDecommissionAddress || '').trim();
+      if (poolCold && poolCold !== SIM_DEMO_COLD_ADDRESS && poolCold !== SIM_DEMO_MAIN_WALLET) {
+        addrSet.add(poolCold);
+      }
+    }
+    return {
+      activePoolCount: activePools.length,
+      coldAddresses: Array.from(addrSet),
+    };
+  }
+
+  private async runPeriodicBackupGuardSweep(): Promise<void> {
+    if (this.disposed || !this.state) return;
+    const ctx = this.collectBackupGuardPortfolioContext();
+    this.backupGuard.updateLivePortfolioContext(ctx.activePoolCount, ctx.coldAddresses);
+    const cfg = this.backupGuard.exportPersistedConfig();
+    if (cfg.scheduledIntegrityCheckEnabled) {
+      await this.backupGuard.runScheduledIntegrityCheckIfDue().catch(() => undefined);
+    }
+    if (cfg.cloudSyncScanEnabled) {
+      await this.backupGuard.scanCloudSyncExposure().catch(() => undefined);
+    }
+    if (cfg.configSnapshotsEnabled && this.backupGuard.listConfigSnapshots().length === 0) {
+      await this.createBackupConfigSnapshotNow({ force: false }).catch(() => undefined);
+    }
+    if (!this.disposed && this.state) {
+      this.state.backupGuard = this.backupGuard.getStatus();
+    }
+  }
+
+  private buildPersistedUserProfilePayload(): PersistedUserProfile {
     const now = new Date().toISOString();
     const rs = this.state.rewardStrategy;
     const cfg = this.state.globalConfig;
-    this.userDataStore.saveUserProfile({
+    return {
       schemaVersion: 1,
       updatedAt: now,
       mainWalletDepositAddress: this.state.vault.mainWalletDepositAddress,
@@ -2125,7 +3138,43 @@ export class OrchestratorEngine {
       },
       watchdogConfig: this.state.watchdogConfig,
       resourceGuardConfig: this.pcResourceGuard.getState().config,
-    });
+      safeguards: this.safeguards.exportPersistedConfig(),
+      authMode: this.startupController.getAuthMode(),
+      autoRollbackOnFailure: this.fullStackUpdateEngine.exportPersistedPrefs().autoRollbackOnFailure,
+      autoInstallEnabled: this.fullStackUpdateEngine.exportPersistedPrefs().autoInstallEnabled,
+      vpnGuard: this.vpnNetworkGuard.exportPersistedConfig(),
+      alertNotifier: (() => {
+        const { configuredSecretSaved: _omit, ...nonSecret } =
+          this.alertNotifier.exportPersistedConfig();
+        return {
+          enabled: nonSecret.enabled === true,
+          provider: nonSecret.provider ?? 'none',
+          telegramChatId: nonSecret.telegramChatId || undefined,
+          cooldownSeconds: nonSecret.cooldownSeconds ?? 300,
+          respectQuietHours: nonSecret.respectQuietHours !== false,
+          urgentOverrideQuietHours: nonSecret.urgentOverrideQuietHours !== false,
+          redactAddressesAndBalances: nonSecret.redactAddressesAndBalances !== false,
+          subscribedEvents: Array.isArray(nonSecret.subscribedEvents)
+            ? [...nonSecret.subscribedEvents]
+            : [],
+        };
+      })(),
+      hudSecurity: { ...this.hudSecurityConfig },
+      upsPower: this.pcResourceGuard.exportUpsPowerConfig(),
+      thermalGuard: this.pcResourceGuard.exportThermalGuardConfig(),
+      outboundProxy: getOutboundProxyConfig(),
+      walletSpendCanary: this.walletSpendCanaryGuard.exportPersistedConfig(),
+      ssdSmartGuard: this.pcResourceGuard.exportSsdSmartGuardConfig(),
+      binaryIntegrity: this.binaryIntegrityGuard.exportPersistedConfig(),
+      backupGuard: this.backupGuard.exportPersistedConfig(),
+      lastVaultBackupMeta: this.backupGuard.exportLastVaultBackupMeta(),
+    };
+  }
+
+  private persistLocalUserProfile(): void {
+    const rgConfig = this.pcResourceGuard.getState().config;
+    this.lastPersistedEcoModeEnabled = rgConfig.ecoModeEnabled;
+    this.userDataStore.saveUserProfile(this.buildPersistedUserProfilePayload());
     if (this.vaultCrypto.shouldPersistToDisk()) {
       this.userDataStore.saveEncryptedVault(
         this.vaultCrypto.exportPersistedVaultFile(
@@ -2235,7 +3284,8 @@ export class OrchestratorEngine {
   private async callLocalMintlayerRpc(
     target: 'wallet' | 'node',
     method: MintlayerRpcMethod,
-    params: Record<string, unknown> | unknown[]
+    params: Record<string, unknown> | unknown[],
+    timeoutOverrideMs?: number
   ): Promise<{ ok: boolean; result?: unknown; error?: string }> {
     const bindRaw =
       target === 'wallet'
@@ -2292,7 +3342,14 @@ export class OrchestratorEngine {
       method === 'account_balance' ||
       method === 'chainstate_info' ||
       method === 'p2p_get_peer_count';
-    const timeoutMs = isLongScanMethod ? 120_000 : isReadOnlyMethod ? 5_000 : 25_000;
+    const timeoutMs =
+      typeof timeoutOverrideMs === 'number' && Number.isFinite(timeoutOverrideMs) && timeoutOverrideMs > 0
+        ? Math.round(timeoutOverrideMs)
+        : isLongScanMethod
+          ? 120_000
+          : isReadOnlyMethod
+            ? 5_000
+            : 25_000;
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -2593,6 +3650,11 @@ export class OrchestratorEngine {
     const cs = this.configUpdateEngine.getState();
     const sc = this.startupController.getState();
     const fu = this.fullStackUpdateEngine.getState();
+    const activeDataDir = this.getActiveChainDataDir();
+    if (activeDataDir && activeDataDir !== this.lastDiskProbeDir) {
+      this.lastDiskProbeDir = activeDataDir;
+      this.pcResourceGuard.setDataDirProbePath(activeDataDir);
+    }
     const rg = this.pcResourceGuard.getState();
     this.state.configSync = cs;
     this.state.startupController = sc;
@@ -2600,6 +3662,123 @@ export class OrchestratorEngine {
     this.state.resourceGuard = rg;
     this.safeguards.syncDerived(this.state.taxLedger);
     this.state.safeguards = this.safeguards.getState();
+    this.state.vpnGuardConfig = this.vpnNetworkGuard.getConfig();
+    this.state.vpnGuardStatus = this.vpnNetworkGuard.getStatus();
+    this.state.hostExposureAudit = this.state.safeguards.hostExposure;
+    this.state.windowsUpdateGuard = this.pcResourceGuard.getWindowsUpdateGuardStatus();
+    this.state.upsPower = this.pcResourceGuard.getUpsPowerStatus();
+    this.state.thermalGuard = this.pcResourceGuard.getThermalGuardStatus();
+    this.state.ssdSmartForecast = this.pcResourceGuard.getSsdSmartForecastStatus();
+    this.binaryIntegrityGuard.setManagedRoots(
+      this.configUpdateEngine.getManagedRoot(),
+      this.configUpdateEngine.getManagedBinRoot()
+    );
+    this.state.binaryIntegrity = this.binaryIntegrityGuard.getStatus();
+    if (this.state?.vault && Array.isArray(this.state.pools)) {
+      const backupCtx = this.collectBackupGuardPortfolioContext();
+      this.backupGuard.updateLivePortfolioContext(
+        backupCtx.activePoolCount,
+        backupCtx.coldAddresses
+      );
+    }
+    this.state.backupGuard = this.backupGuard.getStatus();
+    this.state.outboundProxy = getOutboundProxyStatus();
+    this.state.walletSpendCanary = this.walletSpendCanaryGuard.getState();
+    this.state.alertNotifier = this.alertNotifier.getStatus();
+    this.state.hudSecurity = { ...this.hudSecurityConfig };
+    this.syncWatchdogDerivedStatus();
+
+    // Update sharedNodeDaemon.diskUsageGb strictly from measured chain directory size (never hardcoded 18.4 GB — L6)
+    if (
+      typeof rg.metrics.measuredChainDirGb === 'number' &&
+      Number.isFinite(rg.metrics.measuredChainDirGb)
+    ) {
+      this.state.sharedNodeDaemon.diskUsageGb = rg.metrics.measuredChainDirGb;
+    } else {
+      this.state.sharedNodeDaemon.diskUsageGb = 0;
+    }
+
+    // Edge-triggered out-of-band alerting & Companion SSE for real host/runtime faults (never fires on synthetic drills)
+    const isRealDiskBrake =
+      rg.lowDiskBrake.emergencyBrakeActive && rg.metrics.telemetrySource !== 'drill_override';
+    if (isRealDiskBrake && !this.prevAlertFlags.lowDiskBrake) {
+      this.emitOperationalAlertAndSse({
+        eventType: 'low_disk_brake',
+        severity: 'CRITICAL',
+        title: 'Low-Disk Emergency Brake Engaged (< 5 GB)',
+        message:
+          rg.lowDiskBrake.bannerMessage ||
+          `SSD free space dropped to ${rg.metrics.ssdFreeGb.toFixed(1)} GB on ${rg.metrics.dataDirProbePath || 'chain volume'}.`,
+        urgent: true,
+        newValue: rg.metrics.ssdFreeGb,
+      });
+    }
+    this.prevAlertFlags.lowDiskBrake = isRealDiskBrake;
+
+    const cdNow = this.state.safeguards.clockDrift;
+    const isRealClockDrift =
+      cdNow.alertActive && !String(cdNow.timeSourceLabel || '').toLowerCase().includes('simulated');
+    if (isRealClockDrift && !this.prevAlertFlags.clockDrift) {
+      this.emitOperationalAlertAndSse({
+        eventType: 'clock_drift',
+        severity: 'CRITICAL',
+        title: 'System Clock Drift Exceeded PoS Slot Limit',
+        message: cdNow.plainEnglishSummary,
+        urgent: true,
+        newValue: cdNow.driftMs,
+      });
+    }
+    this.prevAlertFlags.clockDrift = isRealClockDrift;
+
+    const walletLockedNow =
+      this.state.mode === 'mainnet' &&
+      this.state.liveDaemonWallet.daemonReachable &&
+      (this.state.liveDaemonWallet.walletLocked || this.walletLockState === 'locked');
+    if (walletLockedNow && !this.prevAlertFlags.walletLockedAfterReboot) {
+      this.emitOperationalAlertAndSse({
+        eventType: 'wallet_locked_after_reboot',
+        severity: 'CRITICAL',
+        title: 'Mainnet Hot Wallet Locked — Block Signing Paused',
+        message:
+          'Local wallet-rpc-daemon is locked (e.g. after reboot or restart). Unlock your hot wallet in ML-PoolOps to resume PoS signing.',
+        urgent: true,
+        previousValue: 0,
+        newValue: 1,
+      });
+    }
+    this.prevAlertFlags.walletLockedAfterReboot = walletLockedNow;
+
+    const rebootPendingNow = Boolean(this.state.windowsUpdateGuard?.pendingReboot);
+    if (rebootPendingNow && !this.prevAlertFlags.windowsRebootPending) {
+      this.emitOperationalAlertAndSse({
+        eventType: 'windows_reboot_pending',
+        severity: 'HIGH',
+        title: 'Windows Update Reboot Pending',
+        message:
+          this.state.windowsUpdateGuard?.summary ||
+          'Windows Update flagged a pending host reboot; Mainnet hot wallet will require manual unlock after restart.',
+        urgent: false,
+        previousValue: 0,
+        newValue: 1,
+      });
+    }
+    this.prevAlertFlags.windowsRebootPending = rebootPendingNow;
+
+    const exposedCountNow = this.state.hostExposureAudit?.exposedRpcSockets?.length ?? 0;
+    const exposedNow = exposedCountNow > 0;
+    if (exposedNow && !this.prevAlertFlags.exposedRpcSocket) {
+      this.emitOperationalAlertAndSse({
+        eventType: 'exposed_rpc_socket',
+        severity: 'CRITICAL',
+        title: 'CRITICAL: Non-Loopback Mintlayer RPC Socket Detected',
+        message:
+          'node-daemon or wallet-rpc-daemon RPC is listening on a non-loopback address. Rebind strictly to 127.0.0.1 immediately.',
+        urgent: true,
+        previousValue: 0,
+        newValue: exposedCountNow,
+      });
+    }
+    this.prevAlertFlags.exposedRpcSocket = exposedNow;
     const cleanVer = cs.coreUpdater.installedVersion.replace(/^mintlayer-core\s+/i, '').trim();
     this.state.sharedNodeDaemon.version = `mintlayer-core ${cleanVer} (RBB Lab Official)`;
     this.state.sharedNodeDaemon.binarySha256 =
@@ -2650,7 +3829,7 @@ export class OrchestratorEngine {
       (p) => p.state !== 'SWEPT_COMPLETE'
     ).length;
 
-    // Shared node disk savings: 18.4 GB per extra node avoided
+    // Shared node disk savings based on real measured chain directory footprint
     this.state.sharedNodeDaemon.diskSavedBySharedNodeGb = Number(
       (Math.max(0, activePoolCount - 1) * this.state.sharedNodeDaemon.diskUsageGb).toFixed(1)
     );
@@ -2776,23 +3955,35 @@ export class OrchestratorEngine {
     const sc = this.state.startupController;
     const v150Readiness = cs.coreUpdater.v150UpgradeReadiness;
     const coreCompat = cs.coreUpdater.coreCompatibility;
+    const binaryInt = this.state.binaryIntegrity ?? this.binaryIntegrityGuard.getStatus();
+    const binaryIntegrityMismatch = binaryInt.status === 'mismatch';
+    const binaryIntegrityUnbaselined = binaryInt.status === 'unbaselined';
+    const binaryIntegrityVerified = binaryInt.status === 'verified';
     const unsupportedCoreDetected =
       cs.coreUpdater.status === 'unsupported_newer_core' ||
       coreCompat?.status === 'unsupported_newer_core' ||
       coreCompat?.status === 'prerelease_blocked';
     const binCheckStatus: PreFlightCheckItem['status'] =
+      binaryIntegrityMismatch ||
       cs.coreUpdater.status === 'mandatory_hard_fork' ||
       unsupportedCoreDetected ||
       sc.binaryInstaller.verificationStatus === 'hash_mismatch_aborted' ||
       cs.coreUpdater.daemonVersionSkewCritical === true ||
       (isLiveMainnet && v150Readiness?.severity === 'critical')
         ? 'fail'
-        : cs.coreUpdater.daemonVersionSkewDetected === true ||
+        : binaryIntegrityUnbaselined ||
+            cs.coreUpdater.daemonVersionSkewDetected === true ||
             (isLiveMainnet && v150Readiness?.upgradeRequired === true)
           ? 'warn'
           : 'pass';
-    const binCheckDetail =
-      sc.binaryInstaller.verificationStatus === 'hash_mismatch_aborted'
+    const integrityDetailSuffix = binaryIntegrityVerified
+      ? ` · Runtime SHA-256 verified (${binaryInt.manifestSealedWithDpapi ? 'DPAPI-sealed' : 'HMAC-authenticated'} baseline)`
+      : binaryIntegrityUnbaselined
+        ? ' · Runtime SHA-256 baseline not recorded yet (advisory — record baseline in PC & VPN Protection)'
+        : '';
+    const binCheckDetail = binaryIntegrityMismatch
+      ? `CRITICAL: Runtime binary integrity mismatch detected (${binaryInt.mismatchedFiles.join(', ') || 'binary-integrity-manifest.json'}) — sensitive Mainnet operations blocked until verified`
+      : sc.binaryInstaller.verificationStatus === 'hash_mismatch_aborted'
         ? 'SHA-256 mismatch detected — corrupted archive deleted; click Retry Download'
         : cs.coreUpdater.daemonVersionSkewWarning
           ? cs.coreUpdater.daemonVersionSkewWarning
@@ -2804,9 +3995,9 @@ export class OrchestratorEngine {
                 ? v150Readiness.detail
                 : isLiveMainnet
                   ? cs.coreUpdater.installedVersionVerifiedFromDisk
-                    ? `${sc.binaryInstaller.version} detected on disk (${cs.coreUpdater.supportedCoreRangeLabel}) · Verify archive SHA-256 via ml-poolops-watchdog.ps1 / GitHub Releases`
-                    : `${sc.binaryInstaller.version} compatibility baseline (${cs.coreUpdater.supportedCoreRangeLabel}) · Local binaries not detected in %LOCALAPPDATA%\\ML-PoolOps\\bin\\ yet`
-                  : `${sc.binaryInstaller.version} · Compatible (${cs.coreUpdater.supportedCoreRangeLabel}) · Target ${sc.binaryInstaller.targetDir}`;
+                    ? `${sc.binaryInstaller.version} detected on disk (${cs.coreUpdater.supportedCoreRangeLabel})${integrityDetailSuffix || ' · Verify archive SHA-256 via ml-poolops-watchdog.ps1 / GitHub Releases'}`
+                    : `${sc.binaryInstaller.version} compatibility baseline (${cs.coreUpdater.supportedCoreRangeLabel}) · Local binaries not detected in %LOCALAPPDATA%\\ML-PoolOps\\bin\\ yet${integrityDetailSuffix}`
+                  : `${sc.binaryInstaller.version} · Compatible (${cs.coreUpdater.supportedCoreRangeLabel}) · Target ${sc.binaryInstaller.targetDir}${integrityDetailSuffix}`;
     const checks: PreFlightCheckItem[] = [
       {
         id: 'bin-sha256',
@@ -2820,7 +4011,7 @@ export class OrchestratorEngine {
         id: 'chain-sync',
         label: 'Shared node-daemon 100% Synced',
         plainEnglish:
-          'Your PC runs one shared Mainnet chain database for all pools so disk usage stays low (~18.4 GB total).',
+          'Your PC runs one shared Mainnet chain database for all pools (disk footprint is measured directly from your chain data folder).',
         status: isLiveMainnet
           ? this.nodeDaemonReachable &&
             this.isInitialBlockDownload === false &&
@@ -2850,27 +4041,68 @@ export class OrchestratorEngine {
                       : `100.0% · Block #${this.state.sharedNodeDaemon.chainHeight.toLocaleString()} · Hot wallet unlocked`
           : `${this.state.sharedNodeDaemon.syncProgressPct.toFixed(1)}% · Block #${this.state.sharedNodeDaemon.chainHeight.toLocaleString()}`,
       },
-      {
-        id: 'ntp-clock',
-        label: 'System Clock Drift Guard (< 2.0s PoS Tolerance)',
-        plainEnglish:
-          'Checks Windows system time accuracy on startup and every 6 hours so Proof-of-Stake block slots are never missed due to clock drift > 2 seconds.',
-        status: this.state.safeguards.clockDrift.alertActive ? 'fail' : 'pass',
-        detail: `${this.state.safeguards.clockDrift.driftMs >= 0 ? '+' : ''}${this.state.safeguards.clockDrift.driftMs} ms (${this.state.safeguards.clockDrift.alertActive ? 'EXCEEDS 2s LIMIT — Sync Clock Now' : 'Healthy'})`,
-      },
-      {
-        id: 'peer-firewall',
-        label: 'P2P Peer Count (>= 4 Peers) & Windows Firewall Rule',
-        plainEnglish:
-          'Confirms your node has at least 4 active Mintlayer peers and that the Windows Firewall rule for node-daemon.exe (TCP 3031) is configured.',
-        status: this.state.safeguards.peerFirewall.peerWarningActive ? 'warn' : 'pass',
-        detail: `${this.state.safeguards.peerFirewall.activePeerCount} active peers · Firewall rule ${this.state.safeguards.peerFirewall.installerFirewallIncluded ? 'included in Windows installer' : 'needs check'}`,
-      },
+      (() => {
+        const cd = this.state.safeguards.clockDrift;
+        const clockStatus: PreFlightCheckItem['status'] = cd.alertActive
+          ? 'fail'
+          : cd.status === 'unknown' || cd.status === 'amber_drift_warning'
+            ? 'warn'
+            : 'pass';
+        const signedMs = `${cd.driftMs >= 0 ? '+' : ''}${cd.driftMs} ms`;
+        const clockDetail =
+          cd.status === 'unknown'
+            ? 'Unverified — awaiting live SNTP UDP/123 or w32tm measurement (fails closed offline)'
+            : cd.alertActive
+              ? `${signedMs} (EXCEEDS ${(cd.maxAllowedDriftMs / 1000).toFixed(1)}s PoS LIMIT — Sync Clock Now)`
+              : cd.status === 'amber_drift_warning'
+                ? `${signedMs} (Amber warning > ${cd.amberWarningThresholdMs ?? 500} ms · via ${cd.measurementMethod || 'sntp'})`
+                : `${signedMs} (Healthy · via ${cd.measurementMethod || 'sntp'})`;
+        return {
+          id: 'ntp-clock',
+          label: 'System Clock Drift Guard (< 1.5s PoS Tolerance)',
+          plainEnglish:
+            'Measures Windows system clock offset via RFC 4330 SNTP UDP/123 (with w32tm stripchart fallback) on startup and every 20 minutes so PoS block slots are never missed.',
+          status: clockStatus,
+          detail: clockDetail,
+        };
+      })(),
+      (() => {
+        const pf = this.state.safeguards.peerFirewall;
+        const fwStatus: PreFlightCheckItem['status'] =
+          pf.firewallRuleStatus === 'block_rule_detected'
+            ? 'fail'
+            : pf.peerWarningActive ||
+                pf.peerCountStale ||
+                pf.publicProfileWarning ||
+                pf.firewallRuleStatus !== 'verified'
+              ? 'warn'
+              : 'pass';
+        const fwLabel =
+          pf.firewallRuleStatus === 'verified'
+            ? 'verified (Allow TCP 3031)'
+            : pf.firewallRuleStatus === 'block_rule_detected'
+              ? 'BLOCK RULE DETECTED on TCP 3031'
+              : pf.firewallRuleStatus === 'needs_check'
+                ? 'not verified / needs setup'
+                : 'unverified';
+        const peerLabel = pf.peerCountStale
+          ? `${pf.activePeerCount} peers (stale RPC)`
+          : `${pf.activePeerCount} active peers`;
+        const profileNote = pf.publicProfileWarning ? ' · Public network profile active' : '';
+        return {
+          id: 'peer-firewall',
+          label: 'P2P Peer Count (>= 4 Peers) & Windows Firewall Rule',
+          plainEnglish:
+            'Confirms your node has at least 4 live Mintlayer peers and verifies an enabled Windows Firewall Allow rule for node-daemon.exe (TCP 3031).',
+          status: fwStatus,
+          detail: `${peerLabel} · Firewall rule ${fwLabel}${profileNote}`,
+        };
+      })(),
       {
         id: 'ssd-space',
         label: 'Free SSD Space (>= 15 GB Recommended · 5 GB Emergency Brake)',
         plainEnglish:
-          'Monitors free NVMe/SSD storage in real time. Warns below 15 GB and activates the Low-Disk Emergency Brake below 5 GB so Windows 11 never runs out of space.',
+          'Monitors free NVMe/SSD storage on the active chain data volume in real time. Warns below 15 GB and engages the Low-Disk Emergency Brake below 5 GB.',
         status:
           this.state.resourceGuard.lowDiskBrake.emergencyBrakeActive
             ? 'fail'
@@ -2879,16 +4111,56 @@ export class OrchestratorEngine {
               : 'pass',
         detail: `${this.state.resourceGuard.metrics.ssdFreeGb.toFixed(1)} GB free of ${this.state.resourceGuard.metrics.ssdTotalGb.toFixed(0)} GB (${this.state.resourceGuard.metrics.ssdLabel})`,
       },
-      {
-        id: 'sleep-defender',
-        label: 'Sleep Guard & Defender Exclusion',
-        plainEnglish:
-          'Keeps Windows 11 awake while staking and prevents Defender real-time scanning from locking chain DB files.',
-        status: this.state.watchdogConfig.keepPcAwakeWhileStaking ? 'pass' : 'warn',
-        detail: this.state.watchdogConfig.keepPcAwakeWhileStaking
-          ? 'SetThreadExecutionState active · Chain folder excluded'
-          : 'Sleep guard disabled — PC may sleep and miss blocks',
-      },
+      (() => {
+        const exposure = this.state.hostExposureAudit ?? this.state.safeguards.hostExposure;
+        const exposedSockets = exposure?.exposedRpcSockets ?? [];
+        const defStatus = exposure?.defenderExclusionStatus ?? 'unverified';
+        const netProfile = exposure?.activeNetworkProfile ?? 'Unknown';
+        const keepAwake = this.state.watchdogConfig.keepPcAwakeWhileStaking;
+        const powerBlockerActive = this.desktopRuntimeTelemetry.powerBlockerActive;
+
+        let status: PreFlightCheckItem['status'];
+        let detail: string;
+        if (exposedSockets.length > 0) {
+          status = 'fail';
+          detail = `CRITICAL: ${exposedSockets.length} non-loopback Mintlayer RPC listener(s) detected (${exposedSockets.map((s) => `${s.processName} ${s.localAddress}:${s.localPort}`).join(', ')}) — rebind RPC strictly to 127.0.0.1`;
+        } else {
+          const sleepPart = !keepAwake
+            ? 'Sleep guard disabled'
+            : powerBlockerActive === true
+              ? 'Desktop sleep guard active (powerSaveBlocker)'
+              : powerBlockerActive === false
+                ? 'Sleep guard enabled (idle while staking paused)'
+                : 'Sleep guard preference ON (awaiting desktop runtime confirmation)';
+          const defPart =
+            defStatus === 'verified'
+              ? 'Defender chain folder exclusion verified'
+              : defStatus === 'not_excluded'
+                ? 'Defender exclusion NOT configured for chain folder'
+                : 'Defender exclusion unverified — run elevated helper or audit';
+          const netPart =
+            netProfile === 'Public'
+              ? ' · Active network profile is Public (Private/Domain firewall rules skipped)'
+              : '';
+          status =
+            defStatus === 'verified' &&
+            keepAwake &&
+            powerBlockerActive === true &&
+            netProfile !== 'Public'
+              ? 'pass'
+              : 'warn';
+          detail = `${sleepPart} · ${defPart}${netPart}`;
+        }
+
+        return {
+          id: 'sleep-defender',
+          label: 'Host Exposure, Sleep Guard & Defender Exclusion',
+          plainEnglish:
+            'Verifies Mintlayer RPC sockets listen strictly on 127.0.0.1, reports real desktop sleep-guard enforcement, and checks Windows Defender chain-folder exclusions honestly without fabricating status.',
+          status,
+          detail,
+        };
+      })(),
       {
         id: 'bech32-addresses',
         label: 'Bech32 Main Wallet & Cold Decommission Addresses',
@@ -3154,7 +4426,67 @@ export class OrchestratorEngine {
         id: 'clock-drift',
         severity: 'critical',
         title: `PoS Clock Drift Exceeded (${(this.state.safeguards.clockDrift.driftMs / 1000).toFixed(2)}s)`,
-        detail: 'System clock exceeds Mintlayer ±2.0s PoS slot tolerance — resync Windows Time.',
+        detail: `System clock exceeds Mintlayer ±${(this.state.safeguards.clockDrift.maxAllowedDriftMs / 1000).toFixed(1)}s PoS slot tolerance — resync Windows Time.`,
+        targetTab: 'protection',
+      });
+    }
+    const exposedAnom = this.state.hostExposureAudit?.exposedRpcSockets ?? [];
+    if (exposedAnom.length > 0) {
+      anomalies.push({
+        id: 'exposed-rpc-socket',
+        severity: 'critical',
+        title: `Exposed Non-Loopback RPC Socket (${exposedAnom.length})`,
+        detail: exposedAnom
+          .map((s) => `${s.processName} listening on ${s.localAddress}:${s.localPort}`)
+          .join('; '),
+        targetTab: 'protection',
+      });
+    }
+    const vpnStatusAnom = this.state.vpnGuardStatus;
+    const vpnCfgAnom = this.state.vpnGuardConfig;
+    if (
+      vpnStatusAnom &&
+      (vpnStatusAnom.vpnLinkState === 'split_tunnel_leak' ||
+        vpnStatusAnom.stakingPausedByVpnGuard ||
+        (vpnCfgAnom?.requireVpnForStaking && !vpnStatusAnom.vpnDetected))
+    ) {
+      anomalies.push({
+        id: 'vpn-guard-alert',
+        severity: 'critical',
+        title:
+          vpnStatusAnom.vpnLinkState === 'split_tunnel_leak'
+            ? 'VPN Split-Tunnel Leak Detected'
+            : vpnStatusAnom.stakingPausedByVpnGuard
+              ? 'Staking Paused by VPN Guard (Manual Resume Required)'
+              : 'Required VPN Tunnel Not Detected',
+        detail:
+          vpnStatusAnom.summary ||
+          'Verify your VPN tunnel adapter and split-tunneling settings in PC & VPN Protection.',
+        targetTab: 'protection',
+      });
+    }
+    if (this.state.windowsUpdateGuard?.pendingReboot) {
+      anomalies.push({
+        id: 'windows-reboot-pending',
+        severity: 'warning',
+        title: 'Windows Update Reboot Pending',
+        detail:
+          this.state.windowsUpdateGuard.summary ||
+          'Windows Update has queued a reboot; Mainnet hot wallet will require manual unlock after restart.',
+        targetTab: 'protection',
+      });
+    }
+    if (
+      this.state.upsPower &&
+      (this.state.upsPower.powerSource === 'battery' || this.state.upsPower.powerSource === 'ups')
+    ) {
+      anomalies.push({
+        id: 'power-on-battery',
+        severity: this.state.upsPower.quiesceTriggered ? 'critical' : 'warning',
+        title: `Host Running on ${this.state.upsPower.powerSource.toUpperCase()} Power${this.state.upsPower.batteryPercent !== null ? ` (${this.state.upsPower.batteryPercent}%)` : ''}`,
+        detail: this.state.upsPower.quiesceTriggered
+          ? 'Critical battery/UPS threshold reached — graceful daemon quiesce triggered.'
+          : `Monitoring battery/UPS threshold (${this.state.upsPower.criticalPowerThresholdPct}%) for safe graceful quiesce.`,
         targetTab: 'protection',
       });
     }
@@ -3457,6 +4789,7 @@ export class OrchestratorEngine {
   }
 
   public dispose(): void {
+    this.disposed = true;
     if (this.tickHandle !== null) {
       clearInterval(this.tickHandle);
       this.tickHandle = null;
@@ -3464,6 +4797,42 @@ export class OrchestratorEngine {
     if (this.mainnetLoopHandle !== null) {
       clearInterval(this.mainnetLoopHandle);
       this.mainnetLoopHandle = null;
+    }
+    if (this.startupProbesTimer !== null) {
+      clearTimeout(this.startupProbesTimer);
+      this.startupProbesTimer = null;
+    }
+    if (this.upsPowerPollTimer !== null) {
+      clearTimeout(this.upsPowerPollTimer);
+      this.upsPowerPollTimer = null;
+    }
+    if (this.windowsUpdatePollTimer !== null) {
+      clearInterval(this.windowsUpdatePollTimer);
+      this.windowsUpdatePollTimer = null;
+    }
+    if (this.hostExposurePollTimer !== null) {
+      clearInterval(this.hostExposurePollTimer);
+      this.hostExposurePollTimer = null;
+    }
+    if (this.thermalGuardPollTimer !== null) {
+      clearInterval(this.thermalGuardPollTimer);
+      this.thermalGuardPollTimer = null;
+    }
+    if (this.ransomwareCanaryPollTimer !== null) {
+      clearInterval(this.ransomwareCanaryPollTimer);
+      this.ransomwareCanaryPollTimer = null;
+    }
+    if (this.ssdSmartPollTimer !== null) {
+      clearInterval(this.ssdSmartPollTimer);
+      this.ssdSmartPollTimer = null;
+    }
+    if (this.binaryIntegrityPollTimer !== null) {
+      clearInterval(this.binaryIntegrityPollTimer);
+      this.binaryIntegrityPollTimer = null;
+    }
+    if (this.backupGuardPollTimer !== null) {
+      clearInterval(this.backupGuardPollTimer);
+      this.backupGuardPollTimer = null;
     }
     if (this.recoveryTimer !== null) {
       clearTimeout(this.recoveryTimer);
@@ -3473,6 +4842,7 @@ export class OrchestratorEngine {
       clearTimeout(this.vpnRecoveryTimer);
       this.vpnRecoveryTimer = null;
     }
+    this.vpnNetworkGuard.dispose();
     this.fullStackUpdateEngine.dispose();
     this.startupController.dispose();
     this.configUpdateEngine.dispose();
@@ -3481,23 +4851,243 @@ export class OrchestratorEngine {
     this.vaultCrypto.dispose();
   }
 
+  /**
+   * Executes a genuine ordered daemon quiesce on Live Mainnet:
+   *   1. `staking_stop` on local wallet-rpc-daemon (Account 0)
+   *   2. `wallet_close` on local wallet-rpc-daemon (flushes wallet SQLite cleanly)
+   *   3. `node_shutdown` on local node-daemon (IBD-safe graceful LMDB flush)
+   * Never fabricates daemon-stopped booleans when RPC calls fail or daemons are unreachable.
+   */
+  public async executeGracefulDaemonStop(reason: string): Promise<{
+    ok: boolean;
+    stakingStoppedViaRpc: boolean;
+    walletClosedViaRpc: boolean;
+    nodeShutdownViaRpc: boolean;
+    daemonsActuallyStopped: boolean;
+    walletStoppedFirstAt: string | null;
+    nodeStoppedSecondAt: string | null;
+    warnings: string[];
+  }> {
+    const warnings: string[] = [];
+    const drain = await this.awaitMainnetTxMutexWithTimeout(5_000);
+    if (!drain.drained) {
+      warnings.push('An in-flight Mainnet RPC transaction did not finish within 5s before quiesce.');
+    }
+
+    if (this.state.mode !== 'mainnet') {
+      const t1 = new Date().toISOString();
+      const t2 = new Date().toISOString();
+      this.appendLog(
+        'lifecycle',
+        `Simulated daemon quiesce recorded (${reason})`,
+        'Simulation Mode active — no live node-daemon or wallet-rpc-daemon RPC shutdown was sent.',
+        'info'
+      );
+      return {
+        ok: true,
+        stakingStoppedViaRpc: false,
+        walletClosedViaRpc: false,
+        nodeShutdownViaRpc: false,
+        daemonsActuallyStopped: true,
+        walletStoppedFirstAt: t1,
+        nodeStoppedSecondAt: t2,
+        warnings,
+      };
+    }
+
+    let stakingStoppedViaRpc = false;
+    let walletClosedViaRpc = false;
+    let nodeShutdownViaRpc = false;
+    let walletStoppedFirstAt: string | null = null;
+    let nodeStoppedSecondAt: string | null = null;
+
+    // 1. Stop staking on Account 0 first
+    const stopStakingRpc = await this.callLocalMintlayerRpc(
+      'wallet',
+      'staking_stop',
+      { account: 0 },
+      3_000
+    );
+    if (stopStakingRpc.ok) {
+      stakingStoppedViaRpc = true;
+      this.operatorPausedMainnetStaking = true;
+      this.state.liveDaemonWallet.stakingStatus = 'paused';
+      for (const p of this.state.pools) {
+        if (p.state === 'STAKING_ACTIVE' || p.state === 'OVERSATURATED_HOLD') {
+          p.state = 'PAUSED_MAINTENANCE';
+        }
+      }
+      this.userDataStore.saveMainnetPools(this.state.pools);
+    } else {
+      warnings.push(
+        `wallet-rpc-daemon staking_stop did not confirm: ${stopStakingRpc.error || 'unreachable'}`
+      );
+    }
+
+    // 2. Close hot wallet cleanly before stopping node-daemon
+    const closeWalletRpc = await this.callLocalMintlayerRpc('wallet', 'wallet_close', [], 3_000);
+    if (closeWalletRpc.ok) {
+      walletClosedViaRpc = true;
+      this.state.liveDaemonWallet.walletOpen = false;
+      this.state.liveDaemonWallet.stakingStatus = 'paused';
+    } else {
+      warnings.push(
+        `wallet-rpc-daemon wallet_close did not confirm: ${closeWalletRpc.error || 'unreachable'}`
+      );
+    }
+    if (stakingStoppedViaRpc || walletClosedViaRpc) {
+      walletStoppedFirstAt = new Date().toISOString();
+    }
+
+    // 3. Request IBD-safe graceful shutdown of node-daemon
+    const nodeStopRpc = await this.callLocalMintlayerRpc('node', 'node_shutdown', [], 3_000);
+    if (nodeStopRpc.ok) {
+      nodeShutdownViaRpc = true;
+      nodeStoppedSecondAt = new Date().toISOString();
+      this.nodeDaemonReachable = false;
+    } else {
+      warnings.push(
+        `node-daemon node_shutdown did not confirm: ${nodeStopRpc.error || 'unreachable'}`
+      );
+    }
+
+    const daemonsActuallyStopped =
+      nodeShutdownViaRpc && (stakingStoppedViaRpc || walletClosedViaRpc);
+
+    this.persistLocalUserProfile();
+    this.appendLog(
+      'lifecycle',
+      daemonsActuallyStopped
+        ? `Graceful Daemon Stop confirmed via RPC (${reason})`
+        : `Graceful Daemon Stop partially confirmed (${reason})`,
+      `staking_stop=${stakingStoppedViaRpc} · wallet_close=${walletClosedViaRpc} · node_shutdown=${nodeShutdownViaRpc}${warnings.length > 0 ? ` · ${warnings.join('; ')}` : ''}`,
+      daemonsActuallyStopped ? 'success' : 'warning',
+      nodeShutdownViaRpc ? 'node_shutdown' : 'staking_stop'
+    );
+
+    return {
+      ok: daemonsActuallyStopped,
+      stakingStoppedViaRpc,
+      walletClosedViaRpc,
+      nodeShutdownViaRpc,
+      daemonsActuallyStopped,
+      walletStoppedFirstAt,
+      nodeStoppedSecondAt,
+      warnings,
+    };
+  }
+
+  /**
+   * Honest Desktop Safe Shutdown (C2, M16):
+   * - Always awaits active `mainnetTxMutex` (bounded timeout) and flushes persisted profile/pools.
+   * - `hud_only`: closes HUD & timers cleanly while truthfully reporting daemons keep running.
+   * - `stop_staking_and_daemons`: genuinely calls `staking_stop` -> `wallet_close` -> `node_shutdown`
+   *   via local 127.0.0.1 RPC on Live Mainnet and reports exact verified booleans.
+   */
+  public async executeGracefulShutdown(
+    mode: ShutdownMode = 'hud_only'
+  ): Promise<SafeShutdownResult> {
+    const resolvedMode: ShutdownMode =
+      mode === 'stop_staking_and_daemons' ? 'stop_staking_and_daemons' : 'hud_only';
+    const warnings: string[] = [];
+
+    const mutexDrain = await this.awaitMainnetTxMutexWithTimeout(5_000);
+    if (!mutexDrain.drained) {
+      warnings.push('In-flight Mainnet RPC transaction exceeded 5s shutdown drain window.');
+    }
+
+    // Flush persisted local profile and Mainnet pools before stopping timers
+    try {
+      this.persistLocalUserProfile();
+      if (this.state.mode === 'mainnet') {
+        this.userDataStore.saveMainnetPools(this.state.pools);
+      }
+    } catch {
+      warnings.push('Unable to flush local user profile during shutdown.');
+    }
+
+    if (resolvedMode === 'hud_only') {
+      const rec = this.startupController.recordCleanShutdown({
+        mode: 'hud_only',
+        daemonsActuallyStopped: false,
+        stakingStoppedViaRpc: false,
+        nodeShutdownViaRpc: false,
+      });
+      this.dispose();
+      return {
+        ok: true,
+        mode: 'hud_only',
+        daemonsActuallyStopped: false,
+        stakingStoppedViaRpc: false,
+        nodeShutdownViaRpc: false,
+        walletStoppedFirstAt: null,
+        nodeStoppedSecondAt: null,
+        verifiedCleanFlush: false,
+        shutdownAt: rec.shutdownAt,
+        timersDisposed: true,
+        summary: rec.summary,
+        ...(warnings.length > 0 ? { warnings } : {}),
+      };
+    }
+
+    const stopRes = await this.executeGracefulDaemonStop(
+      'Desktop Safe Quit (Stop Staking & Daemons)'
+    );
+    warnings.push(...stopRes.warnings);
+
+    const rec = this.startupController.recordCleanShutdown({
+      mode: 'stop_staking_and_daemons',
+      daemonsActuallyStopped: stopRes.daemonsActuallyStopped,
+      stakingStoppedViaRpc: stopRes.stakingStoppedViaRpc,
+      nodeShutdownViaRpc: stopRes.nodeShutdownViaRpc,
+      walletStoppedFirstAt: stopRes.walletStoppedFirstAt,
+      nodeStoppedSecondAt: stopRes.nodeStoppedSecondAt,
+      error: !stopRes.daemonsActuallyStopped && warnings.length > 0 ? warnings[0] : undefined,
+    });
+    this.dispose();
+
+    return {
+      ok: stopRes.ok,
+      mode: 'stop_staking_and_daemons',
+      daemonsActuallyStopped: rec.daemonsActuallyStopped,
+      stakingStoppedViaRpc: rec.stakingStoppedViaRpc,
+      nodeShutdownViaRpc: rec.nodeShutdownViaRpc,
+      walletStoppedFirstAt: rec.walletStoppedFirstAt,
+      nodeStoppedSecondAt: rec.nodeStoppedSecondAt,
+      verifiedCleanFlush: rec.verifiedCleanFlush,
+      shutdownAt: rec.shutdownAt,
+      timersDisposed: true,
+      summary: rec.summary,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
+  }
+
   public prepareGracefulShutdown(): {
     shutdownAt: string;
     shutdownOrder: ['wallet-rpc-daemon', 'node-daemon'];
     timersDisposed: boolean;
-    walletStoppedFirstAt: string;
-    nodeStoppedSecondAt: string;
+    walletStoppedFirstAt: string | null;
+    nodeStoppedSecondAt: string | null;
     verifiedCleanFlush: boolean;
+    daemonsActuallyStopped: boolean;
+    summary: string;
   } {
-    const shutdownRecord = this.startupController.prepareGracefulShutdown();
+    const rec = this.startupController.recordCleanShutdown({
+      mode: 'hud_only',
+      daemonsActuallyStopped: false,
+      stakingStoppedViaRpc: false,
+      nodeShutdownViaRpc: false,
+    });
     this.dispose();
     return {
-      shutdownAt: shutdownRecord.nodeStoppedSecondAt,
+      shutdownAt: rec.shutdownAt,
       shutdownOrder: ['wallet-rpc-daemon', 'node-daemon'],
       timersDisposed: true,
-      walletStoppedFirstAt: shutdownRecord.walletStoppedFirstAt,
-      nodeStoppedSecondAt: shutdownRecord.nodeStoppedSecondAt,
-      verifiedCleanFlush: shutdownRecord.verifiedCleanFlush,
+      walletStoppedFirstAt: rec.walletStoppedFirstAt,
+      nodeStoppedSecondAt: rec.nodeStoppedSecondAt,
+      verifiedCleanFlush: rec.verifiedCleanFlush,
+      daemonsActuallyStopped: rec.daemonsActuallyStopped,
+      summary: rec.summary,
     };
   }
 
@@ -3944,6 +5534,30 @@ export class OrchestratorEngine {
           'Autonomous background Mainnet staking_create_pool is disabled by safety policy. Click "Launch Ready Pool" or use confirmed POST /api/mainnet/create-pool to deploy Mainnet pools.',
       };
     }
+    if (this.state.mode === 'mainnet') {
+      const gateEpoch = this.modeEpoch;
+      const integrityGate = await this.binaryIntegrityGuard.assertPreOpIntegrity(
+        'launchReadyPools'
+      );
+      this.state.binaryIntegrity = integrityGate.status;
+      if (!integrityGate.allowed) {
+        this.recomputeDerivedState();
+        return {
+          ok: false,
+          spawnedCount: 0,
+          error:
+            integrityGate.reason ||
+            'Blocked Mainnet pool launch due to runtime binary integrity mismatch.',
+        };
+      }
+      if (this.state.mode !== 'mainnet' || this.modeEpoch !== gateEpoch) {
+        return {
+          ok: false,
+          spawnedCount: 0,
+          error: 'Mode changed during Mainnet pre-launch verification.',
+        };
+      }
+    }
     const rs = this.state.rewardStrategy;
     const cfg = this.state.globalConfig;
     const minFloor = this.getMinLaunchThresholdMl();
@@ -4128,6 +5742,11 @@ export class OrchestratorEngine {
             createRpc.result,
             creationTxId
           );
+          this.walletSpendCanaryGuard.recordKnownOutboundSpend(
+            MIN_PLEDGE_ML + (actualCreateFeeMl > 0 ? actualCreateFeeMl : 0),
+            `staking_create_pool (Pool #${nextNum})`,
+            creationTxId || null
+          );
           const realPoolId = await this.resolveNewPoolIdAfterCreate(createRpc.result, existingPoolIds);
 
           const newPool = this.createMainnetPoolObject({
@@ -4294,6 +5913,22 @@ export class OrchestratorEngine {
           ok: false,
           createdCount: 0,
           error: 'Explicit Mainnet pool creation is only available in Live Mainnet mode.',
+          state: this.getState(),
+        };
+      }
+
+      const integrityGate = await this.binaryIntegrityGuard.assertPreOpIntegrity(
+        'createMainnetPoolConfirmed'
+      );
+      this.state.binaryIntegrity = integrityGate.status;
+      if (!integrityGate.allowed) {
+        this.recomputeDerivedState();
+        return {
+          ok: false,
+          createdCount: 0,
+          error:
+            integrityGate.reason ||
+            'Blocked Mainnet pool creation due to runtime binary integrity mismatch.',
           state: this.getState(),
         };
       }
@@ -4513,6 +6148,11 @@ export class OrchestratorEngine {
           const actualCreateFeeMl = await this.resolveActualMainnetTxFeeMl(
             createRpc.result,
             creationTxId
+          );
+          this.walletSpendCanaryGuard.recordKnownOutboundSpend(
+            pledgeMl + (actualCreateFeeMl > 0 ? actualCreateFeeMl : 0),
+            `createMainnetPoolConfirmed (Pool #${nextNum})`,
+            creationTxId || null
           );
           const resolvedPoolId = await this.resolveNewPoolIdAfterCreate(createRpc.result, existingPoolIds);
 
@@ -4781,6 +6421,13 @@ export class OrchestratorEngine {
           (sweepRpc.result as Record<string, unknown> | undefined)?.tx_id || ''
         ).trim();
         const actualSweepFeeMl = await this.resolveActualMainnetTxFeeMl(sweepRpc.result, sweepTxId);
+        if (actualSweepFeeMl > 0) {
+          this.walletSpendCanaryGuard.recordKnownOutboundSpend(
+            actualSweepFeeMl,
+            `staking_sweep_delegation fee (${pool.label})`,
+            sweepTxId || null
+          );
+        }
         recordCompletedSelfDelegationSweep(sweepTxId, actualSweepFeeMl);
         this.userDataStore.saveMainnetPools(this.state.pools);
       }
@@ -4806,6 +6453,13 @@ export class OrchestratorEngine {
         (decommRpc.result as Record<string, unknown> | undefined)?.tx_id || ''
       ).trim();
       actualDecommFeeMl = await this.resolveActualMainnetTxFeeMl(decommRpc.result, decommTxId);
+      if (actualDecommFeeMl > 0) {
+        this.walletSpendCanaryGuard.recordKnownOutboundSpend(
+          actualDecommFeeMl,
+          `staking_decommission_pool fee (${pool.label})`,
+          decommTxId || null
+        );
+      }
     }
 
     // Step 1 (Simulation / fallback): Record self-delegation withdrawal if not already recorded above
@@ -4888,11 +6542,9 @@ export class OrchestratorEngine {
         clearTimeout(this.vpnRecoveryTimer);
         this.vpnRecoveryTimer = null;
       }
-      const wcfg = this.state.watchdogConfig;
-      this.state.watchdogStatus.pcWatchdogState =
-        wcfg.autoResumeAfterReboot && wcfg.keepPcAwakeWhileStaking ? 'protected' : 'disabled';
-      this.state.watchdogStatus.vpnLinkState = wcfg.expressVpnDropGuard ? 'stable' : 'disabled';
+      this.activeWatchdogSimDrill = { reboot: false, vpn: false };
       this.state.watchdogStatus.indexerBackoffSeconds = 0;
+      this.syncWatchdogDerivedStatus();
 
       if (this.pcResourceGuard.getState().metrics.telemetrySource === 'drill_override') {
         this.pcResourceGuard.triggerDrill('normal');
@@ -5028,6 +6680,10 @@ export class OrchestratorEngine {
       this.state.rewardStrategy.pendingUnlockedSweepMl = 0;
       this.state.sharedNodeDaemon.chainHeight = this.state.simBlockHeight;
       this.state.watchdogStatus.peerCount = 14;
+      this.peerCountStaleFromRpc = false;
+      this.peerCountRpcError = null;
+      this.safeguards.getState().peerFirewall.peerCountStale = false;
+      this.safeguards.getState().peerFirewall.peerCountError = null;
       this.state.globalConfig.targetPoolCount = Math.max(
         1,
         this.state.pools.filter((p) => p.state !== 'SWEPT_COMPLETE').length
@@ -5750,6 +7406,11 @@ export class OrchestratorEngine {
                 return { ok: false, error: 'wallet-rpc-daemon did not return a valid mdelg1... delegation_id.' };
               }
               // Immediately persist delegationId + pending target BEFORE staking so retries never create orphan delegations
+              this.walletSpendCanaryGuard.recordKnownOutboundSpend(
+                ESTIMATED_NETWORK_FEE_ML,
+                `delegation_create fee (${pool.label})`,
+                String((delgCreateRpc.result as Record<string, unknown> | undefined)?.tx_id || '').trim() || null
+              );
               pool.selfDelegation.delegationId = delegationId;
               pool.pendingSelfDelegationTargetMl = deltaMl;
               const existingIds = new Set(pool.allDelegationIds || []);
@@ -5771,6 +7432,11 @@ export class OrchestratorEngine {
             if (!stakeRpc.ok) {
               pool.pendingSelfDelegationTargetMl = deltaMl;
               if (/timed out|timeout|abort|socket|econnreset/i.test(stakeRpc.error || '')) {
+                this.walletSpendCanaryGuard.recordKnownOutboundSpend(
+                  deltaMl + ESTIMATED_NETWORK_FEE_ML,
+                  `delegation_stake timeout-pending (${pool.label})`,
+                  null
+                );
                 this.pendingSelfDelegationTxByPool.set(pool.poolAddress, {
                   delegationId,
                   txId: null,
@@ -5791,6 +7457,11 @@ export class OrchestratorEngine {
               null;
             const actualStakeFeeMl = await this.resolveActualMainnetTxFeeMl(
               stakeRpc.result,
+              stakeTxId
+            );
+            this.walletSpendCanaryGuard.recordKnownOutboundSpend(
+              deltaMl + (actualStakeFeeMl > 0 ? actualStakeFeeMl : 0),
+              `delegation_stake (${pool.label})`,
               stakeTxId
             );
             this.pendingSelfDelegationTxByPool.set(pool.poolAddress, {
@@ -5939,6 +7610,15 @@ export class OrchestratorEngine {
           return { ok: false, error: 'Pool is not currently paused.' };
         }
         if (this.state.mode === 'mainnet') {
+          const vpnBlock = this.vpnNetworkGuard.isStakingBlockedByVpnPolicy();
+          if (vpnBlock.blocked) {
+            return {
+              ok: false,
+              error:
+                vpnBlock.reason ||
+                'VPN Guard is blocking staking resume until VPN tunnel health is confirmed.',
+            };
+          }
           return await this.withMainnetTxLock(async () => {
             const rpc = await this.callLocalMintlayerRpc('wallet', 'staking_start', { account: 0 });
             if (!rpc.ok) {
@@ -5953,6 +7633,7 @@ export class OrchestratorEngine {
               return { ok: false, error: rpc.error };
             }
             this.operatorPausedMainnetStaking = false;
+            this.stakingPausedByVpnGuardLocally = false;
             this.state.liveDaemonWallet.stakingStatus = 'staking';
             let resumedCount = 0;
             for (const p of this.state.pools) {
@@ -6086,6 +7767,13 @@ export class OrchestratorEngine {
               rpc.result,
               realTxId
             );
+            if (actualHarvestFeeMl > 0) {
+              this.walletSpendCanaryGuard.recordKnownOutboundSpend(
+                actualHarvestFeeMl,
+                `delegation_withdraw fee (${pool.label})`,
+                realTxId || null
+              );
+            }
             pool.selfDelegation.totalHarvestedMl = atomsToMlNumberFloor(
               mlToAtomsFloor(pool.selfDelegation.totalHarvestedMl) + harvestAtoms,
               6
@@ -6300,6 +7988,7 @@ export class OrchestratorEngine {
     this.state.vault.spotCheckIndices = this.vaultCrypto.getSpotCheckIndices();
     this.state.vault.backupExported = false;
     this.state.vault.spotCheckVerified = false;
+    this.backupGuard.hydratePersistedConfig(undefined, null);
     this.recomputeDerivedState();
     this.persistLocalUserProfile();
     this.state.vault.lastIntegrityReport = this.vaultCrypto.verifyLocalVaultIntegrity(
@@ -6323,6 +8012,16 @@ export class OrchestratorEngine {
       this.state.vault.encryptedAtRestPathDisplay
     );
     this.state.vault.lastIntegrityReport = report;
+    this.fullStackUpdateEngine.markPreservedAssetsVerified(report.verified, {
+      vault: report.verified,
+      pools: true,
+      addresses: Boolean(
+        this.state.vault.mainWalletDepositAddress.trim() &&
+          this.state.vault.coldDecommissionAddress.trim()
+      ),
+      auditLogs: true,
+      settings: this.userDataStore.isOutsideAppDir,
+    });
     this.appendLog(
       'security',
       report.verified
@@ -6425,6 +8124,8 @@ export class OrchestratorEngine {
     for (const k of this.state.vault.keys) {
       if (k.storedLocally) k.exportedAt = now;
     }
+    const backupCtx = this.collectBackupGuardPortfolioContext();
+    this.backupGuard.recordVaultBackupExport(backupCtx.activePoolCount, backupCtx.coldAddresses);
     this.appendLog(
       'security',
       'Encrypted .mlvault backup exported with SHA-256 verification',
@@ -6480,17 +8181,8 @@ export class OrchestratorEngine {
     };
 
     const cfg = this.state.watchdogConfig;
-    this.state.watchdogStatus.pcWatchdogState =
-      cfg.autoResumeAfterReboot && cfg.keepPcAwakeWhileStaking ? 'protected' : 'disabled';
-    this.state.watchdogStatus.pcWatchdogTip =
-      this.state.watchdogStatus.pcWatchdogState === 'protected'
-        ? 'Windows 11 startup task active & idle sleep blocked via SetThreadExecutionState.'
-        : 'Enable both Auto-Resume and Keep PC Awake to prevent missed blocks during Windows updates or idle sleep.';
-
-    this.state.watchdogStatus.vpnLinkState = cfg.expressVpnDropGuard ? 'stable' : 'disabled';
-    this.state.watchdogStatus.vpnLinkTip = cfg.expressVpnDropGuard
-      ? `Local RPC strictly bound to 127.0.0.1 (safe with any Windows 11 VPN kill switch). ${this.state.watchdogStatus.peerCount} peers connected.`
-      : 'VPN Drop Guard (Any VPN) is disabled — VPN tunnel switches may leave node peers disconnected.';
+    this.hudSecurityConfig.closeToTrayOnClose = cfg.minimizeToTrayOnClose;
+    this.syncWatchdogDerivedStatus();
 
     this.recomputeDerivedState();
     this.persistLocalUserProfile();
@@ -6505,6 +8197,7 @@ export class OrchestratorEngine {
   public triggerResilienceDrill(drill: 'windows_reboot' | 'vpn_drop' | 'expressvpn_drop'): void {
     if (drill === 'windows_reboot') {
       if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
+      this.activeWatchdogSimDrill.reboot = true;
       this.state.watchdogStatus.pcWatchdogState = 'recovering';
       this.state.watchdogStatus.pcWatchdogTip =
         'Simulated Windows 11 Update reboot in progress — Task Scheduler restarting shared node-daemon & resuming pools...';
@@ -6516,48 +8209,45 @@ export class OrchestratorEngine {
       );
 
       this.recoveryTimer = setTimeout(() => {
+        this.recoveryTimer = null;
+        this.activeWatchdogSimDrill.reboot = false;
         const now = new Date().toISOString();
-        this.state.watchdogStatus.pcWatchdogState = this.state.watchdogConfig.autoResumeAfterReboot
-          ? 'protected'
-          : 'disabled';
-        this.state.watchdogStatus.pcWatchdogTip =
-          'Reboot recovery complete — shared node-daemon re-synced and all staking pools automatically resumed.';
         this.state.watchdogStatus.lastRebootRecoveryAt = now;
+        this.syncWatchdogDerivedStatus();
         this.appendLog(
           'watchdog',
           'Auto-Resume after Windows 11 reboot succeeded (0 pools lost)',
-          'SetThreadExecutionState sleep guard re-acquired and active staking restored automatically.',
+          'Simulated reboot recovery completed and watchdog returned to live status.',
           'success'
         );
       }, 4500);
     } else {
       if (this.vpnRecoveryTimer) clearTimeout(this.vpnRecoveryTimer);
+      this.activeWatchdogSimDrill.vpn = true;
       this.state.watchdogStatus.vpnLinkState = 'reconnecting';
       this.state.watchdogStatus.peerCount = 2;
       this.state.watchdogStatus.indexerBackoffSeconds = 4;
       this.state.watchdogStatus.vpnLinkTip =
-        'VPN tunnel reconnect detected — 127.0.0.1 local RPC stayed online across VPN kill switch; reconnecting Mintlayer P2P peers...';
+        'Simulated VPN tunnel reconnect — 127.0.0.1 local RPC stayed online across VPN kill switch; reconnecting Mintlayer P2P peers...';
       this.appendLog(
         'watchdog',
         'Drill: VPN server switch / tunnel drop simulated (Any VPN)',
-        'Local HUD <-> wallet-rpc-daemon (127.0.0.1 loopback) remained uninterrupted during VPN kill switch / tunnel switch. Triggering node-daemon peer reconnect + 4s indexer retry backoff.',
+        'Local HUD <-> wallet-rpc-daemon (127.0.0.1 loopback) remained uninterrupted during simulated VPN kill switch / tunnel switch. Triggering peer reconnect + 4s indexer retry backoff.',
         'warning'
       );
 
       this.vpnRecoveryTimer = setTimeout(() => {
+        this.vpnRecoveryTimer = null;
+        this.activeWatchdogSimDrill.vpn = false;
         const now = new Date().toISOString();
-        this.state.watchdogStatus.vpnLinkState = this.state.watchdogConfig.expressVpnDropGuard
-          ? 'stable'
-          : 'disabled';
         this.state.watchdogStatus.peerCount = 15;
         this.state.watchdogStatus.indexerBackoffSeconds = 0;
         this.state.watchdogStatus.lastVpnRecoveryAt = now;
-        this.state.watchdogStatus.vpnLinkTip =
-          'VPN link recovered — 15 Mintlayer peers reconnected with zero local 127.0.0.1 IPC interruption.';
+        this.syncWatchdogDerivedStatus();
         this.appendLog(
           'watchdog',
-          'VPN Drop Guard (Any VPN) restored 15 Mintlayer P2P peers automatically',
-          'Zero missed IPC calls on 127.0.0.1 loopback interface across VPN tunnel recovery.',
+          'VPN Drop Guard simulation drill completed (15 simulated peers restored)',
+          'Zero missed IPC calls on 127.0.0.1 loopback interface; returned to live VPN Guard telemetry.',
           'success'
         );
       }, 4500);
@@ -6919,6 +8609,22 @@ export class OrchestratorEngine {
   }): Promise<{ ok: boolean; error?: string; state: OrchestratorState }> {
     const targetPath = this.state.liveDaemonWallet.managedWalletPath;
     const pass = typeof opts.password === 'string' && opts.password.length > 0 ? opts.password : null;
+    if (pass) {
+      const integrityGate = await this.binaryIntegrityGuard.assertPreOpIntegrity(
+        'openDaemonHotWallet'
+      );
+      this.state.binaryIntegrity = integrityGate.status;
+      if (!integrityGate.allowed) {
+        this.recomputeDerivedState();
+        return {
+          ok: false,
+          error:
+            integrityGate.reason ||
+            'Blocked opening and unlocking hot wallet due to runtime binary integrity mismatch.',
+          state: this.getState(),
+        };
+      }
+    }
     const openRpc = await this.callLocalMintlayerRpc('wallet', 'wallet_open', {
       path: targetPath,
       password: pass,
@@ -6955,6 +8661,20 @@ export class OrchestratorEngine {
     const rawPass = typeof password === 'string' ? password : '';
     if (!rawPass) {
       return { ok: false, error: 'Wallet password is required to unlock private keys.', state: this.getState() };
+    }
+    const integrityGate = await this.binaryIntegrityGuard.assertPreOpIntegrity(
+      'unlockDaemonHotWallet'
+    );
+    this.state.binaryIntegrity = integrityGate.status;
+    if (!integrityGate.allowed) {
+      this.recomputeDerivedState();
+      return {
+        ok: false,
+        error:
+          integrityGate.reason ||
+          'Blocked wallet unlock due to runtime binary integrity mismatch.',
+        state: this.getState(),
+      };
     }
     const rpc = await this.callLocalMintlayerRpc('wallet', 'wallet_unlock_private_keys', {
       password: rawPass,
@@ -7237,6 +8957,11 @@ export class OrchestratorEngine {
       if (!realDelegationId || !validateMintlayerAddress(realDelegationId, ['mdelg']).valid) {
         return false;
       }
+      this.walletSpendCanaryGuard.recordKnownOutboundSpend(
+        ESTIMATED_NETWORK_FEE_ML,
+        `delegation_create fee (${pool.label})`,
+        String((delgCreateRpc.result as Record<string, unknown> | undefined)?.tx_id || '').trim() || null
+      );
       pool.selfDelegation.delegationId = realDelegationId;
       const existingIds = new Set(pool.allDelegationIds || []);
       existingIds.add(realDelegationId);
@@ -7339,6 +9064,11 @@ export class OrchestratorEngine {
     if (this.state.mode !== 'mainnet' || this.modeEpoch !== epoch) return false;
     if (!stakeRpc.ok) {
       if (/timed out|timeout|abort|socket|econnreset/i.test(stakeRpc.error || '')) {
+        this.walletSpendCanaryGuard.recordKnownOutboundSpend(
+          stakeMlFloored + ESTIMATED_NETWORK_FEE_ML,
+          `delegation_stake timeout-pending (${pool.label})`,
+          null
+        );
         this.pendingSelfDelegationTxByPool.set(pool.poolAddress, {
           delegationId: pool.selfDelegation.delegationId,
           txId: null,
@@ -7362,6 +9092,11 @@ export class OrchestratorEngine {
     const stakeTxId =
       String((stakeRpc.result as Record<string, unknown> | undefined)?.tx_id || '').trim() || null;
     const actualStakeFeeMl = await this.resolveActualMainnetTxFeeMl(stakeRpc.result, stakeTxId);
+    this.walletSpendCanaryGuard.recordKnownOutboundSpend(
+      stakeMlFloored + (actualStakeFeeMl > 0 ? actualStakeFeeMl : 0),
+      `delegation_stake (${pool.label})`,
+      stakeTxId
+    );
     this.pendingSelfDelegationTxByPool.set(pool.poolAddress, {
       delegationId: pool.selfDelegation.delegationId,
       txId: stakeTxId,
@@ -7397,6 +9132,16 @@ export class OrchestratorEngine {
 
   private async ensureMainnetStakingStarted(): Promise<boolean> {
     if (this.operatorPausedMainnetStaking) {
+      return false;
+    }
+    const vpnBlock = this.vpnNetworkGuard.isStakingBlockedByVpnPolicy();
+    if (vpnBlock.blocked) {
+      this.appendLog(
+        'watchdog',
+        'Blocked automatic Mainnet staking_start (VPN Guard policy active)',
+        vpnBlock.reason || 'VPN tunnel is required before starting staking.',
+        'warning'
+      );
       return false;
     }
     const startRpc = await this.callLocalMintlayerRpc('wallet', 'staking_start', { account: 0 });
@@ -7508,6 +9253,11 @@ export class OrchestratorEngine {
       (rpcRes.result as Record<string, unknown> | undefined)?.tx_id || ''
     ).trim();
     const actualSweepFeeMl = await this.resolveActualMainnetTxFeeMl(rpcRes.result, realTxId);
+    this.walletSpendCanaryGuard.recordKnownOutboundSpend(
+      sweptMl + (actualSweepFeeMl > 0 ? actualSweepFeeMl : 0),
+      'address_send (staging reserve sweep)',
+      realTxId || null
+    );
     rs.pendingUnlockedSweepMl = 0;
     rs.totalSweptToMainWalletMl = atomsToMlNumberFloor(
       mlToAtomsFloor(rs.totalSweptToMainWalletMl) + targetAtoms,
@@ -7693,6 +9443,13 @@ export class OrchestratorEngine {
               withdrawRpc.result,
               realTxId
             );
+            if (actualHarvestFeeMl > 0) {
+              this.walletSpendCanaryGuard.recordKnownOutboundSpend(
+                actualHarvestFeeMl,
+                `delegation_withdraw autopilot fee (${pool.label})`,
+                realTxId || null
+              );
+            }
             pool.selfDelegation.totalHarvestedMl = atomsToMlNumberFloor(
               mlToAtomsFloor(pool.selfDelegation.totalHarvestedMl) + harvestAtoms,
               6
@@ -7981,23 +9738,8 @@ export class OrchestratorEngine {
       return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
     }
 
-    if (!walletProbe.ok && !poolsRpc.ok && !delgsRpc.ok) {
-      if (!chainInfoRpc.ok) {
-        this.nodeDaemonReachable = false;
-        this.isInitialBlockDownload = null;
-        this.state.sharedNodeDaemon.syncProgressPct = 0;
-        this.state.watchdogStatus.peerCount = 0;
-      }
-      this.recomputeDerivedState();
-      return {
-        ok: false,
-        error:
-          walletProbe.error ||
-          poolsRpc.error ||
-          'Local wallet-rpc-daemon is unreachable on 127.0.0.1.',
-      };
-    }
-
+    // Process local node-daemon telemetry (chainstate_info & p2p_get_peer_count) BEFORE
+    // early-returning on wallet-RPC failures so node height, IBD, and peer status stay truthful (H7).
     if (chainInfoRpc.ok && chainInfoRpc.result && typeof chainInfoRpc.result === 'object') {
       this.nodeDaemonReachable = true;
       const ci = chainInfoRpc.result as Record<string, unknown>;
@@ -8035,10 +9777,43 @@ export class OrchestratorEngine {
       this.state.sharedNodeDaemon.syncProgressPct = 0;
     }
 
-    if (peerCountRpc.ok && typeof peerCountRpc.result === 'number' && Number.isFinite(peerCountRpc.result)) {
+    const peerFirewallState = this.safeguards.getState().peerFirewall;
+    if (
+      peerCountRpc.ok &&
+      typeof peerCountRpc.result === 'number' &&
+      Number.isFinite(peerCountRpc.result)
+    ) {
       this.state.watchdogStatus.peerCount = Math.max(0, Math.round(peerCountRpc.result));
-    } else if (!this.nodeDaemonReachable) {
+      this.peerCountStaleFromRpc = false;
+      this.peerCountRpcError = null;
+      peerFirewallState.peerCountStale = false;
+      peerFirewallState.peerCountError = null;
+    } else if (this.nodeDaemonReachable) {
+      // Mark peer count explicitly stale/unknown instead of silently holding an old green count
+      this.peerCountStaleFromRpc = true;
+      this.peerCountRpcError =
+        peerCountRpc.error ||
+        'p2p_get_peer_count RPC failed while node-daemon is reachable — peer count is stale.';
+      peerFirewallState.peerCountStale = true;
+      peerFirewallState.peerCountError = this.peerCountRpcError;
+    } else {
       this.state.watchdogStatus.peerCount = 0;
+      this.peerCountStaleFromRpc = true;
+      this.peerCountRpcError =
+        peerCountRpc.error || 'Local node-daemon is unreachable on 127.0.0.1.';
+      peerFirewallState.peerCountStale = true;
+      peerFirewallState.peerCountError = this.peerCountRpcError;
+    }
+
+    if (!walletProbe.ok && !poolsRpc.ok && !delgsRpc.ok) {
+      this.recomputeDerivedState();
+      return {
+        ok: false,
+        error:
+          walletProbe.error ||
+          poolsRpc.error ||
+          'Local wallet-rpc-daemon is unreachable on 127.0.0.1.',
+      };
     }
 
     const stakingEnabled = this.state.liveDaemonWallet.stakingStatus === 'staking';
@@ -8679,10 +10454,40 @@ export class OrchestratorEngine {
     if (isEpochStale()) {
       return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
     }
-    this.state.globalConfig.targetPoolCount = this.state.pools.filter(
-      (p) => p.state !== 'SWEPT_COMPLETE'
-    ).length;
+    const activeMainnetPools = this.state.pools.filter((p) => p.state !== 'SWEPT_COMPLETE');
+    const activePoolCount = activeMainnetPools.length;
+    this.state.globalConfig.targetPoolCount = activePoolCount;
     this.persistMainnetPoolsSafe(epoch);
+
+    if (
+      walletProbe.ok &&
+      this.state.liveDaemonWallet.walletOpen &&
+      Number.isFinite(this.state.liveDaemonWallet.confirmedSpendableMl)
+    ) {
+      const spendableMlt = this.state.liveDaemonWallet.confirmedSpendableMl;
+      const lockedStakedMlt = activeMainnetPools.reduce(
+        (sum, p) =>
+          sum +
+          (Number.isFinite(p.pledgeMl) ? p.pledgeMl : 0) +
+          (Number.isFinite(p.compoundedPledgeRewardsMl) ? p.compoundedPledgeRewardsMl : 0) +
+          (Number.isFinite(p.selfDelegation?.stakedMl) ? p.selfDelegation.stakedMl : 0),
+        0
+      );
+      void this.walletSpendCanaryGuard
+        .evaluateSpendableBalance({
+          spendableMlt,
+          mode: this.state.mode,
+          activePoolCount,
+          lockedStakedMlt,
+        })
+        .then(() => {
+          if (!this.disposed && this.state) {
+            this.state.walletSpendCanary = this.walletSpendCanaryGuard.getState();
+          }
+        })
+        .catch(() => undefined);
+    }
+
     this.recomputeDerivedState();
     const message = `Synced ${syncedPools} on-chain pool(s), ${rawDelgs.length} delegation(s), and ${this.state.liveDaemonWallet.confirmedSpendableMl.toLocaleString()} ML spendable from wallet-rpc-daemon (staking: ${stakingEnabled ? 'ACTIVE' : 'PAUSED'}).`;
     if (!quiet) {
@@ -8912,6 +10717,19 @@ export class OrchestratorEngine {
           ok: false,
           error:
             'Broadcasting signed transactions is strictly disabled in Simulation Mode. Switch to Live Mainnet mode first.',
+        };
+      }
+      const integrityGate = await this.binaryIntegrityGuard.assertPreOpIntegrity(
+        'broadcastSignedTransaction'
+      );
+      this.state.binaryIntegrity = integrityGate.status;
+      if (!integrityGate.allowed) {
+        this.recomputeDerivedState();
+        return {
+          ok: false,
+          error:
+            integrityGate.reason ||
+            'Blocked signed transaction broadcast due to runtime binary integrity mismatch.',
         };
       }
       const epoch = this.modeEpoch;
@@ -9150,16 +10968,32 @@ export class OrchestratorEngine {
     return { format: 'csv', content: buildTaxLedgerCsv(filtered) };
   }
 
-  public updateSafeguardsConfig(partial: {
-    autoConsolidateEnabled?: boolean;
-    fragmentThresholdCount?: number;
-    clockAutoSyncEnabled?: boolean;
-  }): void {
+  public updateSafeguardsConfig(partial: PersistedSafeguardsPreferences): void {
     this.safeguards.updateConfig(partial);
     this.recomputeDerivedState();
+    this.persistLocalUserProfile();
   }
 
-  public triggerUtxoConsolidation(): { ok: boolean; message: string } {
+  public setStartupAuthMode(authMode: WalletRpcAuthMode): void {
+    this.startupController.setAuthMode(authMode);
+    this.recomputeDerivedState();
+    this.persistLocalUserProfile();
+  }
+
+  public updateFullStackUpdateSettings(partial: {
+    autoInstallEnabled?: boolean;
+    autoRollbackOnFailure?: boolean;
+  }): void {
+    this.fullStackUpdateEngine.updateSettings(partial);
+    this.recomputeDerivedState();
+    this.persistLocalUserProfile();
+  }
+
+  public triggerUtxoConsolidation(): {
+    ok: boolean;
+    managedByWalletDaemon?: boolean;
+    message: string;
+  } {
     const res = this.safeguards.triggerManualUtxoConsolidation();
     this.recomputeDerivedState();
     return res;
@@ -9170,15 +11004,692 @@ export class OrchestratorEngine {
     this.recomputeDerivedState();
   }
 
-  public async syncWindowsClockNow(): Promise<{ ok: boolean; message: string }> {
+  public async syncWindowsClockNow(): Promise<{
+    ok: boolean;
+    message: string;
+    requiresElevation?: boolean;
+    remediationCommand?: string | null;
+  }> {
     const res = await this.safeguards.triggerWindowsTimeSync();
     this.recomputeDerivedState();
     return res;
   }
 
-  public verifyPeerFirewallNow(): void {
-    this.safeguards.verifyPeerAndFirewallReadiness();
+  public async verifyPeerFirewallNow(): Promise<void> {
+    await this.safeguards.verifyPeerAndFirewallReadiness(() => this.probeLiveNodePeerCount());
     this.recomputeDerivedState();
+  }
+
+  public getHostExposureAudit(): HostExposureAudit {
+    return (
+      this.safeguards.getState().hostExposure ?? {
+        exposedRpcSockets: [],
+        activeNetworkProfile: 'Unknown',
+        activeNetworkAdapterName: null,
+        defenderExclusionStatus: 'unverified',
+        defenderExclusionDetail: 'Host exposure audit has not been run yet.',
+        defenderCheckedPath: this.getActiveChainDataDir(),
+        lastCheckedAt: null,
+        probeError: null,
+      }
+    );
+  }
+
+  public async runHostExposureAudit(): Promise<HostExposureAudit> {
+    const audit = await this.safeguards.runHostExposureAudit(this.getActiveChainDataDir());
+    this.recomputeDerivedState();
+    return audit;
+  }
+
+  // --- VPN & Network Guard API ---
+
+  public getVpnGuardStatus(): {
+    config: VpnNetworkGuardConfig;
+    status: VpnNetworkGuardStatus;
+  } {
+    return {
+      config: this.vpnNetworkGuard.getConfig(),
+      status: this.vpnNetworkGuard.getStatus(),
+    };
+  }
+
+  public updateVpnGuardConfig(partial: Partial<VpnNetworkGuardConfig>): OrchestratorState {
+    this.vpnNetworkGuard.updateConfig(partial);
+    this.recomputeDerivedState();
+    this.persistLocalUserProfile();
+    return this.state;
+  }
+
+  public async probeVpnGuardNow(opts?: {
+    checkEgressIp?: boolean;
+  }): Promise<{ ok: boolean; status: VpnNetworkGuardStatus; state: OrchestratorState }> {
+    const status = await this.vpnNetworkGuard.probeNow(opts);
+    this.recomputeDerivedState();
+    return {
+      ok: !status.probeError,
+      status,
+      state: this.state,
+    };
+  }
+
+  public async runVpnLeakDiagnostics(): Promise<{
+    ok: boolean;
+    diagnostics: VpnLeakDiagnostics;
+    state: OrchestratorState;
+  }> {
+    const diagnostics = await this.vpnNetworkGuard.runLeakDiagnostics();
+    this.recomputeDerivedState();
+    return {
+      ok: !diagnostics.probeError,
+      diagnostics,
+      state: this.state,
+    };
+  }
+
+  public async resumeVpnGuardStaking(confirmResume = true): Promise<{
+    ok: boolean;
+    message: string;
+    state: OrchestratorState;
+  }> {
+    if (!confirmResume) {
+      return {
+        ok: false,
+        message: 'Explicit confirmation (confirmResume: true) is required to clear the VPN Guard staking lock.',
+        state: this.getState(),
+      };
+    }
+    const res = this.vpnNetworkGuard.acknowledgeManualResume();
+    if (!res.ok) {
+      this.recomputeDerivedState();
+      return { ok: false, message: res.message, state: this.state };
+    }
+
+    let message = res.message;
+    if (this.state.mode === 'mainnet' && this.stakingPausedByVpnGuardLocally) {
+      this.stakingPausedByVpnGuardLocally = false;
+      this.operatorPausedMainnetStaking = false;
+      const rpcRes = await this.withMainnetTxLock(async () =>
+        this.callLocalMintlayerRpc('wallet', 'staking_start', { account: 0 }, 5_000)
+      );
+      if (rpcRes.ok) {
+        this.state.liveDaemonWallet.stakingStatus = 'staking';
+        for (const p of this.state.pools) {
+          if (p.state === 'PAUSED_MAINTENANCE') {
+            p.state = 'STAKING_ACTIVE';
+          }
+        }
+        this.userDataStore.saveMainnetPools(this.state.pools);
+        this.appendLog(
+          'rpc',
+          'VPN Guard Manual Resume restarted Mainnet Account 0 staking',
+          'Executed staking_start({ account: 0 }) after operator confirmed VPN tunnel health.',
+          'success',
+          'staking_start'
+        );
+        message = 'VPN Guard manual resume lock cleared and Mainnet staking restarted via RPC.';
+      } else {
+        message = `VPN Guard manual resume lock cleared; staking_start did not confirm (${rpcRes.error || 'verify wallet unlock/daemon'}).`;
+      }
+    }
+    this.recomputeDerivedState();
+    return { ok: true, message, state: this.state };
+  }
+
+  // --- Out-of-Band Alert Notifier API ---
+
+  public getAlertNotifierStatus(): AlertNotifierStatus {
+    return this.alertNotifier.getStatus();
+  }
+
+  public updateAlertNotifierConfig(payload: AlertNotifierConfigUpdatePayload): {
+    ok: boolean;
+    error?: string;
+    status: AlertNotifierStatus;
+    state: OrchestratorState;
+  } {
+    const res = this.alertNotifier.updateConfig(payload);
+    if (res.ok) {
+      this.recomputeDerivedState();
+      this.persistLocalUserProfile();
+    } else {
+      this.state.alertNotifier = res.status;
+    }
+    return {
+      ok: res.ok,
+      error: res.error,
+      status: res.status,
+      state: this.state,
+    };
+  }
+
+  public async sendTestAlert(): Promise<AlertTestResult> {
+    const res = await this.alertNotifier.sendTestAlert();
+    this.state.alertNotifier = this.alertNotifier.getStatus();
+    return res;
+  }
+
+  // --- Windows Update Guard, UPS/Power Guard & Desktop Runtime Telemetry API ---
+
+  public getWindowsUpdateGuardStatus(): WindowsUpdateGuardStatus {
+    return this.pcResourceGuard.getWindowsUpdateGuardStatus();
+  }
+
+  public async checkWindowsUpdateGuard(): Promise<WindowsUpdateGuardStatus> {
+    const mw = this.maintenanceWindowProvider
+      ? this.maintenanceWindowProvider()
+      : this.userDataStore.loadMaintenanceWindow();
+    const status = await this.pcResourceGuard.checkWindowsUpdateGuard(mw);
+    this.recomputeDerivedState();
+    return status;
+  }
+
+  public getUpsPowerStatus(): UpsPowerStatus {
+    return this.pcResourceGuard.getUpsPowerStatus();
+  }
+
+  private scheduleNextUpsPowerPoll(): void {
+    if (this.disposed) return;
+    if (this.upsPowerPollTimer !== null) {
+      clearTimeout(this.upsPowerPollTimer);
+      this.upsPowerPollTimer = null;
+    }
+    const powerSource = this.pcResourceGuard.getUpsPowerStatus().powerSource;
+    // Adaptive cadence: 30s while discharging on battery/UPS so critical threshold triggers promptly; 5m on AC
+    const delayMs = powerSource === 'battery' || powerSource === 'ups' ? 30_000 : 5 * 60_000;
+    this.upsPowerPollTimer = setTimeout(() => {
+      this.upsPowerPollTimer = null;
+      if (this.disposed) return;
+      void this.pollUpsPowerStatus()
+        .catch(() => undefined)
+        .finally(() => this.scheduleNextUpsPowerPoll());
+    }, delayMs);
+    this.upsPowerPollTimer.unref?.();
+  }
+
+  public async pollUpsPowerStatus(): Promise<UpsPowerStatus> {
+    const prevSource = this.pcResourceGuard.getUpsPowerStatus().powerSource;
+    const status = await this.pcResourceGuard.pollUpsPowerStatus();
+    if (status.powerSource === 'ac') {
+      this.lastUpsQuiesceAtMs = 0;
+    }
+    const isBattery = status.powerSource === 'battery' || status.powerSource === 'ups';
+    if (isBattery && (prevSource !== status.powerSource || status.quiesceTriggered)) {
+      this.emitOperationalAlertAndSse({
+        eventType: 'power_on_battery',
+        severity: status.quiesceTriggered ? 'CRITICAL' : 'HIGH',
+        title: status.quiesceTriggered
+          ? 'CRITICAL Battery / UPS Power — Quiescing Daemons'
+          : 'Staking Host Running on Battery / UPS Power',
+        message: `Power source: ${status.powerSource}${status.batteryPercent !== null ? ` (${status.batteryPercent}%)` : ''}${status.estimatedRuntimeMinutes !== null ? ` · ~${status.estimatedRuntimeMinutes} min remaining` : ''}.`,
+        urgent: Boolean(status.quiesceTriggered),
+        newValue: status.batteryPercent,
+      });
+    }
+    if (
+      status.quiesceTriggered &&
+      this.state.mode === 'mainnet' &&
+      Date.now() - this.lastUpsQuiesceAtMs > 60_000
+    ) {
+      this.lastUpsQuiesceAtMs = Date.now();
+      await this.executeGracefulDaemonStop('Critical battery / UPS power threshold reached');
+    }
+    if (prevSource !== status.powerSource && this.upsPowerPollTimer !== null) {
+      this.scheduleNextUpsPowerPoll();
+    }
+    this.recomputeDerivedState();
+    return this.pcResourceGuard.getUpsPowerStatus();
+  }
+
+  public updateUpsPowerConfig(partial: Partial<UpsPowerGuardConfig>): OrchestratorState {
+    this.pcResourceGuard.updateUpsPowerConfig(partial);
+    this.recomputeDerivedState();
+    this.persistLocalUserProfile();
+    return this.state;
+  }
+
+  // --- Tier 3 #14: Thermal & CPU Throttling Guard API ---
+
+  public getThermalGuardStatus(): ThermalGuardStatus {
+    return this.pcResourceGuard.getThermalGuardStatus();
+  }
+
+  public updateThermalGuardConfig(partial: Partial<ThermalGuardConfig>): OrchestratorState {
+    this.pcResourceGuard.updateThermalGuardConfig(partial);
+    this.recomputeDerivedState();
+    this.persistLocalUserProfile();
+    return this.state;
+  }
+
+  public async checkThermalGuardNow(): Promise<ThermalGuardStatus> {
+    const prevEcoMode = this.pcResourceGuard.getState().config.ecoModeEnabled;
+    const status = await this.pcResourceGuard.checkThermalGuard();
+    const nextEcoMode = this.pcResourceGuard.getState().config.ecoModeEnabled;
+    this.recomputeDerivedState();
+    if (
+      nextEcoMode &&
+      (!prevEcoMode || status.ecoModeAutoEngaged) &&
+      this.lastPersistedEcoModeEnabled !== true
+    ) {
+      this.persistLocalUserProfile();
+    }
+    return status;
+  }
+
+  // --- Tier 3 #15: Opt-In Outbound Tor / SOCKS5h Proxy API ---
+
+  public getOutboundProxyStatus(): OutboundProxyStatus {
+    return getOutboundProxyStatus();
+  }
+
+  public getOutboundProxyConfig(): OutboundProxyConfig {
+    return getOutboundProxyConfig();
+  }
+
+  public updateOutboundProxyConfig(partial: Partial<OutboundProxyConfig>): OrchestratorState {
+    const updated = configureOutboundProxy(partial);
+    this.recomputeDerivedState();
+    this.persistLocalUserProfile();
+    const ep = updated.host === '::1' ? `[${updated.host}]:${updated.port}` : `${updated.host}:${updated.port}`;
+    this.appendLog(
+      'security',
+      updated.enabled && updated.mode === 'socks5h'
+        ? `Outbound SOCKS5h Proxy enabled (${ep})`
+        : 'Outbound SOCKS5h Proxy updated (direct routing)',
+      `Mode: ${updated.mode} · Endpoint: ${ep} · Indexer: ${updated.applyToIndexer ? 'ON' : 'OFF'} · Releases: ${updated.applyToReleaseChecks ? 'ON' : 'OFF'} · Fail-closed: ${updated.failClosedWhenProxyDown ? 'ON' : 'OFF'}.`,
+      'info'
+    );
+    return this.state;
+  }
+
+  public async testOutboundProxyNow(override?: {
+    host?: '127.0.0.1' | '::1' | string;
+    port?: number;
+    timeoutMs?: number;
+  }): Promise<{
+    ok: boolean;
+    reachable: boolean;
+    latencyMs: number | null;
+    error: string | null;
+    status: OutboundProxyStatus;
+    state: OrchestratorState;
+  }> {
+    const probe = await testOutboundProxyConnectivity(override);
+    this.recomputeDerivedState();
+    this.appendLog(
+      'security',
+      probe.reachable
+        ? `SOCKS5h proxy handshake verified (${probe.latencyMs ?? 0}ms)`
+        : 'SOCKS5h proxy handshake test failed',
+      probe.reachable
+        ? `Verified local loopback SOCKS5 handshake (${probe.status.summary}).`
+        : probe.error || 'Unable to complete local loopback SOCKS5 handshake.',
+      probe.reachable ? 'success' : 'warning'
+    );
+    return {
+      ok: probe.reachable,
+      reachable: probe.reachable,
+      latencyMs: probe.latencyMs,
+      error: probe.error,
+      status: probe.status,
+      state: this.state,
+    };
+  }
+
+  // --- Tier 3 #16: Out-of-Band Unauthorized Wallet Spend & Ransomware Canary Guard API ---
+
+  public getWalletSpendCanaryStatus(): WalletSpendCanaryState {
+    return this.walletSpendCanaryGuard.getState();
+  }
+
+  public updateWalletSpendCanaryConfig(
+    partial: Partial<WalletSpendCanaryConfig>
+  ): OrchestratorState {
+    const updated = this.walletSpendCanaryGuard.updateConfig(partial);
+    this.recomputeDerivedState();
+    this.persistLocalUserProfile();
+    this.appendLog(
+      'security',
+      'Updated Wallet Spend & Ransomware Canary Guard settings',
+      `Spend Guard: ${updated.config.spendGuardEnabled ? 'ON' : 'OFF'} (min drop ${updated.config.minUnexpectedDropMlt} ML, lag ${updated.config.confirmationLagPolls} polls, auto-lock ${updated.config.autoLockOnUnexpectedSpend ? 'ON' : 'OFF'}) · Canary: ${updated.config.canaryEnabled ? 'ON' : 'OFF'} (auto-lock ${updated.config.autoLockOnCanaryTrip ? 'ON' : 'OFF'}).`,
+      'info'
+    );
+    return this.state;
+  }
+
+  public async checkWalletSpendCanaryNow(): Promise<WalletSpendCanaryState> {
+    await this.walletSpendCanaryGuard.verifyCanary();
+    this.recomputeDerivedState();
+    return this.walletSpendCanaryGuard.getState();
+  }
+
+  public acknowledgeWalletSpendCanary(options?: WalletSpendCanaryAcknowledgeOptions): {
+    ok: true;
+    message: string;
+    status: WalletSpendCanaryState;
+    state: OrchestratorState;
+  } {
+    const clearSpendAlert = options?.clearSpendAlert !== false;
+    const reinitializeCanary = options?.reinitializeCanary !== false;
+    const status = this.walletSpendCanaryGuard.acknowledge({
+      clearSpendAlert,
+      reinitializeCanary,
+    });
+    this.recomputeDerivedState();
+    const actions: string[] = [];
+    if (clearSpendAlert) actions.push('cleared unexpected spend alert and re-baselined');
+    if (reinitializeCanary) actions.push('reinitialized ransomware canary sentinel');
+    const message =
+      actions.length > 0
+        ? `Acknowledged Wallet Spend & Canary Guard (${actions.join('; ')}).`
+        : 'No acknowledgement actions requested.';
+    this.appendLog(
+      'security',
+      'Acknowledged Wallet Spend & Ransomware Canary Guard',
+      message,
+      'info'
+    );
+    return {
+      ok: true,
+      message,
+      status,
+      state: this.state,
+    };
+  }
+
+  // --- Tier 2 #11: SSD / NVMe SMART Health & Chain-Data Growth Forecasting API ---
+
+  public getSsdSmartForecastStatus(): SsdSmartForecastStatus {
+    return this.pcResourceGuard.getSsdSmartForecastStatus();
+  }
+
+  public updateSsdSmartGuardConfig(partial: Partial<SsdSmartGuardConfig>): OrchestratorState {
+    this.pcResourceGuard.updateSsdSmartGuardConfig(partial);
+    this.recomputeDerivedState();
+    this.persistLocalUserProfile();
+    return this.state;
+  }
+
+  public async checkSsdSmartForecastNow(): Promise<SsdSmartForecastStatus> {
+    const activeDataDir = this.getActiveChainDataDir();
+    const status = await this.pcResourceGuard.checkSsdSmartForecast({
+      chainDataDir: activeDataDir,
+      extraLogDirs: this.getSsdSmartLogDirs(),
+    });
+    if (!this.disposed && this.state) {
+      this.state.ssdSmartForecast = status;
+      this.recomputeDerivedState();
+    }
+    return status;
+  }
+
+  // --- Tier 2 #12: Continuous Runtime Binary Integrity Verification API ---
+
+  public getBinaryIntegrityStatus(): BinaryIntegrityStatus {
+    return this.binaryIntegrityGuard.getStatus();
+  }
+
+  public updateBinaryIntegrityConfig(partial: Partial<BinaryIntegrityConfig>): OrchestratorState {
+    const updated = this.binaryIntegrityGuard.updateConfig(partial);
+    this.state.binaryIntegrity = updated;
+    this.recomputeDerivedState();
+    this.persistLocalUserProfile();
+    this.appendLog(
+      'security',
+      'Updated Runtime Binary Integrity Verification settings',
+      `Enabled: ${updated.config.enabled ? 'ON' : 'OFF'} · Fail-Closed Pre-Op Gate: ${updated.config.enforcePreOpGate ? 'ON' : 'OFF'}.`,
+      'info'
+    );
+    return this.state;
+  }
+
+  public async verifyBinaryIntegrityNow(): Promise<BinaryIntegrityStatus> {
+    this.binaryIntegrityGuard.setManagedRoots(
+      this.configUpdateEngine.getManagedRoot(),
+      this.configUpdateEngine.getManagedBinRoot()
+    );
+    const status = await this.binaryIntegrityGuard.verifyAllBinaries();
+    if (!this.disposed && this.state) {
+      this.state.binaryIntegrity = status;
+      this.recomputeDerivedState();
+    }
+    return status;
+  }
+
+  public async baselineBinaryIntegrityNow(opts?: {
+    version?: string | null;
+    confirmOverwrite?: boolean;
+  }): Promise<BinaryIntegrityStatus> {
+    this.binaryIntegrityGuard.setManagedRoots(
+      this.configUpdateEngine.getManagedRoot(),
+      this.configUpdateEngine.getManagedBinRoot()
+    );
+    const version =
+      opts?.version !== undefined
+        ? opts.version
+        : (this.configUpdateEngine.getState().coreUpdater.installedVersion || null);
+    const status = await this.binaryIntegrityGuard.baselineCurrentBinaries({
+      version,
+      ...(opts?.confirmOverwrite !== undefined
+        ? { confirmOverwrite: opts.confirmOverwrite }
+        : {}),
+    });
+    if (!this.disposed && this.state) {
+      this.state.binaryIntegrity = status;
+      this.recomputeDerivedState();
+    }
+    return status;
+  }
+
+  // --- Tier 2 #13: Backup Drift Detection, Scheduled Integrity Checks & Config Snapshots API ---
+
+  public getBackupGuardStatus(): BackupGuardStatus {
+    return this.backupGuard.getStatus();
+  }
+
+  public updateBackupGuardConfig(partial: Partial<BackupGuardConfig>): OrchestratorState {
+    const updated = this.backupGuard.updateConfig(partial);
+    this.state.backupGuard = updated;
+    this.recomputeDerivedState();
+    this.persistLocalUserProfile();
+    this.appendLog(
+      'security',
+      'Updated Backup Drift, Integrity & Cloud-Sync Guard settings',
+      `Scheduled Integrity: ${updated.config.scheduledIntegrityCheckEnabled ? `ON (${updated.config.integrityCheckIntervalDays}d)` : 'OFF'} · Config Snapshots: ${updated.config.configSnapshotsEnabled ? `ON (max ${updated.config.maxConfigSnapshots})` : 'OFF'} · Cloud-Sync Exposure Scan: ${updated.config.cloudSyncScanEnabled ? 'ON' : 'OFF'}.`,
+      'info'
+    );
+    return this.state;
+  }
+
+  public async runBackupGuardCheckNow(): Promise<BackupGuardStatus> {
+    const ctx = this.collectBackupGuardPortfolioContext();
+    this.backupGuard.updateLivePortfolioContext(ctx.activePoolCount, ctx.coldAddresses);
+    const status = await this.backupGuard.runFullBackupCheck();
+    if (!this.disposed && this.state) {
+      this.state.backupGuard = status;
+      this.recomputeDerivedState();
+    }
+    return status;
+  }
+
+  public async createBackupConfigSnapshotNow(opts?: {
+    force?: boolean;
+  }): Promise<ConfigSnapshotSummary | null> {
+    this.persistLocalUserProfile();
+    let profileJson = '';
+    try {
+      const profilePath = path.join(this.userDataStore.userDataDir, 'user-profile.json');
+      if (this.userDataStore.isOutsideAppDir && fs.existsSync(profilePath)) {
+        profileJson = fs.readFileSync(profilePath, 'utf8');
+      }
+    } catch {
+      // Fallback to in-memory serialized profile payload below
+    }
+    if (!profileJson) {
+      profileJson = JSON.stringify(this.buildPersistedUserProfilePayload(), null, 2);
+    }
+    const snapshot = await this.backupGuard.createConfigSnapshot(profileJson, {
+      force: opts?.force !== false,
+    });
+    if (!this.disposed && this.state) {
+      this.state.backupGuard = this.backupGuard.getStatus();
+      this.recomputeDerivedState();
+    }
+    return snapshot;
+  }
+
+  public async handleDesktopPowerEvent(payload: DesktopPowerEventPayload): Promise<{
+    ok: boolean;
+    actionTaken: string;
+    upsPower: UpsPowerStatus;
+  }> {
+    const rec = this.pcResourceGuard.recordDesktopPowerEvent(payload);
+    let actionTaken = rec.actionTaken;
+
+    if (payload.event === 'on-ac') {
+      this.lastUpsQuiesceAtMs = 0;
+    }
+
+    if (
+      payload.event === 'on-battery' ||
+      rec.upsPower.powerSource === 'battery' ||
+      rec.upsPower.powerSource === 'ups'
+    ) {
+      this.emitOperationalAlertAndSse({
+        eventType: 'power_on_battery',
+        severity: rec.shouldQuiesce ? 'CRITICAL' : 'HIGH',
+        title: rec.shouldQuiesce
+          ? `CRITICAL Power Event (${payload.event}) — Graceful Quiesce`
+          : 'Staking Host Switched to Battery / UPS Power',
+        message: `Desktop power event "${payload.event}" (${rec.upsPower.powerSource}${rec.upsPower.batteryPercent !== null ? `, ${rec.upsPower.batteryPercent}%` : ''}).`,
+        urgent: rec.shouldQuiesce,
+        newValue: rec.upsPower.batteryPercent,
+      });
+    }
+
+    if (rec.shouldQuiesce) {
+      if (this.state.mode === 'mainnet') {
+        this.lastUpsQuiesceAtMs = Date.now();
+        const stopRes = await this.executeGracefulDaemonStop(`OS power event (${payload.event})`);
+        actionTaken = stopRes.daemonsActuallyStopped
+          ? 'daemons_quiesced_cleanly'
+          : 'daemon_quiesce_attempted';
+      } else {
+        actionTaken = 'quiesce_recorded_simulation';
+      }
+    } else if (payload.event === 'on-battery' || payload.event === 'on-ac') {
+      // Immediately probe live Windows PowerStatus for battery % / runtime and adapt poll cadence (30s on battery, 5m on AC)
+      const polled = await this.pollUpsPowerStatus().catch(() => null);
+      if (polled?.quiesceTriggered) {
+        actionTaken =
+          this.state.mode === 'mainnet'
+            ? 'daemons_quiesced_on_critical_battery'
+            : 'quiesce_recorded_simulation';
+      }
+      this.scheduleNextUpsPowerPoll();
+    } else if (payload.event === 'resume') {
+      // On host wake/resume, immediately re-verify clock accuracy, peers, host exposure, and Mainnet hot wallet lock state
+      void this.checkClockDriftNow().catch(() => undefined);
+      void this.verifyPeerFirewallNow().catch(() => undefined);
+      void this.runHostExposureAudit().catch(() => undefined);
+      void this.pollUpsPowerStatus()
+        .catch(() => undefined)
+        .finally(() => this.scheduleNextUpsPowerPoll());
+      if (this.walletSpendCanaryGuard.getState().config.canaryEnabled) {
+        void this.walletSpendCanaryGuard
+          .verifyCanary()
+          .then(() => {
+            if (!this.disposed && this.state) {
+              this.state.walletSpendCanary = this.walletSpendCanaryGuard.getState();
+            }
+          })
+          .catch(() => undefined);
+      }
+      if (this.binaryIntegrityGuard.getStatus().config.enabled) {
+        void this.verifyBinaryIntegrityNow().catch(() => undefined);
+      }
+      if (this.state.mode === 'mainnet') {
+        const probe = await this.probeLiveDaemonWallet().catch(() => null);
+        if (probe?.liveDaemonWallet?.daemonReachable && probe.liveDaemonWallet.walletLocked) {
+          this.emitOperationalAlertAndSse({
+            eventType: 'wallet_locked_after_reboot',
+            severity: 'CRITICAL',
+            title: 'Hot Wallet Locked After System Resume',
+            message:
+              'Host resumed from sleep/suspend and wallet-rpc-daemon is locked. Unlock your hot wallet to resume PoS signing.',
+            urgent: true,
+            newValue: 1,
+          });
+        }
+      }
+      actionTaken = 'resume_reverify_triggered';
+    }
+
+    this.recomputeDerivedState();
+    return {
+      ok: true,
+      actionTaken,
+      upsPower: this.pcResourceGuard.getUpsPowerStatus(),
+    };
+  }
+
+  // --- HUD Security & Desktop Runtime Telemetry API ---
+
+  public getHudSecurityConfig(): HudSecurityConfig {
+    return { ...this.hudSecurityConfig };
+  }
+
+  public updateHudSecurityConfig(partial: Partial<HudSecurityConfig>): OrchestratorState {
+    if (typeof partial.contentProtectionEnabled === 'boolean') {
+      this.hudSecurityConfig.contentProtectionEnabled = partial.contentProtectionEnabled;
+    }
+    if (typeof partial.idleLockMinutes === 'number' && Number.isFinite(partial.idleLockMinutes)) {
+      this.hudSecurityConfig.idleLockMinutes = Math.max(
+        0,
+        Math.min(1440, Math.round(partial.idleLockMinutes))
+      );
+    }
+    if (typeof partial.lockOnWindowsLockScreen === 'boolean') {
+      this.hudSecurityConfig.lockOnWindowsLockScreen = partial.lockOnWindowsLockScreen;
+    }
+    if (typeof partial.closeToTrayOnClose === 'boolean') {
+      this.hudSecurityConfig.closeToTrayOnClose = partial.closeToTrayOnClose;
+      this.state.watchdogConfig.minimizeToTrayOnClose = partial.closeToTrayOnClose;
+    }
+    this.recomputeDerivedState();
+    this.persistLocalUserProfile();
+    this.appendLog(
+      'security',
+      'Updated Desktop HUD Security settings',
+      `Anti-Capture: ${this.hudSecurityConfig.contentProtectionEnabled ? 'ON' : 'OFF'} · Idle Lock: ${this.hudSecurityConfig.idleLockMinutes > 0 ? `${this.hudSecurityConfig.idleLockMinutes}m` : 'OFF'} · Lock on Windows Lock Screen: ${this.hudSecurityConfig.lockOnWindowsLockScreen ? 'ON' : 'OFF'} · Close to Tray: ${this.hudSecurityConfig.closeToTrayOnClose ? 'ON' : 'OFF'}.`,
+      'info'
+    );
+    return this.state;
+  }
+
+  public syncDesktopRuntimeTelemetry(payload: {
+    powerBlockerActive?: boolean | null;
+    openAtLogin?: boolean | null;
+    trayActive?: boolean | null;
+    webRtcHardened?: boolean | null;
+  }): WatchdogStatus {
+    if (typeof payload.powerBlockerActive === 'boolean' || payload.powerBlockerActive === null) {
+      this.desktopRuntimeTelemetry.powerBlockerActive = payload.powerBlockerActive;
+    }
+    if (typeof payload.openAtLogin === 'boolean' || payload.openAtLogin === null) {
+      this.desktopRuntimeTelemetry.openAtLogin = payload.openAtLogin;
+    }
+    if (typeof payload.trayActive === 'boolean' || payload.trayActive === null) {
+      this.desktopRuntimeTelemetry.trayActive = payload.trayActive;
+    }
+    if (typeof payload.webRtcHardened === 'boolean') {
+      this.desktopRuntimeTelemetry.webRtcHardened = payload.webRtcHardened;
+      this.vpnNetworkGuard.setWebRtcHardened(payload.webRtcHardened);
+    } else if (payload.webRtcHardened === null) {
+      this.desktopRuntimeTelemetry.webRtcHardened = null;
+    }
+    this.desktopRuntimeTelemetry.updatedAt = new Date().toISOString();
+    this.recomputeDerivedState();
+    return this.state.watchdogStatus;
   }
 
   public triggerSafeguardDrill(drill: 'fragmented_utxos' | 'low_peers' | 'clock_drift'): void {
@@ -9342,19 +11853,13 @@ export class OrchestratorEngine {
             clearTimeout(this.vpnRecoveryTimer);
             this.vpnRecoveryTimer = null;
           }
+          this.activeWatchdogSimDrill = { reboot: false, vpn: false };
           const recoveredAt = new Date().toISOString();
-          this.state.watchdogStatus.pcWatchdogState =
-            this.state.watchdogConfig.autoResumeAfterReboot &&
-            this.state.watchdogConfig.keepPcAwakeWhileStaking
-              ? 'protected'
-              : 'disabled';
-          this.state.watchdogStatus.vpnLinkState = this.state.watchdogConfig.expressVpnDropGuard
-            ? 'stable'
-            : 'disabled';
           this.state.watchdogStatus.peerCount = Math.max(14, prevPeerCount);
           this.state.watchdogStatus.indexerBackoffSeconds = 0;
           this.state.watchdogStatus.lastRebootRecoveryAt = recoveredAt;
           this.state.watchdogStatus.lastVpnRecoveryAt = recoveredAt;
+          this.syncWatchdogDerivedStatus();
 
           const passed = rebootEntered && vpnEntered;
           return {
@@ -9456,7 +11961,7 @@ export class OrchestratorEngine {
       await recordCheck(
         'safeguards-and-resource-guard',
         'Safeguard Drills (UTXO, Low Peers, Clock Drift) & Low-Disk Brake',
-        () => {
+        async () => {
           const beforeUtxoRuns =
             this.safeguards.getState().utxoConsolidation.totalConsolidationsRun;
           this.triggerSafeguardDrill('fragmented_utxos');
@@ -9472,7 +11977,7 @@ export class OrchestratorEngine {
           this.triggerSafeguardDrill('low_peers');
           const lowPeersAlerted =
             this.safeguards.getState().peerFirewall.peerWarningActive === true;
-          this.verifyPeerFirewallNow();
+          await this.verifyPeerFirewallNow();
           const peersRecovered =
             this.safeguards.getState().peerFirewall.peerWarningActive === false;
           const peersOk = lowPeersAlerted && peersRecovered;
@@ -9542,20 +12047,10 @@ export class OrchestratorEngine {
         clearTimeout(this.vpnRecoveryTimer);
         this.vpnRecoveryTimer = null;
       }
-
-      const wcfg = this.state.watchdogConfig;
-      this.state.watchdogStatus.pcWatchdogState =
-        wcfg.autoResumeAfterReboot && wcfg.keepPcAwakeWhileStaking ? 'protected' : 'disabled';
-      this.state.watchdogStatus.pcWatchdogTip =
-        this.state.watchdogStatus.pcWatchdogState === 'protected'
-          ? 'Windows 11 startup task active & idle sleep blocked via SetThreadExecutionState.'
-          : 'Enable both Auto-Resume and Keep PC Awake to prevent missed blocks during Windows updates or idle sleep.';
-      this.state.watchdogStatus.vpnLinkState = wcfg.expressVpnDropGuard ? 'stable' : 'disabled';
+      this.activeWatchdogSimDrill = { reboot: false, vpn: false };
       this.state.watchdogStatus.peerCount = Math.max(14, prevPeerCount);
       this.state.watchdogStatus.indexerBackoffSeconds = 0;
-      this.state.watchdogStatus.vpnLinkTip = wcfg.expressVpnDropGuard
-        ? `Local RPC strictly bound to 127.0.0.1 (safe with any Windows 11 VPN kill switch). ${this.state.watchdogStatus.peerCount} peers connected.`
-        : 'VPN Drop Guard (Any VPN) is disabled — VPN tunnel switches may leave node peers disconnected.';
+      this.syncWatchdogDerivedStatus();
 
       await this.configUpdateEngine.resetSimulationDrillState(prevInstalledVersion);
       this.fullStackUpdateEngine.resetSimulationDrillState(prevInstalledVersion);

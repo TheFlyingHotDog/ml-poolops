@@ -47,6 +47,15 @@ interface GuideSection {
   overview: string;
   stepsTitle: string;
   steps: string[];
+  advancedSubsection?: {
+    title: string;
+    subtitle: string;
+    items: Array<{
+      badge: string;
+      heading: string;
+      detail: string;
+    }>;
+  };
   keyNote: string;
   targetTab: HudTabId;
   actionLabel: string;
@@ -118,7 +127,7 @@ const GUIDE_SECTIONS: GuideSection[] = [
     steps: [
       'Open Wallets & Keys Vault and scroll to Live PC Hot Staking & Harvester Wallet (127.0.0.1 wallet-rpc-daemon). Click Probe Daemon Wallet to confirm the daemon is online.',
       'Enter a strong wallet encryption password (minimum 8 characters) in the password box, then click Create Hot Wallet (or click Recover Seed to restore an existing 12- or 24-word hot staking seed).',
-      'Back Up Your 24-Word Recovery Seed: Use Copy Seed (SHA-256 Verified · 30s Auto-Clear) to paste into a password manager, or click Download Recovery .txt (Offline / USB) and move that file to offline/USB storage. You can view it again anytime via Reveal Recovery Seed after entering your wallet password.',
+      'Back Up Your 24-Word Recovery Seed & Watch Backup Hygiene: Use Copy Seed (SHA-256 Verified · 30s Auto-Clear) to paste into a password manager, or click Download Recovery .txt (Offline / USB) and move that file to offline/USB storage. You can view it again anytime via Reveal Recovery Seed after entering your wallet password. Also review the Backup Hygiene, Drift & Cloud-Sync Guard panel in Wallets & Keys Vault — it alerts you if pool or Cold Decommission changes cause Backup Drift, runs scheduled weekly local vault integrity checks, saves rotated DPAPI-sealed config snapshots inside isolated user-data, and warns immediately if any .mlvault or recovery text file is left in OneDrive/Documents, Desktop, or Downloads.',
       'Optional Hardening: Once your recovery phrase is safely backed up offline, you may click Purge Seed from PC DB (wallet_purge_seed_phrase) to erase the mnemonic copy from SQLite while staking continues uninterrupted.',
       'Before going live (and after any PC reboot), enter your wallet password and click Unlock for Staking so wallet-rpc-daemon can sign blocks and harvest rewards.',
     ],
@@ -240,20 +249,46 @@ const GUIDE_SECTIONS: GuideSection[] = [
     stepNumber: 9,
     category: 'mobile_watchdog',
     categoryLabel: 'Mobile & Watchdog',
-    title: 'Step 9 — Windows 11 Watchdog, VPN Drop Guard & PC Resource Protection',
-    subtitle: 'Prevent missed PoS blocks from Windows sleep, overnight updates, VPN switches, or clock drift',
+    title: 'Step 9 — Windows 11 Watchdog, Real VPN Guard, Power/Update Guards & HUD Lock',
+    subtitle: 'Prevent missed PoS blocks and IP/screen leaks with honest OS enforcement and elevated helper scripts',
     overview:
-      'Proof-of-Stake validators lose block rewards if the PC sleeps, loses peers after a VPN reconnect, drifts more than 2 seconds from network time, or runs out of SSD space. PC & VPN Protection automates these local uptime safeguards while keeping Core and app upgrades under operator control.',
-    stepsTitle: 'ESSENTIAL UPTIME SAFEGUARDS TO ENABLE',
+      'Proof-of-Stake validators lose block rewards if the PC sleeps, loses VPN/peers, drifts past PoS clock limits, reboots overnight for Windows Updates, or runs out of SSD space. PC & VPN Protection combines live read-only Windows diagnostics, desktop Electron guards, and optional elevated PowerShell scripts — clearly distinguishing what is enforced in-app from what requires Administrator scripts.',
+    stepsTitle: 'ESSENTIAL UPTIME & SECURITY SAFEGUARDS TO CONFIGURE',
     steps: [
-      'Turn on Auto-Resume After Windows Update / Reboot (includes close-to-tray protection), Keep PC Awake While Staking (SetThreadExecutionState), and VPN Drop Guard (Any VPN — works with ExpressVPN, NordVPN, Proton VPN, Mullvad, Surfshark, WireGuard, etc.).',
-      'Complete the 3-step 1-Minute VPN Checkup Card (auto-connect on startup, pin one nearby city, match split-tunneling rules) so your node stays connected across Windows updates and VPN reconnects.',
-      'Monitor the System Clock Drift Guard (flags drift over ±2.0s; if Windows Time sync requires Administrator rights, click Sync now in Windows Date & Time) and the 5 GB Low-Disk Emergency Brake (alerts below 15 GB and halts safely below 5 GB free SSD space).',
-      'Choose your PC Safety Scaling Tier inside PC Resource Guard: Conservative (default daily-driver headroom, up to 50), Balanced (mixed-use staking PC, up to 120), High Capacity (dedicated shared-daemon staking PC, up to 250), or Unrestricted Custom Override (with live 95% RAM pressure & 5 GB SSD brakes).',
-      'Enable 3D Eco Mode (especially above 50 pools) for near-zero GPU usage while leaving ML-PoolOps running 24/7 in the background or system tray.',
+      'Desktop Uptime Controls: Configure Auto-Resume (HKCU Run login item for interactive Windows 11 sign-in + optional ml-poolops-task.xml logon trigger for daemons), Keep PC Awake While Staking (Electron prevent-app-suspension tied to active staking; SetThreadExecutionState lives inside ml-poolops-watchdog.ps1), and the dedicated Close-to-Tray toggle in HUD Security.',
+      'Real VPN Tunnel, Split-Tunnel & Leak Guard: Click Probe VPN Now and Run Leak Check to verify live Windows VPN adapters, default route, node-daemon.exe socket coherence, and IPv6/DNS/WebRTC posture. Opt into Require VPN for Staking + Auto-Pause on Drop if IP privacy is mandatory, and download the elevated ml-poolops-vpn-killswitch.ps1 script for OS-level firewall blocking (with 1-click rollback).',
+      'Clock Drift, Firewall & Host Exposure Audit: Monitor the SNTP millisecond Clock Drift Guard (amber >500 ms, critical >1,500 ms, fails closed to Unmeasured / Offline when unreachable), run Refresh Peer & Firewall Check, and click Run Exposure Audit to verify zero non-loopback RPC sockets, check Public vs Private network profiles, and inspect honest Windows Defender exclusion status.',
+      'PC Resources, SSD SMART / Growth Forecast, Windows Update & UPS Power Guards: Choose your PC Safety Scaling Tier, keep the <5 GB Low-Disk Brake ON plus opt-in <2 GB Critical Disk Auto-Quiesce, and expand SSD / NVMe SMART Health & Chain-Data Growth Forecast (#11) to track drive wear %, uncorrected errors, daily mainnet-ssd growth rate, days until 15 GB warning / 5 GB brake, and bloated *.log files. Also check Windows Update pending reboots (with optional elevated ml-poolops-active-hours-sync.ps1) and configure UPS/Battery critical-power quiesce.',
+      'Runtime Binary Integrity Verification & Pre-Op Gate (#12): In PC & VPN Protection, click Baseline Current Binaries after verifying official Mintlayer Core SHA256SUMS to seal a DPAPI SHA-256 manifest for node-daemon.exe, wallet-rpc-daemon.exe, and ml-poolops-watchdog.ps1. Continuous verification checks on-disk hashes and running executable paths, and keeping the Fail-Closed Pre-Op Gate ON automatically blocks hot-wallet unlock, pool creation, and signed tx broadcast if any binary mismatch occurs.',
+      'HUD Security, Out-of-Band Alerts, Backup Drift / Cloud-Sync Guard (#13) & Honest Quit Modes: Enable Anti-Screen-Capture (setContentProtection), HUD Idle Lock / Lock on Windows Lock Screen, and optional DPAPI-sealed Webhook/Telegram/Discord alerts (including SSD SMART warnings, binary integrity alerts, and OneDrive/Desktop/Downloads backup exposure warnings from Wallets & Keys Vault). Use Quit HUD (Daemons Keep Staking) to close only the UI, or Stop Staking & Daemons + Quit when shutting down staking explicitly.',
     ],
+    advancedSubsection: {
+      title: 'TIER 3 ADVANCED / OPTIONAL PROTECTIONS (COLLAPSIBLE DRAWERS)',
+      subtitle:
+        'Opt-in safeguards designed for compact mini-PCs, strict Tor/VPN privacy, and dedicated unattended staking hosts:',
+      items: [
+        {
+          badge: 'Thermal #14',
+          heading: 'Thermal & CPU Throttling Guard (Mini-PC / Laptop)',
+          detail:
+            'Opt-in (disabled by default) inside PC Resource Guard. Reads Windows ACPI/WMI CPU and NVMe temperatures against Warn °C (50–105) and Critical °C (60–115) thresholds and can automatically engage 3D HUD Eco Mode on thermal warnings to cut heat without pausing staking. Windows caveat: MSAcpi_ThermalZoneTemperature requires Administrator elevation on some hosts — when unreadable, ML-PoolOps reports Requires Elevation / Unverified or No Readable Sensors honestly instead of showing false green.',
+        },
+        {
+          badge: 'Network #15',
+          heading: 'Tor / SOCKS5h Outbound Indexer Proxy & Native WireGuard / Tailscale Telemetry',
+          detail:
+            'Opt-in (direct HTTPS by default). Enable inside Advanced / Optional Protections (Tier 3) when running a local Tor daemon (127.0.0.1:9050) or Tor Browser (127.0.0.1:9150) — loopback hosts 127.0.0.1 / ::1 only, with remote DNS (SOCKS5h) and Fail Closed ON by default so mpool1… pool IDs never leak over clearnet if Tor stops (never touches local 127.0.0.1 node/wallet RPCs). The VPN card also adds read-only WireGuard handshake freshness (>180s stale warning; wg.exe show requires Windows Admin and reports Requires Elevation honestly) and Tailscale exit-node health telemetry.',
+        },
+        {
+          badge: 'Security #16',
+          heading: 'Out-of-Band Unauthorized Wallet Spend & Ransomware Canary Guard',
+          detail:
+            'Both monitors run alert-only by default (so operators never experience surprise Mainnet staking halts). Spend Guard compares Live Mainnet Account 0 spendable ML against ML-PoolOps’s authorized transactions with configurable drop and confirmation-lag poll thresholds. Ransomware Canary verifies a SHA-256 sentinel file (.ml-poolops-canary.json) and scans %LOCALAPPDATA%\\ML-PoolOps\\user-data\\ for ransomware extensions. On dedicated unattended staking boxes, you may opt in to automatic wallet_lock_private_keys + staking_stop containment on trip.',
+        },
+      ],
+    },
     keyNote:
-      'Always keep ML-PoolOps minimized to the Windows System Tray instead of quitting so your local node-daemon and 30s Mainnet autopilot stay active continuously.',
+      'Check the Enforcement Boundary Matrix below to see exactly which protections ML-PoolOps enforces directly unprivileged versus which OS-level rules or telemetry probes require Administrator elevation, an exported PowerShell script, or the Windows installer.',
     targetTab: 'protection',
     actionLabel: 'Open PC & VPN Protection',
   },
@@ -337,7 +372,18 @@ export function UserGuide({ state, noviceMode, onNavigateTab, onOpenWizard }: Us
         sec.subtitle.toLowerCase().includes(q) ||
         sec.overview.toLowerCase().includes(q) ||
         sec.keyNote.toLowerCase().includes(q) ||
-        sec.steps.some((s) => s.toLowerCase().includes(q))
+        sec.steps.some((s) => s.toLowerCase().includes(q)) ||
+        Boolean(
+          sec.advancedSubsection &&
+            (sec.advancedSubsection.title.toLowerCase().includes(q) ||
+              sec.advancedSubsection.subtitle.toLowerCase().includes(q) ||
+              sec.advancedSubsection.items.some(
+                (item) =>
+                  item.badge.toLowerCase().includes(q) ||
+                  item.heading.toLowerCase().includes(q) ||
+                  item.detail.toLowerCase().includes(q)
+              ))
+        )
       );
     });
   }, [searchQuery, selectedCategory]);
@@ -461,7 +507,7 @@ export function UserGuide({ state, noviceMode, onNavigateTab, onOpenWizard }: Us
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search guide steps (e.g. seed, 24-word, updates, GitHub, v1.5.x, oversaturation, Tailscale, unlock, tax)…"
+              placeholder="Search guide steps (e.g. seed, SMART, binary, OneDrive, drift, snapshot, thermal, Tor, SOCKS5, WireGuard, canary, updates, v1.5.x, tax)…"
               className="w-full rounded-lg border border-slate-700 bg-[#0b1120] py-2 pr-9 pl-9 text-xs text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
             />
             {searchQuery && (
@@ -590,6 +636,33 @@ export function UserGuide({ state, noviceMode, onNavigateTab, onOpenWizard }: Us
                   </ol>
                 </div>
 
+                {sec.advancedSubsection && (
+                  <div className="mt-3 rounded-lg border border-sky-500/30 bg-sky-950/15 p-4">
+                    <div className="text-[11px] font-semibold tracking-wider text-sky-300 uppercase">
+                      {sec.advancedSubsection.title}
+                    </div>
+                    <p className="mt-1 text-xs text-slate-300">
+                      {sec.advancedSubsection.subtitle}
+                    </p>
+                    <div className="mt-3 space-y-2.5">
+                      {sec.advancedSubsection.items.map((item) => (
+                        <div
+                          key={item.badge}
+                          className="rounded-lg border border-slate-800 bg-[#0b1120] p-3 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-200">
+                              {item.badge}
+                            </span>
+                            <span className="font-semibold text-white">{item.heading}</span>
+                          </div>
+                          <p className="mt-1.5 leading-relaxed text-slate-300">{item.detail}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-950/20 px-3.5 py-2.5 text-xs text-amber-100/90">
                   <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
                   <div>
@@ -602,6 +675,154 @@ export function UserGuide({ state, noviceMode, onNavigateTab, onOpenWizard }: Us
           })}
         </div>
       )}
+
+      {/* Honest Enforcement Boundary Table */}
+      <section className="space-y-3 rounded-xl border border-slate-800 bg-[#111827] p-5">
+        <div className="border-b border-slate-800 pb-3">
+          <h2 className="font-display text-base font-semibold text-white">
+            What ML-PoolOps Enforces Directly vs. What Requires Elevated Scripts / Installer
+          </h2>
+          <p className="mt-1 text-xs text-slate-400">
+            ML-PoolOps runs unprivileged (<span className="font-mono text-slate-300">asInvoker</span>) for safety. The table below states clearly what is enforced inside the app versus what requires an elevated Windows PowerShell helper or the NSIS installer.
+          </p>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400">
+                <th className="py-2 pr-3 font-semibold">Protection / Capability</th>
+                <th className="px-3 py-2 font-semibold">Enforced Directly by ML-PoolOps (Unprivileged)</th>
+                <th className="py-2 pl-3 font-semibold">Requires Elevated Script / Windows Installer</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70 text-[11px] leading-relaxed text-slate-300">
+              <tr>
+                <td className="py-2.5 pr-3 font-semibold text-white">Loopback RPC, Vault DPAPI &amp; Anti-Clipper</td>
+                <td className="px-3 py-2.5">
+                  Strict 127.0.0.1 HUD/RPC binding, session-token auth, DPAPI + AES-256-GCM vault sealing, secret-paste blocking, anti-screen-capture (<span className="font-mono">setContentProtection</span>), HUD idle &amp; lock-screen privacy lock, WebRTC UDP hardening.
+                </td>
+                <td className="py-2.5 pl-3 text-slate-400">None — enforced directly in Electron &amp; local server.</td>
+              </tr>
+              <tr>
+                <td className="py-2.5 pr-3 font-semibold text-white">VPN Tunnel, Split-Tunnel &amp; Kill-Switch</td>
+                <td className="px-3 py-2.5">
+                  Read-only live Windows VPN adapter, route, <span className="font-mono">node-daemon</span> socket coherence, IPv6/DNS/WebRTC leak checks, and opt-in <span className="font-mono">staking_stop</span> auto-pause on VPN drop.
+                </td>
+                <td className="py-2.5 pl-3">
+                  OS-level Windows Firewall packet kill-switch blocking physical NIC traffic requires running <span className="font-mono text-amber-200">ml-poolops-vpn-killswitch.ps1</span> as Administrator (reversible via rollback script).
+                </td>
+              </tr>
+              <tr>
+                <td className="py-2.5 pr-3 font-semibold text-white">Keep-Awake &amp; Auto-Resume on Reboot</td>
+                <td className="px-3 py-2.5">
+                  Electron <span className="font-mono">powerSaveBlocker(&apos;prevent-app-suspension&apos;)</span> tied to active staking; packaged app HKCU <span className="font-mono">Run</span> login item (requires interactive Windows sign-in) &amp; Close-to-Tray.
+                </td>
+                <td className="py-2.5 pl-3">
+                  Automatic daemon launch &amp; <span className="font-mono">SetThreadExecutionState</span> supervision require importing <span className="font-mono text-amber-200">ml-poolops-task.xml</span> + running <span className="font-mono text-amber-200">ml-poolops-watchdog.ps1</span>. Mainnet hot wallet still requires manual unlock after reboot.
+                </td>
+              </tr>
+              <tr>
+                <td className="py-2.5 pr-3 font-semibold text-white">PC Resource Limits, Priority &amp; Disk Brakes</td>
+                <td className="px-3 py-2.5">
+                  Server-side pool scaling caps, 90%/95% RAM pressure brake, &lt;5 GB fail-closed pool-creation brake, opt-in &lt;2 GB critical disk graceful daemon quiesce, 3D HUD Eco Mode.
+                </td>
+                <td className="py-2.5 pl-3">
+                  Windows Below-Normal priority for externally launched daemons requires <span className="font-mono text-amber-200">ml-poolops-watchdog.ps1</span> (otherwise reported as Watchdog Script Only / Report-Only).
+                </td>
+              </tr>
+              <tr>
+                <td className="py-2.5 pr-3 font-semibold text-white">Windows Firewall, Clock Sync &amp; Defender</td>
+                <td className="px-3 py-2.5">
+                  Read-only async firewall audit, SNTP millisecond clock-drift detection, <span className="font-mono">W32Time</span> health check, and non-loopback RPC / Defender exclusion audit.
+                </td>
+                <td className="py-2.5 pl-3">
+                  Creating Windows Firewall rules (NSIS installer), forcing <span className="font-mono text-amber-200">w32tm /resync /force</span>, syncing Windows Active Hours (<span className="font-mono text-amber-200">ml-poolops-active-hours-sync.ps1</span>), or adding Defender exclusions require Administrator elevation.
+                </td>
+              </tr>
+              <tr>
+                <td className="py-2.5 pr-3 font-semibold text-white">UPS / Battery Quiesce &amp; Safe Quit</td>
+                <td className="px-3 py-2.5">
+                  Electron <span className="font-mono">powerMonitor</span> events + battery polling, opt-in critical-power RPC quiesce, and explicit <strong>Quit HUD (Daemons Keep Staking)</strong> vs. <strong>Stop Staking &amp; Daemons + Quit</strong>.
+                </td>
+                <td className="py-2.5 pl-3 text-slate-400">
+                  Hardware UPS drivers must expose battery status to Windows (HID UPS) for charge/runtime telemetry.
+                </td>
+              </tr>
+              <tr>
+                <td className="py-2.5 pr-3 font-semibold text-white">SSD / NVMe SMART Health &amp; Chain-Data Growth Forecast (#11)</td>
+                <td className="px-3 py-2.5">
+                  Tracks daily <span className="font-mono">mainnet-ssd</span> growth history inside isolated <span className="font-mono">user-data</span>, computes days until 15 GB warning / 5 GB brake, flags bloated <span className="font-mono">*.log</span> files, and runs read-only Windows physical disk SMART queries.
+                </td>
+                <td className="py-2.5 pl-3">
+                  Windows <span className="font-mono text-amber-200">Get-StorageReliabilityCounter</span> wear/error/temperature counters may require Administrator elevation or physical NVMe/SSD driver support on some hosts (reports <span className="font-mono">Requires Elevation / Unverified</span> or <span className="font-mono">Unsupported</span> honestly).
+                </td>
+              </tr>
+              <tr>
+                <td className="py-2.5 pr-3 font-semibold text-white">Continuous Runtime Binary Integrity Verification (#12)</td>
+                <td className="px-3 py-2.5">
+                  Enforced directly in-app: maintains a DPAPI-sealed SHA-256 baseline manifest for <span className="font-mono">node-daemon.exe</span>, <span className="font-mono">wallet-rpc-daemon.exe</span>, and <span className="font-mono">ml-poolops-watchdog.ps1</span>, verifies running executable paths, and enforces the Fail-Closed Pre-Op Gate blocking hot-wallet unlock, pool creation, and tx broadcast on mismatch.
+                </td>
+                <td className="py-2.5 pl-3 text-slate-400">
+                  None — enforced directly in-app unprivileged (re-baseline explicitly after intentional verified binary upgrades).
+                </td>
+              </tr>
+              <tr>
+                <td className="py-2.5 pr-3 font-semibold text-white">Backup Drift, Scheduled Integrity &amp; Cloud-Sync Exposure Guard (#13)</td>
+                <td className="px-3 py-2.5">
+                  Enforced directly in-app: tracks backup drift across pool count and Cold Decommission address changes, runs scheduled weekly 5-point cryptographic vault checks, stores rotated DPAPI-sealed local config snapshots in isolated <span className="font-mono">user-data</span>, and performs read-only filename scans of OneDrive/Documents, Desktop, and Downloads for exposed recovery files.
+                </td>
+                <td className="py-2.5 pl-3 text-slate-400">
+                  None — enforced directly in-app unprivileged inside your Windows user profile.
+                </td>
+              </tr>
+              <tr>
+                <td className="py-2.5 pr-3 font-semibold text-white">Thermal &amp; CPU Throttling Guard</td>
+                <td className="px-3 py-2.5">
+                  Opt-in read-only Windows WMI/ACPI &amp; NVMe temperature polling, threshold warnings/critical alerts, and automatic 3D HUD Eco Mode engagement enforced directly in-app.
+                </td>
+                <td className="py-2.5 pl-3">
+                  Some ACPI thermal zones (<span className="font-mono text-amber-200">MSAcpi_ThermalZoneTemperature</span>) require Windows Administrator privileges; unprivileged hosts report <span className="font-mono">Requires Elevation / Unverified</span> or <span className="font-mono">No Readable Sensors</span> honestly.
+                </td>
+              </tr>
+              <tr>
+                <td className="py-2.5 pr-3 font-semibold text-white">Tor / SOCKS5h Outbound Indexer &amp; Release Routing</td>
+                <td className="px-3 py-2.5">
+                  Enforced directly in-app over loopback <span className="font-mono">127.0.0.1</span> / <span className="font-mono">::1</span> with remote DNS (<span className="font-mono">socks5h</span>) and fail-closed default for Mintlayer indexer &amp; GitHub release queries (local RPCs stay direct loopback).
+                </td>
+                <td className="py-2.5 pl-3 text-slate-400">
+                  None for elevation — operator installs and runs a local Tor or SOCKS5 daemon (e.g., port <span className="font-mono">9050</span> or <span className="font-mono">9150</span>) separately.
+                </td>
+              </tr>
+              <tr>
+                <td className="py-2.5 pr-3 font-semibold text-white">Native WireGuard &amp; Tailscale Exit-Node Telemetry</td>
+                <td className="px-3 py-2.5">
+                  Read-only telemetry via official Program Files <span className="font-mono">wg.exe</span> (handshake age &gt;180s warning, RX/TX, peer prefixes) and <span className="font-mono">tailscale.exe status --json</span> (exit-node host, online status, IPs).
+                </td>
+                <td className="py-2.5 pl-3">
+                  Running <span className="font-mono text-amber-200">wg.exe show</span> on Windows requires Administrator privileges; when unprivileged, WireGuard telemetry reports <span className="font-mono">Requires Elevation</span> honestly while Tailscale status runs unprivileged.
+                </td>
+              </tr>
+              <tr>
+                <td className="py-2.5 pr-3 font-semibold text-white">Out-of-Band Wallet Spend &amp; Ransomware Canary Guard</td>
+                <td className="px-3 py-2.5">
+                  Enforced directly in-app: monitors Live Mainnet Account 0 spendable balance deltas against known PoolOps transactions and verifies the isolated <span className="font-mono">user-data</span> SHA-256 canary &amp; ransomware extensions. Alert-only by default, with opt-in <span className="font-mono">wallet_lock_private_keys</span> + <span className="font-mono">staking_stop</span> on trip.
+                </td>
+                <td className="py-2.5 pl-3 text-slate-400">None — enforced directly in-app over isolated user-data and local loopback wallet RPC.</td>
+              </tr>
+              <tr>
+                <td className="py-2.5 pr-3 font-semibold text-white">Mintlayer Core &amp; ML-PoolOps Updates</td>
+                <td className="px-3 py-2.5">
+                  Read-only GitHub Release monitoring, Core compatibility range gate (<span className="font-mono">&gt;=1.5.0 &lt;1.6.0</span>), SHA256SUMS lookup, and hard-fork/compatibility banners.
+                </td>
+                <td className="py-2.5 pl-3">
+                  Compatible Core patch swaps require running <span className="font-mono text-amber-200">ml-poolops-autoupdater.ps1</span>; ML-PoolOps community installers and breaking Core upgrades require manual download, SHA-256 verification, and running Setup.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       {/* Footer Quick Checklist Card */}
       <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-950/15 p-4 text-xs">

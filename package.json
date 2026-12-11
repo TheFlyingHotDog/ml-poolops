@@ -1,7 +1,7 @@
 {
     "name": "ml-poolops",
     "private": true,
-    "version": "1.4.8",
+    "version": "1.5.0",
     "description": "Mintlayer Autonomous Pool & Delegator Orchestrator (Windows 11 Desktop App)",
     "main": "dist-electron/main.cjs",
     "type": "module",
@@ -19,7 +19,8 @@
         "release:prep": "node scripts/release-prep.mjs",
         "preview": "vite preview",
         "clean": "node scripts/clean.mjs",
-        "lint": "tsc --noEmit"
+        "lint": "tsc --noEmit",
+        "test": "tsc --noEmit && npm run build:electron && tsx scripts/verify-core-v150-compat.ts && tsx scripts/verify-wave1-companion-security.ts && tsx scripts/verify-wave1-orchestrator.ts && tsx scripts/verify-wave2-electron-hardening.ts && tsx scripts/verify-wave3-hardening.ts && tsx scripts/verify-wave3-ui-electron.ts && tsx scripts/verify-security-audit.ts && tsx scripts/verify-bug-audit.ts && tsx scripts/verify-pc-vpn-protection.ts"
     },
     "dependencies": {
         "dotenv": "^17.2.3",
@@ -32,6 +33,7 @@
         "three": "^0.187.0"
     },
     "devDependencies": {
+        "@electron/fuses": "^1.8.0",
         "@tailwindcss/vite": "^4.3.3",
         "@types/express": "^4.17.21",
         "@types/node": "^22.14.0",

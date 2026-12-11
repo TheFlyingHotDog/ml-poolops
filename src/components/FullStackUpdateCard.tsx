@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Cpu,
   ExternalLink,
@@ -648,24 +649,41 @@ export function FullStackUpdateCard({
 
           <div className="border-t border-slate-800 pt-3">
             <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-              <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              <ShieldCheck
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  app.preservedAssets.length > 0 &&
+                  app.preservedAssets.every((asset) => asset.verifiedIntact === true)
+                    ? 'text-emerald-400'
+                    : 'text-slate-400'
+                }`}
+              />
               <span>Preserved Across Updates (%LOCALAPPDATA%\ML-PoolOps\user-data\)</span>
             </div>
             <ul className="divide-y divide-slate-800/70 text-xs">
-              {app.preservedAssets.map((asset) => (
-                <li key={asset.id} className="flex items-start justify-between gap-3 py-2">
-                  <div className="min-w-0">
-                    <div className="font-medium text-slate-200">{asset.label}</div>
-                    <div className="truncate font-mono text-[11px] text-slate-400">
-                      {asset.detail}
+              {app.preservedAssets.map((asset) => {
+                const isVerified = asset.verifiedIntact === true;
+                return (
+                  <li key={asset.id} className="flex items-start justify-between gap-3 py-2">
+                    <div className="min-w-0">
+                      <div className="font-medium text-slate-200">{asset.label}</div>
+                      <div className="truncate font-mono text-[11px] text-slate-400">
+                        {asset.detail}
+                      </div>
                     </div>
-                  </div>
-                  <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] text-emerald-400">
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                    <span>Intact</span>
-                  </span>
-                </li>
-              ))}
+                    {isVerified ? (
+                      <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] text-emerald-400">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        <span>Verified</span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] text-slate-400">
+                        <Clock className="h-3.5 w-3.5 text-slate-500" />
+                        <span>Not Yet Verified</span>
+                      </span>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           </div>
         </div>

@@ -5,26 +5,93 @@ import os from 'os';
 import path from 'path';
 import {
   MAX_GLOBAL_FLEET_POOLS,
+  type AlertNotifierConfig,
+  type AlertNotifierProvider,
+  type BackupGuardConfig,
+  type BinaryIntegrityConfig,
   type HarvestThresholdPreset,
   type HoldDurationOption,
+  type HudSecurityConfig,
+  type LastVaultBackupMetadata,
   type LaunchThresholdPreset,
+  type OutboundProxyConfig,
+  type OutboundProxyMode,
   type PcResourceGuardState,
+  type PersistedSafeguardsPreferences,
   type PoolWalletRegistryState,
   type ResourceGuardScalingTier,
+  type SsdSmartGuardConfig,
   type StakingPool,
   type StorageIsolationInfo,
+  type ThermalGuardConfig,
+  type UpsPowerGuardConfig,
+  type VpnNetworkGuardConfig,
+  type WalletRpcAuthMode,
+  type WalletSpendCanaryConfig,
   type WatchdogConfig,
 } from '../shared/types.ts';
 import type { PersistedEncryptedVaultFile } from './vaultCrypto.ts';
 
-let cachedCurrentUserSid: string | null | undefined;
+let cachedCurrentUserSid: string | null = null;
+let lastWhoamiFailureAtMs = 0;
+const WHOAMI_RETRY_BACKOFF_MS = 5_000;
 const securedWindowsDirs = new Set<string>();
 
 export const WINDOWS_USER_SID_REGEX = /\b(S-1-(?:5|12)-\d+(?:-\d+)+)\b/;
+const STRICT_WINDOWS_ROOT_REGEX = /^[A-Za-z]:\\Windows$/i;
+const SINGLE_SEGMENT_DRIVE_DIR_REGEX = /^[A-Za-z]:\\[^\\<>:"/|?*]+$/;
+
+export function resolveSafeWindowsSystemRoot(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const candidates = [env.SystemRoot, env.WINDIR];
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.includes('..') || trimmed.startsWith('\\\\')) continue;
+    const normalized = path.win32.normalize(trimmed).replace(/[\\/]+$/, '');
+    if (STRICT_WINDOWS_ROOT_REGEX.test(normalized)) {
+      if (platform !== 'win32') return normalized;
+      try {
+        const icacls = path.win32.join(normalized, 'System32', 'icacls.exe');
+        if (fs.existsSync(icacls) && fs.statSync(icacls).isFile()) {
+          return normalized;
+        }
+      } catch {
+        // Fall through to next candidate or safe default
+      }
+      continue;
+    }
+    if (platform === 'win32' && SINGLE_SEGMENT_DRIVE_DIR_REGEX.test(normalized)) {
+      try {
+        const icacls = path.win32.join(normalized, 'System32', 'icacls.exe');
+        const kernel = path.win32.join(normalized, 'System32', 'kernel32.dll');
+        if (
+          fs.existsSync(icacls) &&
+          fs.statSync(icacls).isFile() &&
+          fs.existsSync(kernel) &&
+          fs.statSync(kernel).isFile()
+        ) {
+          return normalized;
+        }
+      } catch {
+        // Reject unverified directory
+      }
+    }
+  }
+  return 'C:\\Windows';
+}
 
 export function resolveSystem32Binary(relativePath: string): string {
-  const sysRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
-  return path.join(sysRoot, 'System32', relativePath);
+  const sysRoot = resolveSafeWindowsSystemRoot();
+  const system32Root = path.win32.join(sysRoot, 'System32');
+  const cleanRel = String(relativePath || '').trim().replace(/^[/\\]+/, '');
+  const resolved = path.win32.resolve(system32Root, cleanRel);
+  if (!isPathInside(resolved, system32Root, 'win32')) {
+    throw new Error(`Refused System32 binary path outside System32: ${relativePath}`);
+  }
+  return resolved;
 }
 
 export function parseWindowsUserSid(rawOutput: string): string | null {
@@ -32,9 +99,17 @@ export function parseWindowsUserSid(rawOutput: string): string | null {
   return match ? match[1] : null;
 }
 
+export function resetWindowsUserSidCache(): void {
+  cachedCurrentUserSid = null;
+  lastWhoamiFailureAtMs = 0;
+}
+
 function resolveCurrentWindowsUserSid(): string | null {
   if (process.platform !== 'win32') return null;
-  if (cachedCurrentUserSid !== undefined) return cachedCurrentUserSid;
+  if (cachedCurrentUserSid) return cachedCurrentUserSid;
+  if (lastWhoamiFailureAtMs > 0 && Date.now() - lastWhoamiFailureAtMs < WHOAMI_RETRY_BACKOFF_MS) {
+    return null;
+  }
   try {
     const whoamiExe = resolveSystem32Binary('whoami.exe');
     const out = execFileSync(whoamiExe, ['/user', '/fo', 'csv', '/nh'], {
@@ -43,10 +118,23 @@ function resolveCurrentWindowsUserSid(): string | null {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    cachedCurrentUserSid = parseWindowsUserSid(out);
-    return cachedCurrentUserSid;
-  } catch {
-    cachedCurrentUserSid = null;
+    const parsedSid = parseWindowsUserSid(out);
+    if (parsedSid) {
+      cachedCurrentUserSid = parsedSid;
+      lastWhoamiFailureAtMs = 0;
+      return parsedSid;
+    }
+    lastWhoamiFailureAtMs = Date.now();
+    console.warn(
+      '[LocalUserDataStore] whoami.exe returned unparseable SID output; NTFS ACL hardening will retry shortly.'
+    );
+    return null;
+  } catch (err) {
+    lastWhoamiFailureAtMs = Date.now();
+    console.warn(
+      '[LocalUserDataStore] Transient whoami.exe failure while resolving Windows SID; NTFS ACL hardening will retry:',
+      err instanceof Error ? err.message : err
+    );
     return null;
   }
 }
@@ -177,6 +265,8 @@ export interface PersistedMaintenanceWindow {
  * with zero risk of leaking personal addresses, balances, keys, or RPC credentials.
  */
 
+export type PersistedAlertNotifierConfig = Omit<AlertNotifierConfig, 'configuredSecretSaved'>;
+
 export interface PersistedUserProfile {
   schemaVersion: 1;
   updatedAt: string;
@@ -209,6 +299,21 @@ export interface PersistedUserProfile {
   };
   watchdogConfig?: WatchdogConfig;
   resourceGuardConfig?: Partial<PcResourceGuardState['config']>;
+  safeguards?: PersistedSafeguardsPreferences;
+  authMode?: WalletRpcAuthMode;
+  autoRollbackOnFailure?: boolean;
+  autoInstallEnabled?: boolean;
+  vpnGuard?: VpnNetworkGuardConfig;
+  alertNotifier?: PersistedAlertNotifierConfig;
+  hudSecurity?: HudSecurityConfig;
+  upsPower?: UpsPowerGuardConfig;
+  thermalGuard?: ThermalGuardConfig;
+  outboundProxy?: OutboundProxyConfig;
+  walletSpendCanary?: WalletSpendCanaryConfig;
+  ssdSmartGuard?: SsdSmartGuardConfig;
+  binaryIntegrity?: BinaryIntegrityConfig;
+  backupGuard?: BackupGuardConfig;
+  lastVaultBackupMeta?: LastVaultBackupMetadata | null;
 }
 
 export interface PersistedActivityRecord {
@@ -264,6 +369,9 @@ function parsePersistedResourceGuardConfig(
   if (typeof obj.lowDiskBrakeEnabled === 'boolean') {
     out.lowDiskBrakeEnabled = obj.lowDiskBrakeEnabled;
   }
+  if (typeof obj.autoQuiesceOnCriticalDisk === 'boolean') {
+    out.autoQuiesceOnCriticalDisk = obj.autoQuiesceOnCriticalDisk;
+  }
   const validTiers: ResourceGuardScalingTier[] = [
     'conservative',
     'balanced',
@@ -277,10 +385,398 @@ function parsePersistedResourceGuardConfig(
     out.autoEnforceHardwareLimit = obj.autoEnforceHardwareLimit;
     out.scalingTier = obj.autoEnforceHardwareLimit ? 'conservative' : 'unrestricted';
   }
+  if (out.scalingTier === 'unrestricted') {
+    out.lowDiskBrakeEnabled = true;
+  }
   if (typeof obj.customPoolCap === 'number' && Number.isFinite(obj.customPoolCap)) {
     out.customPoolCap = Math.max(1, Math.min(MAX_GLOBAL_FLEET_POOLS, Math.round(obj.customPoolCap)));
   }
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function parsePersistedSafeguardsPreferences(
+  raw: unknown
+): PersistedSafeguardsPreferences | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: PersistedSafeguardsPreferences = {};
+  if (typeof obj.autoConsolidateEnabled === 'boolean') {
+    out.autoConsolidateEnabled = obj.autoConsolidateEnabled;
+  }
+  if (typeof obj.fragmentThresholdCount === 'number' && Number.isFinite(obj.fragmentThresholdCount)) {
+    out.fragmentThresholdCount = Math.max(4, Math.min(50, Math.round(obj.fragmentThresholdCount)));
+  }
+  if (typeof obj.clockAutoSyncEnabled === 'boolean') {
+    out.clockAutoSyncEnabled = obj.clockAutoSyncEnabled;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function parsePersistedVpnGuardConfig(raw: unknown): VpnNetworkGuardConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const hasAny =
+    typeof obj.requireVpnForStaking === 'boolean' ||
+    typeof obj.autoPauseStakingOnVpnDrop === 'boolean' ||
+    typeof obj.egressIpAlertEnabled === 'boolean' ||
+    typeof obj.egressIpProbeEnabled === 'boolean' ||
+    typeof obj.killSwitchPolicyInstalled === 'boolean' ||
+    typeof obj.manualResumeRequired === 'boolean' ||
+    typeof obj.pinnedAdapterName === 'string' ||
+    obj.pinnedAdapterName === null ||
+    typeof obj.dropHysteresisSamples === 'number';
+  if (!hasAny) return undefined;
+
+  const out: VpnNetworkGuardConfig = {
+    requireVpnForStaking:
+      typeof obj.requireVpnForStaking === 'boolean' ? obj.requireVpnForStaking : false,
+    autoPauseStakingOnVpnDrop:
+      typeof obj.autoPauseStakingOnVpnDrop === 'boolean' ? obj.autoPauseStakingOnVpnDrop : false,
+    egressIpAlertEnabled:
+      typeof obj.egressIpAlertEnabled === 'boolean' ? obj.egressIpAlertEnabled : false,
+  };
+  if (typeof obj.egressIpProbeEnabled === 'boolean') {
+    out.egressIpProbeEnabled = obj.egressIpProbeEnabled;
+  }
+  if (typeof obj.killSwitchPolicyInstalled === 'boolean') {
+    out.killSwitchPolicyInstalled = obj.killSwitchPolicyInstalled;
+  }
+  if (typeof obj.manualResumeRequired === 'boolean') {
+    out.manualResumeRequired = obj.manualResumeRequired;
+  }
+  if (obj.pinnedAdapterName === null) {
+    out.pinnedAdapterName = null;
+  } else if (typeof obj.pinnedAdapterName === 'string') {
+    const clean = obj.pinnedAdapterName.trim().slice(0, 128);
+    out.pinnedAdapterName = clean.length > 0 ? clean : null;
+  }
+  if (typeof obj.dropHysteresisSamples === 'number' && Number.isFinite(obj.dropHysteresisSamples)) {
+    out.dropHysteresisSamples = Math.max(1, Math.min(10, Math.round(obj.dropHysteresisSamples)));
+  }
+  return out;
+}
+
+export function parsePersistedAlertNotifierConfig(
+  raw: unknown
+): PersistedAlertNotifierConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const validProviders: AlertNotifierProvider[] = ['none', 'webhook', 'telegram', 'discord'];
+  const provider: AlertNotifierProvider =
+    typeof obj.provider === 'string' && validProviders.includes(obj.provider as AlertNotifierProvider)
+      ? (obj.provider as AlertNotifierProvider)
+      : 'none';
+  const hasAny =
+    typeof obj.enabled === 'boolean' ||
+    typeof obj.provider === 'string' ||
+    typeof obj.cooldownSeconds === 'number' ||
+    typeof obj.respectQuietHours === 'boolean' ||
+    typeof obj.urgentOverrideQuietHours === 'boolean' ||
+    typeof obj.redactAddressesAndBalances === 'boolean' ||
+    Array.isArray(obj.subscribedEvents);
+  if (!hasAny) return undefined;
+
+  // Strictly persist non-secret alert fields only (webhook URLs / bot tokens remain DPAPI-sealed in separate file)
+  const out: PersistedAlertNotifierConfig = {
+    enabled: typeof obj.enabled === 'boolean' ? obj.enabled : false,
+    provider,
+    cooldownSeconds:
+      typeof obj.cooldownSeconds === 'number' && Number.isFinite(obj.cooldownSeconds)
+        ? Math.max(30, Math.min(86_400, Math.round(obj.cooldownSeconds)))
+        : 300,
+    respectQuietHours: typeof obj.respectQuietHours === 'boolean' ? obj.respectQuietHours : true,
+    urgentOverrideQuietHours:
+      typeof obj.urgentOverrideQuietHours === 'boolean' ? obj.urgentOverrideQuietHours : true,
+    redactAddressesAndBalances:
+      typeof obj.redactAddressesAndBalances === 'boolean'
+        ? obj.redactAddressesAndBalances
+        : true,
+    subscribedEvents: Array.isArray(obj.subscribedEvents)
+      ? obj.subscribedEvents
+          .filter((ev): ev is string => typeof ev === 'string' && ev.trim().length > 0)
+          .map((ev) => ev.trim().slice(0, 64))
+          .slice(0, 32)
+      : [],
+  };
+  if (typeof obj.telegramChatId === 'string' && obj.telegramChatId.trim().length > 0) {
+    out.telegramChatId = obj.telegramChatId.trim().slice(0, 64);
+  }
+  return out;
+}
+
+export function parsePersistedHudSecurityConfig(raw: unknown): HudSecurityConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const hasAny =
+    typeof obj.contentProtectionEnabled === 'boolean' ||
+    typeof obj.idleLockMinutes === 'number' ||
+    typeof obj.lockOnWindowsLockScreen === 'boolean' ||
+    typeof obj.closeToTrayOnClose === 'boolean';
+  if (!hasAny) return undefined;
+
+  return {
+    contentProtectionEnabled:
+      typeof obj.contentProtectionEnabled === 'boolean' ? obj.contentProtectionEnabled : true,
+    idleLockMinutes:
+      typeof obj.idleLockMinutes === 'number' && Number.isFinite(obj.idleLockMinutes)
+        ? Math.max(0, Math.min(1440, Math.round(obj.idleLockMinutes)))
+        : 0,
+    lockOnWindowsLockScreen:
+      typeof obj.lockOnWindowsLockScreen === 'boolean' ? obj.lockOnWindowsLockScreen : true,
+    closeToTrayOnClose:
+      typeof obj.closeToTrayOnClose === 'boolean' ? obj.closeToTrayOnClose : true,
+  };
+}
+
+export function parsePersistedUpsPowerConfig(raw: unknown): UpsPowerGuardConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const hasAny =
+    typeof obj.criticalPowerThresholdPct === 'number' ||
+    typeof obj.criticalRuntimeMinutes === 'number' ||
+    typeof obj.autoQuiesceOnCriticalPower === 'boolean';
+  if (!hasAny) return undefined;
+
+  const out: UpsPowerGuardConfig = {
+    criticalPowerThresholdPct:
+      typeof obj.criticalPowerThresholdPct === 'number' &&
+      Number.isFinite(obj.criticalPowerThresholdPct)
+        ? Math.max(5, Math.min(50, Math.round(obj.criticalPowerThresholdPct)))
+        : 15,
+    autoQuiesceOnCriticalPower:
+      typeof obj.autoQuiesceOnCriticalPower === 'boolean' ? obj.autoQuiesceOnCriticalPower : true,
+  };
+  if (
+    typeof obj.criticalRuntimeMinutes === 'number' &&
+    Number.isFinite(obj.criticalRuntimeMinutes)
+  ) {
+    out.criticalRuntimeMinutes = Math.max(1, Math.min(60, Math.round(obj.criticalRuntimeMinutes)));
+  }
+  return out;
+}
+
+export function parsePersistedThermalGuardConfig(
+  raw: unknown
+): ThermalGuardConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const hasWarn = typeof obj.warnTempC === 'number' && Number.isFinite(obj.warnTempC);
+  const hasCritical = typeof obj.criticalTempC === 'number' && Number.isFinite(obj.criticalTempC);
+  const hasAny =
+    typeof obj.enabled === 'boolean' ||
+    hasWarn ||
+    hasCritical ||
+    typeof obj.autoEcoModeOnThermalWarn === 'boolean';
+  if (!hasAny) return undefined;
+
+  const warnTempC = hasWarn
+    ? Math.max(50, Math.min(105, Math.round(obj.warnTempC as number)))
+    : 80;
+  let criticalTempC = hasCritical
+    ? Math.max(60, Math.min(115, Math.round(obj.criticalTempC as number)))
+    : 90;
+  if (criticalTempC <= warnTempC) {
+    criticalTempC = Math.min(115, warnTempC + 1);
+  }
+
+  return {
+    enabled: typeof obj.enabled === 'boolean' ? obj.enabled : false,
+    warnTempC,
+    criticalTempC,
+    autoEcoModeOnThermalWarn:
+      typeof obj.autoEcoModeOnThermalWarn === 'boolean' ? obj.autoEcoModeOnThermalWarn : true,
+  };
+}
+
+export function parsePersistedOutboundProxyConfig(
+  raw: unknown
+): OutboundProxyConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const trimmedHost = typeof obj.host === 'string' ? obj.host.trim() : '';
+  const validHost = trimmedHost === '127.0.0.1' || trimmedHost === '::1';
+  const validMode = obj.mode === 'direct' || obj.mode === 'socks5h';
+  const validPort =
+    typeof obj.port === 'number' &&
+    Number.isInteger(obj.port) &&
+    obj.port >= 1 &&
+    obj.port <= 65535;
+  const hasAny =
+    typeof obj.enabled === 'boolean' ||
+    validMode ||
+    validHost ||
+    validPort ||
+    typeof obj.applyToIndexer === 'boolean' ||
+    typeof obj.applyToReleaseChecks === 'boolean' ||
+    typeof obj.failClosedWhenProxyDown === 'boolean';
+  if (!hasAny) return undefined;
+
+  const mode: OutboundProxyMode = validMode ? (obj.mode as OutboundProxyMode) : 'direct';
+  const host: '127.0.0.1' | '::1' = validHost ? (trimmedHost as '127.0.0.1' | '::1') : '127.0.0.1';
+  const port = validPort ? (obj.port as number) : 9050;
+
+  return {
+    enabled: typeof obj.enabled === 'boolean' ? obj.enabled : false,
+    mode,
+    host,
+    port,
+    applyToIndexer: typeof obj.applyToIndexer === 'boolean' ? obj.applyToIndexer : true,
+    applyToReleaseChecks:
+      typeof obj.applyToReleaseChecks === 'boolean' ? obj.applyToReleaseChecks : true,
+    failClosedWhenProxyDown:
+      typeof obj.failClosedWhenProxyDown === 'boolean' ? obj.failClosedWhenProxyDown : true,
+  };
+}
+
+export function parsePersistedWalletSpendCanaryConfig(
+  raw: unknown
+): WalletSpendCanaryConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const validMinDrop =
+    typeof obj.minUnexpectedDropMlt === 'number' &&
+    Number.isFinite(obj.minUnexpectedDropMlt) &&
+    obj.minUnexpectedDropMlt > 0;
+  const validLagPolls =
+    typeof obj.confirmationLagPolls === 'number' &&
+    Number.isFinite(obj.confirmationLagPolls);
+  const hasAny =
+    typeof obj.spendGuardEnabled === 'boolean' ||
+    validMinDrop ||
+    validLagPolls ||
+    typeof obj.autoLockOnUnexpectedSpend === 'boolean' ||
+    typeof obj.canaryEnabled === 'boolean' ||
+    typeof obj.autoLockOnCanaryTrip === 'boolean';
+  if (!hasAny) return undefined;
+
+  return {
+    spendGuardEnabled:
+      typeof obj.spendGuardEnabled === 'boolean' ? obj.spendGuardEnabled : true,
+    minUnexpectedDropMlt: validMinDrop
+      ? Math.min(100_000_000, obj.minUnexpectedDropMlt as number)
+      : 50,
+    confirmationLagPolls: validLagPolls
+      ? Math.max(1, Math.min(10, Math.round(obj.confirmationLagPolls as number)))
+      : 2,
+    autoLockOnUnexpectedSpend:
+      typeof obj.autoLockOnUnexpectedSpend === 'boolean' ? obj.autoLockOnUnexpectedSpend : false,
+    canaryEnabled: typeof obj.canaryEnabled === 'boolean' ? obj.canaryEnabled : true,
+    autoLockOnCanaryTrip:
+      typeof obj.autoLockOnCanaryTrip === 'boolean' ? obj.autoLockOnCanaryTrip : false,
+  };
+}
+
+export function parsePersistedSsdSmartGuardConfig(
+  raw: unknown
+): SsdSmartGuardConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const hasWear = typeof obj.wearWarnPct === 'number' && Number.isFinite(obj.wearWarnPct);
+  const hasForecast =
+    typeof obj.forecastWarnDays === 'number' && Number.isFinite(obj.forecastWarnDays);
+  const hasLogBloat =
+    typeof obj.logBloatThresholdMb === 'number' && Number.isFinite(obj.logBloatThresholdMb);
+  const hasAny =
+    typeof obj.enabled === 'boolean' || hasWear || hasForecast || hasLogBloat;
+  if (!hasAny) return undefined;
+
+  return {
+    enabled: typeof obj.enabled === 'boolean' ? obj.enabled : true,
+    wearWarnPct: hasWear ? Math.max(50, Math.min(99, Math.round(obj.wearWarnPct as number))) : 85,
+    forecastWarnDays: hasForecast
+      ? Math.max(7, Math.min(365, Math.round(obj.forecastWarnDays as number)))
+      : 30,
+    logBloatThresholdMb: hasLogBloat
+      ? Math.max(50, Math.min(10_240, Math.round(obj.logBloatThresholdMb as number)))
+      : 250,
+  };
+}
+
+export function parsePersistedBinaryIntegrityConfig(
+  raw: unknown
+): BinaryIntegrityConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const hasAny =
+    typeof obj.enabled === 'boolean' || typeof obj.enforcePreOpGate === 'boolean';
+  if (!hasAny) return undefined;
+
+  return {
+    enabled: typeof obj.enabled === 'boolean' ? obj.enabled : true,
+    enforcePreOpGate: typeof obj.enforcePreOpGate === 'boolean' ? obj.enforcePreOpGate : true,
+  };
+}
+
+export function parsePersistedBackupGuardConfig(
+  raw: unknown
+): BackupGuardConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const hasInterval =
+    typeof obj.integrityCheckIntervalDays === 'number' &&
+    Number.isFinite(obj.integrityCheckIntervalDays);
+  const hasMaxSnapshots =
+    typeof obj.maxConfigSnapshots === 'number' && Number.isFinite(obj.maxConfigSnapshots);
+  const hasAny =
+    typeof obj.scheduledIntegrityCheckEnabled === 'boolean' ||
+    hasInterval ||
+    typeof obj.configSnapshotsEnabled === 'boolean' ||
+    hasMaxSnapshots ||
+    typeof obj.cloudSyncScanEnabled === 'boolean';
+  if (!hasAny) return undefined;
+
+  return {
+    scheduledIntegrityCheckEnabled:
+      typeof obj.scheduledIntegrityCheckEnabled === 'boolean'
+        ? obj.scheduledIntegrityCheckEnabled
+        : true,
+    integrityCheckIntervalDays: hasInterval
+      ? Math.max(1, Math.min(90, Math.round(obj.integrityCheckIntervalDays as number)))
+      : 7,
+    configSnapshotsEnabled:
+      typeof obj.configSnapshotsEnabled === 'boolean' ? obj.configSnapshotsEnabled : true,
+    maxConfigSnapshots: hasMaxSnapshots
+      ? Math.max(1, Math.min(20, Math.round(obj.maxConfigSnapshots as number)))
+      : 5,
+    cloudSyncScanEnabled:
+      typeof obj.cloudSyncScanEnabled === 'boolean' ? obj.cloudSyncScanEnabled : true,
+  };
+}
+
+const PERSISTED_SHA256_HEX_REGEX = /^[0-9a-f]{64}$/i;
+
+export function parsePersistedLastVaultBackupMeta(
+  raw: unknown
+): LastVaultBackupMetadata | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const exportedAt = typeof obj.exportedAt === 'string' ? obj.exportedAt.trim() : '';
+  if (!exportedAt || !Number.isFinite(Date.parse(exportedAt))) return null;
+  if (
+    typeof obj.poolCountAtExport !== 'number' ||
+    !Number.isFinite(obj.poolCountAtExport) ||
+    obj.poolCountAtExport < 0
+  ) {
+    return null;
+  }
+  const coldAddressHash =
+    typeof obj.coldAddressHash === 'string' ? obj.coldAddressHash.trim() : '';
+  if (!PERSISTED_SHA256_HEX_REGEX.test(coldAddressHash)) return null;
+
+  const out: LastVaultBackupMetadata = {
+    exportedAt,
+    poolCountAtExport: Math.min(100_000, Math.floor(obj.poolCountAtExport)),
+    coldAddressHash: coldAddressHash.toLowerCase(),
+  };
+  if (
+    typeof obj.formatVersion === 'number' &&
+    Number.isInteger(obj.formatVersion) &&
+    obj.formatVersion >= 1 &&
+    obj.formatVersion <= 100
+  ) {
+    out.formatVersion = obj.formatVersion;
+  }
+  return out;
 }
 
 function parsePersistedWatchdogConfig(raw: unknown): WatchdogConfig | undefined {
@@ -324,7 +820,7 @@ function parsePersistedWatchdogConfig(raw: unknown): WatchdogConfig | undefined 
       launchAndConnectOnStartup:
         typeof vpnRaw.launchAndConnectOnStartup === 'boolean'
           ? vpnRaw.launchAndConnectOnStartup
-          : true,
+          : false,
       pinnedSingleNearbyCity:
         typeof vpnRaw.pinnedSingleNearbyCity === 'boolean'
           ? vpnRaw.pinnedSingleNearbyCity
@@ -342,12 +838,17 @@ export class LocalUserDataStore {
   public readonly userDataDir: string;
   public readonly rpcDataDir: string;
   public readonly isOutsideAppDir: boolean;
+  public readonly storageDegraded: boolean;
+  public readonly storageDegradedWarning: string | null;
   private persistedLedgerIds: Set<string> | null = null;
   private persistedLedgerPath: string | null = null;
 
   constructor(appDir = process.cwd()) {
     this.appDir = path.resolve(appDir);
-    this.userDataDir = this.resolveIsolatedUserDataDir();
+    const resolvedDir = this.resolveIsolatedUserDataDir();
+    this.userDataDir = resolvedDir.dir;
+    this.storageDegraded = resolvedDir.degraded;
+    this.storageDegradedWarning = resolvedDir.warning;
     this.rpcDataDir = this.resolveConfinedPath('rpc');
     this.isOutsideAppDir = !isPathInside(this.userDataDir, this.appDir);
 
@@ -364,39 +865,58 @@ export class LocalUserDataStore {
     }
   }
 
-  private resolveIsolatedUserDataDir(): string {
+  private resolveIsolatedUserDataDir(): { dir: string; degraded: boolean; warning: string | null } {
     const envOverride = process.env.ML_POOLOPS_USER_DATA_DIR?.trim();
     if (envOverride) {
       const candidate = path.resolve(envOverride);
       if (!isPathInside(candidate, this.appDir)) {
-        return candidate;
+        return { dir: candidate, degraded: false, warning: null };
       }
+      console.warn(
+        `[LocalUserDataStore] Ignored ML_POOLOPS_USER_DATA_DIR inside application directory (${candidate}); falling back to persistent user profile storage.`
+      );
     }
 
-    let candidate: string;
+    const persistentCandidates: string[] = [];
     if (process.platform === 'win32') {
       const localAppData =
         process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-      candidate = path.resolve(localAppData, 'ML-PoolOps', 'user-data');
+      persistentCandidates.push(path.resolve(localAppData, 'ML-PoolOps', 'user-data'));
+      persistentCandidates.push(path.resolve(localAppData, 'ML-PoolOps-UserData', 'user-data'));
+      if (process.env.APPDATA?.trim()) {
+        persistentCandidates.push(path.resolve(process.env.APPDATA.trim(), 'ML-PoolOps', 'user-data'));
+      }
+      persistentCandidates.push(path.resolve(os.homedir(), '.ml-poolops-user-data'));
     } else if (process.platform === 'darwin') {
-      candidate = path.resolve(
-        os.homedir(),
-        'Library',
-        'Application Support',
-        'ML-PoolOps',
-        'user-data'
+      persistentCandidates.push(
+        path.resolve(os.homedir(), 'Library', 'Application Support', 'ML-PoolOps', 'user-data')
       );
+      persistentCandidates.push(path.resolve(os.homedir(), '.ml-poolops-user-data'));
     } else {
       const xdgData =
         process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
-      candidate = path.resolve(xdgData, 'ML-PoolOps', 'user-data');
+      persistentCandidates.push(path.resolve(xdgData, 'ML-PoolOps', 'user-data'));
+      persistentCandidates.push(path.resolve(os.homedir(), '.ml-poolops-user-data'));
     }
 
-    // Hard safeguard: if home/XDG somehow overlaps appDir, fall back to os.tmpdir() outside appDir
-    if (isPathInside(candidate, this.appDir)) {
-      candidate = path.resolve(os.tmpdir(), 'ML-PoolOps', 'user-data');
+    for (let i = 0; i < persistentCandidates.length; i += 1) {
+      const candidate = persistentCandidates[i];
+      if (!isPathInside(candidate, this.appDir)) {
+        if (i > 0) {
+          console.warn(
+            `[LocalUserDataStore] Primary user-data path overlapped appDir (${this.appDir}); using deterministic persistent fallback (${candidate}) instead of temp storage.`
+          );
+        }
+        return { dir: candidate, degraded: false, warning: null };
+      }
     }
-    return candidate;
+
+    // Last-resort safeguard if the entire user home directory overlaps appDir: never fail silently
+    const degradedDir = path.resolve(os.tmpdir(), 'ML-PoolOps', 'user-data');
+    const warning =
+      `Degraded temporary user-data fallback (${degradedDir}) active because all persistent profile directories overlap appDir (${this.appDir}). Move ML-PoolOps outside your user profile root or set ML_POOLOPS_USER_DATA_DIR to prevent Windows Storage Sense from purging vault.mlvault.`;
+    console.error(`[LocalUserDataStore] CRITICAL: ${warning}`);
+    return { dir: degradedDir, degraded: true, warning };
   }
 
   private resolveConfinedPath(filename: string): string {
@@ -777,6 +1297,33 @@ export class LocalUserDataStore {
             : undefined,
         watchdogConfig: parsePersistedWatchdogConfig(parsed.watchdogConfig),
         resourceGuardConfig: parsePersistedResourceGuardConfig(parsed.resourceGuardConfig),
+        safeguards: parsePersistedSafeguardsPreferences(parsed.safeguards),
+        authMode:
+          parsed.authMode === 'cookie_file' || parsed.authMode === 'user_pass'
+            ? parsed.authMode
+            : undefined,
+        autoRollbackOnFailure:
+          typeof parsed.autoRollbackOnFailure === 'boolean'
+            ? parsed.autoRollbackOnFailure
+            : undefined,
+        autoInstallEnabled:
+          typeof parsed.autoInstallEnabled === 'boolean' ? parsed.autoInstallEnabled : undefined,
+        vpnGuard: parsePersistedVpnGuardConfig(parsed.vpnGuard),
+        alertNotifier: parsePersistedAlertNotifierConfig(parsed.alertNotifier),
+        hudSecurity: parsePersistedHudSecurityConfig(parsed.hudSecurity),
+        upsPower: parsePersistedUpsPowerConfig(
+          parsed.upsPower ?? (parsed as Record<string, unknown>).upsGuard
+        ),
+        thermalGuard: parsePersistedThermalGuardConfig(parsed.thermalGuard),
+        outboundProxy: parsePersistedOutboundProxyConfig(parsed.outboundProxy),
+        walletSpendCanary: parsePersistedWalletSpendCanaryConfig(parsed.walletSpendCanary),
+        ssdSmartGuard: parsePersistedSsdSmartGuardConfig(parsed.ssdSmartGuard),
+        binaryIntegrity: parsePersistedBinaryIntegrityConfig(parsed.binaryIntegrity),
+        backupGuard: parsePersistedBackupGuardConfig(parsed.backupGuard),
+        lastVaultBackupMeta:
+          parsed.lastVaultBackupMeta === undefined
+            ? undefined
+            : parsePersistedLastVaultBackupMeta(parsed.lastVaultBackupMeta),
       };
     } catch {
       return null;
@@ -785,9 +1332,49 @@ export class LocalUserDataStore {
 
   public saveUserProfile(profile: PersistedUserProfile): void {
     if (!this.isOutsideAppDir) return;
+    // Strip any accidental secret fields from alertNotifier before persisting non-secret profile JSON
+    const sanitizedProfile: PersistedUserProfile = {
+      ...profile,
+      alertNotifier: profile.alertNotifier
+        ? parsePersistedAlertNotifierConfig(profile.alertNotifier)
+        : undefined,
+      safeguards: profile.safeguards
+        ? parsePersistedSafeguardsPreferences(profile.safeguards)
+        : undefined,
+      vpnGuard: profile.vpnGuard ? parsePersistedVpnGuardConfig(profile.vpnGuard) : undefined,
+      hudSecurity: profile.hudSecurity
+        ? parsePersistedHudSecurityConfig(profile.hudSecurity)
+        : undefined,
+      upsPower: profile.upsPower ? parsePersistedUpsPowerConfig(profile.upsPower) : undefined,
+      thermalGuard: profile.thermalGuard
+        ? parsePersistedThermalGuardConfig(profile.thermalGuard)
+        : undefined,
+      outboundProxy: profile.outboundProxy
+        ? parsePersistedOutboundProxyConfig(profile.outboundProxy)
+        : undefined,
+      walletSpendCanary: profile.walletSpendCanary
+        ? parsePersistedWalletSpendCanaryConfig(profile.walletSpendCanary)
+        : undefined,
+      ssdSmartGuard: profile.ssdSmartGuard
+        ? parsePersistedSsdSmartGuardConfig(profile.ssdSmartGuard)
+        : undefined,
+      binaryIntegrity: profile.binaryIntegrity
+        ? parsePersistedBinaryIntegrityConfig(profile.binaryIntegrity)
+        : undefined,
+      backupGuard: profile.backupGuard
+        ? parsePersistedBackupGuardConfig(profile.backupGuard)
+        : undefined,
+      lastVaultBackupMeta:
+        profile.lastVaultBackupMeta === undefined
+          ? undefined
+          : parsePersistedLastVaultBackupMeta(profile.lastVaultBackupMeta),
+      resourceGuardConfig: profile.resourceGuardConfig
+        ? parsePersistedResourceGuardConfig(profile.resourceGuardConfig)
+        : undefined,
+    };
     this.writeJsonAtomically(
       this.resolveConfinedPath('user-profile.json'),
-      profile,
+      sanitizedProfile,
       'user-profile'
     );
   }

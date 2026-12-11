@@ -1,7 +1,9 @@
 import {
   AlertTriangle,
+  Archive,
   CheckCircle2,
   ClipboardCheck,
+  Clock,
   Copy,
   Database,
   Download,
@@ -14,6 +16,7 @@ import {
   Lock,
   Radio,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Upload,
@@ -22,11 +25,14 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import {
   api,
+  checkBackupGuardNow,
   type CompanionPairingInfo,
   computeBrowserSha256,
+  createBackupConfigSnapshotNow,
   downloadTextFile,
   formatMl,
   formatUsd,
+  updateBackupGuardConfig,
 } from '../lib/api';
 import {
   clearClipboardSafe,
@@ -36,6 +42,8 @@ import {
 import { encodeBech32m, validateMintlayerAddress } from '../shared/bech32';
 import { formatAddressPreviewEnds, type SafePasteKind } from '../shared/clipboardSecurity';
 import type {
+  BackupGuardConfig,
+  BackupGuardStatus,
   OrchestratorState,
   PoolLifecycleState,
   VaultBundleVerificationResult,
@@ -543,6 +551,45 @@ function generateStrongPassphrase(): string {
   return `${chars.slice(0, 5).join('')}-${chars.slice(5, 10).join('')}-${chars.slice(10, 15).join('')}-${chars.slice(15, 20).join('')}`;
 }
 
+const DEFAULT_BACKUP_GUARD_STATUS: BackupGuardStatus = {
+  config: {
+    scheduledIntegrityCheckEnabled: true,
+    integrityCheckIntervalDays: 7,
+    configSnapshotsEnabled: true,
+    maxConfigSnapshots: 5,
+    cloudSyncScanEnabled: true,
+  },
+  backupDrifted: false,
+  driftReasons: [],
+  lastBackupMeta: null,
+  currentPoolCount: 0,
+  currentColdAddressHash: '',
+  lastScheduledIntegrityCheckAt: null,
+  nextScheduledIntegrityCheckAt: null,
+  lastIntegrityOk: null,
+  lastIntegrityDetail: 'No scheduled vault integrity check has run yet.',
+  configSnapshots: [],
+  lastSnapshotAt: null,
+  exposedBackupFiles: [],
+  lastCloudScanAt: null,
+  cloudScanError: null,
+  summary:
+    'Click Run Backup & Cloud Scan Now to check backup drift, vault integrity, and cloud-synced folder exposure.',
+};
+
+function formatCompactBytes(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const units = ['KB', 'MB', 'GB'];
+  let val = bytes / 1024;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[idx]}`;
+}
+
 function formatPoolStatusLabel(status: PoolLifecycleState): {
   label: string;
   tone: string;
@@ -886,7 +933,149 @@ export function WalletsVault({ state, noviceMode, onStateChange }: WalletsVaultP
     text: string;
   } | null>(null);
 
+  // Tier 2 #13: Backup Hygiene, Drift & Cloud-Sync Guard state
+  const [backupGuardBusy, setBackupGuardBusy] = useState<string | null>(null);
+  const [backupGuardNotice, setBackupGuardNotice] = useState<{
+    text: string;
+    tone: 'ok' | 'info' | 'warn' | 'err';
+  } | null>(null);
+  const backupGuard: BackupGuardStatus = state.backupGuard ?? DEFAULT_BACKUP_GUARD_STATUS;
+
+  const handleToggleBackupGuardConfig = async (
+    key: keyof Pick<
+      BackupGuardConfig,
+      'scheduledIntegrityCheckEnabled' | 'configSnapshotsEnabled' | 'cloudSyncScanEnabled'
+    >,
+    label: string
+  ) => {
+    if (backupGuardBusy) return;
+    const nextVal = !backupGuard.config[key];
+    setBackupGuardBusy(`cfg_${key}`);
+    setBackupGuardNotice(null);
+    try {
+      const next = await updateBackupGuardConfig({ [key]: nextVal });
+      onStateChange(next);
+      setBackupGuardNotice({
+        text: `${label} ${nextVal ? 'enabled' : 'disabled'}.`,
+        tone: nextVal ? 'ok' : 'info',
+      });
+    } catch (err) {
+      setBackupGuardNotice({
+        text: err instanceof Error ? err.message : `Failed to update ${label}.`,
+        tone: 'err',
+      });
+    } finally {
+      setBackupGuardBusy(null);
+    }
+  };
+
+  const handleRunBackupGuardScan = async () => {
+    if (backupGuardBusy) return;
+    setBackupGuardBusy('scan');
+    setBackupGuardNotice(null);
+    try {
+      const res = await checkBackupGuardNow();
+      onStateChange(res.state);
+      const st = res.status;
+      const tone: 'ok' | 'info' | 'warn' | 'err' =
+        st.lastIntegrityOk === false || st.exposedBackupFiles.length > 0
+          ? 'err'
+          : st.cloudScanError || st.backupDrifted
+            ? 'warn'
+            : res.ok && st.lastIntegrityOk === true && !st.cloudScanError
+              ? 'ok'
+              : 'info';
+      setBackupGuardNotice({
+        text: st.summary || 'Backup drift, integrity, and cloud-sync scan completed.',
+        tone,
+      });
+    } catch (err) {
+      setBackupGuardNotice({
+        text: err instanceof Error ? err.message : 'Failed to run backup & cloud-sync scan.',
+        tone: 'err',
+      });
+    } finally {
+      setBackupGuardBusy(null);
+    }
+  };
+
+  const handleCreateConfigSnapshot = async () => {
+    if (backupGuardBusy) return;
+    setBackupGuardBusy('snapshot');
+    setBackupGuardNotice(null);
+    try {
+      const res = await createBackupConfigSnapshotNow();
+      onStateChange(res.state);
+      if (res.ok && res.snapshot) {
+        setBackupGuardNotice({
+          text: `Saved ${res.snapshot.dpapiSealed ? 'DPAPI-sealed ' : ''}config snapshot ${res.snapshot.fileName} (${formatCompactBytes(res.snapshot.sizeBytes)}).`,
+          tone: 'ok',
+        });
+      } else {
+        setBackupGuardNotice({
+          text: res.status.summary || 'Config snapshot could not be created.',
+          tone: 'warn',
+        });
+      }
+    } catch (err) {
+      setBackupGuardNotice({
+        text: err instanceof Error ? err.message : 'Failed to create encrypted config snapshot.',
+        tone: 'err',
+      });
+    } finally {
+      setBackupGuardBusy(null);
+    }
+  };
+
   const [regeneratingVault, setRegeneratingVault] = useState(false);
+  const [contentProtectionInfo, setContentProtectionInfo] = useState<{
+    isDesktop: boolean;
+    active: boolean;
+    supported: boolean;
+  }>(() => {
+    const isDesktop = typeof window !== 'undefined' && Boolean(window.mlDesktop?.isElectron);
+    const configured = state.hudSecurity?.contentProtectionEnabled ?? true;
+    return {
+      isDesktop,
+      active: isDesktop && configured,
+      supported: isDesktop,
+    };
+  });
+
+  useEffect(() => {
+    let mounted = true;
+    const desktop = typeof window !== 'undefined' ? window.mlDesktop : undefined;
+    if (!desktop?.isElectron) {
+      setContentProtectionInfo({ isDesktop: false, active: false, supported: false });
+      return;
+    }
+
+    const loadHudSecurity = async () => {
+      try {
+        const sec = desktop.getHudSecurity
+          ? await desktop.getHudSecurity()
+          : (await desktop.getDesktopStatus())?.hudSecurity;
+        if (!mounted || !sec) return;
+        setContentProtectionInfo({
+          isDesktop: true,
+          active: Boolean(sec.contentProtectionEnabled && sec.contentProtectionSupported),
+          supported: Boolean(sec.contentProtectionSupported),
+        });
+      } catch {
+        if (!mounted) return;
+        setContentProtectionInfo({
+          isDesktop: true,
+          active: false,
+          supported: false,
+        });
+      }
+    };
+
+    void loadHudSecurity();
+    return () => {
+      mounted = false;
+    };
+  }, [state.hudSecurity?.contentProtectionEnabled]);
 
   const mainTrimmed = mainAddr.trim();
   const coldTrimmed = coldAddr.trim();
@@ -1343,50 +1532,82 @@ export function WalletsVault({ state, noviceMode, onStateChange }: WalletsVaultP
     });
 
   useEffect(() => {
-    const scrubSecretsOnHidden = () => {
-      if (document.visibilityState === 'hidden') {
-        setRevealedBackup(null);
-        setRevealSecondsLeft(0);
-        setOneTimeDaemonSeed(null);
-        setOneTimeDaemonSeedChecksum(null);
-        setOneTimeSeedSecondsLeft(0);
-        setConfirmPurgeDaemonSeed(false);
-        setDaemonPassword('');
-        setDaemonRecoverSeed('');
-        if (oneTimeSeedTimerRef.current) {
-          window.clearInterval(oneTimeSeedTimerRef.current);
-          oneTimeSeedTimerRef.current = null;
-        }
-        if (daemonClipTimerRef.current) {
-          window.clearInterval(daemonClipTimerRef.current);
-          daemonClipTimerRef.current = null;
-          setDaemonSeedClipStatus(null);
-          void clearClipboardSafe();
-        }
-        if (revealIntervalRef.current) {
-          window.clearInterval(revealIntervalRef.current);
-          revealIntervalRef.current = null;
-        }
-        setPassphrase('');
-        setShowPassphrase(false);
-        setVerifyPassphrase('');
-        setLastExportedBundleJson(null);
-        setCompanionPairing(null);
-        setDecommDeepLinkUri('');
-        setDecommQrDataUrl(null);
-        setWordA('');
-        setWordB('');
-        if (clipIntervalRef.current) {
-          window.clearInterval(clipIntervalRef.current);
-          clipIntervalRef.current = null;
-          setClipboardStatus(null);
-          void clearClipboardSafe();
-        }
+    const scrubSensitiveVaultUi = (forceClipboardClear: boolean) => {
+      setRevealedBackup(null);
+      setRevealSecondsLeft(0);
+      setOneTimeDaemonSeed(null);
+      setOneTimeDaemonSeedChecksum(null);
+      setOneTimeSeedSecondsLeft(0);
+      setConfirmPurgeDaemonSeed(false);
+      setDaemonPassword('');
+      setDaemonRecoverSeed('');
+      setShowDaemonRecoverBox(false);
+      if (oneTimeSeedTimerRef.current) {
+        window.clearInterval(oneTimeSeedTimerRef.current);
+        oneTimeSeedTimerRef.current = null;
+      }
+      let shouldClearClipboard = forceClipboardClear;
+      if (daemonClipTimerRef.current) {
+        window.clearInterval(daemonClipTimerRef.current);
+        daemonClipTimerRef.current = null;
+        setDaemonSeedClipStatus(null);
+        shouldClearClipboard = true;
+      }
+      if (revealIntervalRef.current) {
+        window.clearInterval(revealIntervalRef.current);
+        revealIntervalRef.current = null;
+      }
+      setPassphrase('');
+      setShowPassphrase(false);
+      setIncludeRecoverySheet(false);
+      setAckOfflineStorage(false);
+      setVerifyPassphrase('');
+      setVerifyBundleJson('');
+      setVerifyBundleName('');
+      setBundleVerifyResult(null);
+      setLastExportedBundleJson(null);
+      setCompanionPairing(null);
+      setDecommDeepLinkUri('');
+      setDecommQrDataUrl(null);
+      setUnsignedHex('');
+      setSignedHex('');
+      setConfirmBroadcastTx(null);
+      setConfirmLockWallet(false);
+      setConfirmUnencryptedWallet(null);
+      setConfirmSaveMainnetAddrs(false);
+      setConfirmRegenerateLocalVault(false);
+      setWordA('');
+      setWordB('');
+      setChecksumPrefix('');
+      if (clipIntervalRef.current) {
+        window.clearInterval(clipIntervalRef.current);
+        clipIntervalRef.current = null;
+        setClipboardStatus(null);
+        shouldClearClipboard = true;
+      }
+      if (shouldClearClipboard) {
+        void clearClipboardSafe();
       }
     };
+
+    const scrubSecretsOnHidden = () => {
+      if (document.visibilityState === 'hidden') {
+        scrubSensitiveVaultUi(false);
+      }
+    };
+
+    const handleHudLock = () => {
+      scrubSensitiveVaultUi(true);
+    };
+
     document.addEventListener('visibilitychange', scrubSecretsOnHidden);
+    window.addEventListener('ml-poolops:hud-lock', handleHudLock);
+    const unsubElectronLock = window.mlDesktop?.onHudLockRequested?.(handleHudLock);
+
     return () => {
       document.removeEventListener('visibilitychange', scrubSecretsOnHidden);
+      window.removeEventListener('ml-poolops:hud-lock', handleHudLock);
+      unsubElectronLock?.();
       if (revealIntervalRef.current) {
         window.clearInterval(revealIntervalRef.current);
         revealIntervalRef.current = null;
@@ -1823,26 +2044,56 @@ export function WalletsVault({ state, noviceMode, onStateChange }: WalletsVaultP
           </p>
         </div>
 
-        <div
-          className={`flex shrink-0 items-center gap-2.5 rounded-xl border px-4 py-2.5 text-xs ${
-            isLiveRpc
-              ? 'border-emerald-500/45 bg-emerald-950/35 text-emerald-200'
-              : 'border-amber-500/45 bg-amber-950/30 text-amber-200'
-          }`}
-        >
-          <Radio
-            className={`h-4 w-4 shrink-0 ${
-              isLiveRpc ? 'text-emerald-400' : 'text-amber-400'
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div
+            title={
+              contentProtectionInfo.active
+                ? 'Windows OS anti-screen-capture shield active (Electron setContentProtection)'
+                : contentProtectionInfo.isDesktop
+                  ? 'Anti-screen-capture shield is OFF — enable in PC & VPN Protection'
+                  : 'Browser/dev mode cannot enable Electron OS screen-capture protection'
+            }
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium ${
+              contentProtectionInfo.active
+                ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-200'
+                : 'border-amber-500/40 bg-amber-950/25 text-amber-200'
             }`}
-          />
-          <div>
-            <div className="font-semibold text-white">
-              {state.poolWalletRegistry.executionBadgeLabel}
-            </div>
-            <div className="text-[11px] opacity-85">
-              {isLiveRpc
-                ? 'Local 127.0.0.1 RPC active · Real Mainnet ML'
-                : 'Synthetic simML sandbox · Zero live wallet-rpc-daemon calls'}
+          >
+            {contentProtectionInfo.active ? (
+              <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-400" />
+            ) : (
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+            )}
+            <span className="whitespace-nowrap">
+              {contentProtectionInfo.active
+                ? 'Screen-Capture Shield: ON'
+                : contentProtectionInfo.isDesktop
+                  ? 'Screen-Capture Shield: OFF'
+                  : 'Browser Mode · No Capture Shield'}
+            </span>
+          </div>
+
+          <div
+            className={`flex shrink-0 items-center gap-2.5 rounded-xl border px-4 py-2.5 text-xs ${
+              isLiveRpc
+                ? 'border-emerald-500/45 bg-emerald-950/35 text-emerald-200'
+                : 'border-amber-500/45 bg-amber-950/30 text-amber-200'
+            }`}
+          >
+            <Radio
+              className={`h-4 w-4 shrink-0 ${
+                isLiveRpc ? 'text-emerald-400' : 'text-amber-400'
+              }`}
+            />
+            <div>
+              <div className="font-semibold text-white">
+                {state.poolWalletRegistry.executionBadgeLabel}
+              </div>
+              <div className="text-[11px] opacity-85">
+                {isLiveRpc
+                  ? 'Local 127.0.0.1 RPC active · Real Mainnet ML'
+                  : 'Synthetic simML sandbox · Zero live wallet-rpc-daemon calls'}
+              </div>
             </div>
           </div>
         </div>
@@ -2270,6 +2521,26 @@ export function WalletsVault({ state, noviceMode, onStateChange }: WalletsVaultP
                 Hide Now
               </button>
             </div>
+
+            {contentProtectionInfo.active ? (
+              <div className="flex items-center gap-1.5 rounded border border-emerald-500/35 bg-emerald-950/35 px-2.5 py-1.5 text-[11px] text-emerald-200">
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                <span>
+                  Anti-screen-capture shield active — this window is hidden from screenshots, screen-sharing, and Windows Recall.
+                </span>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 rounded border border-rose-500/45 bg-rose-950/40 px-2.5 py-1.5 text-[11px] text-rose-200">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+                <span>
+                  Warning: Anti-screen-capture shield is OFF
+                  {contentProtectionInfo.isDesktop
+                    ? ' (enable Screen-Capture Shield in PC & VPN Protection)'
+                    : ' (browser/dev mode cannot block OS screen capture)'}{' '}
+                  — confirm no screen-sharing or recording software is running.
+                </span>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 lg:grid-cols-6">
               {oneTimeDaemonSeed
@@ -3350,6 +3621,471 @@ export function WalletsVault({ state, noviceMode, onStateChange }: WalletsVaultP
         </section>
       </div>
 
+      {/* Tier 2 #13: Backup Hygiene, Drift & Cloud-Sync Guard */}
+      <section
+        className={`space-y-4 rounded-xl border p-5 ${
+          backupGuard.exposedBackupFiles.length > 0 || backupGuard.lastIntegrityOk === false
+            ? 'border-rose-500/60 bg-rose-950/20'
+            : backupGuard.backupDrifted || Boolean(backupGuard.cloudScanError)
+              ? 'border-amber-500/45 bg-amber-950/15'
+              : 'border-slate-800 bg-[#111827]'
+        }`}
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800 pb-3.5">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <ShieldCheck
+                className={`h-4 w-4 ${
+                  backupGuard.exposedBackupFiles.length > 0 || backupGuard.lastIntegrityOk === false
+                    ? 'text-rose-400'
+                    : backupGuard.backupDrifted || Boolean(backupGuard.cloudScanError)
+                      ? 'text-amber-400'
+                      : Boolean(backupGuard.lastBackupMeta) && !backupGuard.backupDrifted
+                        ? 'text-emerald-400'
+                        : 'text-sky-400'
+                }`}
+              />
+              <h2 className="font-display text-base font-semibold text-white">
+                Backup Hygiene, Drift &amp; Cloud-Sync Guard
+              </h2>
+              {backupGuard.exposedBackupFiles.length > 0 && (
+                <span className="rounded border border-rose-500/60 bg-rose-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-rose-200">
+                  {backupGuard.exposedBackupFiles.length} Exposed File
+                  {backupGuard.exposedBackupFiles.length === 1 ? '' : 's'}
+                </span>
+              )}
+              {backupGuard.backupDrifted ? (
+                <span className="rounded border border-amber-500/50 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-amber-200">
+                  Backup Drift
+                </span>
+              ) : backupGuard.lastBackupMeta ? (
+                <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-emerald-300">
+                  Up to Date
+                </span>
+              ) : (
+                <span className="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-slate-300">
+                  No Backup Recorded
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-400">
+              Detects stale backups after pool or cold-address changes, runs weekly local vault integrity verification, maintains rotated DPAPI-sealed config snapshots, and scans OneDrive/Desktop/Downloads for exposed recovery files.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={backupGuardBusy !== null}
+              onClick={() => void handleRunBackupGuardScan()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-200 whitespace-nowrap hover:bg-sky-500/25 disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${backupGuardBusy === 'scan' ? 'animate-spin' : ''}`}
+              />
+              <span>
+                {backupGuardBusy === 'scan' ? 'Scanning…' : 'Run Backup & Cloud Scan Now'}
+              </span>
+            </button>
+            <button
+              type="button"
+              disabled={backupGuardBusy !== null}
+              onClick={() => void handleCreateConfigSnapshot()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 whitespace-nowrap hover:bg-emerald-500/25 disabled:opacity-50"
+            >
+              <Archive className="h-3.5 w-3.5" />
+              <span>
+                {backupGuardBusy === 'snapshot'
+                  ? 'Saving Snapshot…'
+                  : 'Save Encrypted Config Snapshot Now'}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {backupGuardNotice && (
+          <div
+            className={`rounded-lg border px-3.5 py-2 text-xs ${
+              backupGuardNotice.tone === 'err'
+                ? 'border-rose-500/50 bg-rose-950/35 text-rose-200'
+                : backupGuardNotice.tone === 'warn'
+                  ? 'border-amber-500/45 bg-amber-950/25 text-amber-200'
+                  : backupGuardNotice.tone === 'ok'
+                    ? 'border-emerald-500/40 bg-emerald-950/25 text-emerald-200'
+                    : 'border-slate-700 bg-slate-900/70 text-slate-200'
+            }`}
+          >
+            {backupGuardNotice.text}
+          </div>
+        )}
+
+        {/* 1. Cloud-Sync Exposure Warning Banner */}
+        <div
+          data-help="vault_cloud_sync_warning"
+          className={`rounded-lg border p-3.5 text-xs ${
+            backupGuard.exposedBackupFiles.length > 0
+              ? 'border-rose-500/65 bg-rose-950/40 text-rose-100'
+              : backupGuard.cloudScanError
+                ? 'border-amber-500/45 bg-amber-950/25 text-amber-100'
+                : !backupGuard.config.cloudSyncScanEnabled
+                  ? 'border-slate-800 bg-[#0b1120] text-slate-300'
+                  : backupGuard.lastCloudScanAt
+                    ? 'border-emerald-500/35 bg-emerald-950/15 text-emerald-100'
+                    : 'border-slate-800 bg-[#0b1120] text-slate-300'
+          }`}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex items-start gap-2.5">
+              {backupGuard.exposedBackupFiles.length > 0 ? (
+                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+              ) : backupGuard.cloudScanError ? (
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              ) : backupGuard.config.cloudSyncScanEnabled && backupGuard.lastCloudScanAt ? (
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+              ) : (
+                <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
+              )}
+              <div className="space-y-1">
+                <div className="font-semibold text-white">
+                  {backupGuard.exposedBackupFiles.length > 0
+                    ? `Cloud-Sync / Downloads Exposure Warning (${backupGuard.exposedBackupFiles.length} Sensitive File${backupGuard.exposedBackupFiles.length === 1 ? '' : 's'} Found)`
+                    : backupGuard.cloudScanError
+                      ? 'Cloud-Sync Exposure Scan Unverified'
+                      : !backupGuard.config.cloudSyncScanEnabled
+                        ? 'Cloud-Sync & Downloads Exposure Scan Disabled'
+                        : backupGuard.lastCloudScanAt
+                          ? 'No Exposed Backup or Recovery Files Found in OneDrive / Desktop / Downloads'
+                          : 'Cloud-Sync & Downloads Exposure Scan Pending'}
+                </div>
+                {backupGuard.exposedBackupFiles.length > 0 && (
+                  <p className="text-[11px] text-rose-200/95">
+                    Move these files to offline encrypted USB / paper storage immediately and delete them from synced or shared Windows folders:
+                  </p>
+                )}
+                {backupGuard.cloudScanError && (
+                  <p className="text-[11px] text-amber-200/90">{backupGuard.cloudScanError}</p>
+                )}
+              </div>
+            </div>
+            <span className="font-mono text-[10px] text-slate-400">
+              {backupGuard.lastCloudScanAt
+                ? `Scanned ${new Date(backupGuard.lastCloudScanAt).toLocaleTimeString()}`
+                : 'Not scanned yet'}
+            </span>
+          </div>
+
+          {backupGuard.exposedBackupFiles.length > 0 && (
+            <div className="mt-2.5 space-y-1.5">
+              {backupGuard.exposedBackupFiles.map((file, idx) => (
+                <div
+                  key={`${file.folderCategory}-${file.fileName}-${idx}`}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded border border-rose-500/45 bg-[#0b1120] px-3 py-2 text-[11px]"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono font-semibold text-white">{file.fileName}</span>
+                      <span className="rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200">
+                        {file.folderCategory}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-rose-200/90">{file.riskReason}</div>
+                  </div>
+                  <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                    {formatCompactBytes(file.sizeBytes)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* 2. Backup Drift Banner */}
+        <div
+          data-help="vault_backup_drift"
+          className={`rounded-lg border p-3.5 text-xs ${
+            backupGuard.backupDrifted
+              ? 'border-amber-500/50 bg-amber-950/25 text-amber-100'
+              : backupGuard.lastBackupMeta
+                ? 'border-emerald-500/35 bg-emerald-950/15 text-emerald-100'
+                : 'border-slate-800 bg-[#0b1120] text-slate-300'
+          }`}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex items-start gap-2.5">
+              {backupGuard.backupDrifted ? (
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              ) : backupGuard.lastBackupMeta ? (
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+              ) : (
+                <Clock className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
+              )}
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-white">Backup Drift Detection</span>
+                  <span
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                      backupGuard.backupDrifted
+                        ? 'border-amber-500/50 bg-amber-500/15 text-amber-200'
+                        : backupGuard.lastBackupMeta
+                          ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                          : 'border-slate-700 bg-slate-800 text-slate-300'
+                    }`}
+                  >
+                    {backupGuard.backupDrifted
+                      ? 'Export Fresh Backup Recommended'
+                      : backupGuard.lastBackupMeta
+                        ? 'Up to Date'
+                        : 'No Backup Recorded Yet'}
+                  </span>
+                </div>
+                {backupGuard.backupDrifted && backupGuard.driftReasons.length > 0 ? (
+                  <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-amber-200/95">
+                    {backupGuard.driftReasons.map((reason, idx) => (
+                      <li key={idx}>{reason}</li>
+                    ))}
+                  </ul>
+                ) : backupGuard.lastBackupMeta ? (
+                  <p className="text-[11px] text-emerald-200/90">
+                    Last encrypted <span className="font-mono">.mlvault</span> export matches your current fleet ({backupGuard.currentPoolCount} pool{backupGuard.currentPoolCount === 1 ? '' : 's'}) and anchored Cold Decommission address.
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-slate-400">
+                    Export an encrypted <span className="font-mono text-slate-300">.mlvault</span> backup below to establish a baseline for fleet &amp; cold-address drift detection.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="text-right font-mono text-[10px] text-slate-400">
+              <div>
+                Current Pools: <strong className="text-slate-200">{backupGuard.currentPoolCount}</strong>
+              </div>
+              <div>
+                {backupGuard.lastBackupMeta
+                  ? `Last Export: ${new Date(backupGuard.lastBackupMeta.exportedAt).toLocaleDateString()} (${backupGuard.lastBackupMeta.poolCountAtExport} pools)`
+                  : 'Last Export: None'}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* 3. Scheduled Integrity Check, Encrypted Local Config Snapshots & Guard Toggles */}
+        <div
+          data-help="vault_config_snapshots"
+          className="grid grid-cols-1 gap-4 lg:grid-cols-12"
+        >
+          {/* Left: Scheduled Integrity Telemetry + Rotated DPAPI Config Snapshots */}
+          <div className="space-y-3 rounded-lg border border-slate-800 bg-[#0b1120] p-4 lg:col-span-7">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+              <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                <Archive className="h-4 w-4 text-sky-400" />
+                <span>Scheduled Integrity Check &amp; Encrypted Config Snapshots</span>
+              </div>
+              <span
+                className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                  backupGuard.lastIntegrityOk === true
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                    : backupGuard.lastIntegrityOk === false
+                      ? 'border-rose-500/55 bg-rose-500/20 text-rose-200'
+                      : 'border-slate-700 bg-slate-800 text-slate-300'
+                }`}
+              >
+                {backupGuard.lastIntegrityOk === true
+                  ? 'Integrity PASS'
+                  : backupGuard.lastIntegrityOk === false
+                    ? 'Integrity FAIL'
+                    : 'Not Yet Verified'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 font-mono text-[11px] sm:grid-cols-3">
+              <div className="rounded border border-slate-800 bg-[#111827] px-2.5 py-2">
+                <div className="text-[10px] text-slate-400">Last Scheduled Check</div>
+                <div className="mt-0.5 font-semibold text-slate-200">
+                  {backupGuard.lastScheduledIntegrityCheckAt
+                    ? new Date(backupGuard.lastScheduledIntegrityCheckAt).toLocaleString()
+                    : 'Never'}
+                </div>
+              </div>
+              <div className="rounded border border-slate-800 bg-[#111827] px-2.5 py-2">
+                <div className="text-[10px] text-slate-400">Next Scheduled Check</div>
+                <div className="mt-0.5 font-semibold text-sky-300">
+                  {backupGuard.nextScheduledIntegrityCheckAt
+                    ? new Date(backupGuard.nextScheduledIntegrityCheckAt).toLocaleDateString()
+                    : backupGuard.config.scheduledIntegrityCheckEnabled
+                      ? `Every ${backupGuard.config.integrityCheckIntervalDays}d`
+                      : 'Disabled'}
+                </div>
+              </div>
+              <div className="rounded border border-slate-800 bg-[#111827] px-2.5 py-2">
+                <div className="text-[10px] text-slate-400">Rotated Snapshots</div>
+                <div className="mt-0.5 font-semibold text-emerald-300">
+                  {backupGuard.configSnapshots.length} / {backupGuard.config.maxConfigSnapshots}
+                </div>
+              </div>
+            </div>
+
+            <p className="text-[11px] leading-relaxed text-slate-400">
+              {backupGuard.lastIntegrityDetail}
+            </p>
+
+            {/* Rotated DPAPI Config Snapshot List */}
+            {backupGuard.configSnapshots.length > 0 ? (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  <span>Stored Local Config Snapshots (Isolated user-data)</span>
+                  {backupGuard.lastSnapshotAt && (
+                    <span className="font-mono font-normal normal-case text-slate-500">
+                      Latest {new Date(backupGuard.lastSnapshotAt).toLocaleTimeString()}
+                    </span>
+                  )}
+                </div>
+                <div className="max-h-36 space-y-1 overflow-y-auto pr-1">
+                  {backupGuard.configSnapshots.map((snap) => (
+                    <div
+                      key={snap.fileName}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-[#111827] px-2.5 py-1.5 font-mono text-[10px]"
+                    >
+                      <span className="truncate text-slate-200" title={snap.fileName}>
+                        {snap.fileName}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span className="text-slate-400">
+                          {new Date(snap.createdAt).toLocaleDateString()} ·{' '}
+                          {formatCompactBytes(snap.sizeBytes)}
+                        </span>
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold ${
+                            snap.dpapiSealed
+                              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                              : 'border-slate-700 bg-slate-800 text-slate-400'
+                          }`}
+                        >
+                          {snap.dpapiSealed ? 'DPAPI Sealed' : 'Unsealed'}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="rounded border border-slate-800 bg-[#111827] px-3 py-2 text-[11px] text-slate-400">
+                No rotated config snapshots saved yet. Click{' '}
+                <strong className="text-slate-200">Save Encrypted Config Snapshot Now</strong> to store a DPAPI-sealed local snapshot inside isolated{' '}
+                <span className="font-mono text-slate-300">user-data</span>.
+              </div>
+            )}
+          </div>
+
+          {/* Right: Automated Backup Guard Toggles */}
+          <div className="divide-y divide-slate-800/80 rounded-lg border border-slate-800 bg-[#0b1120] px-4 py-1 lg:col-span-5">
+            <div className="flex items-start justify-between gap-3 py-3">
+              <div className="space-y-0.5 text-xs">
+                <div className="font-semibold text-white">
+                  Weekly Vault Integrity Check ({backupGuard.config.integrityCheckIntervalDays}d)
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Automatically runs the 5-point AES-256-GCM / DPAPI cryptographic self-check on your local vault file on schedule.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="Weekly Vault Integrity Check"
+                aria-checked={backupGuard.config.scheduledIntegrityCheckEnabled}
+                disabled={backupGuardBusy !== null}
+                onClick={() =>
+                  void handleToggleBackupGuardConfig(
+                    'scheduledIntegrityCheckEnabled',
+                    'Weekly Vault Integrity Check'
+                  )
+                }
+                className={`relative mt-0.5 inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
+                  backupGuard.config.scheduledIntegrityCheckEnabled
+                    ? 'bg-emerald-600'
+                    : 'bg-slate-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                    backupGuard.config.scheduledIntegrityCheckEnabled
+                      ? 'translate-x-6'
+                      : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="flex items-start justify-between gap-3 py-3">
+              <div className="space-y-0.5 text-xs">
+                <div className="font-semibold text-white">
+                  Encrypted Local Config Snapshots (DPAPI)
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Maintains up to {backupGuard.config.maxConfigSnapshots} rotated DPAPI-sealed configuration snapshots inside isolated user-data (zero plaintext seeds).
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="Encrypted Local Config Snapshots"
+                aria-checked={backupGuard.config.configSnapshotsEnabled}
+                disabled={backupGuardBusy !== null}
+                onClick={() =>
+                  void handleToggleBackupGuardConfig(
+                    'configSnapshotsEnabled',
+                    'Encrypted Local Config Snapshots'
+                  )
+                }
+                className={`relative mt-0.5 inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
+                  backupGuard.config.configSnapshotsEnabled ? 'bg-emerald-600' : 'bg-slate-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                    backupGuard.config.configSnapshotsEnabled ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="flex items-start justify-between gap-3 py-3">
+              <div className="space-y-0.5 text-xs">
+                <div className="font-semibold text-white">
+                  Cloud-Sync &amp; Downloads Exposure Scan
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Checks OneDrive/Documents, Desktop, and Downloads for lingering{' '}
+                  <span className="font-mono text-slate-300">.mlvault</span> or recovery text files and warns immediately (read-only, filenames only).
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="Cloud-Sync and Downloads Exposure Scan"
+                aria-checked={backupGuard.config.cloudSyncScanEnabled}
+                disabled={backupGuardBusy !== null}
+                onClick={() =>
+                  void handleToggleBackupGuardConfig(
+                    'cloudSyncScanEnabled',
+                    'Cloud-Sync & Downloads Exposure Scan'
+                  )
+                }
+                className={`relative mt-0.5 inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
+                  backupGuard.config.cloudSyncScanEnabled ? 'bg-emerald-600' : 'bg-slate-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                    backupGuard.config.cloudSyncScanEnabled ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* Section 3: 1-Click Encrypted .mlvault Backup Export + Quick Vault Integrity & Backup Verification */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left: 1-Click Encrypted .mlvault Export & Guided Integrity Copy */}
@@ -3391,6 +4127,25 @@ export function WalletsVault({ state, noviceMode, onStateChange }: WalletsVaultP
               onCut={(e) => e.preventDefault()}
               className="select-none space-y-3 rounded-lg border border-slate-700 bg-[#0b1120] p-4"
             >
+              {contentProtectionInfo.active ? (
+                <div className="flex items-center gap-1.5 rounded border border-emerald-500/35 bg-emerald-950/35 px-2.5 py-1.5 text-[11px] text-emerald-200">
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                  <span>
+                    Anti-screen-capture shield active — hidden from screenshots, screen-sharing, and Windows Recall.
+                  </span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5 rounded border border-rose-500/45 bg-rose-950/40 px-2.5 py-1.5 text-[11px] text-rose-200">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+                  <span>
+                    Warning: Anti-screen-capture shield is OFF
+                    {contentProtectionInfo.isDesktop
+                      ? ' (enable Screen-Capture Shield in PC & VPN Protection)'
+                      : ' (browser/dev mode cannot block OS screen capture)'}{' '}
+                    — confirm no screen-sharing or recording software is running.
+                  </span>
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-1.5 font-mono text-xs sm:grid-cols-4">
                 {revealedBackup.words.map((w, i) => (
                   <div

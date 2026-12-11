@@ -58,7 +58,7 @@ function loadCompiledElectronMainWithMock(repoRoot: string): CompiledElectronMai
       quit: () => {},
       on: () => {},
       whenReady: () => Promise.resolve(),
-      getVersion: () => '1.4.8',
+      getVersion: () => '1.5.0',
       getPath: () => os.tmpdir(),
       getAppPath: () => repoRoot,
     },
@@ -330,6 +330,20 @@ async function runWave2ElectronHardeningSuite(): Promise<void> {
         mainTsSource.includes('...process.env'),
         false,
         'electron/main.ts must NEVER spread raw ...process.env into child spawn environment'
+      );
+      assert.ok(
+        mainTsSource.includes('utilityProcess.fork('),
+        'electron/main.ts must launch the embedded server via utilityProcess.fork() (RunAsNode=false fuse compatibility)'
+      );
+      assert.equal(
+        mainTsSource.includes("ELECTRON_RUN_AS_NODE: '1'"),
+        false,
+        'electron/main.ts must not set ELECTRON_RUN_AS_NODE: 1 when launching embedded server'
+      );
+      assert.ok(
+        fs.existsSync(path.join(repoRoot, 'scripts', 'apply-electron-fuses.mjs')) &&
+          builderYml.includes('afterPack: scripts/apply-electron-fuses.mjs'),
+        'electron-builder.yml must wire scripts/apply-electron-fuses.mjs afterPack hook'
       );
 
       const hostileParentEnv: NodeJS.ProcessEnv = {

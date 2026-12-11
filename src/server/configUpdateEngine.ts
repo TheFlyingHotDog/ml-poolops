@@ -21,6 +21,7 @@ import {
   isCoreV150OrNewer,
   MAINNET_V150_UPGRADE_BLOCK_HEIGHT,
   parseExpectedSha256FromReleaseText,
+  performExternalFetch,
   sanitizeAllowedGitHubReleaseUrl,
   selectWindowsReleaseZipAsset,
   SUPPORTED_CORE_RANGE_LABEL,
@@ -59,6 +60,27 @@ type LogCallback = (
 
 type StateSyncCallback = () => void;
 
+export type BinaryVerifiedCallback = (
+  kind: 'node_daemon' | 'wallet_rpc_daemon',
+  sha256: string,
+  fileName: string,
+  version: string | null
+) => void;
+
+export interface InstalledCoreBinaryHashRecord {
+  kind: 'node_daemon' | 'wallet_rpc_daemon';
+  fileName: ManagedDaemonBinaryName;
+  diskPath: string | null;
+  sha256: string | null;
+  version: string | null;
+}
+
+export interface InstalledCoreBinaryHashes {
+  binRoot: string;
+  node_daemon: InstalledCoreBinaryHashRecord;
+  wallet_rpc_daemon: InstalledCoreBinaryHashRecord;
+}
+
 export function parseLoopbackUrl(
   rawUrl: string | undefined,
   fallbackPort: number
@@ -82,13 +104,78 @@ export function parseLoopbackUrl(
   return { host: '127.0.0.1', port: fallbackPort, rejectedNonLoopback: true };
 }
 
+export type ManagedDaemonBinaryName =
+  | 'node-daemon.exe'
+  | 'node-daemon'
+  | 'wallet-rpc-daemon.exe'
+  | 'wallet-rpc-daemon';
+
+const ALLOWED_MANAGED_BINARY_NAMES = new Set<string>([
+  'node-daemon.exe',
+  'node-daemon',
+  'wallet-rpc-daemon.exe',
+  'wallet-rpc-daemon',
+]);
+
+function matchesExpectedBinaryBasename(candidatePath: string, expectedBinName: string): boolean {
+  const actual = path.basename(candidatePath);
+  return process.platform === 'win32'
+    ? actual.toLowerCase() === expectedBinName.toLowerCase()
+    : actual === expectedBinName;
+}
+
+/**
+ * Verifies that `candidatePath` resolves via `fs.realpathSync` strictly inside the canonical
+ * `binRoot` directory (blocking NTFS symlink / directory junction escapes) and matches the exact
+ * expected Mintlayer daemon executable basename.
+ */
+export function verifyConfinedManagedBinaryPath(
+  candidatePath: string,
+  binRoot: string,
+  expectedBinName: ManagedDaemonBinaryName
+): string | null {
+  if (!candidatePath || !binRoot || !ALLOWED_MANAGED_BINARY_NAMES.has(expectedBinName)) {
+    return null;
+  }
+  try {
+    const resolvedRoot = path.resolve(binRoot);
+    if (!fs.existsSync(resolvedRoot) || !fs.statSync(resolvedRoot).isDirectory()) {
+      return null;
+    }
+    const canonicalRoot = fs.realpathSync(resolvedRoot);
+    const resolvedCandidate = path.resolve(candidatePath);
+    if (
+      !path.isAbsolute(resolvedCandidate) ||
+      !isPathInside(resolvedCandidate, resolvedRoot) ||
+      !matchesExpectedBinaryBasename(resolvedCandidate, expectedBinName) ||
+      !fs.existsSync(resolvedCandidate)
+    ) {
+      return null;
+    }
+
+    const canonicalExe = fs.realpathSync(resolvedCandidate);
+    if (
+      !path.isAbsolute(canonicalExe) ||
+      !isPathInside(canonicalExe, canonicalRoot) ||
+      !matchesExpectedBinaryBasename(canonicalExe, expectedBinName) ||
+      !fs.statSync(canonicalExe).isFile()
+    ) {
+      return null;
+    }
+    return canonicalExe;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Returns ONLY absolute executable paths strictly inside `%LOCALAPPDATA%\ML-PoolOps\bin\`
- * (versioned subdirectories newest-first, then direct binRoot). Never falls back to unqualified PATH lookup.
+ * (versioned subdirectories newest-first, then direct binRoot), verified via `fs.realpathSync`
+ * and exact expected basename. Never falls back to unqualified PATH lookup.
  */
 export function resolveSafeManagedBinaryCandidates(
   binRoot: string,
-  binName: 'node-daemon.exe' | 'node-daemon' | 'wallet-rpc-daemon.exe' | 'wallet-rpc-daemon'
+  binName: ManagedDaemonBinaryName
 ): string[] {
   const candidates: string[] = [];
   const seen = new Set<string>();
@@ -97,12 +184,8 @@ export function resolveSafeManagedBinaryCandidates(
     const resolved = path.resolve(candidatePath);
     const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
     if (seen.has(key)) return;
-    if (
-      path.isAbsolute(resolved) &&
-      isPathInside(resolved, resolvedRoot) &&
-      fs.existsSync(resolved) &&
-      fs.statSync(resolved).isFile()
-    ) {
+    const verifiedCanonical = verifyConfinedManagedBinaryPath(resolved, resolvedRoot, binName);
+    if (verifiedCanonical) {
       seen.add(key);
       candidates.push(resolved);
     }
@@ -110,13 +193,15 @@ export function resolveSafeManagedBinaryCandidates(
   try {
     const resolvedRoot = path.resolve(binRoot);
     if (fs.existsSync(resolvedRoot) && fs.statSync(resolvedRoot).isDirectory()) {
+      const canonicalRoot = fs.realpathSync(resolvedRoot);
       // 1. Prioritize active-version.json pointer maintained by watchdog / patch updater
       try {
         const activeMetaPath = path.resolve(resolvedRoot, 'active-version.json');
         if (
           isPathInside(activeMetaPath, resolvedRoot) &&
           fs.existsSync(activeMetaPath) &&
-          fs.statSync(activeMetaPath).isFile()
+          fs.statSync(activeMetaPath).isFile() &&
+          isPathInside(fs.realpathSync(activeMetaPath), canonicalRoot)
         ) {
           const meta = JSON.parse(fs.readFileSync(activeMetaPath, 'utf8')) as {
             nodeExe?: string;
@@ -147,28 +232,19 @@ export function resolveSafeManagedBinaryCandidates(
       for (const dir of subdirs) {
         const versionDir = path.resolve(resolvedRoot, dir);
         const exe = path.resolve(versionDir, binName);
-        if (
-          path.isAbsolute(exe) &&
-          isPathInside(exe, resolvedRoot) &&
-          fs.existsSync(exe) &&
-          fs.statSync(exe).isFile()
-        ) {
+        if (verifyConfinedManagedBinaryPath(exe, resolvedRoot, binName)) {
           addIfSafeFile(exe, resolvedRoot);
           continue;
         }
         // Also inspect 1-level nested folder created by official Mintlayer_Node_win_*.zip archives
         try {
+          if (!isPathInside(fs.realpathSync(versionDir), canonicalRoot)) continue;
           const nestedDirs = fs
             .readdirSync(versionDir, { withFileTypes: true })
             .filter((d) => d.isDirectory());
           for (const nested of nestedDirs) {
             const nestedExe = path.resolve(versionDir, nested.name, binName);
-            if (
-              path.isAbsolute(nestedExe) &&
-              isPathInside(nestedExe, resolvedRoot) &&
-              fs.existsSync(nestedExe) &&
-              fs.statSync(nestedExe).isFile()
-            ) {
+            if (verifyConfinedManagedBinaryPath(nestedExe, resolvedRoot, binName)) {
               addIfSafeFile(nestedExe, resolvedRoot);
               break;
             }
@@ -182,6 +258,95 @@ export function resolveSafeManagedBinaryCandidates(
     // Non-fatal
   }
   return candidates;
+}
+
+const CORE_SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+function computeStreamSha256Hex(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => {
+      hash.update(chunk);
+    });
+    stream.on('error', (err) => {
+      reject(err);
+    });
+    stream.on('end', () => {
+      resolve(hash.digest('hex'));
+    });
+  });
+}
+
+async function hashFirstConfinedManagedBinary(
+  binRoot: string,
+  kind: 'node_daemon' | 'wallet_rpc_daemon',
+  version: string | null
+): Promise<InstalledCoreBinaryHashRecord> {
+  const candidateNames: ManagedDaemonBinaryName[] =
+    kind === 'node_daemon'
+      ? process.platform === 'win32'
+        ? ['node-daemon.exe']
+        : ['node-daemon.exe', 'node-daemon']
+      : process.platform === 'win32'
+        ? ['wallet-rpc-daemon.exe']
+        : ['wallet-rpc-daemon.exe', 'wallet-rpc-daemon'];
+
+  for (const binName of candidateNames) {
+    const candidates = resolveSafeManagedBinaryCandidates(binRoot, binName);
+    for (const candidate of candidates) {
+      const canonicalExe = verifyConfinedManagedBinaryPath(candidate, binRoot, binName);
+      if (!canonicalExe) continue;
+      try {
+        const sha256 = await computeStreamSha256Hex(canonicalExe);
+        return {
+          kind,
+          fileName: binName,
+          diskPath: canonicalExe,
+          sha256,
+          version,
+        };
+      } catch {
+        // Continue trying next verified confined candidate if unreadable
+      }
+    }
+  }
+
+  return {
+    kind,
+    fileName: candidateNames[0],
+    diskPath: null,
+    sha256: null,
+    version,
+  };
+}
+
+/**
+ * Computes streaming SHA-256 digests of the currently installed `node-daemon` and
+ * `wallet-rpc-daemon` binaries strictly confined inside `binRoot` via `verifyConfinedManagedBinaryPath`.
+ */
+export async function computeInstalledCoreBinaryHashes(
+  binRoot: string,
+  versions?: { nodeDaemonVersion?: string | null; walletDaemonVersion?: string | null }
+): Promise<InstalledCoreBinaryHashes> {
+  const resolvedBinRoot = path.resolve(binRoot);
+  const [nodeRecord, walletRecord] = await Promise.all([
+    hashFirstConfinedManagedBinary(
+      resolvedBinRoot,
+      'node_daemon',
+      versions?.nodeDaemonVersion ?? null
+    ),
+    hashFirstConfinedManagedBinary(
+      resolvedBinRoot,
+      'wallet_rpc_daemon',
+      versions?.walletDaemonVersion ?? null
+    ),
+  ]);
+  return {
+    binRoot: resolvedBinRoot,
+    node_daemon: nodeRecord,
+    wallet_rpc_daemon: walletRecord,
+  };
 }
 
 function sha256Short(input: string): string {
@@ -306,11 +471,19 @@ async function probeLocalNodeChainstateInfo(
   }
 }
 
-async function execVersionProbe(binaryPath: string): Promise<string | null> {
+async function execVersionProbe(
+  binaryPath: string,
+  expectedBinRoot: string,
+  expectedBinName: ManagedDaemonBinaryName
+): Promise<string | null> {
+  const canonicalExe = verifyConfinedManagedBinaryPath(binaryPath, expectedBinRoot, expectedBinName);
+  if (!canonicalExe) {
+    return null;
+  }
   return new Promise((resolve) => {
     try {
       execFile(
-        binaryPath,
+        canonicalExe,
         ['--version'],
         { timeout: 2500, windowsHide: true },
         (err, stdout, stderr) => {
@@ -329,16 +502,18 @@ async function execVersionProbe(binaryPath: string): Promise<string | null> {
   });
 }
 
+const RESERVED_POOLOPS_PORTS = new Set<number>([3000, 3001]);
+
 async function findOpenLoopbackPort(startPort: number, avoidPorts: Set<number>): Promise<number> {
   const base = Math.max(1024, Math.min(65535, Math.floor(startPort)));
   const upper = Math.min(65535, base + 40);
   for (let candidate = base; candidate <= upper; candidate++) {
-    if (avoidPorts.has(candidate)) continue;
+    if (avoidPorts.has(candidate) || RESERVED_POOLOPS_PORTS.has(candidate)) continue;
     const ok = await probePortAvailable(candidate);
     if (ok) return candidate;
   }
   for (let candidate = 3040; candidate <= 3120; candidate++) {
-    if (avoidPorts.has(candidate)) continue;
+    if (avoidPorts.has(candidate) || RESERVED_POOLOPS_PORTS.has(candidate)) continue;
     const ok = await probePortAvailable(candidate);
     if (ok) return candidate;
   }
@@ -361,23 +536,29 @@ export function classifyReleaseNotes(
     Boolean(installedVersion) &&
     !isCoreV150OrNewer(installedVersion) &&
     isCoreV150OrNewer(tagName);
+  const isV150Release = compareCoreSemver(tagName, 'v1.5.0') === 0;
+  const mentionsV150ActivationHeight =
+    (crossesV150Boundary || isV150Release) &&
+    /(?:activates?|activation|upgrade|fork)\b[^.\n]{0,40}\b806[,_]?500\b/.test(combined);
   const isHardFork =
     crossesV150Boundary ||
     /\bhard[\s-]?fork\b/.test(combined) ||
     /\bmandatory\b/.test(combined) ||
     /\bconsensus[\s-]?(change|upgrade|rule|breaking)\b/.test(combined) ||
     /\bfork\s+height\b/.test(combined) ||
-    /\b806[,_]?500\b/.test(combined);
+    mentionsV150ActivationHeight;
 
   let forkBlockHeight: number | null = null;
   const heightMatch =
     combined.match(
       /(?:fork|activation|upgrade|activates?(?:\s+at)?)\s*(?:mainnet\s+)?(?:block)?\s*(?:height|#)?\s*[:=]?\s*(\d{1,3}(?:[,_]\d{3})+|\d{5,8})/i
     ) ||
-    combined.match(/\bblock\s*(?:height|#)?\s*(806[,_]?500)\b/i);
+    (crossesV150Boundary || isV150Release
+      ? combined.match(/\bblock\s*(?:height|#)?\s*(806[,_]?500)\b/i)
+      : null);
   if (heightMatch) {
     forkBlockHeight = parseInt(heightMatch[1].replace(/[,_]/g, ''), 10);
-  } else if (crossesV150Boundary || compareCoreSemver(tagName, 'v1.5.0') === 0) {
+  } else if (crossesV150Boundary || isV150Release) {
     forkBlockHeight = MAINNET_V150_UPGRADE_BLOCK_HEIGHT;
   }
 
@@ -429,6 +610,7 @@ export class ConfigUpdateEngine {
   private baselineWalletPort: number;
   private externalBlockHeightHint: number | null = null;
   private liveModeChecker: (() => boolean) | null = null;
+  private onBinaryVerifiedCallback: BinaryVerifiedCallback | null = null;
 
   constructor(log: LogCallback, onSync: StateSyncCallback, userDataDir?: string) {
     this.log = log;
@@ -499,10 +681,10 @@ export class ConfigUpdateEngine {
         apiVersion: 'json-rpc-2.0',
         kind: 'local_node_rpc',
         status: 'standby',
-        httpStatus: 200,
-        latencyMs: 2,
-        schemaCompatible: true,
-        lastCheckedAt: nowIso,
+        httpStatus: null,
+        latencyMs: null,
+        schemaCompatible: false,
+        lastCheckedAt: null,
       },
     ];
 
@@ -513,7 +695,7 @@ export class ConfigUpdateEngine {
     );
 
     this.state = {
-      overallState: 'synced',
+      overallState: 'offline',
       lastAutoDiscoveryAt: nowIso,
       discoveryIntervalSeconds: 60,
       dataDirPath: winDisplayDir,
@@ -526,14 +708,15 @@ export class ConfigUpdateEngine {
           ? 'cookie_file'
           : initialEnvHasUserPass
             ? 'env_fallback'
-            : 'auto_synced',
+            : 'none',
         cookieDetected: initialNodeCookie.found,
         cookieFileName: 'node-rpc-cookie',
         cookieFingerprint: initialNodeCookie.found ? initialNodeCookie.fingerprint : '',
-        status: 'synced',
+        status: 'offline_port_free',
+        daemonReachable: false,
         plainEnglishNote: initialNodeCookie.found
-          ? 'Verified native node-rpc-cookie on disk for local 127.0.0.1 node-daemon.'
-          : 'Waiting for local node-daemon RPC cookie file on 127.0.0.1 (no cookie file detected on disk yet).',
+          ? `Node RPC port 127.0.0.1:${initialNode.port} not probed yet (node-rpc-cookie found on disk).`
+          : `Waiting for local node-daemon RPC on 127.0.0.1:${initialNode.port} (not running / no cookie detected yet).`,
       },
       walletRpc: {
         url: `http://127.0.0.1:${initialWallet.port}`,
@@ -543,14 +726,15 @@ export class ConfigUpdateEngine {
           ? 'cookie_file'
           : initialEnvHasUserPass
             ? 'env_fallback'
-            : 'auto_synced',
+            : 'none',
         cookieDetected: initialWalletCookie.found,
         cookieFileName: 'wallet-rpc-cookie',
         cookieFingerprint: initialWalletCookie.found ? initialWalletCookie.fingerprint : '',
-        status: 'synced',
+        status: 'offline_port_free',
+        daemonReachable: false,
         plainEnglishNote: initialWalletCookie.found
-          ? 'Verified native wallet-rpc-cookie on disk for local 127.0.0.1 wallet-rpc-daemon.'
-          : 'Waiting for local wallet-rpc-daemon RPC cookie file on 127.0.0.1 (no cookie file detected on disk yet).',
+          ? `Wallet RPC port 127.0.0.1:${initialWallet.port} not probed yet (wallet-rpc-cookie found on disk).`
+          : `Waiting for local wallet-rpc-daemon RPC on 127.0.0.1:${initialWallet.port} (not running / no cookie detected yet).`,
       },
       indexer: {
         activeUrl: initialIndexerBase,
@@ -752,6 +936,107 @@ export class ConfigUpdateEngine {
     this.liveModeChecker = checker;
   }
 
+  public setOnBinaryVerifiedCallback(cb: BinaryVerifiedCallback | null): void {
+    this.onBinaryVerifiedCallback = cb;
+  }
+
+  public getManagedRoot(): string {
+    return path.resolve(this.managedBaseDir, '..');
+  }
+
+  public getManagedBinRoot(): string {
+    return path.resolve(this.getManagedRoot(), 'bin');
+  }
+
+  /**
+   * Computes streaming SHA-256 hashes for confined on-disk `node-daemon` and `wallet-rpc-daemon`
+   * executables inside the managed `bin` directory so callers can baseline or verify them.
+   */
+  public async computeInstalledCoreBinaryHashes(
+    overrideBinRoot?: string
+  ): Promise<InstalledCoreBinaryHashes> {
+    const binRoot = overrideBinRoot ? path.resolve(overrideBinRoot) : this.getManagedBinRoot();
+    const cu = this.state.coreUpdater;
+    return computeInstalledCoreBinaryHashes(binRoot, {
+      nodeDaemonVersion: cu.nodeDaemonVersion ?? (this.installedVersionVerifiedFromDisk ? cu.installedVersion : null),
+      walletDaemonVersion:
+        cu.walletDaemonVersion ?? (this.installedVersionVerifiedFromDisk ? cu.installedVersion : null),
+    });
+  }
+
+  /**
+   * Verifies a confined on-disk Core binary against a real expected SHA-256 digest and invokes
+   * the registered `onBinaryVerifiedCallback` ONLY when the cryptographic comparison matches.
+   */
+  public async verifyAndRecordInstalledBinaryHash(
+    kind: 'node_daemon' | 'wallet_rpc_daemon',
+    expectedSha256: string,
+    version?: string | null,
+    overrideBinRoot?: string
+  ): Promise<{
+    verified: boolean;
+    fileName: ManagedDaemonBinaryName;
+    diskPath: string | null;
+    observedSha256: string | null;
+  }> {
+    const trimmedExpected = typeof expectedSha256 === 'string' ? expectedSha256.trim().toLowerCase() : '';
+    const hashes = await this.computeInstalledCoreBinaryHashes(overrideBinRoot);
+    const record = hashes[kind];
+    if (!CORE_SHA256_HEX_RE.test(trimmedExpected) || !record.diskPath || !record.sha256) {
+      return {
+        verified: false,
+        fileName: record.fileName,
+        diskPath: record.diskPath,
+        observedSha256: record.sha256,
+      };
+    }
+
+    const expectedBuf = Buffer.from(trimmedExpected, 'hex');
+    const observedBuf = Buffer.from(record.sha256, 'hex');
+    const matches =
+      expectedBuf.length === observedBuf.length && crypto.timingSafeEqual(expectedBuf, observedBuf);
+
+    if (!matches) {
+      this.log(
+        'security',
+        `SHA-256 verification failed for ${record.fileName}`,
+        `Expected ${trimmedExpected.slice(0, 12)}... but observed ${record.sha256.slice(0, 12)}... on disk.`,
+        'critical'
+      );
+      return {
+        verified: false,
+        fileName: record.fileName,
+        diskPath: record.diskPath,
+        observedSha256: record.sha256,
+      };
+    }
+
+    const resolvedVersion =
+      version !== undefined
+        ? version
+        : (record.version ?? (this.installedVersionVerifiedFromDisk ? this.state.coreUpdater.installedVersion : null));
+    this.state.coreUpdater.sha256Verified = true;
+    if (this.onBinaryVerifiedCallback) {
+      try {
+        this.onBinaryVerifiedCallback(kind, record.sha256, record.fileName, resolvedVersion);
+      } catch (err) {
+        this.log(
+          'security',
+          'Binary verified callback error',
+          err instanceof Error ? err.message : String(err),
+          'warning'
+        );
+      }
+    }
+
+    return {
+      verified: true,
+      fileName: record.fileName,
+      diskPath: record.diskPath,
+      observedSha256: record.sha256,
+    };
+  }
+
   public isInstalledVersionVerifiedFromDisk(): boolean {
     return this.installedVersionVerifiedFromDisk;
   }
@@ -845,6 +1130,15 @@ export class ConfigUpdateEngine {
   private recomputeOverallState(): void {
     this.refreshV150ReadinessAndSkew();
     const cu = this.state.coreUpdater;
+    const nodeOffline =
+      this.state.nodeRpc.status === 'offline_port_free' ||
+      this.state.nodeRpc.status === 'not_running' ||
+      this.state.nodeRpc.daemonReachable === false;
+    const walletOffline =
+      this.state.walletRpc.status === 'offline_port_free' ||
+      this.state.walletRpc.status === 'not_running' ||
+      this.state.walletRpc.daemonReachable === false;
+
     if (cu.status === 'downloading_verifying' || cu.status === 'checking') {
       this.state.overallState = 'updating';
     } else if (
@@ -858,6 +1152,8 @@ export class ConfigUpdateEngine {
       this.state.walletRpc.status === 'recovering'
     ) {
       this.state.overallState = 'attention';
+    } else if (nodeOffline || walletOffline) {
+      this.state.overallState = 'offline';
     } else {
       this.state.overallState = 'synced';
     }
@@ -902,8 +1198,8 @@ export class ConfigUpdateEngine {
 
     let detectedNodeVer: string | null = null;
     for (const exePath of nodeCandidates) {
-      if (!path.isAbsolute(exePath) || !isPathInside(exePath, binRoot)) continue;
-      const ver = await execVersionProbe(exePath);
+      if (!verifyConfinedManagedBinaryPath(exePath, binRoot, nodeBinName)) continue;
+      const ver = await execVersionProbe(exePath, binRoot, nodeBinName);
       if (ver) {
         detectedNodeVer = ver;
         break;
@@ -912,8 +1208,8 @@ export class ConfigUpdateEngine {
 
     let detectedWalletVer: string | null = null;
     for (const exePath of walletCandidates) {
-      if (!path.isAbsolute(exePath) || !isPathInside(exePath, binRoot)) continue;
-      const ver = await execVersionProbe(exePath);
+      if (!verifyConfinedManagedBinaryPath(exePath, binRoot, walletBinName)) continue;
+      const ver = await execVersionProbe(exePath, binRoot, walletBinName);
       if (ver) {
         detectedWalletVer = ver;
         break;
@@ -1007,16 +1303,20 @@ export class ConfigUpdateEngine {
 
     let nodeDaemonActive = false;
     let nodePortConflict = false;
+    let nodePortFree = false;
     if (this.simulatedPortConflict) {
       nodePortConflict = true;
-    } else if (!(await probePortAvailable(nodePort))) {
-      nodeDaemonActive = await isActiveMintlayerJsonRpcDaemon(nodePort);
-      nodePortConflict = !nodeDaemonActive;
+    } else {
+      nodePortFree = await probePortAvailable(nodePort);
+      if (!nodePortFree) {
+        nodeDaemonActive = await isActiveMintlayerJsonRpcDaemon(nodePort);
+        nodePortConflict = !nodeDaemonActive;
+      }
     }
 
     if (nodePortConflict) {
       const oldPort = nodePort;
-      nodePort = await findOpenLoopbackPort(oldPort + 2, new Set([walletPort, 3000]));
+      nodePort = await findOpenLoopbackPort(oldPort + 2, new Set([walletPort, 3000, 3001]));
       this.simulatedPortConflict = false;
       if (!this.portDrillActive) {
         this.baselineNodePort = nodePort;
@@ -1024,63 +1324,79 @@ export class ConfigUpdateEngine {
       this.state.nodeRpc.port = nodePort;
       this.state.nodeRpc.url = `http://127.0.0.1:${nodePort}`;
       this.state.nodeRpc.status = 'reassigned';
-      this.state.nodeRpc.plainEnglishNote = `Port ${oldPort} was occupied by another service — automatically reassigned node-daemon to open local port 127.0.0.1:${nodePort} and reconnected seamlessly.`;
+      this.state.nodeRpc.daemonReachable = false;
+      this.state.nodeRpc.plainEnglishNote = `Port ${oldPort} was occupied by another service — automatically reassigned node-daemon to open local port 127.0.0.1:${nodePort} (launch node-daemon on the new port to connect).`;
       this.log(
         'watchdog',
         `Auto-reassigned busy Node RPC port ${oldPort} -> 127.0.0.1:${nodePort}`,
-        'Detected non-Mintlayer port conflict during 60-second local config scan. Updated managed config store and reconnected wallet-rpc-daemon automatically.',
+        'Detected non-Mintlayer port conflict during 60-second local config scan. Updated managed config store and avoided reserved HUD/Companion ports 3000 & 3001.',
         'warning'
       );
-    } else {
+    } else if (nodeDaemonActive) {
       this.state.nodeRpc.status = 'synced';
-      this.state.nodeRpc.plainEnglishNote = nodeDaemonActive
-        ? `Connected to live Mintlayer node-daemon JSON-RPC on 127.0.0.1:${nodePort}.`
-        : nodeCookie.found
-          ? `Auto-read native node-rpc-cookie on 127.0.0.1:${nodePort} (zero manual password editing).`
-          : envHasUserPass
-            ? `Connected on 127.0.0.1:${nodePort} using synchronized .env fallback credentials.`
-            : `Auto-synced managed node-daemon credentials on 127.0.0.1:${nodePort}.`;
+      this.state.nodeRpc.daemonReachable = true;
+      this.state.nodeRpc.plainEnglishNote = nodeCookie.found
+        ? `Connected to live Mintlayer node-daemon JSON-RPC on 127.0.0.1:${nodePort} (verified node-rpc-cookie).`
+        : envHasUserPass
+          ? `Connected to live Mintlayer node-daemon JSON-RPC on 127.0.0.1:${nodePort} (.env credentials).`
+          : `Connected to live Mintlayer node-daemon JSON-RPC on 127.0.0.1:${nodePort}.`;
+    } else {
+      this.state.nodeRpc.status = 'offline_port_free';
+      this.state.nodeRpc.daemonReachable = false;
+      this.state.nodeRpc.plainEnglishNote = nodeCookie.found
+        ? `Node RPC port 127.0.0.1:${nodePort} is free — node-daemon is currently offline (existing node-rpc-cookie file detected on disk).`
+        : `Node RPC port 127.0.0.1:${nodePort} is free — node-daemon is not running yet (no daemon listening and no cookie file detected).`;
     }
 
     let walletDaemonActive = false;
     let walletPortConflict = walletPort === nodePort;
-    if (!walletPortConflict && !(await probePortAvailable(walletPort))) {
-      walletDaemonActive = await isActiveMintlayerJsonRpcDaemon(walletPort);
-      walletPortConflict = !walletDaemonActive;
+    let walletPortFree = false;
+    if (!walletPortConflict) {
+      walletPortFree = await probePortAvailable(walletPort);
+      if (!walletPortFree) {
+        walletDaemonActive = await isActiveMintlayerJsonRpcDaemon(walletPort);
+        walletPortConflict = !walletDaemonActive;
+      }
     }
 
     if (walletPortConflict) {
       const oldWPort = walletPort;
-      walletPort = await findOpenLoopbackPort(oldWPort + 2, new Set([nodePort, 3000]));
+      walletPort = await findOpenLoopbackPort(oldWPort + 2, new Set([nodePort, 3000, 3001]));
       if (!this.portDrillActive) {
         this.baselineWalletPort = walletPort;
       }
       this.state.walletRpc.port = walletPort;
       this.state.walletRpc.url = `http://127.0.0.1:${walletPort}`;
       this.state.walletRpc.status = 'reassigned';
-      this.state.walletRpc.plainEnglishNote = `Port ${oldWPort} was occupied by another service — automatically reassigned wallet-rpc-daemon to 127.0.0.1:${walletPort} and updated local config store.`;
+      this.state.walletRpc.daemonReachable = false;
+      this.state.walletRpc.plainEnglishNote = `Port ${oldWPort} was occupied by another service — automatically reassigned wallet-rpc-daemon to open local port 127.0.0.1:${walletPort} (launch wallet-rpc-daemon on the new port to connect).`;
       this.log(
         'watchdog',
         `Auto-reassigned busy Wallet RPC port ${oldWPort} -> 127.0.0.1:${walletPort}`,
-        'Wallet RPC automatically rebound to an open local loopback port and re-linked to shared node-daemon.',
+        'Wallet RPC automatically rebound to an open local loopback port (excluding ports 3000 & 3001).',
         'warning'
       );
-    } else {
+    } else if (walletDaemonActive) {
       this.state.walletRpc.status = 'synced';
-      this.state.walletRpc.plainEnglishNote = walletDaemonActive
-        ? `Connected to live Mintlayer wallet-rpc-daemon JSON-RPC on 127.0.0.1:${walletPort}.`
-        : walletCookie.found
-          ? `Auto-read native wallet-rpc-cookie on 127.0.0.1:${walletPort}.`
-          : envHasUserPass
-            ? `Connected on 127.0.0.1:${walletPort} using synchronized .env fallback credentials.`
-            : `Auto-synced managed wallet-rpc-daemon credentials on 127.0.0.1:${walletPort}.`;
+      this.state.walletRpc.daemonReachable = true;
+      this.state.walletRpc.plainEnglishNote = walletCookie.found
+        ? `Connected to live Mintlayer wallet-rpc-daemon JSON-RPC on 127.0.0.1:${walletPort} (verified wallet-rpc-cookie).`
+        : envHasUserPass
+          ? `Connected to live Mintlayer wallet-rpc-daemon JSON-RPC on 127.0.0.1:${walletPort} (.env credentials).`
+          : `Connected to live Mintlayer wallet-rpc-daemon JSON-RPC on 127.0.0.1:${walletPort}.`;
+    } else {
+      this.state.walletRpc.status = 'offline_port_free';
+      this.state.walletRpc.daemonReachable = false;
+      this.state.walletRpc.plainEnglishNote = walletCookie.found
+        ? `Wallet RPC port 127.0.0.1:${walletPort} is free — wallet-rpc-daemon is currently offline (existing wallet-rpc-cookie file detected on disk).`
+        : `Wallet RPC port 127.0.0.1:${walletPort} is free — wallet-rpc-daemon is not running yet (no daemon listening and no cookie file detected).`;
     }
 
     this.state.nodeRpc.authSource = nodeCookie.found
       ? 'cookie_file'
       : envHasUserPass
         ? 'env_fallback'
-        : 'auto_synced';
+        : 'none';
     // Never fabricate cookieDetected=true when no real RPC cookie file exists on disk
     this.state.nodeRpc.cookieDetected = nodeCookie.found;
     this.state.nodeRpc.cookieFingerprint = nodeCookie.found ? nodeCookie.fingerprint : '';
@@ -1089,7 +1405,7 @@ export class ConfigUpdateEngine {
       ? 'cookie_file'
       : envHasUserPass
         ? 'env_fallback'
-        : 'auto_synced';
+        : 'none';
     this.state.walletRpc.cookieDetected = walletCookie.found;
     this.state.walletRpc.cookieFingerprint = walletCookie.found ? walletCookie.fingerprint : '';
 
@@ -1437,7 +1753,10 @@ export class ConfigUpdateEngine {
   /**
    * Mechanism 3: Official Mintlayer Core Release Watcher & Compatibility Gate
    */
-  public async checkOfficialCoreReleases(userTriggered: boolean): Promise<void> {
+  public async checkOfficialCoreReleases(
+    userTriggered: boolean,
+    opts: { fetchImpl?: typeof fetch } = {}
+  ): Promise<void> {
     const nowIso = new Date().toISOString();
     const nextCheckIso = new Date(Date.now() + RELEASE_CHECK_INTERVAL_MS).toISOString();
     const previousStatus = this.state.coreUpdater.status;
@@ -1448,14 +1767,19 @@ export class ConfigUpdateEngine {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4000);
     try {
-      const res = await fetch(OFFICIAL_GITHUB_RELEASE_URL, {
-        signal: controller.signal,
-        redirect: 'error',
-        headers: {
-          Accept: 'application/vnd.github+json',
-          'User-Agent': 'ML-PoolOps-Orchestrator',
+      const res = await performExternalFetch(
+        OFFICIAL_GITHUB_RELEASE_URL,
+        {
+          signal: controller.signal,
+          redirect: 'error',
+          headers: {
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'ML-PoolOps-Orchestrator',
+          },
         },
-      });
+        'release',
+        opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : undefined
+      );
 
       if (!res.ok) {
         throw new Error(`GitHub Releases HTTP ${res.status}`);
@@ -1505,6 +1829,11 @@ export class ConfigUpdateEngine {
     this.persistNonSecretConfig();
     this.recomputeOverallState();
     this.onSync();
+  }
+
+  public hydrateAutoUpdateEnabled(enabled: boolean): void {
+    this.state.coreUpdater.autoUpdateEnabled = enabled;
+    this.recomputeOverallState();
   }
 
   public setAutoUpdateEnabled(enabled: boolean): void {
@@ -1620,10 +1949,12 @@ export class ConfigUpdateEngine {
     // Restore non-drill baseline ports synchronously so port_conflict drills never leak into Mainnet
     this.state.nodeRpc.port = this.baselineNodePort;
     this.state.nodeRpc.url = `http://127.0.0.1:${this.baselineNodePort}`;
-    this.state.nodeRpc.status = 'synced';
+    this.state.nodeRpc.status = 'offline_port_free';
+    this.state.nodeRpc.daemonReachable = false;
     this.state.walletRpc.port = this.baselineWalletPort;
     this.state.walletRpc.url = `http://127.0.0.1:${this.baselineWalletPort}`;
-    this.state.walletRpc.status = 'synced';
+    this.state.walletRpc.status = 'offline_port_free';
+    this.state.walletRpc.daemonReachable = false;
     const localCandidate = this.state.indexer.registry.find((r) => r.kind === 'local_node_rpc');
     if (localCandidate) {
       localCandidate.url = this.state.nodeRpc.url;

@@ -65,3 +65,6 @@ jobs:
 
       - name: Run functional & protocol bug-audit suite
         run: npx tsx scripts/verify-bug-audit.ts
+
+      - name: Run PC & VPN protection overhaul suite
+        run: npx tsx scripts/verify-pc-vpn-protection.ts

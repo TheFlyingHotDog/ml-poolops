@@ -7,8 +7,69 @@ import {
   Wallet,
 } from 'lucide-react';
 import { formatMl, formatUsd } from '../lib/api';
-import type { OrchestratorState } from '../shared/types';
+import type { OrchestratorState, PcWatchdogState, VpnLinkState } from '../shared/types';
 import type { HudTabId } from './OnboardingModal';
+
+interface VpnStatusDisplay {
+  state: VpnLinkState;
+  label: string;
+  tone: 'green' | 'amber' | 'red' | 'neutral';
+  severity: 'green' | 'amber' | 'red';
+}
+
+function resolveVpnStatusDisplay(
+  vpnLinkState: VpnLinkState,
+  requireVpnForStaking: boolean
+): VpnStatusDisplay {
+  switch (vpnLinkState) {
+    case 'detected':
+      return { state: vpnLinkState, label: 'VPN Detected', tone: 'green', severity: 'green' };
+    case 'stable':
+      return { state: vpnLinkState, label: 'VPN Active', tone: 'green', severity: 'green' };
+    case 'split_tunnel_leak':
+      return { state: vpnLinkState, label: 'VPN Split-Tunnel Leak', tone: 'red', severity: 'red' };
+    case 'not_detected':
+      return {
+        state: vpnLinkState,
+        label: 'VPN Not Detected',
+        tone: requireVpnForStaking ? 'red' : 'amber',
+        severity: requireVpnForStaking ? 'red' : 'amber',
+      };
+    case 'reconnecting':
+      return { state: vpnLinkState, label: 'VPN Reconnecting', tone: 'amber', severity: 'amber' };
+    case 'disabled':
+      return {
+        state: vpnLinkState,
+        label: 'VPN Monitor Off',
+        tone: requireVpnForStaking ? 'red' : 'neutral',
+        severity: requireVpnForStaking ? 'red' : 'amber',
+      };
+    case 'unknown':
+    default:
+      return {
+        state: 'unknown',
+        label: 'VPN Unchecked',
+        tone: requireVpnForStaking ? 'red' : 'amber',
+        severity: requireVpnForStaking ? 'red' : 'amber',
+      };
+  }
+}
+
+function describePcWatchdogState(pcState: PcWatchdogState): string {
+  switch (pcState) {
+    case 'protected':
+      return 'PC Guard Protected';
+    case 'partial':
+      return 'PC Guard Partial';
+    case 'recovering':
+      return 'PC Watchdog Recovering';
+    case 'unverified':
+      return 'PC Guard Unverified';
+    case 'disabled':
+    default:
+      return 'PC Guard Off';
+  }
+}
 
 interface TopSummaryRibbonProps {
   state: OrchestratorState;
@@ -52,14 +113,63 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
   const nodeSynced = isMainnet
     ? liveNodeReachable && !liveIbdActive && state.sharedNodeDaemon.syncProgressPct >= 100
     : state.sharedNodeDaemon.syncProgressPct >= 100 && state.startupController.phase === 'staking_active';
-  const vpnStable = state.watchdogStatus.vpnLinkState === 'stable';
+  const effectiveVpnLinkState: VpnLinkState = state.watchdogStatus.vpnLinkState;
+  const requireVpnForStaking = Boolean(state.vpnGuardConfig?.requireVpnForStaking);
+  const stakingPausedByVpnGuard = Boolean(state.vpnGuardStatus?.stakingPausedByVpnGuard);
+  const vpnDisplay = resolveVpnStatusDisplay(effectiveVpnLinkState, requireVpnForStaking);
+  const vpnHealthy = vpnDisplay.severity === 'green' && !stakingPausedByVpnGuard;
+  const vpnCritical = vpnDisplay.severity === 'red' || stakingPausedByVpnGuard;
+
+  const pcWatchdogState = state.watchdogStatus.pcWatchdogState;
+  const pcWatchdogProtected = pcWatchdogState === 'protected';
+  const pcWatchdogLabel = describePcWatchdogState(pcWatchdogState);
+
   const activePeers = state.safeguards.peerFirewall.activePeerCount;
   const lowPeers = state.safeguards.peerFirewall.peerWarningActive;
-  const clockDriftAlert = state.safeguards.clockDrift.alertActive;
+  const firewallBlockRule =
+    state.safeguards.peerFirewall.firewallRuleStatus === 'block_rule_detected';
+
+  const clockDrift = state.safeguards.clockDrift;
+  const clockDriftAlert = clockDrift.alertActive || clockDrift.status === 'warning_drift_exceeded';
+  const clockDriftAmber = clockDrift.status === 'amber_drift_warning';
+  const clockDriftUnknown = clockDrift.status === 'unknown';
+
+  const cpuCritical = state.resourceGuard.metrics.cpuStatus === 'red';
+  const meetsMinimumRam = state.resourceGuard.hardwareLimit.meetsMinimumRam;
   const pcGuardHealthy =
     !state.resourceGuard.lowDiskBrake.emergencyBrakeActive &&
     state.resourceGuard.metrics.ramUsedPct < 85 &&
-    !state.resourceGuard.lowDiskBrake.warningActive;
+    !state.resourceGuard.lowDiskBrake.warningActive &&
+    !cpuCritical &&
+    meetsMinimumRam;
+
+  const exposureAudit = state.hostExposureAudit ?? state.safeguards.hostExposure;
+  const exposedRpcCount = exposureAudit?.exposedRpcSockets?.length ?? 0;
+  const exposedRpcCritical = exposedRpcCount > 0;
+  const pendingWindowsReboot = Boolean(state.windowsUpdateGuard?.pendingReboot);
+  const upsPowerSource = state.upsPower?.powerSource;
+  const onBatteryPower = upsPowerSource === 'battery' || upsPowerSource === 'ups';
+  const upsQuiesceTriggered = Boolean(state.upsPower?.quiesceTriggered);
+
+  const ransomwareCanaryStatus = state.walletSpendCanary?.ransomwareCanary?.status;
+  const ransomwareCanaryTripped =
+    ransomwareCanaryStatus === 'tampered' ||
+    ransomwareCanaryStatus === 'missing' ||
+    ransomwareCanaryStatus === 'suspicious_extension';
+  const unexpectedWalletSpend =
+    state.walletSpendCanary?.spendGuard?.status === 'alert_unexpected_spend';
+  const thermalGuardEnabled = state.thermalGuard?.config?.enabled === true;
+  const thermalCritical = thermalGuardEnabled && state.thermalGuard?.status === 'critical';
+  const thermalWarn = thermalGuardEnabled && state.thermalGuard?.status === 'warn';
+  const wgStaleHandshake =
+    state.vpnGuardStatus?.wireGuardTelemetry?.staleHandshakeWarning === true;
+
+  const binaryIntegrityMismatch = state.binaryIntegrity?.status === 'mismatch';
+  const ssdSmartCritical = state.ssdSmartForecast?.status === 'critical';
+  const ssdSmartWarn = state.ssdSmartForecast?.status === 'warn';
+  const exposedBackupCount = state.backupGuard?.exposedBackupFiles?.length ?? 0;
+  const backupExposed = exposedBackupCount > 0;
+
   const coreUpdater = state.configSync.coreUpdater;
   const fullUpdater = state.fullStackUpdater;
   const hardForkBlocked =
@@ -84,7 +194,18 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
   const mainnetWalletBlocked = isMainnet && liveWalletReachable && (!liveWalletOpen || liveWalletLocked);
 
   const healthSeverity: 'green' | 'amber' | 'red' =
+    ransomwareCanaryTripped ||
+    unexpectedWalletSpend ||
+    binaryIntegrityMismatch ||
+    exposedRpcCritical ||
+    vpnCritical ||
+    thermalCritical ||
+    ssdSmartCritical ||
+    firewallBlockRule ||
     state.resourceGuard.lowDiskBrake.emergencyBrakeActive ||
+    upsQuiesceTriggered ||
+    cpuCritical ||
+    !meetsMinimumRam ||
     state.startupController.phase === 'error_hash_mismatch' ||
     daemonSkewCritical ||
     unsupportedCore ||
@@ -97,57 +218,189 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
       ? 'red'
       : !nodeSynced ||
           mainnetWalletBlocked ||
-          !vpnStable ||
+          !vpnHealthy ||
+          !pcWatchdogProtected ||
           !pcGuardHealthy ||
+          thermalWarn ||
+          ssdSmartWarn ||
+          backupExposed ||
+          wgStaleHandshake ||
+          pendingWindowsReboot ||
+          onBatteryPower ||
+          clockDriftAmber ||
+          clockDriftUnknown ||
           lowPeers ||
           v150Warning ||
           appUpdateAvailable
         ? 'amber'
         : 'green';
 
+  const clockLimitLabel = ((clockDrift.maxAllowedDriftMs || 1500) / 1000).toFixed(1);
+
   const healthHeadline =
     healthSeverity === 'red'
-      ? state.resourceGuard.lowDiskBrake.emergencyBrakeActive
-        ? `Action Needed: Low-Disk Brake (<5 GB) · ${activePeers} Peers`
-        : isMainnet && !liveNodeReachable
-          ? 'Mainnet Node Offline — Start Local node-daemon (127.0.0.1)'
-          : isMainnet && !liveWalletReachable
-            ? 'Wallet Daemon Offline — Start Local wallet-rpc-daemon'
-            : isMainnet && liveWalletOpen && liveWalletLocked
-              ? `Wallet Locked — Unlock Hot Wallet to Sign Blocks · ${activePeers} Peers`
-              : daemonSkewCritical
-                ? `Daemon Version Mismatch (<1.5.0 / >=1.5.0) · ${activePeers} Peers`
-                : unsupportedCore
-                  ? `Core ${coreUpdater.latestVersion} Unsupported — Check ML-PoolOps Releases`
-                  : clockDriftAlert
-                    ? `Clock Drift Alert (${state.safeguards.clockDrift.driftMs >= 0 ? '+' : ''}${(state.safeguards.clockDrift.driftMs / 1000).toFixed(2)}s > 2s) · ${activePeers} Peers`
-                    : hardForkBlocked
-                      ? `Hard-Fork Notice — Check ML-PoolOps Releases · ${activePeers} Peers`
-                      : v150Critical
-                        ? `Core v1.5.0 Upgrade Needed (Block #806,500) · ${activePeers} Peers`
-                        : activePeers === 0
-                          ? 'Disconnected: 0 Peers — Check Firewall / VPN'
-                          : `Action Needed: Binary Check Failed · ${activePeers} Peers`
+      ? ransomwareCanaryTripped
+        ? `CRITICAL: Canary Tripped — Inspect PC & VPN Protection · ${activePeers} Peers`
+        : unexpectedWalletSpend
+          ? `CRITICAL: Unexpected Spend${
+              typeof state.walletSpendCanary?.spendGuard?.lastUnexpectedDropMlt === 'number'
+                ? ` (-${state.walletSpendCanary.spendGuard.lastUnexpectedDropMlt.toLocaleString(
+                    undefined,
+                    { maximumFractionDigits: 2 }
+                  )} MLT)`
+                : ''
+            } · ${activePeers} Peers`
+          : binaryIntegrityMismatch
+            ? `CRITICAL: Binary Mismatch${
+                (state.binaryIntegrity?.mismatchedFiles?.length ?? 0) > 0
+                  ? ` (${state.binaryIntegrity!.mismatchedFiles.length} file${
+                      state.binaryIntegrity!.mismatchedFiles.length === 1 ? '' : 's'
+                    })`
+                  : ''
+              } · ${activePeers} Peers`
+            : exposedRpcCritical
+              ? `CRITICAL: ${exposedRpcCount} Exposed RPC Socket${exposedRpcCount === 1 ? '' : 's'} · Bind to 127.0.0.1`
+              : stakingPausedByVpnGuard
+                ? `Staking Paused by VPN Guard (Manual Resume Required) · ${activePeers} Peers`
+                : vpnDisplay.state === 'split_tunnel_leak'
+                  ? `Action Needed: VPN Split-Tunnel Leak · ${activePeers} Peers`
+                  : vpnCritical
+                    ? `Action Needed: ${vpnDisplay.label} (Required for Staking) · ${activePeers} Peers`
+                    : thermalCritical
+                      ? `Action Needed: Thermal Critical${
+                          typeof state.thermalGuard?.maxTempC === 'number'
+                            ? ` (${state.thermalGuard.maxTempC.toFixed(1)} °C)`
+                            : ''
+                        } · ${activePeers} Peers`
+                      : ssdSmartCritical
+                        ? `Action Needed: SSD SMART Critical · ${activePeers} Peers`
+                        : state.resourceGuard.lowDiskBrake.emergencyBrakeActive
+                          ? `Action Needed: Low-Disk Brake (<5 GB) · ${activePeers} Peers`
+                          : upsQuiesceTriggered
+                            ? `Critical Battery/UPS Quiesce Triggered · ${activePeers} Peers`
+                            : firewallBlockRule
+                              ? `Action Needed: Windows Firewall Blocking P2P · ${activePeers} Peers`
+                              : isMainnet && !liveNodeReachable
+                                ? 'Mainnet Node Offline — Start Local node-daemon (127.0.0.1)'
+                                : isMainnet && !liveWalletReachable
+                                  ? 'Wallet Daemon Offline — Start Local wallet-rpc-daemon'
+                                  : isMainnet && liveWalletOpen && liveWalletLocked
+                                    ? `Wallet Locked — Unlock Hot Wallet to Sign Blocks · ${activePeers} Peers`
+                                    : daemonSkewCritical
+                                      ? `Daemon Version Mismatch (<1.5.0 / >=1.5.0) · ${activePeers} Peers`
+                                      : unsupportedCore
+                                        ? `Core ${coreUpdater.latestVersion} Unsupported — Check ML-PoolOps Releases`
+                                        : clockDriftAlert
+                                          ? `Clock Drift Alert (${clockDrift.driftMs >= 0 ? '+' : ''}${(clockDrift.driftMs / 1000).toFixed(2)}s > ${clockLimitLabel}s) · ${activePeers} Peers`
+                                          : hardForkBlocked
+                                            ? `Hard-Fork Notice — Check ML-PoolOps Releases · ${activePeers} Peers`
+                                            : v150Critical
+                                              ? `Core v1.5.0 Upgrade Needed (Block #806,500) · ${activePeers} Peers`
+                                              : !meetsMinimumRam
+                                                ? `Below Minimum RAM (${state.resourceGuard.metrics.ramTotalGb.toFixed(1)} GB < ${state.resourceGuard.hardwareLimit.minimumRequiredRamGb} GB) · ${activePeers} Peers`
+                                                : cpuCritical
+                                                  ? `Critical CPU Load (${state.resourceGuard.metrics.cpuLoadPct}%) · ${activePeers} Peers`
+                                                  : activePeers === 0
+                                                    ? 'Disconnected: 0 Peers — Check Firewall / VPN'
+                                                    : `Action Needed: Binary Check Failed · ${activePeers} Peers`
       : healthSeverity === 'amber'
         ? isMainnet && !liveWalletOpen
           ? `No Mainnet Hot Wallet Loaded — Open or Create in Vault · ${activePeers} Peers`
-          : v150Warning
-            ? `Attention: Core v1.5.0 Upgrade Upcoming · ${activePeers} Peers`
-            : lowPeers
-              ? `Low Peers (${activePeers}/4 min) — Check Firewall / VPN`
-              : !vpnStable
-                ? `Attention: VPN Reconnecting · ${activePeers} Peers`
-                : !nodeSynced
-                  ? `Syncing Node (${state.sharedNodeDaemon.syncProgressPct.toFixed(0)}%) · ${activePeers} Peers`
-                  : !pcGuardHealthy
-                    ? `Attention: High RAM or Low SSD · ${activePeers} Peers`
-                    : `ML-PoolOps ${fullUpdater.appSelfUpdate.latestAppVersion} Available on GitHub · ${activePeers} Peers`
-        : `All Green: Node Synced · ${activePeers} Peers · VPN Stable · PC Guard ON`;
+          : onBatteryPower
+            ? `Running on Battery/UPS${
+                typeof state.upsPower?.batteryPercent === 'number'
+                  ? ` (${Math.round(state.upsPower.batteryPercent)}%)`
+                  : ''
+              } · ${activePeers} Peers`
+            : thermalWarn
+              ? `Thermal Warm${
+                  typeof state.thermalGuard?.maxTempC === 'number'
+                    ? ` (${state.thermalGuard.maxTempC.toFixed(1)} °C)`
+                    : ''
+                } · ${activePeers} Peers`
+              : ssdSmartWarn
+                ? `SSD / Growth Warning · ${activePeers} Peers`
+                : backupExposed
+                  ? `Backup Exposed (${exposedBackupCount} file${exposedBackupCount === 1 ? '' : 's'} in Cloud/Public) · ${activePeers} Peers`
+                  : wgStaleHandshake
+                    ? `WG Handshake Stale${
+                        typeof state.vpnGuardStatus?.wireGuardTelemetry?.latestHandshakeAgeSec ===
+                        'number'
+                          ? ` (${state.vpnGuardStatus.wireGuardTelemetry.latestHandshakeAgeSec}s)`
+                          : ''
+                      } · ${activePeers} Peers`
+                    : pendingWindowsReboot
+                      ? `Windows Update Reboot Pending — Hot Wallet Will Lock · ${activePeers} Peers`
+                      : v150Warning
+                        ? `Attention: Core v1.5.0 Upgrade Upcoming · ${activePeers} Peers`
+                        : lowPeers
+                          ? `Low Peers (${activePeers}/4 min) — Check Firewall / VPN`
+                          : clockDriftAmber
+                            ? `Clock Drift Warning (${clockDrift.driftMs >= 0 ? '+' : ''}${Math.round(clockDrift.driftMs)} ms) · ${activePeers} Peers`
+                            : !vpnHealthy
+                              ? `${vpnDisplay.label} · ${activePeers} Peers`
+                              : !nodeSynced
+                                ? `Syncing Node (${state.sharedNodeDaemon.syncProgressPct.toFixed(0)}%) · ${activePeers} Peers`
+                                : !pcGuardHealthy
+                                  ? `Attention: High RAM or Low SSD · ${activePeers} Peers`
+                                  : !pcWatchdogProtected
+                                    ? `${pcWatchdogLabel} · ${activePeers} Peers`
+                                    : clockDriftUnknown
+                                      ? `Clock Drift Unchecked · ${activePeers} Peers`
+                                      : `ML-PoolOps ${fullUpdater.appSelfUpdate.latestAppVersion} Available on GitHub · ${activePeers} Peers`
+        : `All Green: Node Synced · ${activePeers} Peers · ${vpnDisplay.label} · ${pcWatchdogLabel}`;
+
+  const onlyAppUpdatePending =
+    healthSeverity === 'amber' &&
+    appUpdateAvailable &&
+    nodeSynced &&
+    !mainnetWalletBlocked &&
+    vpnHealthy &&
+    pcWatchdogProtected &&
+    pcGuardHealthy &&
+    !thermalWarn &&
+    !ssdSmartWarn &&
+    !backupExposed &&
+    !wgStaleHandshake &&
+    !pendingWindowsReboot &&
+    !onBatteryPower &&
+    !clockDriftAmber &&
+    !clockDriftUnknown &&
+    !lowPeers &&
+    !v150Warning;
+
+  const vpnToneClass =
+    vpnDisplay.tone === 'green'
+      ? 'text-emerald-400'
+      : vpnDisplay.tone === 'red'
+        ? 'font-semibold text-rose-400'
+        : vpnDisplay.tone === 'amber'
+          ? 'font-semibold text-amber-300'
+          : 'text-slate-400';
 
   const healthTargetTab: HudTabId =
-    isMainnet && (!liveWalletReachable || !liveWalletOpen || liveWalletLocked)
-      ? 'vault'
-      : 'protection';
+    healthSeverity === 'red'
+      ? !ransomwareCanaryTripped &&
+        !unexpectedWalletSpend &&
+        !binaryIntegrityMismatch &&
+        !exposedRpcCritical &&
+        !vpnCritical &&
+        !thermalCritical &&
+        !ssdSmartCritical &&
+        !state.resourceGuard.lowDiskBrake.emergencyBrakeActive &&
+        !upsQuiesceTriggered &&
+        !firewallBlockRule &&
+        isMainnet &&
+        liveNodeReachable &&
+        (!liveWalletReachable || !liveWalletOpen || liveWalletLocked)
+        ? 'vault'
+        : 'protection'
+      : healthSeverity === 'amber'
+        ? (isMainnet && !liveWalletOpen) ||
+          (backupExposed && !onBatteryPower && !thermalWarn && !ssdSmartWarn)
+          ? 'vault'
+          : 'protection'
+        : 'protection';
 
   return (
     <section
@@ -344,30 +597,89 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
               {healthSeverity === 'green'
                 ? 'Healthy & Protected'
                 : healthSeverity === 'amber'
-                  ? appUpdateAvailable &&
-                    nodeSynced &&
-                    !mainnetWalletBlocked &&
-                    vpnStable &&
-                    pcGuardHealthy &&
-                    !lowPeers &&
-                    !v150Warning
+                  ? onlyAppUpdatePending
                     ? 'App Update on GitHub'
-                    : 'Attention Needed'
-                  : mainnetDaemonDown
-                    ? 'Daemon Offline'
-                    : isMainnet && liveWalletOpen && liveWalletLocked
-                      ? 'Wallet Locked'
-                      : daemonSkewCritical || unsupportedCore || hardForkBlocked || v150Critical
-                        ? 'Update Required'
-                        : 'Emergency Guard'}
+                    : onBatteryPower
+                      ? 'Battery / UPS Power'
+                      : thermalWarn
+                        ? 'Thermal Warm'
+                        : ssdSmartWarn
+                          ? 'SSD / Growth Warning'
+                          : backupExposed
+                            ? 'Backup Exposed'
+                            : wgStaleHandshake
+                              ? 'WG Handshake Stale'
+                              : pendingWindowsReboot
+                                ? 'Reboot Pending'
+                                : !vpnHealthy
+                                  ? vpnDisplay.label
+                                  : !pcWatchdogProtected
+                                    ? pcWatchdogLabel
+                                    : clockDriftUnknown
+                                      ? 'Clock Unchecked'
+                                      : 'Attention Needed'
+                  : ransomwareCanaryTripped
+                    ? 'Canary Tripped'
+                    : unexpectedWalletSpend
+                      ? 'Unexpected Spend'
+                      : binaryIntegrityMismatch
+                        ? 'Binary Mismatch'
+                        : exposedRpcCritical
+                          ? 'Exposed RPC Socket'
+                          : stakingPausedByVpnGuard
+                            ? 'VPN Paused Staking'
+                            : vpnDisplay.state === 'split_tunnel_leak'
+                              ? 'VPN Split-Tunnel Leak'
+                              : vpnCritical
+                                ? vpnDisplay.label
+                                : thermalCritical
+                                  ? 'Thermal Critical'
+                                  : ssdSmartCritical
+                                    ? 'SSD SMART Critical'
+                                    : firewallBlockRule
+                                      ? 'Firewall Blocking P2P'
+                                      : mainnetDaemonDown
+                                        ? 'Daemon Offline'
+                                        : isMainnet && liveWalletOpen && liveWalletLocked
+                                          ? 'Wallet Locked'
+                                          : daemonSkewCritical ||
+                                              unsupportedCore ||
+                                              hardForkBlocked ||
+                                              v150Critical
+                                            ? 'Update Required'
+                                            : !meetsMinimumRam
+                                              ? 'Below Min RAM'
+                                              : cpuCritical
+                                                ? 'Critical CPU Load'
+                                                : 'Emergency Guard'}
             </span>
           </div>
           <div className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums">
-            RAM {state.resourceGuard.metrics.ramUsedPct}% · SSD{' '}
-            {state.resourceGuard.metrics.ssdFreeGb.toFixed(0)} GB free ·{' '}
+            <span className={cpuCritical ? 'font-semibold text-rose-400' : ''}>
+              CPU {state.resourceGuard.metrics.cpuLoadPct}%
+            </span>{' '}
+            {thermalGuardEnabled && typeof state.thermalGuard?.maxTempC === 'number' && (
+              <>
+                ·{' '}
+                <span
+                  className={
+                    thermalCritical
+                      ? 'font-semibold text-rose-400'
+                      : thermalWarn
+                        ? 'font-semibold text-amber-300'
+                        : ''
+                  }
+                >
+                  {state.thermalGuard.maxTempC.toFixed(0)}°C
+                </span>{' '}
+              </>
+            )}
+            · RAM {state.resourceGuard.metrics.ramUsedPct}% · SSD{' '}
+            {state.resourceGuard.metrics.ssdFreeGb.toFixed(0)} GB ·{' '}
             <span className={lowPeers ? 'font-semibold text-amber-300' : ''}>
               {activePeers} peers
-            </span>
+            </span>{' '}
+            · <span className={vpnToneClass}>{vpnDisplay.label}</span>
           </div>
         </div>
       </div>

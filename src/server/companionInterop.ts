@@ -19,12 +19,21 @@ import {
   computePoolSaturationPercent,
   type OrchestratorEngine,
 } from './orchestratorEngine.ts';
-import type { AuditLogEntry, OperatingMode, OrchestratorState, StakingPool } from '../shared/types.ts';
+import {
+  POOLOPS_SSE_EVENT_TYPES,
+  type AuditLogEntry,
+  type HostNetworkProfile,
+  type OperatingMode,
+  type OrchestratorState,
+  type PoolOpsSseEventType,
+  type StakingPool,
+} from '../shared/types.ts';
 import { writeJsonAtomically } from './userDataStore.ts';
 import {
   dpapiProtectUtf8,
   dpapiUnprotectUtf8,
   dpapiUnprotectUtf8WithMeta,
+  resolveWindowsPowerShellPath,
   sha256Hex,
 } from './vaultCrypto.ts';
 
@@ -125,15 +134,7 @@ export interface PoolOpsWatchlistBundleV1 {
 export interface PoolOpsSseEventV1 {
   schema_version: 1;
   event_id: string;
-  event_type:
-    | 'pool_decommissioned'
-    | 'pool_margin_changed'
-    | 'pool_cost_changed'
-    | 'delegation_surge'
-    | 'block_produced'
-    | 'node_lag'
-    | 'staking_stopped'
-    | 'mempool_tx_seen';
+  event_type: PoolOpsSseEventType;
   severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'INFO';
   timestamp_ms: number;
   pool_id: string;
@@ -269,38 +270,259 @@ export async function renderQrDataUrlSafe(text: string): Promise<string | null> 
   }
 }
 
-let cachedTailscaleMagicDns: { checkedAtMs: number; dnsName: string | null } = {
+interface CachedTailscaleState {
+  checkedAtMs: number;
+  dnsName: string | null;
+  tailscaleIps: string[];
+  serveActive: boolean;
+  running: boolean;
+}
+
+let cachedTailscaleMagicDns: CachedTailscaleState = {
   checkedAtMs: 0,
   dnsName: null,
+  tailscaleIps: [],
+  serveActive: false,
+  running: false,
 };
 
-function probeTailscaleMagicDns(): Promise<string | null> {
-  const now = Date.now();
-  if (now - cachedTailscaleMagicDns.checkedAtMs < 60_000) {
-    return Promise.resolve(cachedTailscaleMagicDns.dnsName);
+let tailscaleProbeInFlight: Promise<CachedTailscaleState> | null = null;
+
+/**
+ * Resolves the Tailscale CLI executable via strict absolute install paths (never bare untrusted PATH).
+ */
+export function resolveTailscaleExecutablePath(): string | null {
+  const candidates: string[] = [];
+  if (process.platform === 'win32') {
+    const progFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    const progFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const localAppData = process.env.LOCALAPPDATA || '';
+    candidates.push(path.join(progFiles, 'Tailscale', 'tailscale.exe'));
+    candidates.push(path.join(progFilesX86, 'Tailscale', 'tailscale.exe'));
+    if (localAppData) {
+      candidates.push(path.join(localAppData, 'Tailscale', 'tailscale.exe'));
+    }
+  } else if (process.platform === 'darwin') {
+    candidates.push(
+      '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+      '/usr/local/bin/tailscale',
+      '/opt/homebrew/bin/tailscale'
+    );
+  } else {
+    candidates.push('/usr/bin/tailscale', '/usr/local/bin/tailscale', '/snap/bin/tailscale');
   }
-  return new Promise((resolve) => {
+
+  for (const candidate of candidates) {
     try {
-      execFile('tailscale', ['status', '--json'], { timeout: 1500, windowsHide: true }, (err, stdout) => {
+      if (candidate && path.isAbsolute(candidate) && fs.existsSync(candidate)) {
+        return candidate;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+/**
+ * Pure parser for `tailscale status --json`.
+ * Strictly requires `BackendState === 'Running'` AND `Self.Online === true` (exact boolean).
+ */
+export function parseTailscaleStatusJson(stdout: string): {
+  dnsName: string | null;
+  tailscaleIps: string[];
+  running: boolean;
+} {
+  try {
+    const parsed = JSON.parse(stdout || '{}') as {
+      BackendState?: unknown;
+      TailscaleIPs?: unknown;
+      Self?: {
+        DNSName?: unknown;
+        Online?: unknown;
+        TailscaleIPs?: unknown;
+      };
+    };
+    const isRunning = parsed?.BackendState === 'Running' && parsed?.Self?.Online === true;
+    if (!isRunning) {
+      return { dnsName: null, tailscaleIps: [], running: false };
+    }
+    const rawDns =
+      typeof parsed?.Self?.DNSName === 'string'
+        ? parsed.Self.DNSName.trim().toLowerCase().replace(/\.+$/, '')
+        : '';
+    const validDns = rawDns && TAILSCALE_DNS_RE.test(rawDns) ? rawDns : null;
+
+    const rawIps = Array.isArray(parsed?.Self?.TailscaleIPs)
+      ? parsed.Self.TailscaleIPs
+      : Array.isArray(parsed?.TailscaleIPs)
+        ? parsed.TailscaleIPs
+        : [];
+    const tailscaleIps = rawIps
+      .map((ip) => String(ip || '').trim())
+      .filter((ip) => net.isIP(ip) !== 0);
+
+    return {
+      dnsName: validDns,
+      tailscaleIps,
+      running: true,
+    };
+  } catch {
+    return { dnsName: null, tailscaleIps: [], running: false };
+  }
+}
+
+/**
+ * Pure parser for `tailscale serve status --json`.
+ * Returns true ONLY when an active HTTPS (:443) web handler is explicitly configured.
+ */
+export function parseTailscaleServeStatusJson(stdout: string): boolean {
+  const trimmed = String(stdout || '').trim();
+  if (!trimmed || trimmed === '{}') return false;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      TCP?: Record<string, { HTTPS?: boolean }>;
+      Web?: Record<string, { Handlers?: Record<string, unknown> }>;
+    };
+    if (parsed?.TCP && parsed.TCP['443']?.HTTPS === true) {
+      return true;
+    }
+    if (parsed?.Web && typeof parsed.Web === 'object') {
+      for (const [hostPort, cfg] of Object.entries(parsed.Web)) {
+        const lower = hostPort.toLowerCase();
+        if (
+          (lower.endsWith(':443') || TAILSCALE_DNS_RE.test(lower)) &&
+          cfg?.Handlers &&
+          Object.keys(cfg.Handlers).length > 0
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function probeTailscaleStatus(forceRefresh = false): Promise<CachedTailscaleState> {
+  const now = Date.now();
+  if (!forceRefresh && now - cachedTailscaleMagicDns.checkedAtMs < 60_000) {
+    return Promise.resolve(cachedTailscaleMagicDns);
+  }
+  if (tailscaleProbeInFlight) {
+    return tailscaleProbeInFlight;
+  }
+
+  tailscaleProbeInFlight = new Promise<CachedTailscaleState>((resolve) => {
+    const tsExe = resolveTailscaleExecutablePath();
+    if (!tsExe) {
+      cachedTailscaleMagicDns = {
+        checkedAtMs: Date.now(),
+        dnsName: null,
+        tailscaleIps: [],
+        serveActive: false,
+        running: false,
+      };
+      resolve(cachedTailscaleMagicDns);
+      return;
+    }
+
+    try {
+      execFile(tsExe, ['status', '--json'], { timeout: 2000, windowsHide: true }, (err, stdout) => {
         if (err || !stdout) {
-          cachedTailscaleMagicDns = { checkedAtMs: Date.now(), dnsName: null };
-          resolve(null);
+          cachedTailscaleMagicDns = {
+            checkedAtMs: Date.now(),
+            dnsName: null,
+            tailscaleIps: [],
+            serveActive: false,
+            running: false,
+          };
+          resolve(cachedTailscaleMagicDns);
           return;
         }
-        try {
-          const parsed = JSON.parse(stdout) as { Self?: { DNSName?: string; Online?: boolean } };
-          const rawDns = parsed?.Self?.DNSName?.trim().replace(/\.+$/, '') || '';
-          const validDns = rawDns && parsed?.Self?.Online !== false ? rawDns : null;
-          cachedTailscaleMagicDns = { checkedAtMs: Date.now(), dnsName: validDns };
-          resolve(validDns);
-        } catch {
-          cachedTailscaleMagicDns = { checkedAtMs: Date.now(), dnsName: null };
-          resolve(null);
+
+        const parsed = parseTailscaleStatusJson(stdout);
+        if (!parsed.running || !parsed.dnsName) {
+          cachedTailscaleMagicDns = {
+            checkedAtMs: Date.now(),
+            dnsName: parsed.dnsName,
+            tailscaleIps: parsed.tailscaleIps,
+            serveActive: false,
+            running: parsed.running,
+          };
+          resolve(cachedTailscaleMagicDns);
+          return;
         }
+
+        // Verify whether `tailscale serve` is actually configured on :443 before advertising :443
+        execFile(
+          tsExe,
+          ['serve', 'status', '--json'],
+          { timeout: 1500, windowsHide: true },
+          (serveErr, serveOut) => {
+            const serveActive = !serveErr && Boolean(serveOut) && parseTailscaleServeStatusJson(serveOut);
+            cachedTailscaleMagicDns = {
+              checkedAtMs: Date.now(),
+              dnsName: parsed.dnsName,
+              tailscaleIps: parsed.tailscaleIps,
+              serveActive,
+              running: true,
+            };
+            resolve(cachedTailscaleMagicDns);
+          }
+        );
       });
     } catch {
-      cachedTailscaleMagicDns = { checkedAtMs: Date.now(), dnsName: null };
-      resolve(null);
+      cachedTailscaleMagicDns = {
+        checkedAtMs: Date.now(),
+        dnsName: null,
+        tailscaleIps: [],
+        serveActive: false,
+        running: false,
+      };
+      resolve(cachedTailscaleMagicDns);
+    }
+  }).finally(() => {
+    tailscaleProbeInFlight = null;
+  });
+
+  return tailscaleProbeInFlight;
+}
+
+async function probeTailscaleMagicDns(forceRefresh = false): Promise<string | null> {
+  const st = await probeTailscaleStatus(forceRefresh);
+  return st.dnsName;
+}
+
+async function detectActiveWindowsNetworkProfile(): Promise<HostNetworkProfile> {
+  if (process.platform !== 'win32') return 'Unknown';
+  return new Promise((resolve) => {
+    try {
+      const psScript =
+        '$p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | Select-Object -First 1; if ($p) { [string]$p.NetworkCategory } else { "Unknown" }';
+      const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+      execFile(
+        resolveWindowsPowerShellPath(),
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+        { encoding: 'utf8', timeout: 5000, windowsHide: true },
+        (err, stdout) => {
+          if (err || !stdout) {
+            resolve('Unknown');
+            return;
+          }
+          const cat = stdout.trim().toLowerCase();
+          if (cat === 'public' || cat === '0') resolve('Public');
+          else if (cat === 'private' || cat === '1') resolve('Private');
+          else if (cat === 'domainauthenticated' || cat === 'domain' || cat === '2') {
+            resolve('DomainAuthenticated');
+          } else {
+            resolve('Unknown');
+          }
+        }
+      );
+    } catch {
+      resolve('Unknown');
     }
   });
 }
@@ -530,22 +752,161 @@ function isPrivateOrTailscaleIpv4(ip: string): boolean {
   return isRfc1918 || isTailscaleCgnat || isLoopback;
 }
 
+/**
+ * Strictly validates client `socket.remoteAddress` on the Companion HTTPS listener.
+ * Allows ONLY loopback (`127.0.0.0/8`, `::1`), RFC1918 (`10/8`, `172.16/12`, `192.168/16`),
+ * Tailscale CGNAT (`100.64/10`), IPv6 ULA (`fc00::/7`), and IPv6 link-local (`fe80::/10`),
+ * handling IPv4-mapped `::ffff:` cleanly and rejecting all public internet IPs.
+ */
+export function isAllowedCompanionRemoteAddress(remoteAddress: string | undefined): boolean {
+  const raw = String(remoteAddress || '').trim().toLowerCase().split('%')[0] || '';
+  if (!raw) return false;
+
+  if (raw.startsWith('::ffff:')) {
+    return isPrivateOrTailscaleIpv4(raw.slice(7));
+  }
+  if (net.isIPv4(raw)) {
+    return isPrivateOrTailscaleIpv4(raw);
+  }
+  if (net.isIPv6(raw)) {
+    if (raw === '::1') return true;
+    const firstSeg = raw.split(':')[0] || '';
+    if (!firstSeg) return false;
+    const firstGroup = Number.parseInt(firstSeg, 16);
+    if (!Number.isFinite(firstGroup)) return false;
+    if ((firstGroup & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+    if ((firstGroup & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    return false;
+  }
+  return false;
+}
+
+const EXCLUDED_COMPANION_ADAPTER_PATTERNS: RegExp[] = [
+  /\bvethernet\b/i,
+  /\bhyper-v\b/i,
+  /\bwsl\d*\b/i,
+  /\bdocker/i,
+  /\bvmware\b/i,
+  /\bvmnet\d*\b/i,
+  /\bvirtualbox\b/i,
+  /\bvbox(?:net\d*)?\b/i,
+  /\bloopback\b/i,
+  /\bbluetooth\b/i,
+  /\bteredo\b/i,
+  /\bisatap\b/i,
+  /\bwireguard\b/i,
+  /\bwintun\b/i,
+  /\bopenvpn\b/i,
+  /\bnordlynx\b/i,
+  /\bnordvpn\b/i,
+  /\bmullvad\b/i,
+  /\bproton(?:\s*vpn)?\b/i,
+  /\bexpressvpn\b/i,
+  /\blightway\b/i,
+  /\bsurfshark\b/i,
+  /\bivpn\b/i,
+  /\bwindscribe\b/i,
+  /\btap-win(?:dows|32)?\b|\btap\s+adapter\b/i,
+  /\banyconnect\b/i,
+  /\bglobalprotect\b|\bpangp\b/i,
+  /\bfortinet\b|\bfortissl\b/i,
+  /\bwan miniport\b/i,
+];
+
+export function isExcludedCompanionAdapter(ifaceName: string): boolean {
+  const clean = String(ifaceName || '').trim();
+  if (!clean) return false;
+  return EXCLUDED_COMPANION_ADAPTER_PATTERNS.some((rx) => rx.test(clean));
+}
+
+export function isTailscaleAdapterName(ifaceName: string): boolean {
+  return /\btailscale\b/i.test(String(ifaceName || '').trim());
+}
+
+function ipv4ToUint32(ip: string): number | null {
+  const clean = ip.replace(/^::ffff:/i, '').trim();
+  const parts = clean.split('.');
+  if (parts.length !== 4 || !parts.every((p) => /^\d{1,3}$/.test(p))) return null;
+  const nums = parts.map(Number);
+  if (nums.some((n) => n < 0 || n > 255)) return null;
+  return (((nums[0] << 24) >>> 0) + ((nums[1] << 16) >>> 0) + ((nums[2] << 8) >>> 0) + nums[3]) >>> 0;
+}
+
+export interface LocalPhysicalLanSubnet {
+  interfaceName: string;
+  address: string;
+  netmask: string;
+  networkInt: number;
+  maskInt: number;
+}
+
+/**
+ * Collects IPv4 subnets belonging strictly to the host's own physical LAN adapters
+ * (excluding Hyper-V, WSL, Docker, VMware, VirtualBox, Tailscale, and VPN tunnels).
+ */
+export function collectPhysicalLanSubnets(
+  interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces()
+): LocalPhysicalLanSubnet[] {
+  const subnets: LocalPhysicalLanSubnet[] = [];
+  for (const [ifaceName, addrs] of Object.entries(interfaces || {})) {
+    if (!addrs) continue;
+    if (isExcludedCompanionAdapter(ifaceName) || isTailscaleAdapterName(ifaceName)) continue;
+    for (const info of addrs) {
+      if (info.family !== 'IPv4' || info.internal) continue;
+      const addrInt = ipv4ToUint32(info.address);
+      const maskInt = ipv4ToUint32(info.netmask);
+      if (addrInt === null || maskInt === null || maskInt === 0) continue;
+      const [a, b] = info.address.split('.').map(Number);
+      const isRfc1918 = a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+      if (!isRfc1918) continue;
+      subnets.push({
+        interfaceName: ifaceName,
+        address: info.address,
+        netmask: info.netmask,
+        networkInt: (addrInt & maskInt) >>> 0,
+        maskInt,
+      });
+    }
+  }
+  return subnets;
+}
+
+/**
+ * Restricts unauthenticated UDP 41235 discovery responses strictly to loopback (`127.0.0.0/8`)
+ * and peers inside the host's own physical LAN interface subnets (never commercial VPN shared ranges).
+ */
+export function isAllowedUdpDiscoverySource(
+  remoteIp: string,
+  localSubnets: LocalPhysicalLanSubnet[] = collectPhysicalLanSubnets()
+): boolean {
+  const clean = String(remoteIp || '').replace(/^::ffff:/i, '').trim();
+  const ipInt = ipv4ToUint32(clean);
+  if (ipInt === null) return false;
+  // Always permit loopback (127.0.0.0/8) for local diagnostics & test harness
+  if ((ipInt >>> 24) === 127) return true;
+  for (const sub of localSubnets) {
+    if (((ipInt & sub.maskInt) >>> 0) === sub.networkInt) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Hashes the host's node_id for unauthenticated UDP discovery replies so raw Windows
+ * `os.hostname()` is never broadcast in plaintext across LAN interfaces.
+ */
+export function computeUdpDiscoveryNodeId(nodeId: string): string {
+  return `ml-node-${sha256Hex(String(nodeId || 'ml-poolops')).slice(0, 12)}`;
+}
+
 function sanitizeNodeId(raw: unknown): string {
   if (typeof raw !== 'string') return defaultNodeId();
   const cleaned = raw.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
   return cleaned || defaultNodeId();
 }
 
-const ALLOWED_SSE_EVENT_TYPES = new Set<PoolOpsSseEventV1['event_type']>([
-  'pool_decommissioned',
-  'pool_margin_changed',
-  'pool_cost_changed',
-  'delegation_surge',
-  'block_produced',
-  'node_lag',
-  'staking_stopped',
-  'mempool_tx_seen',
-]);
+export const ALLOWED_SSE_EVENT_TYPES = new Set<PoolOpsSseEventType>(POOLOPS_SSE_EVENT_TYPES);
 
 const SAFE_SSE_EVENT_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 
@@ -570,24 +931,56 @@ export function sanitizeCompanionErrorMessage(raw: unknown, fallback: string): s
 export function detectCompanionBaseUrls(
   companionPort: number,
   tailscaleMagicDns: string | null = null,
-  useHttpsForLocalhost = false
+  useHttpsForLocalhost = false,
+  opts?: {
+    tailscaleServeActive?: boolean;
+    tailscaleIpv4s?: string[];
+    interfaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
+  }
 ): DetectedCompanionUrl[] {
   const results: DetectedCompanionUrl[] = [];
   const seen = new Set<string>();
 
+  const serveActive =
+    opts?.tailscaleServeActive !== undefined
+      ? opts.tailscaleServeActive
+      : Boolean(
+          tailscaleMagicDns &&
+            cachedTailscaleMagicDns.dnsName === tailscaleMagicDns &&
+            cachedTailscaleMagicDns.serveActive
+        );
+  const confirmedTsIps = new Set<string>(
+    opts?.tailscaleIpv4s ?? cachedTailscaleMagicDns.tailscaleIps ?? []
+  );
+
   if (tailscaleMagicDns) {
-    const httpsUrl = `https://${tailscaleMagicDns}`;
-    seen.add(httpsUrl);
-    results.push({
-      label: `Tailscale HTTPS (${tailscaleMagicDns})`,
-      url: httpsUrl,
-      kind: 'tailscale',
-    });
+    if (serveActive) {
+      const serveHttpsUrl = `https://${tailscaleMagicDns}`;
+      seen.add(serveHttpsUrl);
+      results.push({
+        label: `Tailscale Serve HTTPS (${tailscaleMagicDns})`,
+        url: serveHttpsUrl,
+        kind: 'tailscale',
+      });
+    }
+    const directPortUrl = `https://${tailscaleMagicDns}:${companionPort}`;
+    if (!seen.has(directPortUrl)) {
+      seen.add(directPortUrl);
+      results.push({
+        label: `Tailscale TLS (${tailscaleMagicDns}:${companionPort})`,
+        url: directPortUrl,
+        kind: 'tailscale',
+      });
+    }
   }
 
-  const nets = os.networkInterfaces();
-  for (const [ifaceName, addrs] of Object.entries(nets)) {
+  const nets = opts?.interfaces ?? os.networkInterfaces();
+  for (const [ifaceName, addrs] of Object.entries(nets || {})) {
     if (!addrs) continue;
+    // Exclude Hyper-V/WSL/Docker/VMware/VirtualBox and third-party VPN tunnel adapters from LAN URLs
+    if (isExcludedCompanionAdapter(ifaceName)) continue;
+    const ifaceIsTailscale = isTailscaleAdapterName(ifaceName);
+
     for (const info of addrs) {
       if (info.family !== 'IPv4' || info.internal) continue;
       const ip = info.address;
@@ -596,11 +989,13 @@ export function detectCompanionBaseUrls(
       const [a, b] = parts;
       let kind: 'tailscale' | 'lan' | null = null;
       if (a === 100 && b >= 64 && b <= 127) {
-        kind = 'tailscale';
+        // Only classify 100.64.0.0/10 as Tailscale if adapter name matches Tailscale or Tailscale CLI confirmed this IP
+        if (ifaceIsTailscale || confirmedTsIps.has(ip)) {
+          kind = 'tailscale';
+        }
       } else if (
-        a === 10 ||
-        (a === 192 && b === 168) ||
-        (a === 172 && b >= 16 && b <= 31)
+        !ifaceIsTailscale &&
+        (a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31))
       ) {
         kind = 'lan';
       }
@@ -618,17 +1013,22 @@ export function detectCompanionBaseUrls(
       });
     }
   }
+
   results.sort((x, y) => {
-    const rank = (u: DetectedCompanionUrl) =>
-      u.kind === 'tailscale' && !u.url.match(/^https:\/\/\d+\./)
-        ? 0
-        : u.kind === 'tailscale'
-          ? 1
-          : u.kind === 'lan'
-            ? 2
-            : 3;
+    const rank = (u: DetectedCompanionUrl) => {
+      if (u.kind === 'tailscale') {
+        const hasExplicitPort = /:\d+$/.test(u.url);
+        const isNumericIp = /^https:\/\/\d+\./.test(u.url);
+        if (!hasExplicitPort && !isNumericIp) return 0; // Verified active tailscale serve (:443)
+        if (!isNumericIp) return 1; // Direct Tailscale MagicDNS (:companionPort, pinned TLS)
+        return 2; // Confirmed Tailscale CGNAT IP (:companionPort, pinned TLS)
+      }
+      if (u.kind === 'lan') return 3;
+      return 4;
+    };
     return rank(x) - rank(y);
   });
+
   const localScheme = useHttpsForLocalhost ? 'https' : 'http';
   results.push({
     label: `Localhost (127.0.0.1:${companionPort})`,
@@ -636,6 +1036,25 @@ export function detectCompanionBaseUrls(
     kind: 'localhost',
   });
   return results;
+}
+
+export const COMPANION_RESERVED_DAEMON_PORTS = new Set<number>([3030, 3034]);
+
+/**
+ * Generates fallback Companion listener port candidates while strictly avoiding
+ * Mintlayer Core daemon RPC ports (3030 node-daemon, 3034 wallet-rpc-daemon).
+ * Default preferred port 3001 scans strictly 3001..3029.
+ */
+export function getCompanionPortCandidates(preferred: number): number[] {
+  const candidates: number[] = [];
+  const maxSpan = preferred === 3001 ? 29 : 29;
+  for (let offset = 0; offset < maxSpan; offset += 1) {
+    const port = preferred + offset;
+    if (port > 65535) break;
+    if (COMPANION_RESERVED_DAEMON_PORTS.has(port)) continue;
+    candidates.push(port);
+  }
+  return candidates;
 }
 
 function probePortAvailableOnAllInterfaces(port: number): Promise<boolean> {
@@ -648,10 +1067,11 @@ function probePortAvailableOnAllInterfaces(port: number): Promise<boolean> {
 }
 
 async function findFreeCompanionPort(preferred: number): Promise<number> {
-  for (let p = preferred; p < preferred + 30; p += 1) {
+  const candidates = getCompanionPortCandidates(preferred);
+  for (const p of candidates) {
     if (await probePortAvailableOnAllInterfaces(p)) return p;
   }
-  return preferred;
+  return COMPANION_RESERVED_DAEMON_PORTS.has(preferred) ? 3001 : preferred;
 }
 
 function generateCompanionToken(): string {
@@ -831,11 +1251,27 @@ export class PoolOpsCompanionService {
   >();
   private prevStakingActive = true;
   private prevMode: OperatingMode = 'simulation';
+  private prevOperationalFlags = {
+    vpnDropped: false,
+    clockDrift: false,
+    lowDiskBrake: false,
+    walletLocked: false,
+    powerOnBattery: false,
+    windowsRebootPending: false,
+    exposedRpcSocket: false,
+    thermalSeverity: 'none' as 'none' | 'warn' | 'critical',
+    unexpectedWalletSpend: false,
+    ransomwareCanaryTripped: false,
+    ssdSmartSeverity: 'none' as 'none' | 'warn' | 'critical',
+    binaryIntegrityMismatch: false,
+    backupExposureWarning: false,
+  };
   private lastBlockProducedHeight = 0;
   private lastBlockProducedAtMs = 0;
   private eventSeq = 0;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  private disposed = false;
 
   // Dedicated zero-restart Mobile Companion HTTPS (TLS 1.3) server + hardened UDP Discovery responder
   private companionHttpsServer: https.Server | null = null;
@@ -854,12 +1290,33 @@ export class PoolOpsCompanionService {
     this.seedBaselineFromState(engine.getState());
     this.startWatchers();
 
+    // Refresh Tailscale MagicDNS on startup so TLS SANs include *.ts.net when available
+    void probeTailscaleStatus(true);
+
     if (this.config.allowMobileLanAccess) {
-      void this.startDedicatedCompanionListener();
+      void this.autoStartDedicatedCompanionListenerAtBoot();
     }
   }
 
+  private async autoStartDedicatedCompanionListenerAtBoot(): Promise<void> {
+    if (this.disposed) return;
+    const allowPublicOverride = process.env.ML_POOLOPS_ALLOW_PUBLIC_LAN_COMPANION === '1';
+    if (!allowPublicOverride && process.platform === 'win32') {
+      const profile = await detectActiveWindowsNetworkProfile();
+      if (this.disposed) return;
+      if (profile === 'Public') {
+        const warning =
+          'Refused to auto-start Companion LAN listener at boot because the active Windows network profile is Public. Switch network to Private or re-enable Mobile LAN Access explicitly.';
+        this.companionListenerError = warning;
+        console.warn(`[ML-PoolOps] ${warning}`);
+        return;
+      }
+    }
+    await this.startDedicatedCompanionListener();
+  }
+
   public dispose(): void {
+    this.disposed = true;
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -889,10 +1346,26 @@ export class PoolOpsCompanionService {
     this.sseClients.clear();
   }
 
+  private certIncludesTailscaleSan(certPem: string, tailscaleMagicDns: string | null): boolean {
+    const cleanTs = (tailscaleMagicDns || '').trim().toLowerCase().replace(/\.+$/, '');
+    if (!cleanTs || !TAILSCALE_DNS_RE.test(cleanTs)) return true;
+    try {
+      const x509 = new crypto.X509Certificate(certPem);
+      return Boolean(x509.subjectAltName && x509.subjectAltName.toLowerCase().includes(`dns:${cleanTs}`));
+    } catch {
+      return false;
+    }
+  }
+
   private ensureCompanionTlsIdentity(tailscaleMagicDns: string | null = null): CompanionTlsIdentity {
     const now = Date.now();
     const minRemainingMs = 30 * 24 * 60 * 60 * 1000;
-    if (this.companionTlsIdentity && this.companionTlsIdentity.notAfterMs - now > minRemainingMs) {
+    const effectiveTsDns = tailscaleMagicDns ?? cachedTailscaleMagicDns.dnsName;
+    if (
+      this.companionTlsIdentity &&
+      this.companionTlsIdentity.notAfterMs - now > minRemainingMs &&
+      this.certIncludesTailscaleSan(this.companionTlsIdentity.certPem, effectiveTsDns)
+    ) {
       return this.companionTlsIdentity;
     }
 
@@ -925,7 +1398,11 @@ export class PoolOpsCompanionService {
           if (recoveredKeyPem) {
             const x509 = new crypto.X509Certificate(parsed.certPem);
             const notAfterMs = Date.parse(x509.validTo);
-            if (Number.isFinite(notAfterMs) && notAfterMs - now > minRemainingMs) {
+            if (
+              Number.isFinite(notAfterMs) &&
+              notAfterMs - now > minRemainingMs &&
+              this.certIncludesTailscaleSan(parsed.certPem, effectiveTsDns)
+            ) {
               const fingerprintSha256 = computeCertLeafFingerprintSha256(parsed.certPem);
               this.companionTlsIdentity = {
                 certPem: parsed.certPem,
@@ -962,7 +1439,7 @@ export class PoolOpsCompanionService {
 
     const generated = generateSelfSignedCompanionTlsIdentity(
       this.config.nodeId,
-      tailscaleMagicDns ?? cachedTailscaleMagicDns.dnsName
+      effectiveTsDns
     );
     this.companionTlsIdentity = generated;
 
@@ -1010,6 +1487,14 @@ export class PoolOpsCompanionService {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
       res.setHeader('Pragma', 'no-cache');
       res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+      // Defense-in-depth source IP allowlist (rejects public internet IPs regardless of Host header)
+      if (!isAllowedCompanionRemoteAddress(req.socket?.remoteAddress)) {
+        res.status(403).json({
+          schema_version: 1,
+          error: 'Forbidden client IP address on companion listener.',
+        });
+        return;
+      }
       if (!isAllowedCompanionHostHeader(req.headers.host)) {
         res.status(403).json({
           schema_version: 1,
@@ -1054,9 +1539,11 @@ export class PoolOpsCompanionService {
     this.listenerStartPromise = (async () => {
       try {
         this.companionListenerError = null;
+        // Refresh Tailscale MagicDNS BEFORE TLS cert generation so *.ts.net is included in SANs
+        const tsState = await probeTailscaleStatus(false);
         const preferredPort = this.mainListenPort === 3000 ? 3001 : this.mainListenPort + 1;
         const targetPort = await findFreeCompanionPort(preferredPort);
-        const tlsIdentity = this.ensureCompanionTlsIdentity(cachedTailscaleMagicDns.dnsName);
+        const tlsIdentity = this.ensureCompanionTlsIdentity(tsState.dnsName);
         const app = this.createCompanionOnlyApp();
 
         return await new Promise<{ ok: boolean; port: number | null; error?: string }>((resolve) => {
@@ -1080,8 +1567,9 @@ export class PoolOpsCompanionService {
           server.listen(targetPort, '0.0.0.0', () => {
             this.companionHttpsServer = server;
             this.companionListenPort = targetPort;
-            this.startLanDiscoveryResponder(targetPort);
-            resolve({ ok: true, port: targetPort });
+            void this.startLanDiscoveryResponder(targetPort).finally(() => {
+              resolve({ ok: true, port: targetPort });
+            });
           });
         });
       } finally {
@@ -1134,63 +1622,95 @@ export class PoolOpsCompanionService {
     this.companionListenPort = null;
   }
 
-  private startLanDiscoveryResponder(companionPort: number): void {
-    if (this.lanDiscoverySocket) return;
-    try {
-      const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
-      sock.on('error', () => {
-        // Non-fatal if UDP port 41235 is busy or restricted by firewall
-        try {
-          sock.close();
-        } catch {
-          // ignore
-        }
-        if (this.lanDiscoverySocket === sock) {
-          this.lanDiscoverySocket = null;
-        }
-      });
-      sock.on('message', (msg, rinfo) => {
-        // Drop non-RFC1918 / non-Tailscale / non-loopback sources immediately
-        if (!isPrivateOrTailscaleIpv4(rinfo.address)) return;
-        if (msg.length > 128) return;
-        const text = msg.toString('utf8').trim();
-        if (!text.startsWith(LAN_DISCOVERY_PROBE_MAGIC)) return;
+  private startLanDiscoveryResponder(companionPort: number): Promise<boolean> {
+    if (this.lanDiscoverySocket) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (bound: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(bindTimer);
+        resolve(bound);
+      };
+      const bindTimer = setTimeout(() => finish(false), 1500);
+      bindTimer.unref?.();
 
-        // Global & per-IP rate limiting to defeat UDP amplification/flooding
-        const now = Date.now();
-        if (now >= this.udpGlobalRateBucket.resetAtMs) {
-          this.udpGlobalRateBucket = { count: 1, resetAtMs: now + 10_000 };
-        } else {
-          this.udpGlobalRateBucket.count += 1;
-          if (this.udpGlobalRateBucket.count > 20) return;
-        }
-        pruneRateLimitMap(this.udpDiscoveryRateLimits, now);
-        const ipBucket = this.udpDiscoveryRateLimits.get(rinfo.address);
-        if (!ipBucket || now >= ipBucket.resetAtMs) {
-          this.udpDiscoveryRateLimits.set(rinfo.address, { count: 1, resetAtMs: now + 10_000 });
-        } else {
-          ipBucket.count += 1;
-          if (ipBucket.count > 4) return;
-        }
-
-        const urls = detectCompanionBaseUrls(companionPort, null, true);
-        const preferredLan = urls.find((u) => u.kind === 'lan') || urls.find((u) => u.kind === 'tailscale');
-        // Never leak private tailscale_url or pair_code_active oracle in unauthenticated UDP replies
-        const reply = JSON.stringify({
-          proto: 'ML_POOLOPS_V1',
-          node_id: this.config.nodeId,
-          label: this.config.label,
-          port: companionPort,
-          base_url: preferredLan?.url || '',
+      try {
+        const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+        sock.on('error', () => {
+          // Non-fatal if UDP port 41235 is busy or restricted by firewall/sandbox
+          try {
+            sock.close();
+          } catch {
+            // ignore
+          }
+          if (this.lanDiscoverySocket === sock) {
+            this.lanDiscoverySocket = null;
+          }
+          finish(false);
         });
-        const buf = Buffer.from(reply, 'utf8');
-        sock.send(buf, 0, buf.length, rinfo.port, rinfo.address, () => {});
-      });
-      sock.bind(LAN_DISCOVERY_UDP_PORT, '0.0.0.0');
-      this.lanDiscoverySocket = sock;
-    } catch {
-      this.lanDiscoverySocket = null;
-    }
+        sock.on('close', () => {
+          if (this.lanDiscoverySocket === sock) {
+            this.lanDiscoverySocket = null;
+          }
+        });
+        sock.once('listening', () => {
+          if (this.disposed || !this.companionHttpsServer) {
+            try {
+              sock.close();
+            } catch {
+              // ignore
+            }
+            finish(false);
+            return;
+          }
+          // Only mark UDP discovery active once socket has actually bound & is listening (fixes M4 bind race)
+          this.lanDiscoverySocket = sock;
+          finish(true);
+        });
+        sock.on('message', (msg, rinfo) => {
+          // Restrict replies strictly to loopback and the host's own physical LAN interface subnets
+          if (!isAllowedUdpDiscoverySource(rinfo.address)) return;
+          if (msg.length > 128) return;
+          const text = msg.toString('utf8').trim();
+          if (!text.startsWith(LAN_DISCOVERY_PROBE_MAGIC)) return;
+
+          // Global & per-IP rate limiting to defeat UDP amplification/flooding
+          const now = Date.now();
+          if (now >= this.udpGlobalRateBucket.resetAtMs) {
+            this.udpGlobalRateBucket = { count: 1, resetAtMs: now + 10_000 };
+          } else {
+            this.udpGlobalRateBucket.count += 1;
+            if (this.udpGlobalRateBucket.count > 20) return;
+          }
+          pruneRateLimitMap(this.udpDiscoveryRateLimits, now);
+          const ipBucket = this.udpDiscoveryRateLimits.get(rinfo.address);
+          if (!ipBucket || now >= ipBucket.resetAtMs) {
+            this.udpDiscoveryRateLimits.set(rinfo.address, { count: 1, resetAtMs: now + 10_000 });
+          } else {
+            ipBucket.count += 1;
+            if (ipBucket.count > 4) return;
+          }
+
+          const urls = detectCompanionBaseUrls(companionPort, null, true);
+          const preferredLan = urls.find((u) => u.kind === 'lan') || urls.find((u) => u.kind === 'tailscale');
+          // Hash node_id in unauthenticated UDP replies (never broadcast raw Windows os.hostname())
+          const reply = JSON.stringify({
+            proto: 'ML_POOLOPS_V1',
+            node_id: computeUdpDiscoveryNodeId(this.config.nodeId),
+            label: this.config.label,
+            port: companionPort,
+            base_url: preferredLan?.url || '',
+          });
+          const buf = Buffer.from(reply, 'utf8');
+          sock.send(buf, 0, buf.length, rinfo.port, rinfo.address, () => {});
+        });
+        sock.bind(LAN_DISCOVERY_UDP_PORT, '0.0.0.0');
+      } catch {
+        this.lanDiscoverySocket = null;
+        finish(false);
+      }
+    });
   }
 
   public getEffectiveCompanionPort(): number {
@@ -1202,11 +1722,37 @@ export class PoolOpsCompanionService {
   }
 
   public getPreferredExternalBaseUrl(): string | null {
+    // Trigger on-demand Tailscale cache refresh if stale so MagicDNS stays current
+    if (Date.now() - cachedTailscaleMagicDns.checkedAtMs >= 60_000) {
+      void probeTailscaleStatus(false);
+    }
     if (!this.config.allowMobileLanAccess && !cachedTailscaleMagicDns.dnsName) return null;
     const candidates = detectCompanionBaseUrls(
       this.getEffectiveCompanionPort(),
       cachedTailscaleMagicDns.dnsName,
-      this.isDedicatedListenerRunning()
+      this.isDedicatedListenerRunning(),
+      {
+        tailscaleServeActive: cachedTailscaleMagicDns.serveActive,
+        tailscaleIpv4s: cachedTailscaleMagicDns.tailscaleIps,
+      }
+    );
+    const nonLoopback = candidates.find(
+      (c) => (c.kind === 'tailscale' || c.kind === 'lan') && c.url.startsWith('https://')
+    );
+    return nonLoopback?.url || null;
+  }
+
+  public async getPreferredExternalBaseUrlAsync(): Promise<string | null> {
+    const ts = await probeTailscaleStatus(false);
+    if (!this.config.allowMobileLanAccess && !ts.dnsName) return null;
+    const candidates = detectCompanionBaseUrls(
+      this.getEffectiveCompanionPort(),
+      ts.dnsName,
+      this.isDedicatedListenerRunning(),
+      {
+        tailscaleServeActive: ts.serveActive,
+        tailscaleIpv4s: ts.tailscaleIps,
+      }
     );
     const nonLoopback = candidates.find(
       (c) => (c.kind === 'tailscale' || c.kind === 'lan') && c.url.startsWith('https://')
@@ -1398,10 +1944,14 @@ export class PoolOpsCompanionService {
     legacyPairingUri: string | null;
     pairingQrDataUrl: string | null;
   }> {
-    const tailscaleDns = await probeTailscaleMagicDns();
+    const tsState = await probeTailscaleStatus(false);
+    const tailscaleDns = tsState.dnsName;
     const effectivePort = this.getEffectiveCompanionPort();
     const dedicatedRunning = this.isDedicatedListenerRunning();
-    const detectedBaseUrls = detectCompanionBaseUrls(effectivePort, tailscaleDns, dedicatedRunning);
+    const detectedBaseUrls = detectCompanionBaseUrls(effectivePort, tailscaleDns, dedicatedRunning, {
+      tailscaleServeActive: tsState.serveActive,
+      tailscaleIpv4s: tsState.tailscaleIps,
+    });
     const preferredUrl =
       detectedBaseUrls[0]?.url || `${dedicatedRunning ? 'https' : 'http'}://127.0.0.1:${effectivePort}`;
     const cleanBase = sanitizeCompanionBaseUrl(baseUrlOverride, preferredUrl, {
@@ -2368,13 +2918,13 @@ export class PoolOpsCompanionService {
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
-    const typesQuery = typeof req.query.types === 'string' ? req.query.types.trim().slice(0, 256) : '';
+    const typesQuery = typeof req.query.types === 'string' ? req.query.types.trim().slice(0, 512) : '';
     const parsedTypes = typesQuery
       ? typesQuery
           .split(',')
           .map((t) => t.trim().toLowerCase())
-          .filter((t): t is PoolOpsSseEventV1['event_type'] =>
-            ALLOWED_SSE_EVENT_TYPES.has(t as PoolOpsSseEventV1['event_type'])
+          .filter((t): t is PoolOpsSseEventType =>
+            ALLOWED_SSE_EVENT_TYPES.has(t as PoolOpsSseEventType)
           )
       : [];
     const allowedTypes = parsedTypes.length > 0 ? new Set(parsedTypes) : null;
@@ -2446,6 +2996,78 @@ export class PoolOpsCompanionService {
     }
   }
 
+  public publishOperationalEvent(
+    partial: Omit<PoolOpsSseEventV1, 'schema_version' | 'event_id' | 'timestamp_ms'>
+  ): void {
+    if (!ALLOWED_SSE_EVENT_TYPES.has(partial.event_type)) return;
+    const sanitizedTitle = sanitizeCompanionErrorMessage(
+      partial.title,
+      String(partial.event_type)
+    );
+    const sanitizedMessage = sanitizeCompanionErrorMessage(
+      partial.message,
+      sanitizedTitle
+    );
+
+    switch (partial.event_type) {
+      case 'vpn_dropped':
+        this.prevOperationalFlags.vpnDropped = true;
+        break;
+      case 'clock_drift':
+        this.prevOperationalFlags.clockDrift = true;
+        break;
+      case 'low_disk_brake':
+        this.prevOperationalFlags.lowDiskBrake = true;
+        break;
+      case 'wallet_locked_after_reboot':
+        this.prevOperationalFlags.walletLocked = true;
+        break;
+      case 'power_on_battery':
+        this.prevOperationalFlags.powerOnBattery = true;
+        break;
+      case 'windows_reboot_pending':
+        this.prevOperationalFlags.windowsRebootPending = true;
+        break;
+      case 'exposed_rpc_socket':
+        this.prevOperationalFlags.exposedRpcSocket = true;
+        break;
+      case 'thermal_throttling':
+        if (partial.severity === 'CRITICAL') {
+          this.prevOperationalFlags.thermalSeverity = 'critical';
+        } else if (this.prevOperationalFlags.thermalSeverity === 'none') {
+          this.prevOperationalFlags.thermalSeverity = 'warn';
+        }
+        break;
+      case 'unexpected_wallet_spend':
+        this.prevOperationalFlags.unexpectedWalletSpend = true;
+        break;
+      case 'ransomware_canary_tripped':
+        this.prevOperationalFlags.ransomwareCanaryTripped = true;
+        break;
+      case 'ssd_smart_warning':
+        if (partial.severity === 'CRITICAL') {
+          this.prevOperationalFlags.ssdSmartSeverity = 'critical';
+        } else if (this.prevOperationalFlags.ssdSmartSeverity === 'none') {
+          this.prevOperationalFlags.ssdSmartSeverity = 'warn';
+        }
+        break;
+      case 'binary_integrity_alert':
+        this.prevOperationalFlags.binaryIntegrityMismatch = true;
+        break;
+      case 'backup_exposure_warning':
+        this.prevOperationalFlags.backupExposureWarning = true;
+        break;
+      default:
+        break;
+    }
+
+    this.emitEvent({
+      ...partial,
+      title: sanitizedTitle,
+      message: sanitizedMessage,
+    });
+  }
+
   private emitEvent(partial: Omit<PoolOpsSseEventV1, 'schema_version' | 'event_id' | 'timestamp_ms'>): void {
     const st = this.engine.getState();
     const height = st.benchmark.liveChainHeight ?? st.sharedNodeDaemon.chainHeight ?? st.simBlockHeight;
@@ -2495,6 +3117,40 @@ export class PoolOpsCompanionService {
       st.mode === 'mainnet'
         ? st.liveDaemonWallet.stakingStatus === 'staking' && !st.liveDaemonWallet.walletLocked
         : st.startupController.stakingPhase.stakingStatusResult === 'Staking';
+    const seedThermalStatus = st.thermalGuard?.status;
+    const seedCanaryStatus = st.walletSpendCanary?.ransomwareCanary?.status;
+    const seedSsdSmartStatus = st.ssdSmartForecast?.status;
+    this.prevOperationalFlags = {
+      vpnDropped:
+        st.vpnGuardStatus?.vpnLinkState === 'not_detected' ||
+        st.vpnGuardStatus?.vpnLinkState === 'split_tunnel_leak',
+      clockDrift: Boolean(st.safeguards?.clockDrift?.alertActive),
+      lowDiskBrake: Boolean(st.resourceGuard?.lowDiskBrake?.emergencyBrakeActive),
+      walletLocked: Boolean(st.liveDaemonWallet?.walletLocked),
+      powerOnBattery: st.upsPower?.powerSource === 'battery' || st.upsPower?.powerSource === 'ups',
+      windowsRebootPending: Boolean(st.windowsUpdateGuard?.pendingReboot),
+      exposedRpcSocket: Boolean((st.hostExposureAudit?.exposedRpcSockets?.length ?? 0) > 0),
+      thermalSeverity:
+        seedThermalStatus === 'critical'
+          ? 'critical'
+          : seedThermalStatus === 'warn'
+            ? 'warn'
+            : 'none',
+      unexpectedWalletSpend:
+        st.walletSpendCanary?.spendGuard?.status === 'alert_unexpected_spend',
+      ransomwareCanaryTripped:
+        seedCanaryStatus === 'tampered' ||
+        seedCanaryStatus === 'missing' ||
+        seedCanaryStatus === 'suspicious_extension',
+      ssdSmartSeverity:
+        seedSsdSmartStatus === 'critical'
+          ? 'critical'
+          : seedSsdSmartStatus === 'warn'
+            ? 'warn'
+            : 'none',
+      binaryIntegrityMismatch: st.binaryIntegrity?.status === 'mismatch',
+      backupExposureWarning: Boolean((st.backupGuard?.exposedBackupFiles?.length ?? 0) > 0),
+    };
   }
 
   private startWatchers(): void {
@@ -2716,6 +3372,333 @@ export class PoolOpsCompanionService {
     if (this.seenAuditLogIds.size > 500) {
       this.seenAuditLogIds = new Set(st.auditLogs.map((l) => l.id));
     }
+
+    // Emit edge-triggered PC / VPN / Security operational SSE events (Tier 1 #5)
+    const vpnDroppedNow =
+      Boolean(st.vpnGuardConfig?.requireVpnForStaking) &&
+      (st.vpnGuardStatus?.vpnLinkState === 'not_detected' ||
+        st.vpnGuardStatus?.vpnLinkState === 'split_tunnel_leak');
+    if (vpnDroppedNow && !this.prevOperationalFlags.vpnDropped) {
+      this.emitEvent({
+        event_type: 'vpn_dropped',
+        severity: 'CRITICAL',
+        pool_id: '',
+        wallet_address: '',
+        delegation_id: '',
+        tx_hash: '',
+        direction: '',
+        amount_ml: 0,
+        previous_value: 1,
+        new_value: 0,
+        title:
+          st.vpnGuardStatus?.vpnLinkState === 'split_tunnel_leak'
+            ? 'VPN Split-Tunnel Leak Detected'
+            : 'VPN Tunnel Dropped',
+        message: st.vpnGuardStatus?.summary || 'VPN tunnel lost or leaking non-VPN node-daemon sockets.',
+      });
+    }
+    this.prevOperationalFlags.vpnDropped = vpnDroppedNow;
+
+    const clockDriftNow = Boolean(st.safeguards?.clockDrift?.alertActive);
+    if (clockDriftNow && !this.prevOperationalFlags.clockDrift) {
+      this.emitEvent({
+        event_type: 'clock_drift',
+        severity: 'CRITICAL',
+        pool_id: '',
+        wallet_address: '',
+        delegation_id: '',
+        tx_hash: '',
+        direction: '',
+        amount_ml: 0,
+        previous_value: null,
+        new_value: st.safeguards?.clockDrift?.driftMs ?? null,
+        title: 'System Clock Drift Exceeded PoS Limit',
+        message: st.safeguards?.clockDrift?.plainEnglishSummary || 'System clock drift exceeded safe PoS tolerance.',
+      });
+    }
+    this.prevOperationalFlags.clockDrift = clockDriftNow;
+
+    const lowDiskNow = Boolean(st.resourceGuard?.lowDiskBrake?.emergencyBrakeActive);
+    if (lowDiskNow && !this.prevOperationalFlags.lowDiskBrake) {
+      this.emitEvent({
+        event_type: 'low_disk_brake',
+        severity: 'CRITICAL',
+        pool_id: '',
+        wallet_address: '',
+        delegation_id: '',
+        tx_hash: '',
+        direction: '',
+        amount_ml: 0,
+        previous_value: null,
+        new_value: st.resourceGuard?.metrics?.ssdFreeGb ?? null,
+        title: 'Low-Disk Emergency Brake Engaged',
+        message:
+          st.resourceGuard?.lowDiskBrake?.bannerMessage ||
+          'Free SSD space dropped below emergency brake threshold.',
+      });
+    }
+    this.prevOperationalFlags.lowDiskBrake = lowDiskNow;
+
+    const walletLockedNow = Boolean(
+      st.liveDaemonWallet?.daemonReachable && st.liveDaemonWallet?.walletLocked
+    );
+    if (walletLockedNow && !this.prevOperationalFlags.walletLocked) {
+      this.emitEvent({
+        event_type: 'wallet_locked_after_reboot',
+        severity: 'CRITICAL',
+        pool_id: '',
+        wallet_address: '',
+        delegation_id: '',
+        tx_hash: '',
+        direction: '',
+        amount_ml: 0,
+        previous_value: 0,
+        new_value: 1,
+        title: 'Hot Wallet Locked — Staking Cannot Sign Blocks',
+        message: 'Local wallet-rpc-daemon is locked and requires operator unlock to sign PoS blocks.',
+      });
+    }
+    this.prevOperationalFlags.walletLocked = walletLockedNow;
+
+    const powerOnBatteryNow =
+      st.upsPower?.powerSource === 'battery' || st.upsPower?.powerSource === 'ups';
+    if (powerOnBatteryNow && !this.prevOperationalFlags.powerOnBattery) {
+      this.emitEvent({
+        event_type: 'power_on_battery',
+        severity: 'HIGH',
+        pool_id: '',
+        wallet_address: '',
+        delegation_id: '',
+        tx_hash: '',
+        direction: '',
+        amount_ml: 0,
+        previous_value: null,
+        new_value: st.upsPower?.batteryPercent ?? null,
+        title: 'Staking Host Running on Battery / UPS Power',
+        message: `Host transitioned to ${st.upsPower?.powerSource || 'battery'} power (${st.upsPower?.batteryPercent !== null && st.upsPower?.batteryPercent !== undefined ? `${st.upsPower.batteryPercent}%` : 'charge unknown'}).`,
+      });
+    }
+    this.prevOperationalFlags.powerOnBattery = powerOnBatteryNow;
+
+    const rebootPendingNow = Boolean(st.windowsUpdateGuard?.pendingReboot);
+    if (rebootPendingNow && !this.prevOperationalFlags.windowsRebootPending) {
+      this.emitEvent({
+        event_type: 'windows_reboot_pending',
+        severity: 'HIGH',
+        pool_id: '',
+        wallet_address: '',
+        delegation_id: '',
+        tx_hash: '',
+        direction: '',
+        amount_ml: 0,
+        previous_value: 0,
+        new_value: 1,
+        title: 'Windows Update Reboot Pending',
+        message:
+          st.windowsUpdateGuard?.summary ||
+          'Windows Update has flagged a pending host reboot; Mainnet hot wallet will require manual unlock afterward.',
+      });
+    }
+    this.prevOperationalFlags.windowsRebootPending = rebootPendingNow;
+
+    const exposedRpcNow = Boolean((st.hostExposureAudit?.exposedRpcSockets?.length ?? 0) > 0);
+    if (exposedRpcNow && !this.prevOperationalFlags.exposedRpcSocket) {
+      this.emitEvent({
+        event_type: 'exposed_rpc_socket',
+        severity: 'CRITICAL',
+        pool_id: '',
+        wallet_address: '',
+        delegation_id: '',
+        tx_hash: '',
+        direction: '',
+        amount_ml: 0,
+        previous_value: 0,
+        new_value: st.hostExposureAudit?.exposedRpcSockets?.length ?? 1,
+        title: 'Non-Loopback Mintlayer RPC Socket Detected',
+        message: 'A local Mintlayer daemon RPC socket is listening on a non-loopback address.',
+      });
+    }
+    this.prevOperationalFlags.exposedRpcSocket = exposedRpcNow;
+
+    // Emit edge-triggered Tier 3 operational & security SSE events (#14 Thermal, #16 Spend & Ransomware Canary)
+    const thermalStatus = st.thermalGuard?.status;
+    const thermalSeverityNow: 'none' | 'warn' | 'critical' =
+      thermalStatus === 'critical'
+        ? 'critical'
+        : thermalStatus === 'warn'
+          ? 'warn'
+          : 'none';
+    const thermalEscalated =
+      (thermalSeverityNow === 'warn' && this.prevOperationalFlags.thermalSeverity === 'none') ||
+      (thermalSeverityNow === 'critical' &&
+        this.prevOperationalFlags.thermalSeverity !== 'critical');
+    if (thermalEscalated) {
+      const measuredTemp =
+        st.thermalGuard?.maxTempC ??
+        st.thermalGuard?.cpuTempC ??
+        st.thermalGuard?.nvmeTempC ??
+        null;
+      this.emitEvent({
+        event_type: 'thermal_throttling',
+        severity: thermalSeverityNow === 'critical' ? 'CRITICAL' : 'HIGH',
+        pool_id: '',
+        wallet_address: '',
+        delegation_id: '',
+        tx_hash: '',
+        direction: '',
+        amount_ml: 0,
+        previous_value:
+          thermalSeverityNow === 'critical'
+            ? (st.thermalGuard?.config?.criticalTempC ?? null)
+            : (st.thermalGuard?.config?.warnTempC ?? null),
+        new_value: measuredTemp,
+        title:
+          thermalSeverityNow === 'critical'
+            ? 'Critical Host Thermal Threshold Exceeded'
+            : 'Host Thermal Warning — Throttling Active',
+        message: sanitizeCompanionErrorMessage(
+          st.thermalGuard?.summary,
+          `Host temperature reached ${thermalSeverityNow} threshold${st.thermalGuard?.ecoModeAutoEngaged ? ' (Eco Mode auto-engaged)' : ''}.`
+        ),
+      });
+    }
+    this.prevOperationalFlags.thermalSeverity = thermalSeverityNow;
+
+    const unexpectedSpendNow =
+      st.walletSpendCanary?.spendGuard?.status === 'alert_unexpected_spend';
+    if (unexpectedSpendNow && !this.prevOperationalFlags.unexpectedWalletSpend) {
+      const spendGuard = st.walletSpendCanary?.spendGuard;
+      this.emitEvent({
+        event_type: 'unexpected_wallet_spend',
+        severity: 'CRITICAL',
+        pool_id: '',
+        wallet_address: st.liveDaemonWallet?.primaryDepositAddress || '',
+        delegation_id: '',
+        tx_hash: '',
+        direction: 'OUTBOUND',
+        amount_ml: spendGuard?.lastUnexpectedDropMlt ?? 0,
+        previous_value: spendGuard?.baselineSpendableMlt ?? null,
+        new_value: spendGuard?.lastObservedSpendableMlt ?? null,
+        title: 'Unauthorized Out-of-Band Wallet Spend Detected',
+        message: sanitizeCompanionErrorMessage(
+          spendGuard?.summary,
+          'Spendable hot wallet balance dropped unexpectedly without a matching PoolOps transaction.'
+        ),
+      });
+    }
+    this.prevOperationalFlags.unexpectedWalletSpend = unexpectedSpendNow;
+
+    const canaryStatus = st.walletSpendCanary?.ransomwareCanary?.status;
+    const ransomwareCanaryNow =
+      canaryStatus === 'tampered' ||
+      canaryStatus === 'missing' ||
+      canaryStatus === 'suspicious_extension';
+    if (ransomwareCanaryNow && !this.prevOperationalFlags.ransomwareCanaryTripped) {
+      const canary = st.walletSpendCanary?.ransomwareCanary;
+      this.emitEvent({
+        event_type: 'ransomware_canary_tripped',
+        severity: 'CRITICAL',
+        pool_id: '',
+        wallet_address: '',
+        delegation_id: '',
+        tx_hash: '',
+        direction: '',
+        amount_ml: 0,
+        previous_value: 0,
+        new_value: Math.max(1, canary?.suspiciousFiles?.length ?? 1),
+        title: 'Ransomware Canary Sentinel Tripped',
+        message: sanitizeCompanionErrorMessage(
+          canary?.detail,
+          `Isolated user-data ransomware canary tripped (${canaryStatus || 'tampered'}).`
+        ),
+      });
+    }
+    this.prevOperationalFlags.ransomwareCanaryTripped = ransomwareCanaryNow;
+
+    // Emit edge-triggered Tier 2 operational & security SSE events (#11 SSD SMART, #12 Binary Integrity, #13 Backup Exposure)
+    const ssdSmartStatus = st.ssdSmartForecast?.status;
+    const ssdSmartSeverityNow: 'none' | 'warn' | 'critical' =
+      ssdSmartStatus === 'critical'
+        ? 'critical'
+        : ssdSmartStatus === 'warn'
+          ? 'warn'
+          : 'none';
+    const ssdSmartEscalated =
+      (ssdSmartSeverityNow === 'warn' && this.prevOperationalFlags.ssdSmartSeverity === 'none') ||
+      (ssdSmartSeverityNow === 'critical' &&
+        this.prevOperationalFlags.ssdSmartSeverity !== 'critical');
+    if (ssdSmartEscalated) {
+      const ssd = st.ssdSmartForecast;
+      this.emitEvent({
+        event_type: 'ssd_smart_warning',
+        severity: ssdSmartSeverityNow === 'critical' ? 'CRITICAL' : 'HIGH',
+        pool_id: '',
+        wallet_address: '',
+        delegation_id: '',
+        tx_hash: '',
+        direction: '',
+        amount_ml: 0,
+        previous_value: ssd?.config?.wearWarnPct ?? null,
+        new_value: ssd?.maxWearPct ?? ssd?.daysUntil5GbBrake ?? null,
+        title:
+          ssdSmartSeverityNow === 'critical'
+            ? 'Critical SSD / NVMe SMART or Disk Exhaustion Alert'
+            : 'SSD / NVMe SMART Health or Chain Growth Warning',
+        message: sanitizeCompanionErrorMessage(
+          ssd?.summary,
+          `SSD SMART health / storage forecast entered ${ssdSmartSeverityNow} state.`
+        ),
+      });
+    }
+    this.prevOperationalFlags.ssdSmartSeverity = ssdSmartSeverityNow;
+
+    const binaryMismatchNow = st.binaryIntegrity?.status === 'mismatch';
+    if (binaryMismatchNow && !this.prevOperationalFlags.binaryIntegrityMismatch) {
+      const bi = st.binaryIntegrity;
+      const mismatchCount = Math.max(1, bi?.mismatchedFiles?.length ?? 0);
+      this.emitEvent({
+        event_type: 'binary_integrity_alert',
+        severity: 'CRITICAL',
+        pool_id: '',
+        wallet_address: '',
+        delegation_id: '',
+        tx_hash: '',
+        direction: '',
+        amount_ml: 0,
+        previous_value: 0,
+        new_value: mismatchCount,
+        title: 'Runtime Binary Integrity Mismatch Detected',
+        message: sanitizeCompanionErrorMessage(
+          bi?.summary,
+          `One or more managed Mintlayer binaries failed SHA-256 baseline integrity verification (${mismatchCount} file(s)).`
+        ),
+      });
+    }
+    this.prevOperationalFlags.binaryIntegrityMismatch = binaryMismatchNow;
+
+    const exposedBackupCount = st.backupGuard?.exposedBackupFiles?.length ?? 0;
+    const backupExposureNow = exposedBackupCount > 0;
+    if (backupExposureNow && !this.prevOperationalFlags.backupExposureWarning) {
+      const bg = st.backupGuard;
+      this.emitEvent({
+        event_type: 'backup_exposure_warning',
+        severity: 'HIGH',
+        pool_id: '',
+        wallet_address: '',
+        delegation_id: '',
+        tx_hash: '',
+        direction: '',
+        amount_ml: 0,
+        previous_value: 0,
+        new_value: exposedBackupCount,
+        title: 'Vault Backup Exposed in Cloud-Sync or Downloads Folder',
+        message: sanitizeCompanionErrorMessage(
+          bg?.summary,
+          `Detected ${exposedBackupCount} vault backup or sensitive key file(s) in an exposed Downloads or cloud-synced folder.`
+        ),
+      });
+    }
+    this.prevOperationalFlags.backupExposureWarning = backupExposureNow;
   }
 
   private emitNodeLagFromAudit(log: AuditLogEntry): void {

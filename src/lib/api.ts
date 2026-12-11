@@ -1,4 +1,56 @@
-import type { HoldDurationOption, OperatingMode, OrchestratorState, SimSpeed } from '../shared/types';
+import type {
+  AlertNotifierConfigUpdatePayload,
+  AlertNotifierStatus,
+  AlertTestResult,
+  BackupGuardConfig,
+  BackupGuardStatus,
+  BinaryIntegrityConfig,
+  BinaryIntegrityStatus,
+  ConfigSnapshotSummary,
+  HoldDurationOption,
+  HostExposureAudit,
+  HudSecurityConfig,
+  OperatingMode,
+  OrchestratorState,
+  OutboundProxyConfig,
+  OutboundProxyStatus,
+  SafeShutdownResult,
+  ShutdownMode,
+  SimSpeed,
+  SsdSmartForecastStatus,
+  SsdSmartGuardConfig,
+  ThermalGuardConfig,
+  ThermalGuardStatus,
+  UpsPowerGuardConfig,
+  UpsPowerStatus,
+  VpnLeakDiagnostics,
+  VpnNetworkGuardConfig,
+  VpnNetworkGuardStatus,
+  WalletSpendCanaryConfig,
+  WalletSpendCanaryState,
+  WatchdogConfig,
+  Windows11Artifacts,
+  WindowsDeploymentArtifact,
+  WindowsUpdateGuardStatus,
+} from '../shared/types';
+
+export type WatchdogConfigUpdatePayload = Partial<Omit<WatchdogConfig, 'vpnCheckupCompleted'>> & {
+  vpnCheckupCompleted?: Partial<WatchdogConfig['vpnCheckupCompleted']>;
+};
+
+export class ApiError extends Error {
+  public readonly status: number;
+  public readonly statusText: string;
+  public readonly data: unknown;
+
+  constructor(message: string, status: number, statusText = '', data: unknown = null) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.statusText = statusText;
+    this.data = data;
+  }
+}
 
 export interface CompanionPairingInfo {
   ok: boolean;
@@ -38,6 +90,8 @@ export async function hudFetch(url: string, options?: RequestInit): Promise<Resp
   });
 }
 
+export const apiFetch = hudFetch;
+
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await hudFetch(url, options);
   const rawText = await res.text();
@@ -57,12 +111,366 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
       (typeof errObj?.message === 'string' && errObj.message.trim()) ||
       null;
     const statusLabel = res.statusText ? `${res.status} ${res.statusText}` : `${res.status}`;
-    throw new Error(messageFromJson || `Request failed (${statusLabel})`);
+    throw new ApiError(
+      messageFromJson || `Request failed (${statusLabel})`,
+      res.status,
+      res.statusText,
+      data
+    );
   }
   if (data === null && rawText.trim().length > 0) {
-    throw new Error(`Invalid JSON response from server (${res.status})`);
+    throw new ApiError(
+      `Invalid JSON response from server (${res.status})`,
+      res.status,
+      res.statusText,
+      rawText
+    );
   }
   return data as T;
+}
+
+export function fetchVpnGuardStatus(): Promise<{
+  ok: boolean;
+  config: VpnNetworkGuardConfig;
+  status: VpnNetworkGuardStatus;
+}> {
+  return requestJson('/api/vpn-guard/status');
+}
+
+export function updateVpnGuardConfig(
+  payload: Partial<VpnNetworkGuardConfig>
+): Promise<OrchestratorState> {
+  return requestJson<OrchestratorState>('/api/vpn-guard/config', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function probeVpnGuardNow(payload?: {
+  checkEgressIp?: boolean;
+}): Promise<{ ok: boolean; status: VpnNetworkGuardStatus; state: OrchestratorState }> {
+  return requestJson('/api/vpn-guard/probe', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+  });
+}
+
+export function runVpnLeakDiagnostics(): Promise<{
+  ok: boolean;
+  diagnostics: VpnLeakDiagnostics;
+  state: OrchestratorState;
+}> {
+  return requestJson('/api/vpn-guard/leak-check', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function resumeVpnGuardStaking(): Promise<{
+  ok: boolean;
+  message: string;
+  state: OrchestratorState;
+}> {
+  return requestJson('/api/vpn-guard/resume-staking', {
+    method: 'POST',
+    body: JSON.stringify({ confirmResume: true }),
+  });
+}
+
+export function fetchHostExposureAudit(): Promise<{ ok: boolean; audit: HostExposureAudit }> {
+  return requestJson('/api/safeguards/exposure-audit');
+}
+
+export function runHostExposureAudit(): Promise<{
+  ok: boolean;
+  audit: HostExposureAudit;
+  state: OrchestratorState;
+}> {
+  return requestJson('/api/safeguards/exposure-audit', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function fetchWindowsUpdateGuard(): Promise<{
+  ok: boolean;
+  status: WindowsUpdateGuardStatus;
+}> {
+  return requestJson('/api/pc-guard/windows-update');
+}
+
+export function checkWindowsUpdateGuard(): Promise<{
+  ok: boolean;
+  status: WindowsUpdateGuardStatus;
+  state: OrchestratorState;
+}> {
+  return requestJson('/api/pc-guard/windows-update/check', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function fetchUpsPowerStatus(): Promise<{ ok: boolean; status: UpsPowerStatus }> {
+  return requestJson('/api/pc-guard/ups-power');
+}
+
+export function updateUpsPowerConfig(
+  payload: Partial<UpsPowerGuardConfig>
+): Promise<OrchestratorState> {
+  return requestJson<OrchestratorState>('/api/pc-guard/ups-power/config', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchAlertNotifierConfig(): Promise<{
+  ok: boolean;
+  status: AlertNotifierStatus;
+}> {
+  return requestJson('/api/alerts/config');
+}
+
+export function updateAlertNotifierConfig(
+  payload: AlertNotifierConfigUpdatePayload
+): Promise<{ ok: boolean; status: AlertNotifierStatus; state: OrchestratorState }> {
+  return requestJson('/api/alerts/config', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function sendTestAlert(): Promise<AlertTestResult> {
+  return requestJson<AlertTestResult>('/api/alerts/test', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function updateHudSecurityConfig(
+  payload: Partial<HudSecurityConfig>
+): Promise<OrchestratorState> {
+  return requestJson<OrchestratorState>('/api/hud-security/config', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function triggerGracefulShutdown(
+  mode: ShutdownMode = 'hud_only'
+): Promise<SafeShutdownResult> {
+  return requestJson<SafeShutdownResult>('/api/desktop/graceful-shutdown', {
+    method: 'POST',
+    body: JSON.stringify({ mode }),
+  });
+}
+
+export function fetchThermalGuardStatus(): Promise<{
+  ok: boolean;
+  status: ThermalGuardStatus;
+}> {
+  return requestJson('/api/pc-guard/thermal');
+}
+
+export function updateThermalGuardConfig(
+  payload: Partial<ThermalGuardConfig>
+): Promise<OrchestratorState> {
+  return requestJson<OrchestratorState>('/api/pc-guard/thermal/config', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function checkThermalGuardNow(): Promise<{
+  ok: boolean;
+  status: ThermalGuardStatus;
+  state: OrchestratorState;
+}> {
+  return requestJson('/api/pc-guard/thermal/check', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function fetchOutboundProxyConfig(): Promise<{
+  ok: boolean;
+  config: OutboundProxyConfig;
+  status: OutboundProxyStatus;
+}> {
+  return requestJson('/api/vpn-guard/proxy');
+}
+
+export function updateOutboundProxyConfig(
+  payload: Partial<OutboundProxyConfig>
+): Promise<OrchestratorState> {
+  return requestJson<OrchestratorState>('/api/vpn-guard/proxy/config', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function testOutboundProxyNow(payload?: {
+  host?: '127.0.0.1' | '::1';
+  port?: number;
+}): Promise<{
+  ok: boolean;
+  reachable: boolean;
+  latencyMs: number | null;
+  error: string | null;
+  status: OutboundProxyStatus;
+  state: OrchestratorState;
+}> {
+  return requestJson('/api/vpn-guard/proxy/test', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+  });
+}
+
+export function fetchWalletSpendCanaryStatus(): Promise<{
+  ok: boolean;
+  status: WalletSpendCanaryState;
+}> {
+  return requestJson('/api/security/spend-canary');
+}
+
+export function updateWalletSpendCanaryConfig(
+  payload: Partial<WalletSpendCanaryConfig>
+): Promise<OrchestratorState> {
+  return requestJson<OrchestratorState>('/api/security/spend-canary/config', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function checkWalletSpendCanaryNow(): Promise<{
+  ok: boolean;
+  status: WalletSpendCanaryState;
+  state: OrchestratorState;
+}> {
+  return requestJson('/api/security/spend-canary/check', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function acknowledgeWalletSpendCanary(payload?: {
+  clearSpendAlert?: boolean;
+  reinitializeCanary?: boolean;
+}): Promise<{
+  ok: boolean;
+  message: string;
+  status: WalletSpendCanaryState;
+  state: OrchestratorState;
+}> {
+  return requestJson('/api/security/spend-canary/acknowledge', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+  });
+}
+
+export function fetchSsdSmartStatus(): Promise<{
+  ok: boolean;
+  status: SsdSmartForecastStatus;
+}> {
+  return requestJson('/api/pc-guard/ssd-smart');
+}
+
+export function updateSsdSmartConfig(
+  payload: Partial<SsdSmartGuardConfig>
+): Promise<OrchestratorState> {
+  return requestJson<OrchestratorState>('/api/pc-guard/ssd-smart/config', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function checkSsdSmartNow(): Promise<{
+  ok: boolean;
+  status: SsdSmartForecastStatus;
+  state: OrchestratorState;
+}> {
+  return requestJson('/api/pc-guard/ssd-smart/check', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function fetchBinaryIntegrityStatus(): Promise<{
+  ok: boolean;
+  status: BinaryIntegrityStatus;
+}> {
+  return requestJson('/api/security/binary-integrity');
+}
+
+export function updateBinaryIntegrityConfig(
+  payload: Partial<BinaryIntegrityConfig>
+): Promise<OrchestratorState> {
+  return requestJson<OrchestratorState>('/api/security/binary-integrity/config', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function verifyBinaryIntegrityNow(): Promise<{
+  ok: boolean;
+  status: BinaryIntegrityStatus;
+  state: OrchestratorState;
+}> {
+  return requestJson('/api/security/binary-integrity/verify', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function baselineBinaryIntegrityNow(payload?: {
+  confirmOverwrite?: boolean;
+}): Promise<{
+  ok: boolean;
+  status: BinaryIntegrityStatus;
+  state: OrchestratorState;
+}> {
+  return requestJson('/api/security/binary-integrity/baseline', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+  });
+}
+
+export function fetchBackupGuardStatus(): Promise<{
+  ok: boolean;
+  status: BackupGuardStatus;
+}> {
+  return requestJson('/api/security/backup-guard');
+}
+
+export function updateBackupGuardConfig(
+  payload: Partial<BackupGuardConfig>
+): Promise<OrchestratorState> {
+  return requestJson<OrchestratorState>('/api/security/backup-guard/config', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function checkBackupGuardNow(): Promise<{
+  ok: boolean;
+  status: BackupGuardStatus;
+  state: OrchestratorState;
+}> {
+  return requestJson('/api/security/backup-guard/check', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function createBackupConfigSnapshotNow(): Promise<{
+  ok: boolean;
+  snapshot: ConfigSnapshotSummary | null;
+  status: BackupGuardStatus;
+  state: OrchestratorState;
+}> {
+  return requestJson('/api/security/backup-guard/snapshot', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
 }
 
 export const api = {
@@ -399,21 +807,53 @@ export const api = {
     requestJson<OrchestratorState>('/api/vault/generate-fresh', {
       method: 'POST',
     }),
-  updateWatchdog: (partial: Partial<OrchestratorState['watchdogConfig']>) =>
+  updateWatchdog: (partial: WatchdogConfigUpdatePayload) =>
     requestJson<OrchestratorState>('/api/watchdog/config', {
       method: 'POST',
       body: JSON.stringify(partial),
     }),
   getWindowsArtifacts: () =>
     requestJson<{
-      artifacts: Array<{
-        id: string;
-        filename: string;
-        title: string;
-        description: string;
-        content: string;
-      }>;
+      artifacts: WindowsDeploymentArtifact[];
+      structured?: Windows11Artifacts;
     }>('/api/windows-artifacts'),
+  fetchVpnGuardStatus,
+  updateVpnGuardConfig,
+  probeVpnGuardNow,
+  runVpnLeakDiagnostics,
+  resumeVpnGuardStaking,
+  fetchHostExposureAudit,
+  runHostExposureAudit,
+  fetchWindowsUpdateGuard,
+  checkWindowsUpdateGuard,
+  fetchUpsPowerStatus,
+  updateUpsPowerConfig,
+  fetchAlertNotifierConfig,
+  updateAlertNotifierConfig,
+  sendTestAlert,
+  updateHudSecurityConfig,
+  triggerGracefulShutdown,
+  fetchThermalGuardStatus,
+  updateThermalGuardConfig,
+  checkThermalGuardNow,
+  fetchOutboundProxyConfig,
+  updateOutboundProxyConfig,
+  testOutboundProxyNow,
+  fetchWalletSpendCanaryStatus,
+  updateWalletSpendCanaryConfig,
+  checkWalletSpendCanaryNow,
+  acknowledgeWalletSpendCanary,
+  fetchSsdSmartStatus,
+  updateSsdSmartConfig,
+  checkSsdSmartNow,
+  fetchBinaryIntegrityStatus,
+  updateBinaryIntegrityConfig,
+  verifyBinaryIntegrityNow,
+  baselineBinaryIntegrityNow,
+  fetchBackupGuardStatus,
+  updateBackupGuardConfig,
+  checkBackupGuardNow,
+  createBackupConfigSnapshotNow,
   redetectConfigSync: () =>
     requestJson<OrchestratorState>('/api/config-sync/redetect', { method: 'POST' }),
   setWalletAuthMode: (authMode: 'cookie_file' | 'user_pass') =>
@@ -448,26 +888,33 @@ export const api = {
       body: JSON.stringify(partial),
     }),
   triggerUtxoConsolidation: () =>
-    requestJson<{ ok: boolean; message: string; state: OrchestratorState }>(
-      '/api/safeguards/utxo-consolidate',
-      { method: 'POST' }
-    ),
+    requestJson<{
+      ok: boolean;
+      message: string;
+      managedByWalletDaemon?: boolean;
+      state: OrchestratorState;
+    }>('/api/safeguards/utxo-consolidate', { method: 'POST' }),
   checkClockDriftNow: () =>
     requestJson<OrchestratorState>('/api/safeguards/clock-check', {
       method: 'POST',
     }),
   syncWindowsClockNow: () =>
-    requestJson<{ ok: boolean; message: string; state: OrchestratorState }>(
-      '/api/safeguards/clock-sync',
-      { method: 'POST' }
-    ),
+    requestJson<{
+      ok: boolean;
+      message: string;
+      requiresElevation?: boolean;
+      remediationCommand?: string | null;
+      state: OrchestratorState;
+    }>('/api/safeguards/clock-sync', {
+      method: 'POST',
+    }),
   verifyPeerFirewallNow: () =>
     requestJson<OrchestratorState>('/api/safeguards/firewall-check', {
       method: 'POST',
     }),
   downloadTaxCsv: async () => {
     const res = await hudFetch('/api/tax-export/csv');
-    if (!res.ok) throw new Error(`Tax CSV export failed (${res.status})`);
+    if (!res.ok) throw new ApiError(`Tax CSV export failed (${res.status})`, res.status, res.statusText);
     const csv = await res.text();
     const stamp = new Date().toISOString().slice(0, 10);
     downloadTextFile(`ml-poolops-tax-rewards-${stamp}.csv`, csv, 'text/csv;charset=utf-8');
@@ -477,7 +924,7 @@ export const api = {
     if (from && from.trim()) params.set('from', from.trim());
     if (to && to.trim()) params.set('to', to.trim());
     const res = await hudFetch(`/api/ledger/export?${params.toString()}`);
-    if (!res.ok) throw new Error(`Tax JSON export failed (${res.status})`);
+    if (!res.ok) throw new ApiError(`Tax JSON export failed (${res.status})`, res.status, res.statusText);
     const jsonText = await res.text();
     const stamp = new Date().toISOString().slice(0, 10);
     downloadTextFile(`ml-poolops-reward-ledger-${stamp}.json`, jsonText, 'application/json;charset=utf-8');

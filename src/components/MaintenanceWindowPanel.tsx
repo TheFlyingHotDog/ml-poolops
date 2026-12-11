@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { hudFetch } from '../lib/api';
 import { NoviceTerm } from './NoviceTerm';
 
@@ -9,14 +9,29 @@ interface MaintenanceWindowState {
   allowUrgentOverride: boolean;
 }
 
-export function MaintenanceWindowPanel() {
+interface MaintenanceWindowPanelProps {
+  noviceMode?: boolean;
+}
+
+function parseStrictHour(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d{1,2}$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  if (!Number.isInteger(num) || num < 0 || num > 23) return null;
+  return num;
+}
+
+export function MaintenanceWindowPanel({ noviceMode = false }: MaintenanceWindowPanelProps) {
   const [winState, setWinState] = useState<MaintenanceWindowState>({
     enabled: false,
     startHour: 2,
     endHour: 5,
     allowUrgentOverride: true,
   });
+  const [startHourInput, setStartHourInput] = useState<string>('2');
+  const [endHourInput, setEndHourInput] = useState<string>('5');
   const [isOpenNow, setIsOpenNow] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [testingToast, setTestingToast] = useState(false);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -26,14 +41,33 @@ export function MaintenanceWindowPanel() {
     void (async () => {
       try {
         const res = await hudFetch('/api/maintenance-window');
-        if (!res.ok) return;
-        const json = await res.json();
+        const json = await res.json().catch(() => null);
+        if (!res.ok) {
+          if (active) {
+            const msg =
+              (json && typeof json.error === 'string' && json.error) ||
+              `HTTP ${res.status}`;
+            setLoadError(`Could not load saved maintenance window (${msg}); showing defaults.`);
+          }
+          return;
+        }
         if (active && json?.ok && json.window) {
           setWinState(json.window);
+          setStartHourInput(String(json.window.startHour));
+          setEndHourInput(String(json.window.endHour));
           setIsOpenNow(Boolean(json.isOpenNow));
+          setLoadError(null);
+        } else if (active) {
+          setLoadError('Unexpected response while loading maintenance window; showing defaults.');
         }
-      } catch {
-        // ignore initial load error
+      } catch (err) {
+        if (active) {
+          setLoadError(
+            err instanceof Error
+              ? `Could not load maintenance window: ${err.message}`
+              : 'Could not reach local backend to load maintenance window.'
+          );
+        }
       }
     })();
     return () => {
@@ -42,17 +76,13 @@ export function MaintenanceWindowPanel() {
   }, []);
 
   async function saveWindow() {
-    const startHour = Math.round(Number(winState.startHour));
-    const endHour = Math.round(Number(winState.endHour));
-    if (
-      !Number.isInteger(startHour) ||
-      startHour < 0 ||
-      startHour > 23 ||
-      !Number.isInteger(endHour) ||
-      endHour < 0 ||
-      endHour > 23
-    ) {
-      setNotice({ type: 'err', text: 'Start and End hours must be whole numbers between 0 and 23.' });
+    const startHour = parseStrictHour(startHourInput);
+    const endHour = parseStrictHour(endHourInput);
+    if (startHour === null || endHour === null) {
+      setNotice({
+        type: 'err',
+        text: 'Start Hour and End Hour must be whole integers between 0 and 23.',
+      });
       return;
     }
 
@@ -74,15 +104,26 @@ export function MaintenanceWindowPanel() {
       if (!res.ok || !json?.ok || !json.window) {
         const errMsg =
           (json && typeof json.error === 'string' && json.error) ||
-          `Failed to save maintenance window (${res.status}).`;
+          (res.status === 400
+            ? 'Invalid maintenance window hours rejected by server (HTTP 400).'
+            : `Failed to save maintenance window (HTTP ${res.status}).`);
         setNotice({ type: 'err', text: errMsg });
         return;
       }
       setWinState(json.window);
+      setStartHourInput(String(json.window.startHour));
+      setEndHourInput(String(json.window.endHour));
       setIsOpenNow(Boolean(json.isOpenNow));
+      setLoadError(null);
       setNotice({ type: 'ok', text: 'Maintenance window saved.' });
-    } catch {
-      setNotice({ type: 'err', text: 'Failed to save maintenance window.' });
+    } catch (err) {
+      setNotice({
+        type: 'err',
+        text:
+          err instanceof Error
+            ? `Failed to save maintenance window: ${err.message}`
+            : 'Failed to save maintenance window.',
+      });
     } finally {
       setSaving(false);
     }
@@ -90,24 +131,50 @@ export function MaintenanceWindowPanel() {
 
   async function testToast() {
     if (testingToast) return;
-    const mlDesktop = (window as unknown as { mlDesktop?: { notify?: (p: { title: string; body: string }) => Promise<unknown> } }).mlDesktop;
-    if (mlDesktop?.notify) {
-      setTestingToast(true);
-      try {
-        await mlDesktop.notify({
-          title: 'ML-PoolOps',
-          body: 'Windows 11 native notifications are active.',
+    const mlDesktop = window.mlDesktop;
+    if (!mlDesktop?.sendTestNotification && !mlDesktop?.notify) {
+      setNotice({
+        type: 'err',
+        text: 'Native Windows 11 notifications are only available when running inside the Electron desktop app.',
+      });
+      return;
+    }
+
+    setTestingToast(true);
+    setNotice(null);
+    try {
+      const payload = {
+        title: 'ML-PoolOps',
+        body: 'Windows 11 native notifications are active.',
+      };
+      const res = mlDesktop.sendTestNotification
+        ? await mlDesktop.sendTestNotification(payload)
+        : await mlDesktop.notify!(payload);
+      if (!res || !res.ok) {
+        setNotice({
+          type: 'err',
+          text:
+            res?.error ||
+            'Windows 11 toast notification was not delivered (check Windows Notifications / Focus Assist).',
         });
-        setNotice({ type: 'ok', text: 'Sent Windows 11 toast notification.' });
-      } catch {
-        setNotice({ type: 'err', text: 'Failed to send Windows 11 toast notification.' });
-      } finally {
-        setTestingToast(false);
+        return;
       }
-    } else {
-      setNotice({ type: 'ok', text: 'Native toast is available when running inside the Electron desktop app.' });
+      setNotice({ type: 'ok', text: 'Sent Windows 11 toast notification.' });
+    } catch (err) {
+      setNotice({
+        type: 'err',
+        text:
+          err instanceof Error
+            ? `Failed to send Windows 11 toast notification: ${err.message}`
+            : 'Failed to send Windows 11 toast notification.',
+      });
+    } finally {
+      setTestingToast(false);
     }
   }
+
+  const formattedStart = `${String(winState.startHour).padStart(2, '0')}:00`;
+  const formattedEnd = `${String(winState.endHour).padStart(2, '0')}:00`;
 
   return (
     <div
@@ -115,36 +182,60 @@ export function MaintenanceWindowPanel() {
       className="mt-4 rounded-lg border border-slate-800 bg-slate-950/60 p-3.5"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
+        <div className="flex flex-wrap items-center gap-2">
           <span className="text-xs font-semibold text-white">
             <NoviceTerm
               termKey="maintenance_window"
               label="Scheduled Maintenance Window"
-              noviceMode={true}
+              noviceMode={noviceMode}
             />
           </span>
           <span
-            className={`ml-2 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-              isOpenNow ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'
+            className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+              !winState.enabled
+                ? 'bg-slate-800 text-slate-300'
+                : isOpenNow
+                  ? 'bg-emerald-500/15 text-emerald-300'
+                  : 'bg-amber-500/15 text-amber-300'
             }`}
           >
-            {isOpenNow ? 'Window Open Now' : 'Quiet Hours Active'}
+            {!winState.enabled
+              ? 'Anytime (Window Disabled)'
+              : isOpenNow
+                ? 'Inside Window · Updates Allowed'
+                : 'Outside Window · Updates Deferred'}
           </span>
         </div>
-        <button
-          type="button"
-          data-help="windows_toast_test"
-          disabled={testingToast}
-          onClick={() => void testToast()}
-          className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800 disabled:opacity-40"
-        >
-          <NoviceTerm
-            termKey="windows_toast"
-            label="Test Windows 11 Toast"
-            noviceMode={true}
-          />
-        </button>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            data-help="windows_toast_test"
+            disabled={testingToast}
+            onClick={() => void testToast()}
+            className="rounded border border-slate-700 bg-slate-900 px-2.5 py-0.5 text-[11px] text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+          >
+            {testingToast ? 'Sending…' : 'Test Windows 11 Toast'}
+          </button>
+          {noviceMode && (
+            <NoviceTerm
+              termKey="windows_toast"
+              label="Info"
+              noviceMode={true}
+              className="text-[11px] text-slate-400"
+            />
+          )}
+        </div>
       </div>
+
+      {loadError && (
+        <div
+          role="status"
+          className="mt-2 rounded border border-amber-500/35 bg-amber-950/25 px-2.5 py-1.5 text-[11px] text-amber-200"
+        >
+          {loadError}
+        </div>
+      )}
 
       <div className="mt-2.5 flex flex-wrap items-center gap-3 text-xs text-slate-300">
         <label className="inline-flex items-center gap-1.5">
@@ -153,7 +244,7 @@ export function MaintenanceWindowPanel() {
             checked={winState.enabled}
             onChange={(e) => setWinState({ ...winState, enabled: e.target.checked })}
           />
-          <span>Enable quiet-hour gating</span>
+          <span>Run scheduled updates only inside this window</span>
         </label>
 
         <label className="inline-flex items-center gap-1.5">
@@ -162,8 +253,16 @@ export function MaintenanceWindowPanel() {
             type="number"
             min={0}
             max={23}
-            value={winState.startHour}
-            onChange={(e) => setWinState({ ...winState, startHour: Number(e.target.value) })}
+            step={1}
+            value={startHourInput}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setStartHourInput(raw);
+              const parsed = parseStrictHour(raw);
+              if (parsed !== null) {
+                setWinState((prev) => ({ ...prev, startHour: parsed }));
+              }
+            }}
             className="w-16 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-xs text-slate-200"
           />
         </label>
@@ -174,13 +273,24 @@ export function MaintenanceWindowPanel() {
             type="number"
             min={0}
             max={23}
-            value={winState.endHour}
-            onChange={(e) => setWinState({ ...winState, endHour: Number(e.target.value) })}
+            step={1}
+            value={endHourInput}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setEndHourInput(raw);
+              const parsed = parseStrictHour(raw);
+              if (parsed !== null) {
+                setWinState((prev) => ({ ...prev, endHour: parsed }));
+              }
+            }}
             className="w-16 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-xs text-slate-200"
           />
         </label>
 
-        <label data-help="maintenance_window_urgent_override" className="inline-flex items-center gap-1.5">
+        <label
+          data-help="maintenance_window_urgent_override"
+          className="inline-flex items-center gap-1.5"
+        >
           <input
             type="checkbox"
             checked={winState.allowUrgentOverride}
@@ -199,12 +309,21 @@ export function MaintenanceWindowPanel() {
         </button>
       </div>
       <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
-        Saved to <span className="font-mono text-slate-300">maintenance-window.json</span> — honored by non-urgent in-app update reminders and the optional <span className="font-mono text-slate-300">ml-poolops-autoupdater.ps1</span> Core patch script. Community desktop builds never self-update in the background.
+        When enabled, scheduled auto-update checks and the optional{' '}
+        <span className="font-mono text-slate-300">ml-poolops-autoupdater.ps1</span> Core patch
+        script run strictly <strong className="text-slate-200">inside</strong> the{' '}
+        <span className="font-mono text-slate-300">
+          {formattedStart}–{formattedEnd}
+        </span>{' '}
+        local maintenance window (and are deferred outside those hours unless Urgent Override
+        applies). Saved to <span className="font-mono text-slate-300">maintenance-window.json</span>.
+        Community desktop builds never self-update in the background.
       </p>
       {notice && (
         <div
+          role={notice.type === 'err' ? 'alert' : 'status'}
           className={`mt-2 text-[11px] ${
-            notice.type === 'err' ? 'text-rose-300' : 'text-slate-400'
+            notice.type === 'err' ? 'text-rose-300' : 'text-emerald-300'
           }`}
         >
           {notice.text}

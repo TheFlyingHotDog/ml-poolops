@@ -16,6 +16,7 @@ const VERIFICATION_SCRIPTS = [
   'scripts/verify-wave3-ui-electron.ts',
   'scripts/verify-security-audit.ts',
   'scripts/verify-bug-audit.ts',
+  'scripts/verify-pc-vpn-protection.ts',
 ];
 
 function runStep(label, command, args) {

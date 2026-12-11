@@ -9,6 +9,7 @@ directories:
 asar: true
 asarUnpack:
   - "dist-server/**/*"
+afterPack: scripts/apply-electron-fuses.mjs
 
 files:
   - "dist/**/*"

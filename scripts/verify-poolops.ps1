@@ -73,6 +73,17 @@ function Add-CheckResult {
   Write-Host ("       {0}" -f $Detail) -ForegroundColor Gray
 }
 
+function Join-PathIfBasePresent {
+  param(
+    [string]$BasePath,
+    [string]$ChildPath
+  )
+  if ([string]::IsNullOrWhiteSpace($BasePath) -or [string]::IsNullOrWhiteSpace($ChildPath)) {
+    return $null
+  }
+  return (Join-Path $BasePath $ChildPath)
+}
+
 function Test-PathIsWithin {
   param(
     [string]$CandidatePath,
@@ -175,16 +186,24 @@ try {
 # ------------------------------------------------------------------
 # 3. Start Menu & Desktop Shortcuts Check
 # ------------------------------------------------------------------
+$userDesktopDir = ""
+try {
+  $userDesktopDir = [Environment]::GetFolderPath("Desktop")
+} catch {
+  $userDesktopDir = ""
+}
+
 $startMenuCandidates = @(
-  (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Mintlayer\ML-PoolOps.lnk"),
-  (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\ML-PoolOps.lnk"),
-  (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Mintlayer\ML-PoolOps.lnk"),
-  (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\ML-PoolOps.lnk")
-)
+  (Join-PathIfBasePresent $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Mintlayer\ML-PoolOps.lnk"),
+  (Join-PathIfBasePresent $env:APPDATA "Microsoft\Windows\Start Menu\Programs\ML-PoolOps.lnk"),
+  (Join-PathIfBasePresent $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Mintlayer\ML-PoolOps.lnk"),
+  (Join-PathIfBasePresent $env:ProgramData "Microsoft\Windows\Start Menu\Programs\ML-PoolOps.lnk")
+) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+
 $desktopCandidates = @(
-  (Join-Path ([Environment]::GetFolderPath("Desktop")) "ML-PoolOps.lnk"),
-  (Join-Path $env:PUBLIC "Desktop\ML-PoolOps.lnk")
-)
+  (Join-PathIfBasePresent $userDesktopDir "ML-PoolOps.lnk"),
+  (Join-PathIfBasePresent $env:PUBLIC "Desktop\ML-PoolOps.lnk")
+) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
 
 $foundStartMenu = $startMenuCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 $foundDesktop = $desktopCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
@@ -207,10 +226,18 @@ if ($foundStartMenu -and $foundDesktop) {
 # ------------------------------------------------------------------
 # 4. Isolated %LOCALAPPDATA%\ML-PoolOps\user-data\ & Zero-Leak App Folder Check
 # ------------------------------------------------------------------
-$userDataDir = Join-Path $env:LOCALAPPDATA "ML-PoolOps\user-data"
-$isolatedFromExpected = -not (Test-PathIsWithin -CandidatePath $userDataDir -ParentPath $ExpectedInstallRoot)
-$isolatedFromRepo = -not (Test-PathIsWithin -CandidatePath $userDataDir -ParentPath $RepoRoot)
-$userDataExists = Test-Path -LiteralPath $userDataDir -PathType Container
+$localAppDataDir = $env:LOCALAPPDATA
+if ([string]::IsNullOrWhiteSpace($localAppDataDir)) {
+  try {
+    $localAppDataDir = [Environment]::GetFolderPath("LocalApplicationData")
+  } catch {
+    $localAppDataDir = ""
+  }
+}
+$userDataDir = Join-PathIfBasePresent $localAppDataDir "ML-PoolOps\user-data"
+$isolatedFromExpected = (-not [string]::IsNullOrWhiteSpace($userDataDir)) -and (-not (Test-PathIsWithin -CandidatePath $userDataDir -ParentPath $ExpectedInstallRoot))
+$isolatedFromRepo = (-not [string]::IsNullOrWhiteSpace($userDataDir)) -and (-not (Test-PathIsWithin -CandidatePath $userDataDir -ParentPath $RepoRoot))
+$userDataExists = (-not [string]::IsNullOrWhiteSpace($userDataDir)) -and (Test-Path -LiteralPath $userDataDir -PathType Container)
 
 $scanRoots = @($RepoRoot)
 if ((Test-Path -LiteralPath $ExpectedInstallRoot -PathType Container) -and ($ExpectedInstallRoot.ToLowerInvariant() -ne $RepoRoot.ToLowerInvariant())) {
@@ -260,8 +287,8 @@ if ($isolatedFromExpected -and $isolatedFromRepo -and $leakedArtifacts.Count -eq
 # ------------------------------------------------------------------
 # Summary & Exit Code
 # ------------------------------------------------------------------
-$passCount = ($results | Where-Object { $_.Status -eq "PASS" }).Count
-$failCount = ($results | Where-Object { $_.Status -eq "FAIL" }).Count
+$passCount = @($results | Where-Object { $_.Status -eq "PASS" }).Count
+$failCount = @($results | Where-Object { $_.Status -eq "FAIL" }).Count
 
 Write-Host ""
 Write-Host "==================================================================" -ForegroundColor Cyan

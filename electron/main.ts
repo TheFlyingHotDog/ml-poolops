@@ -3,16 +3,21 @@ import {
   BrowserWindow,
   clipboard,
   ClipboardItem,
+  dialog,
   Menu,
   nativeImage,
+  Notification,
   ipcMain,
+  powerMonitor,
   powerSaveBlocker,
   session,
   shell,
   Tray,
+  utilityProcess,
   type ContextMenuParams,
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
+  type UtilityProcess,
   type WebContents,
 } from 'electron';
 import {
@@ -20,7 +25,16 @@ import {
   sanitizePastedValue,
   type SafePasteKind,
 } from '../src/shared/clipboardSecurity';
-import { execFileSync, spawn, type ChildProcess } from 'child_process';
+import type {
+  DesktopPowerEventPayload,
+  DesktopPowerEventType,
+  HostPowerSource,
+  HudSecurityConfig,
+  HudSecurityRuntimeStatus,
+  SafeShutdownResult,
+  ShutdownMode,
+} from '../src/shared/types';
+import { execFileSync } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
 import net from 'net';
@@ -48,19 +62,31 @@ const ALLOWED_EXTERNAL_HOSTS = new Set([
   'www.mintlayer.org',
 ]);
 
-export const ELECTRON_STRICT_CSP = [
-  "default-src 'self'",
-  "script-src 'self'",
-  "style-src 'self' 'unsafe-inline'",
-  "font-src 'self' data:",
-  "img-src 'self' data: blob:",
-  "connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*",
-  "worker-src 'self' blob:",
-  "object-src 'none'",
-  "base-uri 'self'",
-  "frame-ancestors 'none'",
-  "form-action 'self'",
-].join('; ');
+export function buildStrictCspHeader(allowedOrigin?: string | null): string {
+  let connectSrc = "connect-src 'self'";
+  if (typeof allowedOrigin === 'string' && /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(allowedOrigin)) {
+    const portNum = Number(allowedOrigin.slice('http://127.0.0.1:'.length));
+    if (Number.isInteger(portNum) && portNum >= 1 && portNum <= 65_535) {
+      const wsOrigin = allowedOrigin.replace(/^http:\/\//, 'ws://');
+      connectSrc = `connect-src 'self' ${allowedOrigin} ${wsOrigin}`;
+    }
+  }
+  return [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "font-src 'self' data:",
+    "img-src 'self' data: blob:",
+    connectSrc,
+    "worker-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "frame-ancestors 'none'",
+    "form-action 'self'",
+  ].join('; ');
+}
+
+export const ELECTRON_STRICT_CSP = buildStrictCspHeader(null);
 
 export const WINDOWS_USER_SID_REGEX = /\b(S-1-(?:5|12)-\d+(?:-\d+)+)\b/;
 export const MIN_CLIPBOARD_TTL_MS = 5_000;
@@ -69,13 +95,34 @@ export const DEFAULT_CLIPBOARD_TTL_MS = 30_000;
 export const MAX_CLIPBOARD_TEXT_LEN = 262_144;
 export const MAX_NOTIFY_TITLE_LEN = 120;
 export const MAX_NOTIFY_BODY_LEN = 500;
+export const AUTO_UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000; // 1 hour so a 3h maintenance window (02:00-05:00) is never skipped
+export const EXPECTED_AUTHENTICODE_PUBLISHER_PATTERNS = ['Mintlayer', 'ML-PoolOps'] as const;
+
+const WINDOWS_SYSTEM_ROOT_REGEX = /^[A-Za-z]:\\(?:[A-Za-z0-9._ -]+\\?)*$/;
+
+export function isValidWindowsSystemRoot(candidate: string): boolean {
+  if (typeof candidate !== 'string') return false;
+  const trimmed = candidate.trim();
+  if (!trimmed || trimmed.length > 120) return false;
+  if (trimmed.startsWith('\\\\') || trimmed.includes('..')) return false;
+  return WINDOWS_SYSTEM_ROOT_REGEX.test(trimmed);
+}
 
 export function resolveWindowsSystem32Exe(
   exeRelativePath: string,
   systemRoot: string = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows'
 ): string {
-  const cleanRoot = (systemRoot || 'C:\\Windows').trim() || 'C:\\Windows';
-  return path.win32.join(cleanRoot, 'System32', exeRelativePath);
+  const cleanRel = String(exeRelativePath || '').trim();
+  if (
+    !cleanRel ||
+    cleanRel.includes('..') ||
+    cleanRel.includes(':') ||
+    /^[\\/]/.test(cleanRel)
+  ) {
+    throw new Error(`Invalid System32 executable relative path: "${exeRelativePath}"`);
+  }
+  const safeRoot = isValidWindowsSystemRoot(systemRoot) ? systemRoot.trim() : 'C:\\Windows';
+  return path.win32.join(safeRoot, 'System32', cleanRel);
 }
 
 export function parseWindowsUserSid(whoamiOutput: string): string | null {
@@ -110,7 +157,8 @@ export function sanitizeNotificationPayload(
 }
 
 export function applyStrictCspToResponseHeaders(
-  responseHeaders?: Record<string, string[]>
+  responseHeaders?: Record<string, string[]>,
+  allowedOrigin?: string | null
 ): Record<string, string[]> {
   const next: Record<string, string[]> = {};
   if (responseHeaders) {
@@ -119,7 +167,7 @@ export function applyStrictCspToResponseHeaders(
       next[key] = val;
     }
   }
-  next['Content-Security-Policy'] = [ELECTRON_STRICT_CSP];
+  next['Content-Security-Policy'] = [buildStrictCspHeader(allowedOrigin ?? null)];
   return next;
 }
 
@@ -182,15 +230,72 @@ export function isWithinMaintenanceWindowConfig(
 
 export function shouldRunAutoUpdateCheck(
   win: MaintenanceWindowConfig,
-  now: Date = new Date()
+  now: Date = new Date(),
+  opts?: { urgent?: boolean }
 ): { allowed: boolean; reason: string } {
   if (!win.enabled || isWithinMaintenanceWindowConfig(win, now)) {
     return { allowed: true, reason: 'Maintenance window open for auto-update check.' };
+  }
+  if (opts?.urgent && win.allowUrgentOverride) {
+    return {
+      allowed: true,
+      reason: 'Urgent security/hard-fork override permitted outside scheduled maintenance window.',
+    };
   }
   return {
     allowed: false,
     reason: `Deferred background update check outside scheduled maintenance window (${win.startHour}:00-${win.endHour}:00 local time).`,
   };
+}
+
+export function evaluateShouldBlockSleep(
+  keepPcAwakeWhileStaking: boolean,
+  stakingActive: boolean
+): boolean {
+  return Boolean(keepPcAwakeWhileStaking) && Boolean(stakingActive);
+}
+
+export function sanitizeIdleLockMinutes(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 15;
+  const floored = Math.floor(raw);
+  if (floored <= 0) return 0;
+  return Math.min(floored, 240);
+}
+
+export function shouldTriggerIdleHudLock(
+  idleSeconds: number,
+  idleLockMinutes: number,
+  alreadyTriggered: boolean
+): boolean {
+  if (alreadyTriggered) return false;
+  if (!Number.isFinite(idleSeconds) || !Number.isFinite(idleLockMinutes) || idleLockMinutes <= 0) {
+    return false;
+  }
+  return idleSeconds >= idleLockMinutes * 60;
+}
+
+export function buildTrayStatusHeaderLabel(opts: {
+  appVersion: string;
+  mode: 'simulation' | 'mainnet';
+  backendOnline: boolean;
+  stakingActive: boolean;
+  powerBlockerActive: boolean;
+  onBattery: boolean;
+}): string {
+  const modeLabel = opts.mode === 'mainnet' ? 'Mainnet' : 'Simulation';
+  if (!opts.backendOnline) {
+    return `ML-PoolOps v${opts.appVersion} — Backend Offline`;
+  }
+  const parts: string[] = [modeLabel];
+  if (opts.stakingActive) {
+    parts.push(opts.powerBlockerActive ? 'Staking · Awake Guard ON' : 'Staking');
+  } else {
+    parts.push('Staking Paused');
+  }
+  if (opts.onBattery) {
+    parts.push('On Battery');
+  }
+  return `ML-PoolOps v${opts.appVersion} — ${parts.join(' · ')}`;
 }
 
 export function buildTrayRestartMenuConfig(mode: 'simulation' | 'mainnet'): {
@@ -240,15 +345,16 @@ export const ALLOWED_AUTO_UPDATE_HOSTS = new Set([
  * Strict OS environment variable allowlist forwarded to the embedded Node backend process.
  * Explicitly excludes injection/TLS-downgrade variables such as NODE_OPTIONS, NODE_EXTRA_CA_CERTS,
  * SSL_CERT_FILE, SSL_CERT_DIR, NODE_TLS_REJECT_UNAUTHORIZED, V8_FLAGS, ELECTRON_ENABLE_INSPECTOR,
- * and proxy overrides.
+ * ELECTRON_RUN_AS_NODE, and proxy overrides.
  *
- * Electron Fuses readiness roadmap (for signed production releases):
+ * Electron Fuses enforced in scripts/apply-electron-fuses.mjs (afterPack):
+ *  - RunAsNode: false
  *  - EnableNodeOptionsEnvironmentVariable: false
  *  - EnableNodeCliInspectArguments: false
  *  - OnlyLoadAppFromAsar: true
- *  - Embedded server uses unpacked ESM (`dist-server/server.mjs`) via `ELECTRON_RUN_AS_NODE=1`
- *    with this strict allowlisted environment until `utilityProcess.fork()` ESM packaging &
- *    graceful shutdown parity are verified under `RunAsNode: false`.
+ *  - EnableEmbeddedAsarIntegrityValidation: true
+ *  - EnableCookieEncryption: true
+ * Embedded server is launched via Electron's `utilityProcess.fork()` with this strict allowlisted env.
  */
 export const ALLOWED_CHILD_ENV_KEYS = [
   'SystemRoot',
@@ -446,12 +552,73 @@ export function validateAppUpdateFeedConfig(yamlContent: string): AutoUpdateFeed
 export interface AuthenticodeVerificationResult {
   verified: boolean;
   subject?: string;
+  thumbprint?: string;
+  publisherMatched?: boolean;
   reason: string;
+}
+
+export function verifyAuthenticodeSignerIdentity(
+  subject: string,
+  thumbprint?: string,
+  expectedPublisher: string = process.env.ML_POOLOPS_EXPECTED_PUBLISHER || '',
+  expectedThumbprint: string = process.env.ML_POOLOPS_EXPECTED_THUMBPRINT || ''
+): { ok: boolean; reason: string } {
+  const cleanSubject = String(subject || '').trim();
+  const cleanThumb = String(thumbprint || '')
+    .replace(/[^a-fA-F0-9]/g, '')
+    .toUpperCase();
+  const pinnedThumb = String(expectedThumbprint || '')
+    .replace(/[^a-fA-F0-9]/g, '')
+    .toUpperCase();
+  const pinnedPublisher = String(expectedPublisher || '').trim();
+
+  if (!cleanSubject) {
+    return { ok: false, reason: 'Authenticode certificate subject is empty.' };
+  }
+
+  if (pinnedThumb) {
+    if (!cleanThumb || cleanThumb !== pinnedThumb) {
+      return {
+        ok: false,
+        reason: `Authenticode signer thumbprint mismatch (got "${cleanThumb || 'missing'}").`,
+      };
+    }
+  }
+
+  if (pinnedPublisher) {
+    if (!cleanSubject.toLowerCase().includes(pinnedPublisher.toLowerCase())) {
+      return {
+        ok: false,
+        reason: `Authenticode signer subject "${cleanSubject}" does not match expected publisher "${pinnedPublisher}".`,
+      };
+    }
+    return {
+      ok: true,
+      reason: `Authenticode signer verified against expected publisher "${pinnedPublisher}".`,
+    };
+  }
+
+  const lowerSubj = cleanSubject.toLowerCase();
+  const matchesDefault = EXPECTED_AUTHENTICODE_PUBLISHER_PATTERNS.some((pattern) =>
+    lowerSubj.includes(pattern.toLowerCase())
+  );
+  if (!matchesDefault) {
+    return {
+      ok: false,
+      reason: `Authenticode signer "${cleanSubject}" does not match approved ML-PoolOps/Mintlayer publisher identity.`,
+    };
+  }
+
+  return {
+    ok: true,
+    reason: 'Running binary has a valid publisher-verified Windows Authenticode signature.',
+  };
 }
 
 export function verifyRunningBinaryAuthenticodeSignature(
   exePath: string = process.execPath,
-  isPackagedRuntime: boolean = app?.isPackaged ?? false
+  isPackagedRuntime: boolean = app?.isPackaged ?? false,
+  expectedIdentity?: { publisher?: string; thumbprint?: string }
 ): AuthenticodeVerificationResult {
   if (!isPackagedRuntime) {
     return {
@@ -475,7 +642,7 @@ export function verifyRunningBinaryAuthenticodeSignature(
     const psScript =
       '$sig = Get-AuthenticodeSignature -LiteralPath $env:ML_SIG_TARGET; ' +
       'if ($sig -and $sig.Status -eq "Valid" -and $sig.SignerCertificate -and $sig.SignerCertificate.Subject) { ' +
-      'Write-Output ("VALID:" + $sig.SignerCertificate.Subject) } ' +
+      'Write-Output ("VALID:" + $sig.SignerCertificate.Thumbprint + "|" + $sig.SignerCertificate.Subject) } ' +
       'else { Write-Output ("INVALID:" + $(if ($sig) { $sig.Status } else { "Missing" })) }';
     const out = execFileSync(
       resolveWindowsSystem32Exe(path.win32.join('WindowsPowerShell', 'v1.0', 'powershell.exe')),
@@ -489,10 +656,31 @@ export function verifyRunningBinaryAuthenticodeSignature(
       }
     ).trim();
     if (out.startsWith('VALID:') && out.length > 6) {
+      const payload = out.slice(6).trim();
+      const pipeIdx = payload.indexOf('|');
+      const thumbprint = pipeIdx >= 0 ? payload.slice(0, pipeIdx).trim() : '';
+      const subject = pipeIdx >= 0 ? payload.slice(pipeIdx + 1).trim() : payload;
+      const identityCheck = verifyAuthenticodeSignerIdentity(
+        subject,
+        thumbprint,
+        expectedIdentity?.publisher,
+        expectedIdentity?.thumbprint
+      );
+      if (!identityCheck.ok) {
+        return {
+          verified: false,
+          subject,
+          thumbprint: thumbprint || undefined,
+          publisherMatched: false,
+          reason: identityCheck.reason,
+        };
+      }
       return {
         verified: true,
-        subject: out.slice(6).trim(),
-        reason: 'Running binary has a valid Windows Authenticode signature.',
+        subject,
+        thumbprint: thumbprint || undefined,
+        publisherMatched: true,
+        reason: identityCheck.reason,
       };
     }
     return {
@@ -517,7 +705,8 @@ let autoUpdaterGuardStatus = {
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
-let serverProcess: ChildProcess | null = null;
+let serverProcess: UtilityProcess | null = null;
+const exitedServerProcesses = new WeakSet<UtilityProcess>();
 let powerBlockerId: number | null = null;
 let localPort = 3000;
 let localServerUrl = 'http://127.0.0.1:3000';
@@ -526,14 +715,22 @@ let allowedStaticFallbackPath: string | null = null;
 const desktopSessionToken = crypto.randomBytes(32).toString('hex');
 let isQuitting = false;
 let teardownCompleted = false;
-let teardownPromise: Promise<void> | null = null;
+let teardownPromise: Promise<SafeShutdownResult> | null = null;
+let lastShutdownResult: SafeShutdownResult | null = null;
 let shownTrayBalloon = false;
 let serverRestartAttempts = 0;
 let serverRestartWindowStart = 0;
 let serverRestartInProgress = false;
 let currentOperatingMode: 'simulation' | 'mainnet' = 'simulation';
+let stakingActiveForPowerGuard = true;
+let stakingActiveExplicitlySynced = false;
+let lastLoginItemError: string | null = null;
+let webRtcHardened = false;
 let cspInterceptorAttached = false;
+let powerMonitorHooksAttached = false;
 let trayModeSyncInterval: ReturnType<typeof setInterval> | null = null;
+let hudIdleCheckInterval: ReturnType<typeof setInterval> | null = null;
+let idleLockTriggeredForCurrentIdle = false;
 const MAX_SERVER_RESTARTS = 3;
 const SERVER_RESTART_WINDOW_MS = 5 * 60 * 1000;
 
@@ -541,6 +738,14 @@ const desktopPrefs = {
   minimizeToTrayOnClose: true,
   keepPcAwakeWhileStaking: true,
   autoResumeAfterReboot: true,
+};
+
+const hudSecurityState = {
+  contentProtectionEnabled: true,
+  contentProtectionSupported: process.platform === 'win32' || process.platform === 'darwin',
+  idleLockMinutes: 15,
+  lockOnWindowsLockScreen: true,
+  hudLocked: false,
 };
 
 function resolveIsolatedDataRoot(): string {
@@ -560,7 +765,7 @@ function resolveIsolatedUserDataDir(): string {
   return path.resolve(resolveIsolatedDataRoot(), 'user-data');
 }
 
-let cachedWinUserSid: string | null | undefined;
+let cachedWinUserSid: string | null = null;
 const aclSecuredDirs = new Set<string>();
 
 function hardenWindowsUserDirAcl(dirPath: string): void {
@@ -569,7 +774,7 @@ function hardenWindowsUserDirAcl(dirPath: string): void {
     const resolved = path.resolve(dirPath);
     const key = resolved.toLowerCase();
     if (aclSecuredDirs.has(key) || !fs.existsSync(resolved)) return;
-    if (cachedWinUserSid === undefined) {
+    if (!cachedWinUserSid) {
       const out = execFileSync(
         resolveWindowsSystem32Exe('whoami.exe'),
         ['/user', '/fo', 'csv', '/nh'],
@@ -580,7 +785,10 @@ function hardenWindowsUserDirAcl(dirPath: string): void {
           stdio: ['ignore', 'pipe', 'ignore'],
         }
       );
-      cachedWinUserSid = parseWindowsUserSid(out);
+      const parsedSid = parseWindowsUserSid(out);
+      if (parsedSid) {
+        cachedWinUserSid = parsedSid;
+      }
     }
     if (!cachedWinUserSid) return;
     execFileSync(
@@ -779,7 +987,9 @@ function resolvePreloadPath(): string {
   return path.join(__dirname, 'preload.cjs');
 }
 
-function resolveUnpackedServerPath(): string | null {
+export function resolveUnpackedServerPath(
+  isPackagedRuntime: boolean = app?.isPackaged ?? false
+): string | null {
   const appPath = app.getAppPath();
   const unpacked = getUnpackedAppDir(appPath);
   const resourcesPath = process.resourcesPath || '';
@@ -802,7 +1012,8 @@ function resolveUnpackedServerPath(): string | null {
       : []),
     path.join(appPath, 'dist-server'),
     path.join(parentOfMain, 'dist-server'),
-    path.join(process.cwd(), 'dist-server'),
+    // Defense-in-depth (L4): NEVER search process.cwd() in packaged builds
+    ...(!isPackagedRuntime ? [path.join(process.cwd(), 'dist-server')] : []),
   ];
   const fileNames = ['server.mjs', 'server.js'];
 
@@ -815,7 +1026,7 @@ function resolveUnpackedServerPath(): string | null {
       if (seen.has(candidate)) continue;
       seen.add(candidate);
       checkedPaths.push(candidate);
-      // Embedded Node (ELECTRON_RUN_AS_NODE=1) requires an unpacked file on the real filesystem (not inside app.asar)
+      // Embedded backend launched via utilityProcess.fork() requires an unpacked file on disk (outside app.asar)
       if (isExistingRealFile(candidate)) {
         return candidate;
       }
@@ -838,11 +1049,29 @@ function probePortOpen(port: number): Promise<boolean> {
   });
 }
 
-async function findFreeLoopbackPort(preferred: number): Promise<number> {
+function bindEphemeralLoopbackPort(): Promise<number | null> {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.once('error', () => resolve(null));
+    srv.once('listening', () => {
+      const addr = srv.address();
+      const assignedPort =
+        addr && typeof addr === 'object' && typeof addr.port === 'number' ? addr.port : null;
+      srv.close(() => resolve(assignedPort));
+    });
+    srv.listen(0, '127.0.0.1');
+  });
+}
+
+export async function findFreeLoopbackPort(preferred: number): Promise<number> {
   for (let p = preferred; p < preferred + 40; p += 1) {
     if (await probePortOpen(p)) return p;
   }
-  return preferred;
+  const ephemeralPort = await bindEphemeralLoopbackPort();
+  if (ephemeralPort !== null && ephemeralPort > 0) {
+    return ephemeralPort;
+  }
+  throw new Error(`Unable to bind any free loopback port starting at ${preferred} or ephemeral port 0.`);
 }
 
 async function waitForServerReady(
@@ -896,26 +1125,24 @@ async function startEmbeddedBackendServer(): Promise<string | null> {
     return null;
   }
 
-  const execPath = process.execPath;
-  if (!execPath || !fs.existsSync(execPath)) {
-    console.error(
-      `[ML-PoolOps] Cannot spawn embedded server: Electron executable not found at "${execPath || '(empty)'}". Falling back to static UI.`
-    );
-    return null;
-  }
-
-  const serverEntry = resolveUnpackedServerPath();
+  const serverEntry = resolveUnpackedServerPath(app.isPackaged);
   if (!serverEntry || !fs.existsSync(serverEntry)) {
     console.error(
-      `[ML-PoolOps] Cannot spawn embedded server: server entry not found on disk ("${serverEntry ?? 'null'}"). Falling back to static UI.`
+      `[ML-PoolOps] Cannot launch embedded server: server entry not found on disk ("${serverEntry ?? 'null'}"). Falling back to static UI.`
     );
     return null;
   }
 
-  localPort = await findFreeLoopbackPort(3000);
+  try {
+    localPort = await findFreeLoopbackPort(3000);
+  } catch (err) {
+    console.error('[ML-PoolOps] Unable to allocate free loopback port for embedded server:', err);
+    return null;
+  }
   localServerUrl = `http://127.0.0.1:${localPort}`;
   const distDir = resolveAssetPath('dist');
   const spawnCwd = resolveSafeSpawnCwd(serverEntry, distDir);
+  const execPath = process.execPath;
 
   // Main desktop HUD always binds strictly to 127.0.0.1 (ignoring ML_DESKTOP_BIND_HOST in packaged builds);
   // the zero-restart Mobile Companion listener dynamically binds its own dedicated /api/poolops/v1-only HTTPS port when enabled.
@@ -923,13 +1150,13 @@ async function startEmbeddedBackendServer(): Promise<string | null> {
 
   let spawnFailed = false;
   let bootComplete = false;
-  let child: ChildProcess;
+  let child: UtilityProcess;
 
   try {
-    // Spawn embedded Express + Mintlayer RPC orchestration server using Electron's bundled Node runtime
-    // with a strictly allowlisted child environment (never spreading raw process.env).
+    // Launch embedded Express + Mintlayer RPC orchestration server via Electron's built-in
+    // utilityProcess.fork() (compatible with RunAsNode=false Electron security fuse) using a
+    // strictly allowlisted environment (never spreading raw process.env).
     const childEnv = buildEmbeddedServerEnv(process.env, {
-      ELECTRON_RUN_AS_NODE: '1',
       NODE_ENV: 'production',
       PORT: String(localPort),
       ML_DESKTOP_BIND_HOST: bindHost,
@@ -942,15 +1169,14 @@ async function startEmbeddedBackendServer(): Promise<string | null> {
       ML_POOLOPS_DATA_ROOT: dataRoot,
       ML_POOLOPS_USER_DATA_DIR: userDataDir,
     });
-    child = spawn(execPath, [serverEntry], {
+    child = utilityProcess.fork(serverEntry, [], {
       cwd: spawnCwd,
-      stdio: 'pipe',
-      windowsHide: true,
       env: childEnv,
+      stdio: 'pipe',
+      serviceName: 'ml-poolops-backend',
     });
   } catch (err) {
-    console.error('[ML-PoolOps] Synchronous error spawning embedded server:', err, {
-      execPath,
+    console.error('[ML-PoolOps] Synchronous error forking embedded utilityProcess server:', err, {
       serverEntry,
       spawnCwd,
     });
@@ -963,10 +1189,12 @@ async function startEmbeddedBackendServer(): Promise<string | null> {
   // Drain stdout continuously so the child pipe buffer can never stall the embedded Node event loop
   child.stdout?.resume();
 
-  child.on('error', (err) => {
+  child.on('error', (type, location, report) => {
     spawnFailed = true;
-    console.error('[ML-PoolOps] Embedded server spawn error (falling back safely):', err, {
-      execPath,
+    console.error('[ML-PoolOps] Embedded utilityProcess fatal error:', {
+      type,
+      location,
+      report: typeof report === 'string' ? report.slice(0, 500) : '',
       serverEntry,
       spawnCwd,
     });
@@ -982,12 +1210,13 @@ async function startEmbeddedBackendServer(): Promise<string | null> {
     }
   });
 
-  child.on('exit', (code, signal) => {
-    const unexpectedExit = !isQuitting && !teardownCompleted && (code !== 0 || signal !== null);
+  child.on('exit', (code) => {
+    exitedServerProcesses.add(child);
+    const unexpectedExit = !isQuitting && !teardownCompleted && code !== 0;
     if (unexpectedExit) {
       spawnFailed = true;
       console.error(
-        `[ML-PoolOps] Embedded server exited unexpectedly (code=${code}, signal=${signal ?? 'none'}).`
+        `[ML-PoolOps] Embedded utilityProcess server exited unexpectedly (code=${code}).`
       );
     }
     if (serverProcess === child) {
@@ -1015,6 +1244,31 @@ async function startEmbeddedBackendServer(): Promise<string | null> {
   return localServerUrl;
 }
 
+function notifyBackendRecoveryFailure(detail?: string): void {
+  const message =
+    detail ||
+    'The local orchestrator server stopped unexpectedly and could not auto-recover. Your wallet data is safe — please restart ML-PoolOps.';
+  showFriendlyWindowsNotice('ML-PoolOps Backend Stopped', message);
+  try {
+    if (typeof dialog?.showMessageBox === 'function') {
+      const targetWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+      const dialogOpts = {
+        type: 'error' as const,
+        title: 'ML-PoolOps Local Backend Stopped',
+        message: 'Local Orchestrator Server Could Not Restart',
+        detail: message,
+        buttons: ['OK'],
+      };
+      void (targetWin
+        ? dialog.showMessageBox(targetWin, dialogOpts)
+        : dialog.showMessageBox(dialogOpts)
+      ).catch(() => {});
+    }
+  } catch {
+    // Non-fatal in headless/test contexts
+  }
+}
+
 async function scheduleBoundedBackendRestart(): Promise<void> {
   if (isQuitting || teardownCompleted || serverRestartInProgress) return;
   const now = Date.now();
@@ -1026,10 +1280,7 @@ async function scheduleBoundedBackendRestart(): Promise<void> {
     console.error(
       `[ML-PoolOps] Embedded server exceeded max restarts (${MAX_SERVER_RESTARTS} in 5m). Manual restart required.`
     );
-    showFriendlyWindowsNotice(
-      'ML-PoolOps Backend Stopped',
-      'The local orchestrator server stopped unexpectedly and could not auto-recover. Your wallet data is safe — please restart ML-PoolOps.'
-    );
+    notifyBackendRecoveryFailure();
     return;
   }
 
@@ -1039,19 +1290,273 @@ async function scheduleBoundedBackendRestart(): Promise<void> {
   console.warn(
     `[ML-PoolOps] Attempting automatic embedded server recovery (${serverRestartAttempts}/${MAX_SERVER_RESTARTS}) in ${delayMs}ms…`
   );
+  let shouldRetryAgain = false;
   try {
     await new Promise((r) => setTimeout(r, delayMs));
     if (isQuitting || teardownCompleted) return;
     const restartedUrl = await startEmbeddedBackendServer();
     if (restartedUrl && mainWindow && !mainWindow.isDestroyed()) {
       attachServerTokenInterceptor(restartedUrl);
+      void syncDesktopRuntimeStatusToBackend();
       void mainWindow.loadURL(restartedUrl).catch((err) => {
         console.error('[ML-PoolOps] Failed reloading mainWindow after backend recovery:', err);
       });
+    } else if (!restartedUrl) {
+      console.error(
+        `[ML-PoolOps] Embedded server recovery attempt ${serverRestartAttempts}/${MAX_SERVER_RESTARTS} failed to start backend.`
+      );
+      if (serverRestartAttempts < MAX_SERVER_RESTARTS) {
+        shouldRetryAgain = true;
+      } else {
+        notifyBackendRecoveryFailure(
+          `Automatic recovery failed after ${MAX_SERVER_RESTARTS} attempts because the embedded backend could not start. Your wallet data is safe — please restart ML-PoolOps.`
+        );
+      }
     }
   } finally {
     serverRestartInProgress = false;
   }
+  if (shouldRetryAgain && !isQuitting && !teardownCompleted) {
+    void scheduleBoundedBackendRestart();
+  }
+}
+
+function isTrayAvailable(): boolean {
+  return tray !== null && !tray.isDestroyed();
+}
+
+function readIsOnBatteryPower(): boolean {
+  try {
+    if (typeof powerMonitor?.isOnBatteryPower === 'function') {
+      return Boolean(powerMonitor.isOnBatteryPower());
+    }
+  } catch {
+    // Non-fatal in mock/headless test environments
+  }
+  return false;
+}
+
+function readSystemIdleSeconds(): number {
+  try {
+    if (typeof powerMonitor?.getSystemIdleTime === 'function') {
+      const val = powerMonitor.getSystemIdleTime();
+      return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.floor(val) : 0;
+    }
+  } catch {
+    // Non-fatal in mock/headless test environments
+  }
+  return 0;
+}
+
+function resolveHostPowerSource(): HostPowerSource {
+  try {
+    if (typeof powerMonitor?.isOnBatteryPower === 'function') {
+      return powerMonitor.isOnBatteryPower() ? 'battery' : 'ac';
+    }
+  } catch {
+    // Fall through
+  }
+  return 'unknown';
+}
+
+function applyWindowContentProtection(enabled: boolean): {
+  ok: boolean;
+  enabled: boolean;
+  supported: boolean;
+} {
+  hudSecurityState.contentProtectionEnabled = Boolean(enabled);
+  const platformSupported = process.platform === 'win32' || process.platform === 'darwin';
+  hudSecurityState.contentProtectionSupported = platformSupported;
+
+  if (
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    typeof mainWindow.setContentProtection === 'function'
+  ) {
+    try {
+      mainWindow.setContentProtection(hudSecurityState.contentProtectionEnabled);
+      return {
+        ok: true,
+        enabled: hudSecurityState.contentProtectionEnabled,
+        supported: platformSupported,
+      };
+    } catch (err) {
+      console.warn('[ML-PoolOps] Failed to update window content protection:', err);
+      return {
+        ok: false,
+        enabled: hudSecurityState.contentProtectionEnabled,
+        supported: platformSupported,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    enabled: hudSecurityState.contentProtectionEnabled,
+    supported: platformSupported,
+  };
+}
+
+function getHudSecuritySnapshot(): HudSecurityRuntimeStatus {
+  return {
+    contentProtectionEnabled: hudSecurityState.contentProtectionEnabled,
+    contentProtectionSupported: hudSecurityState.contentProtectionSupported,
+    idleLockMinutes: hudSecurityState.idleLockMinutes,
+    lockOnWindowsLockScreen: hudSecurityState.lockOnWindowsLockScreen,
+    closeToTrayOnClose: desktopPrefs.minimizeToTrayOnClose,
+    hudLocked: hudSecurityState.hudLocked,
+    systemIdleSeconds: readSystemIdleSeconds(),
+    webRtcPolicyApplied: webRtcHardened,
+  };
+}
+
+function pushHudLockRequested(
+  reason: 'idle_timeout' | 'windows_lock_screen' | 'manual',
+  idleSeconds?: number
+): void {
+  hudSecurityState.hudLocked = true;
+  void wipeSensitiveClipboardNow(true);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('ml-desktop:hud-lock-requested', {
+        reason,
+        ...(typeof idleSeconds === 'number' ? { idleSeconds } : {}),
+      });
+    } catch {
+      // Non-fatal if renderer is not ready
+    }
+  }
+}
+
+function applyWebRtcHardening(contents: WebContents): boolean {
+  try {
+    if (typeof contents.setWebRTCIPHandlingPolicy === 'function') {
+      contents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+      const applied =
+        typeof contents.getWebRTCIPHandlingPolicy === 'function'
+          ? contents.getWebRTCIPHandlingPolicy()
+          : 'disable_non_proxied_udp';
+      webRtcHardened = applied === 'disable_non_proxied_udp';
+      return webRtcHardened;
+    }
+  } catch (err) {
+    console.warn('[ML-PoolOps] Unable to apply WebRTC IP handling policy:', err);
+  }
+  webRtcHardened = false;
+  return false;
+}
+
+async function emitDesktopPowerEvent(
+  eventType: DesktopPowerEventType,
+  timeoutMs = 3_000
+): Promise<void> {
+  const onBattery =
+    eventType === 'on-battery'
+      ? true
+      : eventType === 'on-ac'
+        ? false
+        : readIsOnBatteryPower();
+  const payload: DesktopPowerEventPayload = {
+    event: eventType,
+    timestampIso: new Date().toISOString(),
+    onBattery,
+  };
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('ml-desktop:power-event', payload);
+    } catch {
+      // Non-fatal if renderer is tearing down
+    }
+  }
+
+  if (activeServerOrigin) {
+    await postLocalApi(
+      '/api/desktop/power-event',
+      payload as unknown as Record<string, unknown>,
+      timeoutMs
+    );
+  }
+}
+
+function initializePowerMonitorHooks(): void {
+  if (powerMonitorHooksAttached || !powerMonitor || typeof powerMonitor.on !== 'function') {
+    return;
+  }
+  powerMonitorHooksAttached = true;
+
+  powerMonitor.on('on-battery', () => {
+    rebuildTrayMenu();
+    void emitDesktopPowerEvent('on-battery', 3_000);
+  });
+
+  powerMonitor.on('on-ac', () => {
+    rebuildTrayMenu();
+    void emitDesktopPowerEvent('on-ac', 3_000);
+  });
+
+  powerMonitor.on('suspend', () => {
+    void wipeSensitiveClipboardNow(false);
+    void emitDesktopPowerEvent('suspend', 3_000);
+  });
+
+  powerMonitor.on('resume', () => {
+    void emitDesktopPowerEvent('resume', 3_000);
+  });
+
+  powerMonitor.on('lock-screen', () => {
+    if (hudSecurityState.lockOnWindowsLockScreen) {
+      pushHudLockRequested('windows_lock_screen', readSystemIdleSeconds());
+    } else {
+      void wipeSensitiveClipboardNow(false);
+    }
+    void emitDesktopPowerEvent('lock-screen', 2_500);
+  });
+
+  powerMonitor.on('unlock-screen', () => {
+    void emitDesktopPowerEvent('unlock-screen', 2_500);
+  });
+
+  powerMonitor.on(
+    'shutdown',
+    ((ev?: { preventDefault?: () => void }) => {
+      const canDelayShutdown = typeof ev?.preventDefault === 'function';
+      if (canDelayShutdown) {
+        ev.preventDefault!();
+      }
+      void (async () => {
+        try {
+          await wipeSensitiveClipboardNow(true);
+          await emitDesktopPowerEvent('shutdown', 12_000);
+        } finally {
+          if (canDelayShutdown) {
+            isQuitting = true;
+            await runGracefulTeardown('hud_only');
+            app.quit();
+          }
+        }
+      })();
+    }) as () => void
+  );
+}
+
+function startHudIdleGuard(): void {
+  if (hudIdleCheckInterval !== null) return;
+  hudIdleCheckInterval = setInterval(() => {
+    const minutes = hudSecurityState.idleLockMinutes;
+    if (minutes <= 0) {
+      idleLockTriggeredForCurrentIdle = false;
+      return;
+    }
+    const idleSeconds = readSystemIdleSeconds();
+    if (shouldTriggerIdleHudLock(idleSeconds, minutes, idleLockTriggeredForCurrentIdle)) {
+      idleLockTriggeredForCurrentIdle = true;
+      pushHudLockRequested('idle_timeout', idleSeconds);
+    } else if (idleSeconds < Math.min(30, minutes * 60)) {
+      idleLockTriggeredForCurrentIdle = false;
+    }
+  }, 15_000);
+  hudIdleCheckInterval.unref();
 }
 
 async function syncOperatingModeFromBackend(timeoutMs = 1_500): Promise<'simulation' | 'mainnet'> {
@@ -1068,13 +1573,39 @@ async function syncOperatingModeFromBackend(timeoutMs = 1_500): Promise<'simulat
       signal: controller.signal,
     });
     if (res.ok) {
-      const data = (await res.json()) as { mode?: unknown };
+      const data = (await res.json()) as {
+        mode?: unknown;
+        liveDaemonWallet?: { stakingStatus?: unknown };
+        pools?: Array<{ state?: unknown }>;
+      };
+      let needsTrayRebuild = false;
       if (data?.mode === 'mainnet' || data?.mode === 'simulation') {
-        const changed = currentOperatingMode !== data.mode;
-        currentOperatingMode = data.mode;
-        if (changed) {
-          rebuildTrayMenu();
+        if (currentOperatingMode !== data.mode) {
+          currentOperatingMode = data.mode;
+          needsTrayRebuild = true;
         }
+      }
+      if (!stakingActiveExplicitlySynced) {
+        const derivedStaking =
+          currentOperatingMode === 'mainnet'
+            ? data?.liveDaemonWallet?.stakingStatus === 'staking'
+            : Array.isArray(data?.pools)
+              ? data.pools.some((p) => p?.state === 'STAKING_ACTIVE')
+              : stakingActiveForPowerGuard;
+        if (derivedStaking !== stakingActiveForPowerGuard) {
+          stakingActiveForPowerGuard = derivedStaking;
+          applyNativePowerGuard(
+            evaluateShouldBlockSleep(
+              desktopPrefs.keepPcAwakeWhileStaking,
+              stakingActiveForPowerGuard
+            )
+          );
+          void syncDesktopRuntimeStatusToBackend();
+          needsTrayRebuild = true;
+        }
+      }
+      if (needsTrayRebuild) {
+        rebuildTrayMenu();
       }
     }
   } catch {
@@ -1085,15 +1616,15 @@ async function syncOperatingModeFromBackend(timeoutMs = 1_500): Promise<'simulat
   return currentOperatingMode;
 }
 
-async function postLocalApi(
+async function postLocalApiJson<T>(
   endpoint: string,
   body?: Record<string, unknown>,
   timeoutMs = 2_500
-): Promise<void> {
+): Promise<{ ok: boolean; status: number; data: T | null }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    await fetch(`${localServerUrl}${endpoint}`, {
+    const res = await fetch(`${localServerUrl}${endpoint}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1103,11 +1634,41 @@ async function postLocalApi(
       body: body ? JSON.stringify(body) : undefined,
       signal: controller.signal,
     });
+    let data: T | null = null;
+    try {
+      data = (await res.json()) as T;
+    } catch {
+      data = null;
+    }
+    return { ok: res.ok, status: res.status, data };
   } catch {
-    // Non-fatal if backend is already stopping or timed out
+    return { ok: false, status: 0, data: null };
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function postLocalApi(
+  endpoint: string,
+  body?: Record<string, unknown>,
+  timeoutMs = 2_500
+): Promise<void> {
+  await postLocalApiJson<unknown>(endpoint, body, timeoutMs);
+}
+
+async function syncDesktopRuntimeStatusToBackend(timeoutMs = 2_500): Promise<void> {
+  if (!activeServerOrigin) return;
+  const snap = getDesktopStatusSnapshot();
+  await postLocalApi(
+    '/api/desktop/runtime-status',
+    {
+      powerBlockerActive: snap.powerBlockerActive,
+      openAtLogin: snap.openAtLogin,
+      trayActive: snap.trayActive,
+      webRtcHardened: snap.webRtcHardened,
+    },
+    timeoutMs
+  );
 }
 
 function applyNativePowerGuard(enabled: boolean): void {
@@ -1131,17 +1692,39 @@ function hydrateDesktopPrefsFromUserProfile(): void {
         keepPcAwakeWhileStaking?: unknown;
         autoResumeAfterReboot?: unknown;
       };
+      hudSecurity?: {
+        contentProtectionEnabled?: unknown;
+        idleLockMinutes?: unknown;
+        lockOnWindowsLockScreen?: unknown;
+        closeToTrayOnClose?: unknown;
+      };
     };
     const wc = raw?.watchdogConfig;
-    if (!wc || typeof wc !== 'object') return;
-    if (typeof wc.minimizeToTrayOnClose === 'boolean') {
-      desktopPrefs.minimizeToTrayOnClose = wc.minimizeToTrayOnClose;
+    if (wc && typeof wc === 'object') {
+      if (typeof wc.minimizeToTrayOnClose === 'boolean') {
+        desktopPrefs.minimizeToTrayOnClose = wc.minimizeToTrayOnClose;
+      }
+      if (typeof wc.keepPcAwakeWhileStaking === 'boolean') {
+        desktopPrefs.keepPcAwakeWhileStaking = wc.keepPcAwakeWhileStaking;
+      }
+      if (typeof wc.autoResumeAfterReboot === 'boolean') {
+        desktopPrefs.autoResumeAfterReboot = wc.autoResumeAfterReboot;
+      }
     }
-    if (typeof wc.keepPcAwakeWhileStaking === 'boolean') {
-      desktopPrefs.keepPcAwakeWhileStaking = wc.keepPcAwakeWhileStaking;
-    }
-    if (typeof wc.autoResumeAfterReboot === 'boolean') {
-      desktopPrefs.autoResumeAfterReboot = wc.autoResumeAfterReboot;
+    const hs = raw?.hudSecurity;
+    if (hs && typeof hs === 'object') {
+      if (typeof hs.contentProtectionEnabled === 'boolean') {
+        hudSecurityState.contentProtectionEnabled = hs.contentProtectionEnabled;
+      }
+      if (typeof hs.idleLockMinutes === 'number') {
+        hudSecurityState.idleLockMinutes = sanitizeIdleLockMinutes(hs.idleLockMinutes);
+      }
+      if (typeof hs.lockOnWindowsLockScreen === 'boolean') {
+        hudSecurityState.lockOnWindowsLockScreen = hs.lockOnWindowsLockScreen;
+      }
+      if (typeof hs.closeToTrayOnClose === 'boolean') {
+        desktopPrefs.minimizeToTrayOnClose = hs.closeToTrayOnClose;
+      }
     }
   } catch {
     // Non-fatal: keep safe defaults
@@ -1149,41 +1732,62 @@ function hydrateDesktopPrefsFromUserProfile(): void {
 }
 
 function applyWindowsLoginItem(enabled: boolean): void {
-  if (!app.isPackaged) return;
+  if (!app.isPackaged) {
+    lastLoginItemError = null;
+    return;
+  }
   if (process.platform === 'win32' || process.platform === 'darwin') {
     try {
       app.setLoginItemSettings({
         openAtLogin: enabled,
         args: ['--minimized'],
       });
-    } catch {
-      // Non-fatal in unsigned unpackaged dev shells
+      lastLoginItemError = null;
+    } catch (err) {
+      lastLoginItemError = err instanceof Error ? err.message : String(err);
+      console.error('[ML-PoolOps] Failed to update Windows login item settings:', lastLoginItemError);
     }
   }
 }
 
 function getDesktopStatusSnapshot() {
-  let openAtLogin = desktopPrefs.autoResumeAfterReboot;
+  let openAtLogin = false;
+  let loginItemError: string | null = lastLoginItemError;
   if (process.platform === 'win32' || process.platform === 'darwin') {
     try {
-      openAtLogin = app.getLoginItemSettings().openAtLogin;
-    } catch {
-      openAtLogin = desktopPrefs.autoResumeAfterReboot;
+      // M7: Windows requires passing the exact same `args` used in setLoginItemSettings
+      // so `openAtLogin` accurately reflects the HKCU Run registry entry.
+      const settings = app.getLoginItemSettings({ args: ['--minimized'] });
+      openAtLogin = Boolean(settings?.openAtLogin);
+    } catch (err) {
+      openAtLogin = false;
+      loginItemError = loginItemError || (err instanceof Error ? err.message : String(err));
     }
   }
+
+  const onBattery = readIsOnBatteryPower();
+  const powerBlockerActive =
+    powerBlockerId !== null &&
+    typeof powerSaveBlocker?.isStarted === 'function' &&
+    powerSaveBlocker.isStarted(powerBlockerId);
 
   return {
     isElectron: true as const,
     platform: process.platform,
     appVersion: app.getVersion(),
-    trayActive: tray !== null && !tray.isDestroyed(),
-    powerBlockerActive: powerBlockerId !== null && powerSaveBlocker.isStarted(powerBlockerId),
+    trayActive: isTrayAvailable(),
+    powerBlockerActive,
     openAtLogin,
+    loginItemError,
     minimizeToTrayOnClose: desktopPrefs.minimizeToTrayOnClose,
     localServerUrl,
     userDataDir: resolveIsolatedUserDataDir(),
     installerTarget: 'Windows 11 x64 NSIS (.exe) + Start Menu, Desktop & System Tray',
     autoUpdateStatus: { ...autoUpdaterGuardStatus },
+    webRtcHardened,
+    powerSource: resolveHostPowerSource(),
+    onBattery,
+    hudSecurity: getHudSecuritySnapshot(),
   };
 }
 
@@ -1197,9 +1801,22 @@ function showMainWindow(): void {
 function rebuildTrayMenu(): void {
   if (!tray || tray.isDestroyed()) return;
 
+  const powerBlockerActive =
+    powerBlockerId !== null &&
+    typeof powerSaveBlocker?.isStarted === 'function' &&
+    powerSaveBlocker.isStarted(powerBlockerId);
+  const headerLabel = buildTrayStatusHeaderLabel({
+    appVersion: app.getVersion(),
+    mode: currentOperatingMode,
+    backendOnline: activeServerOrigin !== null,
+    stakingActive: stakingActiveForPowerGuard,
+    powerBlockerActive,
+    onBattery: readIsOnBatteryPower(),
+  });
+
   const menu = Menu.buildFromTemplate([
     {
-      label: `ML-PoolOps v${app.getVersion()} — Staking Protected`,
+      label: headerLabel,
       enabled: false,
     },
     { type: 'separator' },
@@ -1222,6 +1839,7 @@ function rebuildTrayMenu(): void {
         void postLocalApi('/api/watchdog/config', {
           minimizeToTrayOnClose: item.checked,
         });
+        void syncDesktopRuntimeStatusToBackend();
       },
     },
     {
@@ -1230,11 +1848,14 @@ function rebuildTrayMenu(): void {
       checked: desktopPrefs.keepPcAwakeWhileStaking,
       click: (item) => {
         desktopPrefs.keepPcAwakeWhileStaking = item.checked;
-        applyNativePowerGuard(item.checked);
+        applyNativePowerGuard(
+          evaluateShouldBlockSleep(item.checked, stakingActiveForPowerGuard)
+        );
         rebuildTrayMenu();
         void postLocalApi('/api/watchdog/config', {
           keepPcAwakeWhileStaking: item.checked,
         });
+        void syncDesktopRuntimeStatusToBackend();
       },
     },
     { type: 'separator' },
@@ -1275,9 +1896,15 @@ function rebuildTrayMenu(): void {
     },
     { type: 'separator' },
     {
-      label: 'Quit ML-PoolOps (Safe Shutdown)',
+      label: 'Quit HUD (Daemons Keep Staking)',
       click: () => {
-        void performSafeQuit();
+        void performSafeQuit('hud_only');
+      },
+    },
+    {
+      label: 'Stop Staking & Daemons + Quit',
+      click: () => {
+        void performSafeQuit('stop_staking_and_daemons');
       },
     },
   ]);
@@ -1360,18 +1987,44 @@ async function wipeSensitiveClipboardNow(unconditional = false): Promise<void> {
   }
 }
 
-async function writeClipboardHardened(
+export interface HardenedClipboardWriteResult {
+  ok: boolean;
+  readBackSha256: string;
+  fallbackBlocked?: boolean;
+  error?: string;
+}
+
+export interface ClipboardWriteDependencies {
+  platform?: NodeJS.Platform;
+  writeItems?: (items: ClipboardItem[]) => Promise<void> | void;
+  writeText?: (text: string) => Promise<void> | void;
+  readText?: () => Promise<string> | string;
+  clear?: () => void;
+  createClipboardItem?: (data: Record<string, Blob>) => ClipboardItem;
+}
+
+export async function writeClipboardHardened(
   text: string,
   sensitive: boolean,
-  ttlMs = 30_000
-): Promise<{ ok: boolean; readBackSha256: string }> {
+  ttlMs = 30_000,
+  deps?: ClipboardWriteDependencies
+): Promise<HardenedClipboardWriteResult> {
   const expectedSha = sha256HexDigest(text);
+  const effectivePlatform = deps?.platform ?? process.platform;
+  const writeItems = deps?.writeItems ?? ((items: ClipboardItem[]) => clipboard.write(items));
+  const writeText = deps?.writeText ?? ((val: string) => clipboard.writeText(val));
+  const readText = deps?.readText ?? (() => clipboard.readText());
+  const clearClip = deps?.clear ?? (() => clipboard.clear());
+  const createItem =
+    deps?.createClipboardItem ?? ((data: Record<string, Blob>) => new ClipboardItem(data));
+  const isSensitivePayload = sensitive || detectSecretClipboardPayload(text).isSecret;
+
   try {
-    if (sensitive && process.platform === 'win32') {
+    if (isSensitivePayload && effectivePlatform === 'win32') {
       try {
         const zeroDword = new Blob([new Uint8Array([0, 0, 0, 0])]);
-        await clipboard.write([
-          new ClipboardItem({
+        await writeItems([
+          createItem({
             'text/plain': new Blob([text], { type: 'text/plain' }),
             'electron application/osclipboard;format="ExcludeClipboardContentFromMonitorProcessing"':
               zeroDword,
@@ -1379,23 +2032,40 @@ async function writeClipboardHardened(
             'electron application/osclipboard;format="CanUploadToCloudClipboard"': zeroDword,
           }),
         ]);
-      } catch {
-        await clipboard.writeText(text);
+      } catch (err) {
+        // M17: NEVER fall back to plain clipboard.writeText() for sensitive payloads on Windows
+        // because plain writes leak into Windows Clipboard History (Win+V) and Cloud Sync.
+        const detail = err instanceof Error ? err.message : String(err);
+        console.warn(
+          '[ML-PoolOps] Blocked plaintext clipboard fallback for sensitive payload to prevent Windows Clipboard History / Cloud Sync leak:',
+          detail
+        );
+        return {
+          ok: false,
+          readBackSha256: '',
+          fallbackBlocked: true,
+          error:
+            'Hardened Windows clipboard write failed; plaintext fallback was blocked to protect secrets from Windows Clipboard History and Cloud Sync.',
+        };
       }
     } else {
-      await clipboard.writeText(text);
+      await writeText(text);
     }
 
     // Anti-clipper read-back verification: ensure clipboard malware did not swap the written text
-    const readBack = await clipboard.readText();
+    const readBack = await readText();
     const actualSha = sha256HexDigest(typeof readBack === 'string' ? readBack : '');
     if (actualSha !== expectedSha) {
-      clipboard.clear();
+      clearClip();
       activeSensitiveClipSha256 = null;
-      return { ok: false, readBackSha256: '' };
+      return {
+        ok: false,
+        readBackSha256: '',
+        error: 'Clipboard read-back verification failed (possible clipboard tampering detected).',
+      };
     }
 
-    if (sensitive) {
+    if (isSensitivePayload) {
       activeSensitiveClipSha256 = actualSha;
       if (sensitiveClipTimer !== null) {
         clearTimeout(sensitiveClipTimer);
@@ -1408,8 +2078,12 @@ async function writeClipboardHardened(
     }
 
     return { ok: true, readBackSha256: actualSha };
-  } catch {
-    return { ok: false, readBackSha256: '' };
+  } catch (err) {
+    return {
+      ok: false,
+      readBackSha256: '',
+      error: err instanceof Error ? err.message : 'Failed to write clipboard.',
+    };
   }
 }
 
@@ -1629,7 +2303,10 @@ function attachStrictCspHeaders(): void {
   cspInterceptorAttached = true;
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     callback({
-      responseHeaders: applyStrictCspToResponseHeaders(details.responseHeaders),
+      responseHeaders: applyStrictCspToResponseHeaders(
+        details.responseHeaders,
+        activeServerOrigin
+      ),
     });
   });
 }
@@ -1661,11 +2338,17 @@ function createMainWindow(serverUrl: string | null): void {
 
   mainWindow.setMenuBarVisibility(false);
 
-  // Enforce strict zero-external-origin CSP across both http://127.0.0.1:* and file:// fallback
+  // Anti-screen-capture protection (default ON; toggleable via HUD Security IPC)
+  applyWindowContentProtection(hudSecurityState.contentProtectionEnabled);
+
+  // WebRTC IP leak hardening: disable non-proxied UDP candidates
+  applyWebRtcHardening(mainWindow.webContents);
+
+  // Enforce strict origin-scoped CSP across exact activeServerOrigin or static file:// fallback
   attachStrictCspHeaders();
 
   // Deny unexpected browser hardware/device/origin permissions in Electron renderer
-  // Keep browser 'clipboard-read' strictly denied so renderer scripts cannot silently read the OS clipboard.
+  // Keep browser 'clipboard-read', 'media', 'display-capture', and 'geolocation' strictly denied.
   session.defaultSession.setPermissionCheckHandler((_wc, permission) => {
     return permission === 'clipboard-sanitized-write';
   });
@@ -1703,15 +2386,16 @@ function createMainWindow(serverUrl: string | null): void {
   });
 
   mainWindow.once('ready-to-show', () => {
-    const startMinimized = process.argv.includes('--minimized');
+    // M11: Only honor --minimized when the system tray actually initialized so the single-instance app can never be stranded invisible
+    const startMinimized = process.argv.includes('--minimized') && isTrayAvailable();
     if (!startMinimized) {
       mainWindow?.show();
     }
   });
 
-  // Close button minimizes to Windows 11 System Tray so staking pools keep running safely in background
+  // Close button minimizes to Windows 11 System Tray only when tray is active (M11)
   mainWindow.on('close', (event) => {
-    if (!isQuitting && desktopPrefs.minimizeToTrayOnClose) {
+    if (!isQuitting && desktopPrefs.minimizeToTrayOnClose && isTrayAvailable()) {
       event.preventDefault();
       mainWindow?.hide();
       if (!shownTrayBalloon && tray && process.platform === 'win32') {
@@ -1733,6 +2417,16 @@ function createMainWindow(serverUrl: string | null): void {
   mainWindow.on('hide', () => {
     void wipeSensitiveClipboardNow(false);
   });
+
+  // Windows shutdown / restart / log-off notification (win32 equivalent of powerMonitor 'shutdown')
+  if (process.platform === 'win32') {
+    mainWindow.on('session-end', () => {
+      void (async () => {
+        await wipeSensitiveClipboardNow(true);
+        await emitDesktopPowerEvent('shutdown', 12_000);
+      })();
+    });
+  }
 
   mainWindow.on('closed', () => {
     mainWindow = null;
@@ -1761,7 +2455,7 @@ function createMainWindow(serverUrl: string | null): void {
   }
 }
 
-function forceTerminateProcessTree(proc: ChildProcess): void {
+function forceTerminateProcessTree(proc: UtilityProcess): void {
   const pid = proc.pid;
   if (process.platform === 'win32' && typeof pid === 'number' && pid > 0) {
     try {
@@ -1772,12 +2466,12 @@ function forceTerminateProcessTree(proc: ChildProcess): void {
       });
       return;
     } catch {
-      // Fall back to direct SIGKILL below
+      // Fall back to UtilityProcess.kill() below
     }
   }
   try {
-    if (!proc.killed && proc.exitCode === null) {
-      proc.kill('SIGKILL');
+    if (!exitedServerProcesses.has(proc)) {
+      proc.kill();
     }
   } catch {
     // Ignore if process already exited
@@ -1790,7 +2484,7 @@ async function stopEmbeddedServerProcess(
 ): Promise<void> {
   const proc = serverProcess;
   serverProcess = null;
-  if (!proc || proc.killed || proc.exitCode !== null) {
+  if (!proc || exitedServerProcesses.has(proc)) {
     return;
   }
 
@@ -1804,7 +2498,7 @@ async function stopEmbeddedServerProcess(
     };
 
     const forceKillTimer = setTimeout(() => {
-      if (!proc.killed && proc.exitCode === null) {
+      if (!exitedServerProcesses.has(proc)) {
         forceTerminateProcessTree(proc);
       }
       finish();
@@ -1813,13 +2507,11 @@ async function stopEmbeddedServerProcess(
     proc.once('exit', finish);
     proc.once('error', finish);
 
-    // On Windows, child.kill('SIGTERM') invokes TerminateProcess immediately.
-    // Wait for the HTTP /api/desktop/graceful-shutdown exit on Windows, and send SIGTERM on POSIX.
     if (!waitGracefullyBeforeKill) {
       forceTerminateProcessTree(proc);
     } else if (process.platform !== 'win32') {
       try {
-        proc.kill('SIGTERM');
+        proc.kill();
       } catch {
         finish();
       }
@@ -1827,14 +2519,54 @@ async function stopEmbeddedServerProcess(
   });
 }
 
-async function runGracefulTeardown(): Promise<void> {
-  if (teardownCompleted) return;
+function normalizeShutdownMode(raw: unknown): ShutdownMode {
+  if (raw === 'stop_staking_and_daemons') return 'stop_staking_and_daemons';
+  if (
+    raw &&
+    typeof raw === 'object' &&
+    (raw as { mode?: unknown }).mode === 'stop_staking_and_daemons'
+  ) {
+    return 'stop_staking_and_daemons';
+  }
+  return 'hud_only';
+}
+
+function buildFallbackShutdownResult(mode: ShutdownMode, reason: string): SafeShutdownResult {
+  const nowIso = new Date().toISOString();
+  return {
+    ok: mode === 'hud_only',
+    mode,
+    daemonsActuallyStopped: false,
+    stakingStoppedViaRpc: false,
+    nodeShutdownViaRpc: false,
+    walletStoppedFirstAt: null,
+    nodeStoppedSecondAt: null,
+    verifiedCleanFlush: false,
+    shutdownAt: nowIso,
+    timersDisposed: true,
+    summary: reason,
+    warnings: [reason],
+  };
+}
+
+async function runGracefulTeardown(mode: ShutdownMode = 'hud_only'): Promise<SafeShutdownResult> {
+  if (teardownCompleted) {
+    return (
+      lastShutdownResult ||
+      buildFallbackShutdownResult(mode, 'Teardown already completed.')
+    );
+  }
   if (teardownPromise) {
-    await teardownPromise;
-    return;
+    return await teardownPromise;
   }
 
-  teardownPromise = (async () => {
+  teardownPromise = (async (): Promise<SafeShutdownResult> => {
+    let shutdownResult: SafeShutdownResult = buildFallbackShutdownResult(
+      mode,
+      mode === 'stop_staking_and_daemons'
+        ? 'Embedded backend did not confirm daemon shutdown.'
+        : 'HUD closed; Mintlayer daemons were left running.'
+    );
     try {
       await wipeSensitiveClipboardNow(false);
       // Clear pending boot-guard flag on intentional clean quit so quick restarts don't trigger false crash-loop notices
@@ -1845,8 +2577,38 @@ async function runGracefulTeardown(): Promise<void> {
         pendingHealthCheck: false,
         lastUpdatedAt: new Date().toISOString(),
       });
-      // Ask embedded backend to dispose companion SSE/listeners, flush state, close HTTP server, and exit cleanly
-      await postLocalApi('/api/desktop/graceful-shutdown', undefined, 2_500);
+      // Ask embedded backend to execute explicit shutdown mode ('hud_only' vs 'stop_staking_and_daemons'),
+      // await in-flight transactions, flush state, close HTTP server, and return truthful SafeShutdownResult.
+      const httpTimeoutMs = mode === 'stop_staking_and_daemons' ? 12_000 : 3_500;
+      const resp = await postLocalApiJson<Partial<SafeShutdownResult>>(
+        '/api/desktop/graceful-shutdown',
+        { mode },
+        httpTimeoutMs
+      );
+      if (resp.ok && resp.data && typeof resp.data === 'object') {
+        const d = resp.data;
+        shutdownResult = {
+          ok: typeof d.ok === 'boolean' ? d.ok : true,
+          mode: d.mode === 'stop_staking_and_daemons' || d.mode === 'hud_only' ? d.mode : mode,
+          daemonsActuallyStopped: Boolean(d.daemonsActuallyStopped),
+          stakingStoppedViaRpc: Boolean(d.stakingStoppedViaRpc),
+          nodeShutdownViaRpc: Boolean(d.nodeShutdownViaRpc),
+          walletStoppedFirstAt:
+            typeof d.walletStoppedFirstAt === 'string' ? d.walletStoppedFirstAt : null,
+          nodeStoppedSecondAt:
+            typeof d.nodeStoppedSecondAt === 'string' ? d.nodeStoppedSecondAt : null,
+          verifiedCleanFlush: Boolean(d.verifiedCleanFlush),
+          shutdownAt: typeof d.shutdownAt === 'string' ? d.shutdownAt : new Date().toISOString(),
+          timersDisposed: typeof d.timersDisposed === 'boolean' ? d.timersDisposed : true,
+          summary:
+            typeof d.summary === 'string' && d.summary.trim()
+              ? d.summary
+              : mode === 'stop_staking_and_daemons'
+                ? 'Stopped staking and Mintlayer daemons cleanly.'
+                : 'HUD exited cleanly; Mintlayer daemons continue staking in the background.',
+          ...(Array.isArray(d.warnings) ? { warnings: d.warnings } : {}),
+        };
+      }
       applyNativePowerGuard(false);
       await stopEmbeddedServerProcess(2_500, true);
 
@@ -1854,23 +2616,32 @@ async function runGracefulTeardown(): Promise<void> {
         clearInterval(trayModeSyncInterval);
         trayModeSyncInterval = null;
       }
+      if (hudIdleCheckInterval !== null) {
+        clearInterval(hudIdleCheckInterval);
+        hudIdleCheckInterval = null;
+      }
       if (tray && !tray.isDestroyed()) {
         tray.destroy();
       }
       tray = null;
     } finally {
+      lastShutdownResult = shutdownResult;
       teardownCompleted = true;
       teardownPromise = null;
     }
+    return shutdownResult;
   })();
 
-  await teardownPromise;
+  return await teardownPromise;
 }
 
-async function performSafeQuit(): Promise<void> {
+async function performSafeQuit(mode: ShutdownMode = 'hud_only'): Promise<SafeShutdownResult> {
   isQuitting = true;
-  await runGracefulTeardown();
-  app.quit();
+  const result = await runGracefulTeardown(mode);
+  setTimeout(() => {
+    app.quit();
+  }, 80);
+  return result;
 }
 
 
@@ -1918,18 +2689,33 @@ function writeBootGuardState(state: BootGuardState): void {
   }
 }
 
-function showFriendlyWindowsNotice(title: string, body: string): void {
+export function showFriendlyWindowsNotice(
+  title: string,
+  body: string
+): { ok: boolean; error?: string } {
   try {
     const clean = sanitizeNotificationPayload({ title, body });
-    if (!clean) return;
-    const req = typeof require === 'function' ? require : null;
-    const ElectronNotification = req ? req('electron')?.Notification : null;
-    if (!ElectronNotification || typeof ElectronNotification.isSupported !== 'function') return;
-    if (!ElectronNotification.isSupported()) return;
+    if (!clean) {
+      return { ok: false, error: 'Notification title and body must be non-empty strings.' };
+    }
+    const ElectronNotification =
+      Notification || (typeof require === 'function' ? require('electron')?.Notification : null);
+    if (!ElectronNotification || typeof ElectronNotification.isSupported !== 'function') {
+      return { ok: false, error: 'Electron Notification API is unavailable in this runtime.' };
+    }
+    if (!ElectronNotification.isSupported()) {
+      return { ok: false, error: 'Native desktop notifications are not supported on this host.' };
+    }
     const iconCandidate = [
       path.resolve(app.getAppPath(), 'build', 'icon.png'),
       path.resolve(__dirname, '..', 'build', 'icon.png'),
-    ].find((p) => { try { return fs.existsSync(p); } catch { return false; } });
+    ].find((p) => {
+      try {
+        return fs.existsSync(p);
+      } catch {
+        return false;
+      }
+    });
     const notice = new ElectronNotification({
       title: clean.title,
       body: clean.body,
@@ -1938,8 +2724,12 @@ function showFriendlyWindowsNotice(title: string, body: string): void {
     });
     notice.on('click', () => showMainWindow());
     notice.show();
-  } catch {
-    // Non-fatal if notifications are disabled by Windows Focus Assist
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to display native desktop notification.',
+    };
   }
 }
 
@@ -2048,30 +2838,43 @@ function initializeAutoUpdater(): void {
       reason: `Verified Authenticode signature (${sigCheck.subject || 'Valid'}) and allowlisted HTTPS feed.`,
     };
 
-    autoUpdater.on('update-downloaded', (info: { version?: string }) => {
-      const verLabel = info?.version ? `v${String(info.version).replace(/^v/i, '')}` : 'a newer version';
-      const maintWin = readMaintenanceWindowConfig();
-      const winOpen = isWithinMaintenanceWindowConfig(maintWin);
-      if (!winOpen) {
-        console.info(
-          `[ML-PoolOps] Signed update ${verLabel} downloaded during quiet hours; suppressing toast notification until maintenance window (${maintWin.startHour}:00-${maintWin.endHour}:00).`
+    autoUpdater.on(
+      'update-downloaded',
+      (info: { version?: string; releaseName?: string; releaseNotes?: unknown }) => {
+        const verLabel = info?.version
+          ? `v${String(info.version).replace(/^v/i, '')}`
+          : 'a newer version';
+        const releaseText = [
+          typeof info?.releaseName === 'string' ? info.releaseName : '',
+          typeof info?.releaseNotes === 'string' ? info.releaseNotes : '',
+        ].join(' ');
+        const isUrgentRelease = /\b(urgent|security|critical|hard[\s-]?fork|mandatory)\b/i.test(
+          releaseText
         );
-        return;
+        const maintWin = readMaintenanceWindowConfig();
+        const winOpen = isWithinMaintenanceWindowConfig(maintWin);
+        if (!winOpen && !(isUrgentRelease && maintWin.allowUrgentOverride)) {
+          console.info(
+            `[ML-PoolOps] Signed update ${verLabel} downloaded during quiet hours; suppressing toast notification until maintenance window (${maintWin.startHour}:00-${maintWin.endHour}:00).`
+          );
+          return;
+        }
+        const urgentPrefix = !winOpen && isUrgentRelease ? '[Urgent Override] ' : '';
+        showFriendlyWindowsNotice(
+          `${urgentPrefix}ML-PoolOps Update Ready`,
+          `Official signed update ${verLabel} is downloaded and ready. It will apply safely when you restart or close ML-PoolOps — your wallet keys, staking pools, and settings stay untouched.`
+        );
       }
-      showFriendlyWindowsNotice(
-        'ML-PoolOps Update Ready',
-        `Official signed update ${verLabel} is downloaded and ready. It will apply safely when you restart or close ML-PoolOps — your wallet keys, staking pools, and settings stay untouched.`
-      );
-    });
+    );
 
     autoUpdater.on('error', (err: unknown) => {
       // Log silently without interrupting the user with repetitive Windows toast notifications
       console.warn('[ML-PoolOps] Background update check skipped:', err instanceof Error ? err.message : String(err));
     });
 
-    const runScheduledUpdateCheck = () => {
+    const runScheduledUpdateCheck = (urgent = false) => {
       const maintWin = readMaintenanceWindowConfig();
-      const gate = shouldRunAutoUpdateCheck(maintWin);
+      const gate = shouldRunAutoUpdateCheck(maintWin, new Date(), { urgent });
       if (!gate.allowed) {
         console.info(`[ML-PoolOps] ${gate.reason}`);
         return;
@@ -2081,9 +2884,9 @@ function initializeAutoUpdater(): void {
       });
     };
 
-    setTimeout(runScheduledUpdateCheck, 12_000).unref();
+    setTimeout(() => runScheduledUpdateCheck(false), 12_000).unref();
 
-    setInterval(runScheduledUpdateCheck, 4 * 60 * 60 * 1000).unref();
+    setInterval(() => runScheduledUpdateCheck(false), AUTO_UPDATE_CHECK_INTERVAL_MS).unref();
   } catch {
     autoUpdaterGuardStatus = {
       enabled: false,
@@ -2109,6 +2912,9 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('ml-desktop:minimize-to-tray', (event) => {
     assertAuthorized(event);
+    if (!isTrayAvailable()) {
+      return { ok: false, reason: 'Windows system tray is unavailable.' };
+    }
     mainWindow?.hide();
     return { ok: true };
   });
@@ -2128,22 +2934,52 @@ function registerIpcHandlers(): void {
         minimizeToTrayOnClose?: boolean;
         keepPcAwakeWhileStaking?: boolean;
         autoResumeAfterReboot?: boolean;
+        stakingActive?: boolean;
+        contentProtectionEnabled?: boolean;
+        idleLockMinutes?: number;
+        lockOnWindowsLockScreen?: boolean;
       }
     ) => {
       assertAuthorized(event);
       if (typeof prefs?.minimizeToTrayOnClose === 'boolean') {
         desktopPrefs.minimizeToTrayOnClose = prefs.minimizeToTrayOnClose;
       }
+      if (typeof prefs?.stakingActive === 'boolean') {
+        stakingActiveForPowerGuard = prefs.stakingActive;
+        stakingActiveExplicitlySynced = true;
+      }
       if (typeof prefs?.keepPcAwakeWhileStaking === 'boolean') {
         desktopPrefs.keepPcAwakeWhileStaking = prefs.keepPcAwakeWhileStaking;
-        applyNativePowerGuard(prefs.keepPcAwakeWhileStaking);
+      }
+      if (
+        typeof prefs?.keepPcAwakeWhileStaking === 'boolean' ||
+        typeof prefs?.stakingActive === 'boolean'
+      ) {
+        applyNativePowerGuard(
+          evaluateShouldBlockSleep(
+            desktopPrefs.keepPcAwakeWhileStaking,
+            stakingActiveForPowerGuard
+          )
+        );
       }
       if (typeof prefs?.autoResumeAfterReboot === 'boolean') {
         desktopPrefs.autoResumeAfterReboot = prefs.autoResumeAfterReboot;
         applyWindowsLoginItem(prefs.autoResumeAfterReboot);
       }
+      if (typeof prefs?.contentProtectionEnabled === 'boolean') {
+        applyWindowContentProtection(prefs.contentProtectionEnabled);
+      }
+      if (typeof prefs?.idleLockMinutes === 'number') {
+        hudSecurityState.idleLockMinutes = sanitizeIdleLockMinutes(prefs.idleLockMinutes);
+        idleLockTriggeredForCurrentIdle = false;
+      }
+      if (typeof prefs?.lockOnWindowsLockScreen === 'boolean') {
+        hudSecurityState.lockOnWindowsLockScreen = prefs.lockOnWindowsLockScreen;
+      }
       rebuildTrayMenu();
-      return getDesktopStatusSnapshot();
+      const snapshot = getDesktopStatusSnapshot();
+      void syncDesktopRuntimeStatusToBackend();
+      return snapshot;
     }
   );
 
@@ -2153,12 +2989,85 @@ function registerIpcHandlers(): void {
       assertAuthorized(event);
       const clean = sanitizeNotificationPayload(payload);
       if (!clean) {
-        return { ok: false };
+        return { ok: false, error: 'Invalid notification payload.' };
       }
-      showFriendlyWindowsNotice(clean.title, clean.body);
-      return { ok: true };
+      return showFriendlyWindowsNotice(clean.title, clean.body);
     }
   );
+
+  ipcMain.handle(
+    'ml-desktop:send-test-notification',
+    (event, payload?: { title?: string; body?: string }) => {
+      assertAuthorized(event);
+      const title =
+        typeof payload?.title === 'string' && payload.title.trim()
+          ? payload.title
+          : 'ML-PoolOps';
+      const body =
+        typeof payload?.body === 'string' && payload.body.trim()
+          ? payload.body
+          : 'Windows 11 native notifications are active.';
+      return showFriendlyWindowsNotice(title, body);
+    }
+  );
+
+  ipcMain.handle(
+    'ml-desktop:set-content-protection',
+    (event, payload: { enabled?: boolean } | boolean) => {
+      assertAuthorized(event);
+      const enabled =
+        typeof payload === 'boolean'
+          ? payload
+          : Boolean((payload as { enabled?: unknown } | null)?.enabled);
+      return applyWindowContentProtection(enabled);
+    }
+  );
+
+  ipcMain.handle('ml-desktop:get-hud-security', (event) => {
+    assertAuthorized(event);
+    return getHudSecuritySnapshot();
+  });
+
+  ipcMain.handle(
+    'ml-desktop:sync-hud-security',
+    (event, config: Partial<HudSecurityConfig> | null | undefined) => {
+      assertAuthorized(event);
+      if (config && typeof config === 'object') {
+        if (typeof config.contentProtectionEnabled === 'boolean') {
+          applyWindowContentProtection(config.contentProtectionEnabled);
+        }
+        if (typeof config.idleLockMinutes === 'number') {
+          hudSecurityState.idleLockMinutes = sanitizeIdleLockMinutes(config.idleLockMinutes);
+          idleLockTriggeredForCurrentIdle = false;
+        }
+        if (typeof config.lockOnWindowsLockScreen === 'boolean') {
+          hudSecurityState.lockOnWindowsLockScreen = config.lockOnWindowsLockScreen;
+        }
+        if (typeof config.closeToTrayOnClose === 'boolean') {
+          desktopPrefs.minimizeToTrayOnClose = config.closeToTrayOnClose;
+          rebuildTrayMenu();
+        }
+        if (typeof config.hudLocked === 'boolean') {
+          if (config.hudLocked) {
+            hudSecurityState.hudLocked = true;
+            void wipeSensitiveClipboardNow(true);
+          } else {
+            hudSecurityState.hudLocked = false;
+            idleLockTriggeredForCurrentIdle = false;
+          }
+        }
+      }
+      return getHudSecuritySnapshot();
+    }
+  );
+
+  ipcMain.handle('ml-desktop:get-power-status', (event) => {
+    assertAuthorized(event);
+    return {
+      onBattery: readIsOnBatteryPower(),
+      systemIdleSeconds: readSystemIdleSeconds(),
+    };
+  });
 
   ipcMain.handle('ml-desktop:read-clipboard-safe', async (event, rawKind: unknown) => {
     if (!isAuthorizedIpcSender(event) || !mainWindow?.isFocused()) {
@@ -2198,9 +3107,10 @@ function registerIpcHandlers(): void {
     return { ok: true };
   });
 
-  ipcMain.handle('ml-desktop:quit-safely', async (event) => {
+  ipcMain.handle('ml-desktop:quit-safely', async (event, rawMode?: unknown) => {
     assertAuthorized(event);
-    await performSafeQuit();
+    const mode = normalizeShutdownMode(rawMode);
+    return await performSafeQuit(mode);
   });
 }
 
@@ -2215,6 +3125,7 @@ if (!gotSingleInstanceLock) {
 
   app.on('web-contents-created', (_event, contents) => {
     attachNativeContextMenu(contents);
+    applyWebRtcHardening(contents);
   });
 
   app.whenReady().then(async () => {
@@ -2223,13 +3134,25 @@ if (!gotSingleInstanceLock) {
     registerIpcHandlers();
     armBootCrashLoopGuard();
     initializeAutoUpdater();
-    applyNativePowerGuard(desktopPrefs.keepPcAwakeWhileStaking);
+    initializePowerMonitorHooks();
+    startHudIdleGuard();
+    applyNativePowerGuard(
+      evaluateShouldBlockSleep(desktopPrefs.keepPcAwakeWhileStaking, stakingActiveForPowerGuard)
+    );
     applyWindowsLoginItem(desktopPrefs.autoResumeAfterReboot);
 
     try {
       const serverUrl = await startEmbeddedBackendServer();
       createSystemTray();
       createMainWindow(serverUrl);
+      if (serverUrl) {
+        void syncDesktopRuntimeStatusToBackend();
+      } else {
+        showFriendlyWindowsNotice(
+          'ML-PoolOps Started in Offline Static Fallback',
+          'The embedded orchestrator backend could not start automatically. Check logs or restart ML-PoolOps.'
+        );
+      }
     } catch (err) {
       console.error('Failed to start ML-PoolOps Windows desktop runtime:', err);
       app.quit();
@@ -2242,14 +3165,14 @@ if (!gotSingleInstanceLock) {
     }
     event.preventDefault();
     isQuitting = true;
-    void runGracefulTeardown().finally(() => {
+    void runGracefulTeardown('hud_only').finally(() => {
       app.quit();
     });
   });
 
   app.on('window-all-closed', () => {
-    if (!desktopPrefs.minimizeToTrayOnClose || isQuitting) {
-      void performSafeQuit();
+    if (!desktopPrefs.minimizeToTrayOnClose || !isTrayAvailable() || isQuitting) {
+      void performSafeQuit('hud_only');
     }
   });
 }

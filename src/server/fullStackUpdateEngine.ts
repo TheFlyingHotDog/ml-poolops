@@ -16,6 +16,7 @@ import {
   isCorePrereleaseVersion,
   MAINNET_V150_UPGRADE_BLOCK_HEIGHT,
   parseExpectedSha256FromReleaseText,
+  performExternalFetch,
   readPoolOpsPackageVersion,
   sanitizeAllowedGitHubReleaseUrl,
   selectPoolOpsReleaseAssets,
@@ -63,7 +64,15 @@ type PreservedSnapshotProvider = () => {
   mode?: 'simulation' | 'mainnet';
   liveDiskInstallerVerified?: boolean;
   isInitialBlockDownload?: boolean | null;
+  vaultIntegrityVerified?: boolean;
+  addressesConfigured?: boolean;
+  userProfilePersisted?: boolean;
 };
+
+export interface PersistedFullStackUpdaterPrefs {
+  autoInstallEnabled: boolean;
+  autoRollbackOnFailure: boolean;
+}
 
 type StateChangedCallback = () => void;
 
@@ -91,6 +100,13 @@ export class FullStackUpdateEngine {
   private sequenceToken = 0;
   private lastCoreTriggeredAppCheckTag: string | null = null;
   private lastNotifiedAppReleaseTag: string | null = null;
+  private preservedAssetsVerification = {
+    vault: false,
+    pools: false,
+    addresses: false,
+    auditLogs: false,
+    settings: false,
+  };
   private maintenanceWindowChecker:
     | (() => {
         enabled: boolean;
@@ -253,6 +269,27 @@ export class FullStackUpdateEngine {
     this.activeTimers.push(handle);
   }
 
+  public markPreservedAssetsVerified(
+    verified: boolean,
+    overrides?: Partial<{
+      vault: boolean;
+      pools: boolean;
+      addresses: boolean;
+      auditLogs: boolean;
+      settings: boolean;
+    }>
+  ): void {
+    this.preservedAssetsVerification = {
+      vault: overrides?.vault ?? verified,
+      pools: overrides?.pools ?? verified,
+      addresses: overrides?.addresses ?? verified,
+      auditLogs: overrides?.auditLogs ?? verified,
+      settings: overrides?.settings ?? verified,
+    };
+    this.refreshDerivedState();
+    this.onChanged();
+  }
+
   private buildPreservedAssetsList(): PreservedStateItem[] {
     const snap = this.getPreservedSnapshot();
     const shortMain =
@@ -264,36 +301,56 @@ export class FullStackUpdateEngine {
         ? `${snap.coldDecommissionAddr.slice(0, 12)}…${snap.coldDecommissionAddr.slice(-6)}`
         : snap.coldDecommissionAddr;
 
+    // L6: Never fabricate verifiedIntact=true before actual integrity/persistence verification has occurred
+    const vaultVerified = snap.vaultIntegrityVerified === true || this.preservedAssetsVerification.vault;
+    const poolsVerified = snap.userProfilePersisted === true || this.preservedAssetsVerification.pools;
+    const addressesVerified =
+      snap.addressesConfigured === true || this.preservedAssetsVerification.addresses;
+    const auditLogsVerified =
+      snap.userProfilePersisted === true || this.preservedAssetsVerification.auditLogs;
+    const settingsVerified =
+      snap.userProfilePersisted === true || this.preservedAssetsVerification.settings;
+
     return [
       {
         id: 'vault-mlvault',
         label: 'Encrypted Key Vault (.mlvault / DPAPI + AES-256-GCM)',
-        detail: `Checksum ${snap.vaultChecksumShort} locked outside app binary folder`,
-        verifiedIntact: true,
+        detail: vaultVerified
+          ? `Checksum ${snap.vaultChecksumShort} verified intact outside app binary folder`
+          : `Checksum ${snap.vaultChecksumShort} stored outside app binary folder (not verified in this session)`,
+        verifiedIntact: vaultVerified,
       },
       {
         id: 'pools-timers',
         label: 'Active Pools, Self-Delegations & Oversaturation Hold Timers',
-        detail: `${snap.activePoolCount} pools · ${snap.activeHoldCount} active hold timer(s) preserved`,
-        verifiedIntact: true,
+        detail: poolsVerified
+          ? `${snap.activePoolCount} pools · ${snap.activeHoldCount} active hold timer(s) verified persisted`
+          : `${snap.activePoolCount} pools · ${snap.activeHoldCount} active hold timer(s) (verification pending)`,
+        verifiedIntact: poolsVerified,
       },
       {
         id: 'wallet-addresses',
         label: 'Main Wallet & Cold Decommission Addresses (mtc1…)',
-        detail: `Harvest ${shortMain} · Cold ${shortCold}`,
-        verifiedIntact: true,
+        detail: addressesVerified
+          ? `Harvest ${shortMain} · Cold ${shortCold} (verified)`
+          : `Harvest ${shortMain} · Cold ${shortCold} (unverified)`,
+        verifiedIntact: addressesVerified,
       },
       {
         id: 'audit-logs',
         label: 'Audit & Unbonding Logs',
-        detail: `${snap.auditLogCount} immutable log records retained across updates`,
-        verifiedIntact: true,
+        detail: auditLogsVerified
+          ? `${snap.auditLogCount} immutable log records verified persisted`
+          : `${snap.auditLogCount} log records in session (persistence not yet verified)`,
+        verifiedIntact: auditLogsVerified,
       },
       {
         id: 'pc-vpn-settings',
         label: 'PC & VPN Protection Settings',
-        detail: snap.watchdogSummary,
-        verifiedIntact: true,
+        detail: settingsVerified
+          ? `${snap.watchdogSummary} (verified persisted)`
+          : `${snap.watchdogSummary} (not yet verified on disk)`,
+        verifiedIntact: settingsVerified,
       },
     ];
   }
@@ -527,6 +584,24 @@ export class FullStackUpdateEngine {
     return this.state;
   }
 
+  public exportPersistedPrefs(): PersistedFullStackUpdaterPrefs {
+    return {
+      autoInstallEnabled: this.state.autoInstallEnabled,
+      autoRollbackOnFailure: this.state.autoRollbackOnFailure,
+    };
+  }
+
+  public hydratePersistedPrefs(prefs: Partial<PersistedFullStackUpdaterPrefs>): void {
+    if (typeof prefs.autoInstallEnabled === 'boolean') {
+      this.state.autoInstallEnabled = prefs.autoInstallEnabled;
+      this.configUpdateEngine.hydrateAutoUpdateEnabled(prefs.autoInstallEnabled);
+    }
+    if (typeof prefs.autoRollbackOnFailure === 'boolean') {
+      this.state.autoRollbackOnFailure = prefs.autoRollbackOnFailure;
+    }
+    this.refreshDerivedState();
+  }
+
   public updateSettings(partial: {
     autoInstallEnabled?: boolean;
     autoRollbackOnFailure?: boolean;
@@ -672,12 +747,18 @@ export class FullStackUpdateEngine {
     if (this.disposed) return;
     const nowIso = new Date().toISOString();
     const app = this.state.appSelfUpdate;
-    const fetchFn = opts.fetchImpl ?? fetch;
+    const runReleaseFetch = (url: string, init: RequestInit): Promise<Response> =>
+      performExternalFetch(
+        url,
+        init,
+        'release',
+        opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : undefined
+      );
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4500);
     try {
-      const res = await fetchFn(APP_GITHUB_LATEST_API_URL, {
+      const res = await runReleaseFetch(APP_GITHUB_LATEST_API_URL, {
         signal: controller.signal,
         redirect: 'error',
         headers: {
@@ -717,7 +798,7 @@ export class FullStackUpdateEngine {
         checksumText = await this.fetchAllowlistedChecksumText(
           checksumAsset.browser_download_url,
           controller.signal,
-          fetchFn
+          runReleaseFetch
         );
       }
 
@@ -748,7 +829,7 @@ export class FullStackUpdateEngine {
   private async fetchAllowlistedChecksumText(
     rawUrl: string,
     signal: AbortSignal,
-    fetchFn: typeof fetch
+    fetchFn: (url: string, init: RequestInit) => Promise<Response>
   ): Promise<string | null> {
     let targetUrl = rawUrl;
     for (let hops = 0; hops < 2; hops += 1) {
@@ -1242,6 +1323,13 @@ export class FullStackUpdateEngine {
       app.status = 'up_to_date';
       app.lastAppliedAt = new Date().toISOString();
       app.postUpdateEndpointResynced = true;
+      this.preservedAssetsVerification = {
+        vault: true,
+        pools: true,
+        addresses: true,
+        auditLogs: true,
+        settings: true,
+      };
       app.statusMessage = `[Simulated App Update] Drill complete for ML-PoolOps ${targetVer}. All 5 vault/pool/VPN state groups confirmed intact (no disk installer executed).`;
 
       this.log(
@@ -1389,6 +1477,13 @@ export class FullStackUpdateEngine {
     app.verifyHashCommand = null;
     app.deliveryMode = 'manual_github_verified';
     app.postUpdateEndpointResynced = true;
+    this.preservedAssetsVerification = {
+      vault: false,
+      pools: false,
+      addresses: false,
+      auditLogs: false,
+      settings: false,
+    };
     app.statusMessage = `ML-PoolOps ${appVersion} (unsigned community build; simulation drills cleared). Check ${APP_GITHUB_RELEASES_URL} and verify SHA256SUMS.txt for manual updates.`;
 
     this.refreshDerivedState();

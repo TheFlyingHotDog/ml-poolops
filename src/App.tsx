@@ -1,6 +1,7 @@
 import {
   Activity,
   AlertTriangle,
+  BatteryCharging,
   BookOpen,
   Box,
   CheckCircle2,
@@ -12,10 +13,14 @@ import {
   HelpCircle,
   KeyRound,
   LayoutDashboard,
+  Lock,
   Pause,
   Play,
+  RefreshCw,
   Shield,
+  ShieldAlert,
   SlidersHorizontal,
+  Unlock,
   X,
 } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
@@ -51,6 +56,8 @@ const OnboardingModal = lazy(() =>
 );
 import { detectSecretClipboardPayload, formatAddressPreviewEnds } from './shared/clipboardSecurity';
 import type {
+  DesktopPowerEventPayload,
+  DesktopPowerEventType,
   HarvestThresholdPreset,
   HoldDurationOption,
   LaunchThresholdPreset,
@@ -61,6 +68,7 @@ import type {
   SimSpeed,
   WalletRpcAuthMode,
 } from './shared/types';
+import type { DesktopPreferencesPayload, HudLockRequestedPayload } from './types/electron';
 
 const NAV_TABS: Array<{ id: HudTabId; label: string; icon: typeof Box }> = [
   { id: 'command', label: 'Command Center', icon: LayoutDashboard },
@@ -78,7 +86,29 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<HudTabId>('command');
   const [noviceMode, setNoviceMode] = useState(true);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [connectError, setConnectError] = useState<{
+    kind: 'auth_401' | 'unreachable';
+    message: string;
+  } | null>(null);
+  const [errorBanner, setErrorBanner] = useState<{
+    message: string;
+    persistent: boolean;
+    severity: 'warning' | 'critical';
+  } | null>(null);
+  const [desktopIpcWarning, setDesktopIpcWarning] = useState<string | null>(null);
+  const [hudLockState, setHudLockState] = useState<{
+    locked: boolean;
+    reason: HudLockRequestedPayload['reason'];
+    lockedAt: string;
+    idleSeconds?: number;
+  } | null>(null);
+  const [powerNotice, setPowerNotice] = useState<{
+    event: DesktopPowerEventType;
+    severity: 'info' | 'warning' | 'critical';
+    title: string;
+    detail: string;
+    at: string;
+  } | null>(null);
   const [modeSwitchBusy, setModeSwitchBusy] = useState(false);
   const [autopilotBusy, setAutopilotBusy] = useState(false);
   const [confirmMainnetModalOpen, setConfirmMainnetModalOpen] = useState(false);
@@ -91,15 +121,59 @@ export default function App() {
       return '';
     }
   });
+  const [dismissedCanaryAlertKey, setDismissedCanaryAlertKey] = useState<string | null>(null);
+  const [dismissedSpendAlertKey, setDismissedSpendAlertKey] = useState<string | null>(null);
+  const [dismissedThermalCritical, setDismissedThermalCritical] = useState(false);
+  const [dismissedBinaryIntegrityKey, setDismissedBinaryIntegrityKey] = useState<string | null>(
+    null
+  );
+  const [dismissedSsdSmartCriticalKey, setDismissedSsdSmartCriticalKey] = useState<string | null>(
+    null
+  );
+  const [dismissedBackupExposureKey, setDismissedBackupExposureKey] = useState<string | null>(
+    null
+  );
   const errorTimerRef = useRef<number | null>(null);
   const inFlightKeysRef = useRef<Set<string>>(new Set());
   const pollEpochRef = useRef<number>(0);
+  const connectFailCountRef = useRef<number>(0);
+  const hasLoadedStateRef = useRef<boolean>(false);
+  const lastSyncedDesktopPrefsRef = useRef<DesktopPreferencesPayload | null>(null);
   const { hoverHelpEnabled, toggleHoverHelp } = useHoverHelp();
 
   const applyMutationState = useCallback((next: OrchestratorState) => {
     pollEpochRef.current += 1;
+    hasLoadedStateRef.current = true;
+    setConnectError(null);
     setState(next);
   }, []);
+
+  const showError = useCallback(
+    (err: unknown, opts?: { persistent?: boolean; severity?: 'warning' | 'critical' }) => {
+      const message = err instanceof Error ? err.message : String(err || 'Action failed.');
+      const looksCritical =
+        opts?.persistent === true ||
+        opts?.severity === 'critical' ||
+        /\b401\b|unauthorized|session token|vpn|firewall|clock|disk|brake|vault|seed|key|clipboard|secret|paste blocked|security|exposure|shutdown|quiesce|electron|ipc|mainnet|guard/i.test(
+          message
+        );
+      const persistent = opts?.persistent ?? looksCritical;
+      const severity: 'warning' | 'critical' = opts?.severity ?? (looksCritical ? 'critical' : 'warning');
+
+      setErrorBanner({ message, persistent, severity });
+      if (errorTimerRef.current !== null) {
+        window.clearTimeout(errorTimerRef.current);
+        errorTimerRef.current = null;
+      }
+      if (!persistent) {
+        errorTimerRef.current = window.setTimeout(() => {
+          setErrorBanner(null);
+          errorTimerRef.current = null;
+        }, 8000);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     return () => {
@@ -113,13 +187,41 @@ export default function App() {
     const startEpoch = pollEpochRef.current;
     try {
       const data = await api.getState();
+      connectFailCountRef.current = 0;
+      hasLoadedStateRef.current = true;
+      setConnectError(null);
       if (pollEpochRef.current === startEpoch) {
         setState(data);
       }
-    } catch {
-      // Keep previous state during transient restarts
+    } catch (err) {
+      connectFailCountRef.current += 1;
+      const status =
+        err &&
+        typeof err === 'object' &&
+        'status' in err &&
+        typeof (err as { status?: unknown }).status === 'number'
+          ? (err as { status: number }).status
+          : null;
+      const message = err instanceof Error ? err.message : 'Unable to reach local backend.';
+      const isAuth401 =
+        status === 401 ||
+        /\b401\b|unauthorized desktop session|unauthorized|desktop session token/i.test(message);
+
+      if (isAuth401) {
+        setConnectError({ kind: 'auth_401', message });
+        if (hasLoadedStateRef.current) {
+          showError(
+            new Error(
+              'Desktop session authorization rejected (HTTP 401). Launch ML-PoolOps via ML-PoolOps.exe or verify DESKTOP_SESSION_TOKEN.'
+            ),
+            { persistent: true, severity: 'critical' }
+          );
+        }
+      } else if (!hasLoadedStateRef.current && connectFailCountRef.current >= 2) {
+        setConnectError({ kind: 'unreachable', message });
+      }
     }
-  }, []);
+  }, [showError]);
 
   useEffect(() => {
     void fetchState();
@@ -129,19 +231,319 @@ export default function App() {
     return () => window.clearInterval(poll);
   }, [fetchState]);
 
+  const lockHudNow = useCallback(
+    (
+      reason: HudLockRequestedPayload['reason'],
+      idleSeconds?: number,
+      notifyMain = true
+    ) => {
+      const lockedAt = new Date().toISOString();
+      setHudLockState({ locked: true, reason, lockedAt, idleSeconds });
+      setConfirmMainnetModalOpen(false);
+      setConfirmMainnetAutopilotOpen(false);
+      setOnboardingOpen(false);
+      window.dispatchEvent(
+        new CustomEvent('ml-poolops:hud-lock', {
+          detail: { reason, idleSeconds, lockedAt },
+        })
+      );
+      void window.mlDesktop?.clearClipboard?.().catch(() => {});
+      if (notifyMain) {
+        void window.mlDesktop?.syncHudSecurity?.({ hudLocked: true }).catch(() => {});
+      }
+    },
+    []
+  );
+
+  const handleUnlockHud = useCallback(() => {
+    setHudLockState(null);
+    void window.mlDesktop?.syncHudSecurity?.({ hudLocked: false }).catch(() => {});
+  }, []);
+
   useEffect(() => {
-    if (!state || !window.mlDesktop?.isElectron) return;
+    const desktop = window.mlDesktop;
+    const unsubHudLock = desktop?.onHudLockRequested?.((payload) => {
+      lockHudNow(payload?.reason || 'manual', payload?.idleSeconds, false);
+    });
+
+    const unsubPower = desktop?.onPowerEvent?.((payload: DesktopPowerEventPayload) => {
+      const at = payload.timestampIso || new Date().toISOString();
+      const pctSuffix =
+        typeof payload.batteryPercent === 'number'
+          ? ` (${Math.round(payload.batteryPercent)}% remaining${
+              typeof payload.estimatedRuntimeMinutes === 'number'
+                ? `, ~${Math.round(payload.estimatedRuntimeMinutes)} min`
+                : ''
+            })`
+          : '';
+
+      switch (payload.event) {
+        case 'on-battery':
+          setPowerNotice({
+            event: 'on-battery',
+            severity: 'warning',
+            title: `Running on Battery / UPS${pctSuffix}`,
+            detail:
+              'Running on Battery/UPS — monitoring critical power threshold to gracefully quiesce staking if power drops low.',
+            at,
+          });
+          void fetchState();
+          break;
+        case 'on-ac':
+          setPowerNotice({
+            event: 'on-ac',
+            severity: 'info',
+            title: 'AC Mains Power Restored',
+            detail: 'Host switched back to AC power. Normal staking power monitoring resumed.',
+            at,
+          });
+          void fetchState();
+          break;
+        case 'suspend':
+          setPowerNotice({
+            event: 'suspend',
+            severity: 'warning',
+            title: 'Host Entering Sleep / Suspend',
+            detail:
+              'Windows sleep/suspend event received — Mintlayer PoS block signing pauses while the host is asleep.',
+            at,
+          });
+          break;
+        case 'resume':
+          setPowerNotice({
+            event: 'resume',
+            severity: 'info',
+            title: 'Resumed from Sleep — Verifying Node Health',
+            detail:
+              'Resumed from sleep — re-checking system clock drift, peer count, and hot wallet lock status.',
+            at,
+          });
+          void fetchState();
+          break;
+        case 'shutdown':
+          setPowerNotice({
+            event: 'shutdown',
+            severity: 'critical',
+            title: 'Windows Shutdown / Restart Signaled',
+            detail:
+              'OS shutdown detected — coordinating graceful staking quiesce and state flush.',
+            at,
+          });
+          break;
+        default:
+          break;
+      }
+    });
+
+    const handleManualLockRequest = () => {
+      lockHudNow('manual', undefined, true);
+    };
+    window.addEventListener('ml-poolops:request-hud-lock', handleManualLockRequest);
+
+    return () => {
+      unsubHudLock?.();
+      unsubPower?.();
+      window.removeEventListener('ml-poolops:request-hud-lock', handleManualLockRequest);
+    };
+  }, [fetchState, lockHudNow]);
+
+  const liveStakingActive = state
+    ? state.mode === 'mainnet'
+      ? state.liveDaemonWallet.stakingStatus === 'staking' ||
+        (state.liveDaemonWallet.stakingStatus === 'unknown' &&
+          state.startupController.stakingPhase.verifiedActive &&
+          !state.liveDaemonWallet.walletLocked &&
+          state.pools.some(
+            (p) => p.state === 'STAKING_ACTIVE' || p.state === 'OVERSATURATED_HOLD'
+          ))
+      : state.pools.some(
+          (p) => p.state === 'STAKING_ACTIVE' || p.state === 'OVERSATURATED_HOLD'
+        )
+    : false;
+
+  const desiredMinimizeToTray =
+    state?.hudSecurity?.closeToTrayOnClose ?? state?.watchdogConfig.minimizeToTrayOnClose;
+  const desiredKeepAwake = state?.watchdogConfig.keepPcAwakeWhileStaking;
+  const desiredAutoResume = state?.watchdogConfig.autoResumeAfterReboot;
+  const desiredContentProtection = state?.hudSecurity?.contentProtectionEnabled;
+  const desiredIdleLockMinutes = state?.hudSecurity?.idleLockMinutes;
+  const desiredLockOnWindowsLockScreen = state?.hudSecurity?.lockOnWindowsLockScreen;
+  const hasState = Boolean(state);
+
+  const ransomwareCanary = state?.walletSpendCanary?.ransomwareCanary;
+  const ransomwareCanaryTripped =
+    ransomwareCanary?.status === 'tampered' ||
+    ransomwareCanary?.status === 'missing' ||
+    ransomwareCanary?.status === 'suspicious_extension';
+  const canaryAlertKey =
+    ransomwareCanaryTripped && ransomwareCanary
+      ? `${ransomwareCanary.status}:${ransomwareCanary.lastTripAt ?? 'active'}`
+      : null;
+
+  const walletSpendGuard = state?.walletSpendCanary?.spendGuard;
+  const unexpectedSpendActive = walletSpendGuard?.status === 'alert_unexpected_spend';
+  const spendAlertKey =
+    unexpectedSpendActive && walletSpendGuard
+      ? `${walletSpendGuard.lastAlertAt ?? 'active'}:${walletSpendGuard.lastUnexpectedDropMlt ?? 'unknown'}`
+      : null;
+
+  const thermalGuard = state?.thermalGuard;
+  const thermalCriticalActive =
+    thermalGuard?.config?.enabled !== false && thermalGuard?.status === 'critical';
+
+  const binaryIntegrity = state?.binaryIntegrity;
+  const binaryIntegrityMismatch = binaryIntegrity?.status === 'mismatch';
+  const binaryIntegrityAlertKey =
+    binaryIntegrityMismatch && binaryIntegrity
+      ? `${binaryIntegrity.mismatchedFiles.join(',')}:${binaryIntegrity.lastBlockedAt ?? binaryIntegrity.lastVerifiedAt ?? 'active'}`
+      : null;
+
+  const ssdSmartForecast = state?.ssdSmartForecast;
+  const ssdSmartCriticalActive = ssdSmartForecast?.status === 'critical';
+  const ssdSmartCriticalKey =
+    ssdSmartCriticalActive && ssdSmartForecast
+      ? `${ssdSmartForecast.lastCheckedAt ?? 'active'}:${ssdSmartForecast.maxWearPct ?? 'na'}:${ssdSmartForecast.totalUncorrectedErrors}:${ssdSmartForecast.daysUntil5GbBrake ?? 'na'}`
+      : null;
+
+  const backupGuard = state?.backupGuard;
+  const exposedBackupFiles = backupGuard?.exposedBackupFiles ?? [];
+  const backupExposureActive = exposedBackupFiles.length > 0;
+  const backupExposureAlertKey = backupExposureActive
+    ? `${exposedBackupFiles.length}:${exposedBackupFiles
+        .map((f) => `${f.folderCategory}/${f.fileName}`)
+        .sort()
+        .join(',')}`
+    : null;
+
+  useEffect(() => {
+    if (!ransomwareCanaryTripped) {
+      setDismissedCanaryAlertKey(null);
+    }
+  }, [ransomwareCanaryTripped]);
+
+  useEffect(() => {
+    if (!unexpectedSpendActive) {
+      setDismissedSpendAlertKey(null);
+    }
+  }, [unexpectedSpendActive]);
+
+  useEffect(() => {
+    if (!thermalCriticalActive) {
+      setDismissedThermalCritical(false);
+    }
+  }, [thermalCriticalActive]);
+
+  useEffect(() => {
+    if (!binaryIntegrityMismatch) {
+      setDismissedBinaryIntegrityKey(null);
+    }
+  }, [binaryIntegrityMismatch]);
+
+  useEffect(() => {
+    if (!ssdSmartCriticalActive) {
+      setDismissedSsdSmartCriticalKey(null);
+    }
+  }, [ssdSmartCriticalActive]);
+
+  useEffect(() => {
+    if (!backupExposureActive) {
+      setDismissedBackupExposureKey(null);
+    }
+  }, [backupExposureActive]);
+
+  // Single source of truth for Electron desktop preference sync (delta-only to avoid tray <-> UI races)
+  useEffect(() => {
+    if (!hasState || !window.mlDesktop?.isElectron) return;
+    const nextSnapshot: DesktopPreferencesPayload = {
+      minimizeToTrayOnClose: desiredMinimizeToTray,
+      keepPcAwakeWhileStaking: desiredKeepAwake,
+      autoResumeAfterReboot: desiredAutoResume,
+      stakingActive: liveStakingActive,
+      ...(desiredContentProtection !== undefined
+        ? { contentProtectionEnabled: desiredContentProtection }
+        : {}),
+      ...(desiredIdleLockMinutes !== undefined
+        ? { idleLockMinutes: desiredIdleLockMinutes }
+        : {}),
+      ...(desiredLockOnWindowsLockScreen !== undefined
+        ? { lockOnWindowsLockScreen: desiredLockOnWindowsLockScreen }
+        : {}),
+    };
+
+    const prev = lastSyncedDesktopPrefsRef.current;
+    const delta: DesktopPreferencesPayload = {};
+    if (!prev) {
+      Object.assign(delta, nextSnapshot);
+    } else {
+      if (prev.minimizeToTrayOnClose !== nextSnapshot.minimizeToTrayOnClose) {
+        delta.minimizeToTrayOnClose = nextSnapshot.minimizeToTrayOnClose;
+      }
+      if (prev.keepPcAwakeWhileStaking !== nextSnapshot.keepPcAwakeWhileStaking) {
+        delta.keepPcAwakeWhileStaking = nextSnapshot.keepPcAwakeWhileStaking;
+      }
+      if (prev.autoResumeAfterReboot !== nextSnapshot.autoResumeAfterReboot) {
+        delta.autoResumeAfterReboot = nextSnapshot.autoResumeAfterReboot;
+      }
+      if (prev.stakingActive !== nextSnapshot.stakingActive) {
+        delta.stakingActive = nextSnapshot.stakingActive;
+      }
+      if (
+        nextSnapshot.contentProtectionEnabled !== undefined &&
+        prev.contentProtectionEnabled !== nextSnapshot.contentProtectionEnabled
+      ) {
+        delta.contentProtectionEnabled = nextSnapshot.contentProtectionEnabled;
+      }
+      if (
+        nextSnapshot.idleLockMinutes !== undefined &&
+        prev.idleLockMinutes !== nextSnapshot.idleLockMinutes
+      ) {
+        delta.idleLockMinutes = nextSnapshot.idleLockMinutes;
+      }
+      if (
+        nextSnapshot.lockOnWindowsLockScreen !== undefined &&
+        prev.lockOnWindowsLockScreen !== nextSnapshot.lockOnWindowsLockScreen
+      ) {
+        delta.lockOnWindowsLockScreen = nextSnapshot.lockOnWindowsLockScreen;
+      }
+    }
+
+    if (Object.keys(delta).length === 0) return;
+
+    let cancelled = false;
     void window.mlDesktop
-      .syncDesktopPreferences({
-        minimizeToTrayOnClose: state.watchdogConfig.minimizeToTrayOnClose,
-        keepPcAwakeWhileStaking: state.watchdogConfig.keepPcAwakeWhileStaking,
-        autoResumeAfterReboot: state.watchdogConfig.autoResumeAfterReboot,
+      .syncDesktopPreferences(delta)
+      .then((runtimeStatus) => {
+        if (cancelled) return;
+        lastSyncedDesktopPrefsRef.current = nextSnapshot;
+        if (runtimeStatus?.loginItemError && nextSnapshot.autoResumeAfterReboot) {
+          setDesktopIpcWarning(
+            `Windows Login Item sync warning: ${runtimeStatus.loginItemError}`
+          );
+        } else {
+          setDesktopIpcWarning(null);
+        }
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (cancelled) return;
+        setDesktopIpcWarning(
+          `Desktop shell preference sync failed: ${
+            err instanceof Error ? err.message : 'Electron IPC error'
+          }`
+        );
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [
-    state?.watchdogConfig.minimizeToTrayOnClose,
-    state?.watchdogConfig.keepPcAwakeWhileStaking,
-    state?.watchdogConfig.autoResumeAfterReboot,
+    hasState,
+    desiredMinimizeToTray,
+    desiredKeepAwake,
+    desiredAutoResume,
+    liveStakingActive,
+    desiredContentProtection,
+    desiredIdleLockMinutes,
+    desiredLockOnWindowsLockScreen,
   ]);
 
   useEffect(() => {
@@ -167,7 +569,8 @@ export default function App() {
           new Error(
             check.reason ||
               'Paste blocked for your safety: recovery phrase or private key detected.'
-          )
+          ),
+          { persistent: true, severity: 'critical' }
         );
       }
     };
@@ -176,18 +579,7 @@ export default function App() {
     return () => {
       document.removeEventListener('paste', handleGlobalPasteGuard, true);
     };
-  }, []);
-
-  const showError = (err: unknown) => {
-    setErrorBanner(err instanceof Error ? err.message : 'Action failed.');
-    if (errorTimerRef.current !== null) {
-      window.clearTimeout(errorTimerRef.current);
-    }
-    errorTimerRef.current = window.setTimeout(() => {
-      setErrorBanner(null);
-      errorTimerRef.current = null;
-    }, 6000);
-  };
+  }, [showError]);
 
   const executeModeSwitch = async (mode: OperatingMode) => {
     if (modeSwitchBusy) return;
@@ -498,13 +890,82 @@ export default function App() {
 
   if (!state) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#090d16] text-slate-300">
-        <div className="space-y-2 text-center">
-          <p className="font-display text-lg font-semibold text-white">ML-PoolOps</p>
-          <p className="text-xs text-slate-400">
-            Connecting to local Mintlayer orchestrator engine on 127.0.0.1…
-          </p>
-        </div>
+      <div className="flex min-h-screen items-center justify-center bg-[#090d16] p-6 text-slate-300">
+        {connectError?.kind === 'auth_401' ? (
+          <div
+            role="alert"
+            className="w-full max-w-xl space-y-4 rounded-xl border border-amber-500/45 bg-[#111827] p-6 shadow-2xl"
+          >
+            <div className="flex items-start gap-3">
+              <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
+              <div className="space-y-1.5">
+                <h1 className="font-display text-lg font-semibold text-white">
+                  Desktop Session Token Required (HTTP 401)
+                </h1>
+                <p className="text-xs leading-relaxed text-slate-300">
+                  ML-PoolOps restricts local <span className="font-mono text-sky-300">127.0.0.1</span>{' '}
+                  API access to the authenticated desktop window using an ephemeral 256-bit session token (
+                  <span className="font-mono text-amber-200">X-PoolOps-Desktop-Token</span>). Direct
+                  browser tabs without the active session token are blocked by design.
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2 rounded-lg border border-slate-800 bg-[#0b1120] p-3.5 text-xs text-slate-300">
+              <div>
+                <strong className="text-white">Windows Desktop Users:</strong> Launch the native{' '}
+                <span className="font-mono text-emerald-300">ML-PoolOps.exe</span> desktop app instead
+                of opening <span className="font-mono">http://127.0.0.1</span> directly in a browser.
+              </div>
+              <div>
+                <strong className="text-white">Local Dev / Vite Mode:</strong> Start via the Electron
+                desktop shell or provide the matching{' '}
+                <span className="font-mono text-sky-300">DESKTOP_SESSION_TOKEN</span> env/header in
+                your dev proxy.
+              </div>
+              <div className="border-t border-slate-800 pt-2 font-mono text-[11px] text-amber-300/90">
+                Server response: {connectError.message}
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => void fetchState()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/45 bg-sky-500/15 px-3.5 py-2 text-xs font-semibold text-sky-200 hover:bg-sky-500/25"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Retry Connection</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="max-w-md space-y-3 text-center">
+            <p className="font-display text-lg font-semibold text-white">ML-PoolOps</p>
+            <p className="text-xs text-slate-400">
+              Connecting to local Mintlayer orchestrator engine on 127.0.0.1…
+            </p>
+            {connectError?.kind === 'unreachable' && (
+              <div className="space-y-2 rounded-lg border border-amber-500/35 bg-amber-950/25 p-3 text-left text-xs text-amber-200">
+                <div className="font-semibold text-amber-100">
+                  Local orchestrator backend not responding yet
+                </div>
+                <p className="text-[11px] text-amber-200/85">
+                  Retrying automatically every 2 seconds. Ensure the ML-PoolOps backend service is
+                  running ({connectError.message}).
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void fetchState()}
+                  className="inline-flex items-center gap-1 rounded border border-amber-400/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/25"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>Retry Now</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
     );
   }
@@ -704,6 +1165,16 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => lockHudNow('manual', undefined, true)}
+              title="Lock HUD screen (background staking continues uninterrupted)"
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#090d16] px-2.5 py-1 text-xs font-medium text-slate-300 whitespace-nowrap transition-colors hover:border-amber-500/45 hover:text-amber-200"
+            >
+              <Lock className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+              <span>Lock HUD</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setActiveTab('protection')}
               data-help="core_update_status"
               className={`hidden items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors md:inline-flex ${corePillTone}`}
@@ -834,6 +1305,383 @@ export default function App() {
             </div>
           </div>
         )}
+
+        {/* CRITICAL Host Exposure Alert: Non-Loopback RPC Socket Detected */}
+        {((state.hostExposureAudit?.exposedRpcSockets?.length ??
+          state.safeguards.hostExposure?.exposedRpcSockets?.length ??
+          0) > 0) && (
+          <div
+            role="alert"
+            className="border-b border-rose-500/60 bg-rose-950/65 px-6 py-3 text-xs text-rose-100"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                <div>
+                  <span className="font-semibold text-white">
+                    CRITICAL: Non-Loopback Mintlayer RPC Socket Detected (
+                    {(
+                      state.hostExposureAudit?.exposedRpcSockets ??
+                      state.safeguards.hostExposure?.exposedRpcSockets ??
+                      []
+                    )
+                      .map((s) => `${s.processName} ${s.localAddress}:${s.localPort}`)
+                      .join(', ')}
+                    )
+                  </span>
+                  <p className="mt-0.5 text-rose-200/90">
+                    RPC ports must remain strictly bound to 127.0.0.1 loopback. Re-bind your daemons to 127.0.0.1 immediately.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('protection')}
+                className="shrink-0 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
+              >
+                Inspect Exposure Audit
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* CRITICAL Tier 3 Alert: Ransomware Canary Tripped */}
+        {ransomwareCanaryTripped &&
+          ransomwareCanary &&
+          dismissedCanaryAlertKey !== canaryAlertKey && (
+            <div
+              role="alert"
+              data-help="security_ransomware_canary"
+              className="border-b border-rose-500/60 bg-rose-950/65 px-6 py-3 text-xs text-rose-100"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                  <div className="min-w-0">
+                    <span className="font-semibold text-white">
+                      CRITICAL: Ransomware Canary Tripped (
+                      {ransomwareCanary.status === 'tampered'
+                        ? 'Canary File Tampered'
+                        : ransomwareCanary.status === 'missing'
+                          ? 'Canary File Missing'
+                          : 'Suspicious Encrypted Files Detected'}
+                      )
+                    </span>
+                    <p className="mt-0.5 text-rose-200/90">
+                      {ransomwareCanary.detail ||
+                        'Isolated user-data ransomware sentinel integrity check failed. Inspect host integrity immediately.'}
+                      {ransomwareCanary.suspiciousFiles.length > 0 && (
+                        <>
+                          {' '}
+                          Flagged:{' '}
+                          <span className="font-mono text-rose-100">
+                            {ransomwareCanary.suspiciousFiles.slice(0, 3).join(', ')}
+                            {ransomwareCanary.suspiciousFiles.length > 3
+                              ? ` (+${ransomwareCanary.suspiciousFiles.length - 3} more)`
+                              : ''}
+                          </span>
+                          .
+                        </>
+                      )}{' '}
+                      <strong className="text-white">
+                        {ransomwareCanary.autoLockTriggered
+                          ? 'Auto-lock triggered: hot wallet locked & staking paused.'
+                          : 'Alert-only mode: auto-lock was not triggered.'}
+                      </strong>
+                    </p>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('protection')}
+                    className="shrink-0 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
+                  >
+                    Open PC &amp; VPN Protection
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Dismiss ransomware canary alert"
+                    title="Dismiss alert banner"
+                    onClick={() => setDismissedCanaryAlertKey(canaryAlertKey)}
+                    className="inline-flex items-center justify-center rounded-lg border border-rose-400/35 bg-rose-950/60 p-1.5 text-rose-200 hover:bg-rose-900/70 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+        {/* CRITICAL Tier 3 Alert: Unexpected Out-of-Band Wallet Spend Detected */}
+        {unexpectedSpendActive &&
+          walletSpendGuard &&
+          dismissedSpendAlertKey !== spendAlertKey && (
+            <div
+              role="alert"
+              data-help="security_wallet_spend_guard"
+              className="border-b border-rose-500/60 bg-rose-950/65 px-6 py-3 text-xs text-rose-100"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                  <div className="min-w-0">
+                    <span className="font-semibold text-white">
+                      CRITICAL: Unexpected Out-of-Band Wallet Spend Detected
+                      {typeof walletSpendGuard.lastUnexpectedDropMlt === 'number'
+                        ? ` (-${walletSpendGuard.lastUnexpectedDropMlt.toLocaleString(undefined, {
+                            maximumFractionDigits: 4,
+                          })} MLT)`
+                        : ''}
+                    </span>
+                    <p className="mt-0.5 text-rose-200/90">
+                      {walletSpendGuard.summary ||
+                        'Spendable Mainnet wallet balance dropped outside known ML-PoolOps actions.'}{' '}
+                      <strong className="text-white">
+                        {walletSpendGuard.autoLockTriggered
+                          ? 'Auto-lock triggered: hot wallet locked & staking stopped.'
+                          : 'Auto-lock not triggered (alert-only mode) — inspect wallet activity immediately.'}
+                      </strong>
+                    </p>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('protection')}
+                    className="shrink-0 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
+                  >
+                    Open PC &amp; VPN Protection
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Dismiss unexpected wallet spend alert"
+                    title="Dismiss alert banner"
+                    onClick={() => setDismissedSpendAlertKey(spendAlertKey)}
+                    className="inline-flex items-center justify-center rounded-lg border border-rose-400/35 bg-rose-950/60 p-1.5 text-rose-200 hover:bg-rose-900/70 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+        {/* CRITICAL Tier 3 Alert: Critical Node Temperature Detected */}
+        {thermalCriticalActive && thermalGuard && !dismissedThermalCritical && (
+          <div
+            role="alert"
+            data-help="pc_thermal_guard"
+            className="border-b border-rose-500/55 bg-rose-950/55 px-6 py-3 text-xs text-rose-100"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                <div className="min-w-0">
+                  <span className="font-semibold text-white">
+                    Critical Node Temperature Detected
+                    {typeof thermalGuard.maxTempC === 'number'
+                      ? ` (${thermalGuard.maxTempC.toFixed(1)} °C)`
+                      : ''}
+                  </span>
+                  <p className="mt-0.5 text-rose-200/90">
+                    {thermalGuard.summary ||
+                      `Host thermal sensors reached critical temperature (>= ${thermalGuard.config.criticalTempC} °C).`}{' '}
+                    <strong className="text-white">
+                      {thermalGuard.ecoModeAutoEngaged
+                        ? '3D Eco Mode auto-engaged to reduce heat.'
+                        : '3D Eco Mode not auto-engaged.'}
+                    </strong>
+                  </p>
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('protection')}
+                  className="shrink-0 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
+                >
+                  Open PC &amp; VPN Protection
+                </button>
+                <button
+                  type="button"
+                  aria-label="Dismiss critical node temperature alert"
+                  title="Dismiss alert banner"
+                  onClick={() => setDismissedThermalCritical(true)}
+                  className="inline-flex items-center justify-center rounded-lg border border-rose-400/35 bg-rose-950/60 p-1.5 text-rose-200 hover:bg-rose-900/70 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* CRITICAL Tier 2 Alert: Continuous Runtime Binary Integrity Mismatch */}
+        {binaryIntegrityMismatch &&
+          binaryIntegrity &&
+          dismissedBinaryIntegrityKey !== binaryIntegrityAlertKey && (
+            <div
+              role="alert"
+              data-help="security_binary_integrity"
+              className="border-b border-rose-500/60 bg-rose-950/65 px-6 py-3 text-xs text-rose-100"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                  <div className="min-w-0">
+                    <span className="font-semibold text-white">
+                      CRITICAL: Binary Integrity Mismatch Detected — Sensitive Mainnet Operations
+                      Blocked
+                    </span>
+                    <p className="mt-0.5 text-rose-200/90">
+                      {binaryIntegrity.summary ||
+                        'Runtime SHA-256 verification detected modified or unexpected Mintlayer binaries.'}
+                      {binaryIntegrity.mismatchedFiles.length > 0 && (
+                        <>
+                          {' '}
+                          Mismatched files:{' '}
+                          <span className="font-mono text-rose-100">
+                            {binaryIntegrity.mismatchedFiles.slice(0, 4).join(', ')}
+                            {binaryIntegrity.mismatchedFiles.length > 4
+                              ? ` (+${binaryIntegrity.mismatchedFiles.length - 4} more)`
+                              : ''}
+                          </span>
+                          .
+                        </>
+                      )}
+                      {binaryIntegrity.lastBlockedOperation && (
+                        <>
+                          {' '}
+                          <strong className="text-white">
+                            Last blocked: {binaryIntegrity.lastBlockedOperation}.
+                          </strong>
+                        </>
+                      )}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('protection')}
+                    className="shrink-0 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
+                  >
+                    Open PC &amp; VPN Protection
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Dismiss binary integrity mismatch alert"
+                    title="Dismiss alert banner"
+                    onClick={() => setDismissedBinaryIntegrityKey(binaryIntegrityAlertKey)}
+                    className="inline-flex items-center justify-center rounded-lg border border-rose-400/35 bg-rose-950/60 p-1.5 text-rose-200 hover:bg-rose-900/70 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+        {/* CRITICAL Tier 2 Alert: SSD / NVMe SMART Critical Warning */}
+        {ssdSmartCriticalActive &&
+          ssdSmartForecast &&
+          dismissedSsdSmartCriticalKey !== ssdSmartCriticalKey && (
+            <div
+              role="alert"
+              data-help="pc_ssd_smart_forecast"
+              className="border-b border-rose-500/55 bg-rose-950/55 px-6 py-3 text-xs text-rose-100"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                  <div className="min-w-0">
+                    <span className="font-semibold text-white">
+                      CRITICAL: SSD / NVMe SMART Critical Warning
+                    </span>
+                    <p className="mt-0.5 text-rose-200/90">
+                      {ssdSmartForecast.summary ||
+                        'SSD / NVMe SMART telemetry or disk-growth forecasting detected a critical storage fault. Export an encrypted backup and inspect drive health immediately.'}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('protection')}
+                    className="shrink-0 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
+                  >
+                    Open PC &amp; VPN Protection
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Dismiss SSD SMART critical warning"
+                    title="Dismiss alert banner"
+                    onClick={() => setDismissedSsdSmartCriticalKey(ssdSmartCriticalKey)}
+                    className="inline-flex items-center justify-center rounded-lg border border-rose-400/35 bg-rose-950/60 p-1.5 text-rose-200 hover:bg-rose-900/70 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+        {/* WARNING Tier 2 Alert: Sensitive Backup Files Found in Cloud-Sync / Public Folder */}
+        {backupExposureActive &&
+          backupGuard &&
+          dismissedBackupExposureKey !== backupExposureAlertKey && (
+            <div
+              role="alert"
+              data-help="vault_cloud_sync_warning"
+              className="border-b border-amber-500/55 bg-amber-950/45 px-6 py-3 text-xs text-amber-100"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                  <div className="min-w-0">
+                    <span className="font-semibold text-white">
+                      Sensitive Backup Files Found in Cloud-Sync / Public Folder (
+                      {exposedBackupFiles.length}{' '}
+                      {exposedBackupFiles.length === 1 ? 'File' : 'Files'})
+                    </span>
+                    <p className="mt-0.5 text-amber-200/90">
+                      Detected{' '}
+                      <span className="font-mono text-amber-100">
+                        {exposedBackupFiles
+                          .slice(0, 3)
+                          .map((f) => `${f.fileName} (${f.folderCategory})`)
+                          .join(', ')}
+                        {exposedBackupFiles.length > 3
+                          ? ` (+${exposedBackupFiles.length - 3} more)`
+                          : ''}
+                      </span>
+                      . Move vault backups and recovery sheets to offline storage and delete copies
+                      from cloud-synced or public folders.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('vault')}
+                    className="shrink-0 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-amber-500"
+                  >
+                    Open Wallets &amp; Keys Vault
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Dismiss cloud-sync backup exposure warning"
+                    title="Dismiss alert banner"
+                    onClick={() => setDismissedBackupExposureKey(backupExposureAlertKey)}
+                    className="inline-flex items-center justify-center rounded-lg border border-amber-400/35 bg-amber-950/60 p-1.5 text-amber-200 hover:bg-amber-900/70 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
         {/* High-Priority Binary SHA-256 Verification Abort Banner */}
         {state.startupController.phase === 'error_hash_mismatch' && (
@@ -1021,7 +1869,7 @@ export default function App() {
             </div>
           )}
 
-        {/* High-Priority System Clock Drift (> 2.0s) PoS Slot Guard Banner */}
+        {/* High-Priority System Clock Drift PoS Slot Guard Banner */}
         {state.safeguards.clockDrift.alertActive && (
           <div className="border-b border-rose-500/50 bg-rose-950/55 px-6 py-3 text-xs text-rose-100">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1031,7 +1879,8 @@ export default function App() {
                   <span className="font-semibold text-white">
                     System Clock Drift Alert (
                     {state.safeguards.clockDrift.driftMs >= 0 ? '+' : ''}
-                    {(state.safeguards.clockDrift.driftMs / 1000).toFixed(2)}s &gt; 2.0s PoS Limit)
+                    {(state.safeguards.clockDrift.driftMs / 1000).toFixed(2)}s &gt;{' '}
+                    {((state.safeguards.clockDrift.maxAllowedDriftMs || 1500) / 1000).toFixed(1)}s PoS Limit)
                   </span>
                   <p className="mt-0.5 text-rose-200/90">
                     {state.safeguards.clockDrift.plainEnglishSummary}
@@ -1051,10 +1900,13 @@ export default function App() {
                     const res = await api.syncWindowsClockNow();
                     applyMutationState(res.state);
                     if (!res.ok) {
-                      showError(new Error(res.message || 'Windows clock sync failed.'));
+                      showError(new Error(res.message || 'Windows clock sync failed.'), {
+                        persistent: true,
+                        severity: 'critical',
+                      });
                     }
                   } catch (err) {
-                    showError(err);
+                    showError(err, { persistent: true, severity: 'critical' });
                   } finally {
                     inFlightKeysRef.current.delete(lockKey);
                     setBannerBusyKey(null);
@@ -1094,7 +1946,7 @@ export default function App() {
                     const next = await api.verifyPeerFirewallNow();
                     applyMutationState(next);
                   } catch (err) {
-                    showError(err);
+                    showError(err, { persistent: true });
                   } finally {
                     inFlightKeysRef.current.delete(lockKey);
                     setBannerBusyKey(null);
@@ -1103,8 +1955,82 @@ export default function App() {
                 className="rounded-lg border border-amber-400/45 bg-amber-500/15 px-3 py-1 text-xs font-semibold text-amber-200 whitespace-nowrap hover:bg-amber-500/25 disabled:opacity-50"
               >
                 {bannerBusyKey === 'firewall_check'
-                  ? 'Verifying…'
-                  : 'Verify Firewall & Reconnect Peers'}
+                  ? 'Refreshing…'
+                  : 'Refresh Peers & Firewall'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Desktop Power Event Banner (UPS / Battery / Sleep / Resume / Shutdown) */}
+        {powerNotice && (
+          <div
+            role={powerNotice.severity === 'critical' ? 'alert' : 'status'}
+            className={`border-b px-6 py-2.5 text-xs ${
+              powerNotice.severity === 'critical'
+                ? 'border-rose-500/50 bg-rose-950/50 text-rose-100'
+                : powerNotice.severity === 'warning'
+                  ? 'border-amber-500/45 bg-amber-950/40 text-amber-100'
+                  : 'border-sky-500/35 bg-sky-950/30 text-sky-100'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2">
+                <BatteryCharging
+                  className={`mt-0.5 h-4 w-4 shrink-0 ${
+                    powerNotice.severity === 'critical'
+                      ? 'text-rose-400'
+                      : powerNotice.severity === 'warning'
+                        ? 'text-amber-400'
+                        : 'text-sky-400'
+                  }`}
+                />
+                <div>
+                  <strong className="text-white">{powerNotice.title}:</strong> {powerNotice.detail}{' '}
+                  <span className="font-mono text-[10px] opacity-75">
+                    ({new Date(powerNotice.at).toLocaleTimeString()})
+                  </span>
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('protection')}
+                  className="rounded border border-slate-600/60 bg-slate-900/60 px-2.5 py-1 text-[11px] font-medium text-slate-100 whitespace-nowrap hover:bg-slate-800"
+                >
+                  Inspect Power Guard
+                </button>
+                <button
+                  type="button"
+                  aria-label="Dismiss power event notice"
+                  onClick={() => setPowerNotice(null)}
+                  className="inline-flex items-center justify-center rounded border border-slate-700/60 bg-slate-900/50 p-1 text-slate-300 hover:bg-slate-800 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Electron IPC / Desktop Preference Sync Warning (Never Swallowed Silently) */}
+        {desktopIpcWarning && (
+          <div
+            role="status"
+            className="border-b border-amber-500/40 bg-amber-950/30 px-6 py-2 text-xs text-amber-100"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+                <span>{desktopIpcWarning}</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss desktop IPC warning"
+                onClick={() => setDesktopIpcWarning(null)}
+                className="inline-flex items-center justify-center rounded border border-amber-400/35 bg-amber-950/50 p-1 text-amber-200 hover:bg-amber-900/60"
+              >
+                <X className="h-3.5 w-3.5" />
               </button>
             </div>
           </div>
@@ -1142,19 +2068,80 @@ export default function App() {
           </div>
         )}
 
-        {/* Recovery / Gate Error Alert Strip */}
-        {(errorBanner ||
-          state.watchdogStatus.pcWatchdogState === 'recovering' ||
-          state.watchdogStatus.vpnLinkState === 'reconnecting') && (
-          <div className="border-b border-amber-500/30 bg-amber-950/30 px-6 py-2.5 text-xs text-amber-200">
-            <div className="flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
-              <span>
-                {errorBanner ||
-                  (state.watchdogStatus.pcWatchdogState === 'recovering'
-                    ? state.watchdogStatus.pcWatchdogTip
-                    : state.watchdogStatus.vpnLinkTip)}
-              </span>
+        {/* Persistent / Dismissible Protection & Action Error Banner */}
+        {errorBanner && (
+          <div
+            role="alert"
+            className={`border-b px-6 py-2.5 text-xs ${
+              errorBanner.severity === 'critical'
+                ? 'border-rose-500/50 bg-rose-950/45 text-rose-100'
+                : 'border-amber-500/35 bg-amber-950/35 text-amber-100'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 flex-1 items-start gap-2">
+                <AlertTriangle
+                  className={`mt-0.5 h-4 w-4 shrink-0 ${
+                    errorBanner.severity === 'critical' ? 'text-rose-400' : 'text-amber-400'
+                  }`}
+                />
+                <span className="min-w-0 leading-relaxed">{errorBanner.message}</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss error banner"
+                onClick={() => {
+                  if (errorTimerRef.current !== null) {
+                    window.clearTimeout(errorTimerRef.current);
+                    errorTimerRef.current = null;
+                  }
+                  setErrorBanner(null);
+                }}
+                className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-600/60 bg-slate-900/60 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>Dismiss</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Watchdog / VPN Recovery or Split-Tunnel Leak Alert Strip */}
+        {(state.watchdogStatus.pcWatchdogState === 'recovering' ||
+          state.watchdogStatus.vpnLinkState === 'reconnecting' ||
+          state.watchdogStatus.vpnLinkState === 'split_tunnel_leak') && (
+          <div
+            className={`border-b px-6 py-2.5 text-xs ${
+              state.watchdogStatus.vpnLinkState === 'split_tunnel_leak'
+                ? 'border-rose-500/50 bg-rose-950/45 text-rose-100'
+                : 'border-amber-500/30 bg-amber-950/30 text-amber-200'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <AlertTriangle
+                  className={`h-4 w-4 shrink-0 ${
+                    state.watchdogStatus.vpnLinkState === 'split_tunnel_leak'
+                      ? 'text-rose-400'
+                      : 'text-amber-400'
+                  }`}
+                />
+                <span>
+                  {state.watchdogStatus.vpnLinkState === 'split_tunnel_leak'
+                    ? state.vpnGuardStatus?.summary ||
+                      'VPN Split-Tunnel Leak detected: node-daemon outbound sockets appear outside the VPN tunnel.'
+                    : state.watchdogStatus.pcWatchdogState === 'recovering'
+                      ? state.watchdogStatus.pcWatchdogTip
+                      : state.watchdogStatus.vpnLinkTip}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('protection')}
+                className="rounded border border-slate-600/60 bg-slate-900/60 px-2.5 py-1 text-[11px] font-medium text-slate-100 whitespace-nowrap hover:bg-slate-800"
+              >
+                Open PC &amp; VPN Protection
+              </button>
             </div>
           </div>
         )}
@@ -1393,6 +2380,62 @@ export default function App() {
                 {autopilotBusy ? 'Enabling…' : 'Confirm Enable Mainnet Autopilot'}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {/* Full-Screen HUD Privacy Lock Overlay (Background Staking Continues Uninterrupted) */}
+      {hudLockState?.locked && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="HUD Privacy Lock"
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-[#060a12]/98 p-6 backdrop-blur-md"
+        >
+          <div className="w-full max-w-md space-y-5 rounded-2xl border border-slate-700/80 bg-[#0d1424] p-7 text-center shadow-2xl">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-amber-500/40 bg-amber-500/15 text-amber-300">
+              <Lock className="h-6 w-6" />
+            </div>
+
+            <div className="space-y-1.5">
+              <h2 className="font-display text-xl font-semibold text-white">
+                HUD Privacy Lock Active
+              </h2>
+              <p className="font-mono text-[11px] text-slate-400">
+                {hudLockState.reason === 'windows_lock_screen'
+                  ? 'Locked automatically on Windows Lock Screen'
+                  : hudLockState.reason === 'idle_timeout'
+                    ? `Locked automatically after inactivity${
+                        typeof hudLockState.idleSeconds === 'number'
+                          ? ` (${Math.max(1, Math.round(hudLockState.idleSeconds / 60))} min idle)`
+                          : ''
+                      }`
+                    : 'Locked manually by operator'}{' '}
+                · {new Date(hudLockState.lockedAt).toLocaleTimeString()}
+              </p>
+            </div>
+
+            <div className="space-y-2 rounded-xl border border-emerald-500/35 bg-emerald-950/25 p-4 text-left text-xs text-emerald-100">
+              <div className="flex items-start gap-2.5">
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                <div className="space-y-1">
+                  <div className="font-semibold text-white">
+                    Background Mintlayer staking continues uninterrupted — wallet-rpc-daemon remains active.
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-emerald-200/85">
+                    Sensitive balances, seed phrase views, QR codes, passphrase inputs, and clipboard secrets have been hidden or cleared from the HUD.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleUnlockHud}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-500"
+            >
+              <Unlock className="h-4 w-4" />
+              <span>Unlock HUD</span>
+            </button>
           </div>
         </div>
       )}

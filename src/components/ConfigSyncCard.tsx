@@ -9,7 +9,45 @@ import {
   Wallet,
 } from 'lucide-react';
 import { useState } from 'react';
-import type { ConfigSyncState } from '../shared/types';
+import type { ConfigSyncState, DynamicDaemonEndpoint } from '../shared/types';
+
+function getEndpointPresentation(ep: DynamicDaemonEndpoint): {
+  isSynced: boolean;
+  isOffline: boolean;
+  label: string;
+  toneClass: string;
+} {
+  if (ep.status === 'offline_port_free') {
+    return {
+      isSynced: false,
+      isOffline: true,
+      label: 'Offline (Port Free)',
+      toneClass: 'text-amber-300',
+    };
+  }
+  if (ep.status === 'not_running' || ep.daemonReachable === false) {
+    return {
+      isSynced: false,
+      isOffline: true,
+      label: 'Offline (Not Running)',
+      toneClass: 'text-amber-300',
+    };
+  }
+  if (ep.status === 'recovering') {
+    return {
+      isSynced: false,
+      isOffline: false,
+      label: 'Recovering',
+      toneClass: 'text-amber-300',
+    };
+  }
+  return {
+    isSynced: true,
+    isOffline: false,
+    label: ep.status === 'reassigned' ? 'Auto-Rebound' : 'Synced',
+    toneClass: 'text-emerald-400',
+  };
+}
 
 const ML_POOLOPS_RELEASES_URL = 'https://github.com/TheFlyingHotDog/ml-poolops/releases';
 
@@ -39,11 +77,13 @@ export function ConfigSyncCard({
     }
   };
 
-  const nodeOk = configSync.nodeRpc.status !== 'recovering';
-  const walletOk = configSync.walletRpc.status !== 'recovering';
+  const nodeUi = getEndpointPresentation(configSync.nodeRpc);
+  const walletUi = getEndpointPresentation(configSync.walletRpc);
+  const anyDaemonOffline =
+    configSync.overallState === 'offline' || nodeUi.isOffline || walletUi.isOffline;
   const indexerOk = configSync.indexer.status === 'healthy';
   const coreOk = configSync.coreUpdater.status === 'up_to_date';
-  const overallOk = configSync.overallState === 'synced';
+  const overallOk = configSync.overallState === 'synced' && !anyDaemonOffline;
 
   return (
     <section className="rounded-xl border border-slate-800 bg-[#111827] p-5">
@@ -60,11 +100,13 @@ export function ConfigSyncCard({
                 overallOk ? 'text-emerald-400' : 'text-amber-300'
               }`}
             >
-              {configSync.overallState === 'synced'
+              {overallOk
                 ? 'All Endpoints & Core Synced'
                 : configSync.overallState === 'updating'
                   ? 'Checking & Syncing'
-                  : 'Attention / Failover Active'}
+                  : anyDaemonOffline
+                    ? 'Offline (Port Free — Daemon Not Running)'
+                    : 'Attention / Failover Active'}
             </span>
           </div>
           <p className="text-xs leading-relaxed text-slate-400">
@@ -94,24 +136,41 @@ export function ConfigSyncCard({
         </div>
       </div>
 
+      {anyDaemonOffline && (
+        <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-950/20 px-3.5 py-2.5 text-xs text-amber-100">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+          <div className="leading-relaxed">
+            <strong className="text-white">Local Mintlayer Daemons Not Running:</strong> One or more local RPC ports are free because{' '}
+            <span className="font-mono text-amber-200">node-daemon.exe</span> /{' '}
+            <span className="font-mono text-amber-200">wallet-rpc-daemon.exe</span> are not started yet. Start them via the exported{' '}
+            <span className="font-mono text-amber-200">ml-poolops-watchdog.ps1</span> script (or manually using the Sync-Order Startup Monitor commands above), then click{' '}
+            <strong className="text-white">Re-Detect &amp; Sync Settings</strong>.
+          </div>
+        </div>
+      )}
+
       {/* 4-Column Plain-English Verification Grid */}
       <div className="mt-4 grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-4">
         {/* 1. Node RPC */}
-        <div className="rounded-lg border border-slate-800 bg-[#0b1120] p-3.5 text-xs">
+        <div
+          className={`rounded-lg border bg-[#0b1120] p-3.5 text-xs ${
+            nodeUi.isOffline ? 'border-amber-500/40' : 'border-slate-800'
+          }`}
+        >
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 font-semibold text-white">
-              <Server className="h-3.5 w-3.5 text-emerald-400" />
+              <Server className={`h-3.5 w-3.5 ${nodeUi.isSynced ? 'text-emerald-400' : 'text-amber-400'}`} />
               <span>Node RPC</span>
             </span>
-            {nodeOk ? (
-              <span className="inline-flex items-center gap-1 font-mono text-[11px] text-emerald-400">
+            {nodeUi.isSynced ? (
+              <span className={`inline-flex items-center gap-1 font-mono text-[11px] ${nodeUi.toneClass}`}>
                 <CheckCircle2 className="h-3.5 w-3.5" />
-                <span>{configSync.nodeRpc.status === 'reassigned' ? 'Auto-Rebound' : 'Synced'}</span>
+                <span>{nodeUi.label}</span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1 font-mono text-[11px] text-amber-300">
+              <span className={`inline-flex items-center gap-1 font-mono text-[11px] ${nodeUi.toneClass}`}>
                 <AlertTriangle className="h-3.5 w-3.5" />
-                <span>Recovering</span>
+                <span>{nodeUi.label}</span>
               </span>
             )}
           </div>
@@ -120,26 +179,32 @@ export function ConfigSyncCard({
             {configSync.nodeRpc.plainEnglishNote}
           </p>
           <div className="mt-2 font-mono text-[10px] text-slate-500">
-            Auth: {configSync.nodeRpc.cookieFileName} · ID:{configSync.nodeRpc.cookieFingerprint}
+            {configSync.nodeRpc.authSource === 'none'
+              ? 'Auth: None (daemon offline — start node-daemon.exe)'
+              : `Auth: ${configSync.nodeRpc.cookieFileName} · ID:${configSync.nodeRpc.cookieFingerprint}`}
           </div>
         </div>
 
         {/* 2. Wallet RPC */}
-        <div className="rounded-lg border border-slate-800 bg-[#0b1120] p-3.5 text-xs">
+        <div
+          className={`rounded-lg border bg-[#0b1120] p-3.5 text-xs ${
+            walletUi.isOffline ? 'border-amber-500/40' : 'border-slate-800'
+          }`}
+        >
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 font-semibold text-white">
-              <Wallet className="h-3.5 w-3.5 text-sky-400" />
+              <Wallet className={`h-3.5 w-3.5 ${walletUi.isSynced ? 'text-sky-400' : 'text-amber-400'}`} />
               <span>Wallet RPC</span>
             </span>
-            {walletOk ? (
-              <span className="inline-flex items-center gap-1 font-mono text-[11px] text-emerald-400">
+            {walletUi.isSynced ? (
+              <span className={`inline-flex items-center gap-1 font-mono text-[11px] ${walletUi.toneClass}`}>
                 <CheckCircle2 className="h-3.5 w-3.5" />
-                <span>{configSync.walletRpc.status === 'reassigned' ? 'Auto-Rebound' : 'Synced'}</span>
+                <span>{walletUi.label}</span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1 font-mono text-[11px] text-amber-300">
+              <span className={`inline-flex items-center gap-1 font-mono text-[11px] ${walletUi.toneClass}`}>
                 <AlertTriangle className="h-3.5 w-3.5" />
-                <span>Recovering</span>
+                <span>{walletUi.label}</span>
               </span>
             )}
           </div>
@@ -148,7 +213,9 @@ export function ConfigSyncCard({
             {configSync.walletRpc.plainEnglishNote}
           </p>
           <div className="mt-2 font-mono text-[10px] text-slate-500">
-            Auth: {configSync.walletRpc.cookieFileName} · ID:{configSync.walletRpc.cookieFingerprint}
+            {configSync.walletRpc.authSource === 'none'
+              ? 'Auth: None (daemon offline — start wallet-rpc-daemon.exe)'
+              : `Auth: ${configSync.walletRpc.cookieFileName} · ID:${configSync.walletRpc.cookieFingerprint}`}
           </div>
         </div>
 

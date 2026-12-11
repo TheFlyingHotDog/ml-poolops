@@ -10,13 +10,15 @@ import { encodeBech32m } from '../src/shared/bech32.ts';
 
 interface CompiledElectronMainWave3Exports {
   ELECTRON_STRICT_CSP: string;
+  buildStrictCspHeader: (allowedOrigin?: string | null) => string;
   WINDOWS_USER_SID_REGEX: RegExp;
   resolveWindowsSystem32Exe: (exeRelativePath: string, systemRoot?: string) => string;
   parseWindowsUserSid: (whoamiOutput: string) => string | null;
   sanitizeClipboardTtlMs: (raw: unknown) => number;
   sanitizeNotificationPayload: (payload: unknown) => { title: string; body: string } | null;
   applyStrictCspToResponseHeaders: (
-    headers?: Record<string, string[]>
+    headers?: Record<string, string[]>,
+    allowedOrigin?: string | null
   ) => Record<string, string[]>;
   isAllowedExternalUrl: (rawUrl: string) => boolean;
   validateIpcSenderIdentity: (opts: {
@@ -67,7 +69,7 @@ function loadCompiledElectronMainWithMock(repoRoot: string): CompiledElectronMai
       quit: () => {},
       on: () => {},
       whenReady: () => Promise.resolve(),
-      getVersion: () => '1.4.8',
+      getVersion: () => '1.5.0',
       getPath: () => os.tmpdir(),
       getAppPath: () => repoRoot,
     },
@@ -231,7 +233,6 @@ async function runWave3UiElectronSuite(): Promise<void> {
         "style-src 'self' 'unsafe-inline'",
         "font-src 'self' data:",
         "img-src 'self' data: blob:",
-        "connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*",
         "object-src 'none'",
         "base-uri 'self'",
       ]) {
@@ -241,6 +242,22 @@ async function runWave3UiElectronSuite(): Promise<void> {
           `ELECTRON_STRICT_CSP missing directive: ${directive}`
         );
       }
+      assert.ok(
+        indexHtml.includes("connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*"),
+        'index.html file:// fallback CSP must scope connect-src strictly to loopback'
+      );
+      assert.ok(
+        mainMod.ELECTRON_STRICT_CSP.includes("connect-src 'self';") &&
+          !mainMod.ELECTRON_STRICT_CSP.includes('127.0.0.1:*') &&
+          !mainMod.ELECTRON_STRICT_CSP.includes('*'),
+        "ELECTRON_STRICT_CSP must enforce connect-src 'self' without wildcards"
+      );
+      const scopedCsp = mainMod.buildStrictCspHeader('http://127.0.0.1:3000');
+      assert.ok(
+        scopedCsp.includes("connect-src 'self' http://127.0.0.1:3000 ws://127.0.0.1:3000;") &&
+          !scopedCsp.includes('127.0.0.1:*'),
+        'buildStrictCspHeader(origin) must scope connect-src strictly to the active loopback port'
+      );
       assert.ok(
         mainMod.ELECTRON_STRICT_CSP.includes("frame-ancestors 'none'"),
         "ELECTRON_STRICT_CSP must include frame-ancestors 'none'"
@@ -253,6 +270,13 @@ async function runWave3UiElectronSuite(): Promise<void> {
       assert.equal(rewrittenHeaders['content-security-policy'], undefined);
       assert.deepEqual(rewrittenHeaders['Content-Security-Policy'], [mainMod.ELECTRON_STRICT_CSP]);
       assert.deepEqual(rewrittenHeaders['X-Custom'], ['ok']);
+
+      const rewrittenScopedHeaders = mainMod.applyStrictCspToResponseHeaders(
+        { 'X-Custom': ['scoped'] },
+        'http://127.0.0.1:3000'
+      );
+      assert.deepEqual(rewrittenScopedHeaders['Content-Security-Policy'], [scopedCsp]);
+      assert.deepEqual(rewrittenScopedHeaders['X-Custom'], ['scoped']);
 
       const distIndexPath = path.join(repoRoot, 'dist', 'index.html');
       if (fs.existsSync(distIndexPath)) {

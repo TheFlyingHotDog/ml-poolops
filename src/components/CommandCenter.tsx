@@ -17,6 +17,7 @@ import {
   RefreshCw,
   Rocket,
   Shield,
+  ShieldAlert,
   SlidersHorizontal,
   TrendingUp,
   Wallet,
@@ -36,10 +37,12 @@ import {
   type HoldDurationOption,
   type LaunchThresholdPreset,
   type OrchestratorState,
+  type PcWatchdogState,
   type PoolLaunchBehavior,
   type RewardStrategyMode,
   type SimSpeed,
   type StakingPool,
+  type VpnLinkState,
 } from '../shared/types';
 import { NoviceTerm } from './NoviceTerm';
 import type { HudTabId } from './OnboardingModal';
@@ -99,6 +102,60 @@ interface CommandCenterProps {
 }
 
 type AccordionId = 'reward_mode' | 'profit_targets' | 'oversaturation' | 'wallets_guard';
+
+function getHonestVpnMeta(
+  vpnLinkState: VpnLinkState,
+  requireVpnForStaking: boolean
+): { label: string; toneClass: string; severity: 'green' | 'amber' | 'red' | 'neutral' } {
+  switch (vpnLinkState) {
+    case 'detected':
+      return { label: 'VPN Detected', toneClass: 'text-emerald-400', severity: 'green' };
+    case 'stable':
+      return { label: 'VPN Active', toneClass: 'text-emerald-400', severity: 'green' };
+    case 'split_tunnel_leak':
+      return { label: 'VPN Split-Tunnel Leak', toneClass: 'text-rose-400', severity: 'red' };
+    case 'not_detected':
+      return {
+        label: 'VPN Not Detected',
+        toneClass: requireVpnForStaking ? 'text-rose-400' : 'text-amber-300',
+        severity: requireVpnForStaking ? 'red' : 'amber',
+      };
+    case 'reconnecting':
+      return { label: 'VPN Reconnecting', toneClass: 'text-amber-300', severity: 'amber' };
+    case 'disabled':
+      return {
+        label: 'VPN Monitor Off',
+        toneClass: requireVpnForStaking ? 'text-rose-400' : 'text-slate-400',
+        severity: requireVpnForStaking ? 'red' : 'neutral',
+      };
+    case 'unknown':
+    default:
+      return {
+        label: 'VPN Unchecked',
+        toneClass: requireVpnForStaking ? 'text-rose-400' : 'text-amber-300',
+        severity: requireVpnForStaking ? 'red' : 'amber',
+      };
+  }
+}
+
+function getHonestPcGuardMeta(pcState: PcWatchdogState): {
+  label: string;
+  toneClass: string;
+} {
+  switch (pcState) {
+    case 'protected':
+      return { label: 'PC Guard Protected', toneClass: 'text-emerald-400' };
+    case 'partial':
+      return { label: 'PC Guard Partial', toneClass: 'text-amber-300' };
+    case 'recovering':
+      return { label: 'PC Guard Recovering', toneClass: 'text-amber-300' };
+    case 'unverified':
+      return { label: 'PC Guard Unverified', toneClass: 'text-amber-300' };
+    case 'disabled':
+    default:
+      return { label: 'PC Guard Off', toneClass: 'text-slate-400' };
+  }
+}
 
 function getTrafficLightMeta(pool: StakingPool): {
   label: string;
@@ -215,8 +272,339 @@ export function CommandCenter({
   const [strategyBusy, setStrategyBusy] = useState(false);
   const [launchingPool, setLaunchingPool] = useState(false);
   const [busyPoolIds, setBusyPoolIds] = useState<Record<string, boolean>>({});
+  const [guardToggleBusy, setGuardToggleBusy] = useState<string | null>(null);
+  const [confirmDisableProtection, setConfirmDisableProtection] = useState<{
+    key: 'autoResumeAfterReboot' | 'vpnDropGuard';
+    label: string;
+    impact: string;
+  } | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
   const focusedFieldRef = useRef<string | null>(null);
+
+  const effectiveVpnLinkState: VpnLinkState = state.watchdogStatus.vpnLinkState;
+  const requireVpnForStaking = Boolean(state.vpnGuardConfig?.requireVpnForStaking);
+  const stakingPausedByVpnGuard = Boolean(state.vpnGuardStatus?.stakingPausedByVpnGuard);
+  const vpnMeta = getHonestVpnMeta(effectiveVpnLinkState, requireVpnForStaking);
+  const pcGuardMeta = getHonestPcGuardMeta(state.watchdogStatus.pcWatchdogState);
+  const vpnDropGuardEnabled =
+    state.watchdogConfig.vpnDropGuard ?? state.watchdogConfig.expressVpnDropGuard;
+
+  const exposureAudit = state.hostExposureAudit ?? state.safeguards.hostExposure;
+  const exposedRpcSockets = exposureAudit?.exposedRpcSockets ?? [];
+  const pendingWindowsReboot = Boolean(state.windowsUpdateGuard?.pendingReboot);
+  const upsPower = state.upsPower;
+  const onBatteryOrUps =
+    upsPower?.powerSource === 'battery' || upsPower?.powerSource === 'ups';
+
+  const criticalProtectionAlerts: Array<{
+    id: string;
+    severity: 'critical' | 'warning';
+    title: string;
+    detail: string;
+    helpKey?: string;
+    targetTab?: HudTabId;
+  }> = [];
+
+  const ransomwareCanary = state.walletSpendCanary?.ransomwareCanary;
+  if (
+    ransomwareCanary &&
+    (ransomwareCanary.status === 'tampered' ||
+      ransomwareCanary.status === 'missing' ||
+      ransomwareCanary.status === 'suspicious_extension')
+  ) {
+    const statusLabel =
+      ransomwareCanary.status === 'tampered'
+        ? 'Canary File Tampered'
+        : ransomwareCanary.status === 'missing'
+          ? 'Canary File Missing'
+          : 'Suspicious Encrypted Files Detected';
+    const suspiciousSnippet =
+      ransomwareCanary.suspiciousFiles.length > 0
+        ? ` Flagged: ${ransomwareCanary.suspiciousFiles.slice(0, 3).join(', ')}${
+            ransomwareCanary.suspiciousFiles.length > 3
+              ? ` (+${ransomwareCanary.suspiciousFiles.length - 3} more)`
+              : ''
+          }.`
+        : '';
+    criticalProtectionAlerts.push({
+      id: 'ransomware_canary_tripped',
+      severity: 'critical',
+      title: `Ransomware Canary Tripped (${statusLabel})`,
+      detail: `${
+        ransomwareCanary.detail ||
+        'Isolated user-data ransomware sentinel integrity check failed.'
+      }${suspiciousSnippet} ${
+        ransomwareCanary.autoLockTriggered
+          ? 'Auto-lock triggered: hot wallet locked and staking paused.'
+          : 'Alert-only mode: auto-lock was not triggered — verify host integrity immediately.'
+      }`,
+      helpKey: 'security_ransomware_canary',
+    });
+  }
+  const walletSpendGuard = state.walletSpendCanary?.spendGuard;
+  if (walletSpendGuard?.status === 'alert_unexpected_spend') {
+    const dropSuffix =
+      typeof walletSpendGuard.lastUnexpectedDropMlt === 'number'
+        ? ` (-${walletSpendGuard.lastUnexpectedDropMlt.toLocaleString(undefined, {
+            maximumFractionDigits: 4,
+          })} MLT)`
+        : '';
+    criticalProtectionAlerts.push({
+      id: 'unexpected_wallet_spend',
+      severity: 'critical',
+      title: `Unexpected Out-of-Band Wallet Spend Detected${dropSuffix}`,
+      detail: `${
+        walletSpendGuard.summary ||
+        'Spendable Mainnet wallet balance dropped outside known ML-PoolOps actions.'
+      } ${
+        walletSpendGuard.autoLockTriggered
+          ? 'Auto-lock triggered: hot wallet locked and staking stopped.'
+          : 'Alert-only mode: auto-lock was not triggered — inspect wallet activity and acknowledge in PC & VPN Protection.'
+      }`,
+      helpKey: 'security_wallet_spend_guard',
+    });
+  }
+  const binaryIntegrity = state.binaryIntegrity;
+  if (binaryIntegrity?.status === 'mismatch') {
+    const filesSnippet =
+      binaryIntegrity.mismatchedFiles.length > 0
+        ? ` Mismatched: ${binaryIntegrity.mismatchedFiles.slice(0, 3).join(', ')}${
+            binaryIntegrity.mismatchedFiles.length > 3
+              ? ` (+${binaryIntegrity.mismatchedFiles.length - 3} more)`
+              : ''
+          }.`
+        : '';
+    const blockedSnippet = binaryIntegrity.lastBlockedOperation
+      ? ` Last blocked: ${binaryIntegrity.lastBlockedOperation}.`
+      : '';
+    criticalProtectionAlerts.push({
+      id: 'binary_integrity_alert',
+      severity: 'critical',
+      title: 'Binary Integrity Mismatch Detected',
+      detail: `${
+        binaryIntegrity.summary ||
+        'Runtime SHA-256 verification detected modified Mintlayer binaries — sensitive Mainnet operations are blocked.'
+      }${filesSnippet}${blockedSnippet}`,
+      helpKey: 'security_binary_integrity',
+    });
+  }
+  if (exposedRpcSockets.length > 0) {
+    criticalProtectionAlerts.push({
+      id: 'exposed_rpc_socket',
+      severity: 'critical',
+      title: `Exposed Non-Loopback RPC Socket (${exposedRpcSockets.length})`,
+      detail: `${exposedRpcSockets
+        .map((s) => `${s.processName} on ${s.localAddress}:${s.localPort}`)
+        .join(', ')} — Mintlayer RPC must be bound strictly to 127.0.0.1.`,
+    });
+  }
+  if (effectiveVpnLinkState === 'split_tunnel_leak') {
+    criticalProtectionAlerts.push({
+      id: 'vpn_split_tunnel_leak',
+      severity: 'critical',
+      title: 'VPN Split-Tunnel Leak Detected',
+      detail:
+        state.vpnGuardStatus?.summary ||
+        'node-daemon.exe outbound connections were detected bypassing the active VPN tunnel.',
+    });
+  }
+  if (stakingPausedByVpnGuard) {
+    criticalProtectionAlerts.push({
+      id: 'vpn_guard_paused_staking',
+      severity: 'critical',
+      title: 'Staking Paused by VPN Drop Guard',
+      detail:
+        'Automatic VPN-drop protection halted live staking. Confirm your VPN tunnel is active and resume manually in PC & VPN Protection.',
+    });
+  } else if (
+    requireVpnForStaking &&
+    (effectiveVpnLinkState === 'not_detected' ||
+      effectiveVpnLinkState === 'disabled' ||
+      effectiveVpnLinkState === 'unknown')
+  ) {
+    criticalProtectionAlerts.push({
+      id: 'vpn_required_missing',
+      severity: 'critical',
+      title: `VPN Required for Staking — ${vpnMeta.label}`,
+      detail:
+        'Your Require VPN for Staking policy is active, but no healthy VPN tunnel is currently verified.',
+    });
+  }
+  const thermalGuard = state.thermalGuard;
+  if (
+    thermalGuard?.config?.enabled === true &&
+    (thermalGuard.status === 'critical' || thermalGuard.status === 'warn')
+  ) {
+    const isCriticalThermal = thermalGuard.status === 'critical';
+    const tempSuffix =
+      typeof thermalGuard.maxTempC === 'number'
+        ? ` (${thermalGuard.maxTempC.toFixed(1)} °C)`
+        : '';
+    criticalProtectionAlerts.push({
+      id: 'thermal_throttling',
+      severity: isCriticalThermal ? 'critical' : 'warning',
+      title: isCriticalThermal
+        ? `Critical Node Temperature Detected${tempSuffix}`
+        : `Node Thermal Warning${tempSuffix}`,
+      detail: `${
+        thermalGuard.summary ||
+        `Host thermal sensors crossed the ${
+          isCriticalThermal
+            ? `critical (${thermalGuard.config.criticalTempC} °C)`
+            : `warning (${thermalGuard.config.warnTempC} °C)`
+        } threshold.`
+      }${
+        thermalGuard.ecoModeAutoEngaged
+          ? ' 3D Eco Mode auto-engaged to reduce heat.'
+          : ''
+      }`,
+      helpKey: 'pc_thermal_guard',
+    });
+  }
+  const ssdSmartForecast = state.ssdSmartForecast;
+  if (
+    ssdSmartForecast &&
+    (ssdSmartForecast.status === 'critical' || ssdSmartForecast.status === 'warn')
+  ) {
+    const isCriticalSsd = ssdSmartForecast.status === 'critical';
+    const wearSuffix =
+      typeof ssdSmartForecast.maxWearPct === 'number'
+        ? ` (${ssdSmartForecast.maxWearPct.toFixed(0)}% wear)`
+        : '';
+    criticalProtectionAlerts.push({
+      id: 'ssd_smart_warning',
+      severity: isCriticalSsd ? 'critical' : 'warning',
+      title: isCriticalSsd
+        ? `SSD / NVMe SMART Critical Warning${wearSuffix}`
+        : `SSD / NVMe SMART & Growth Warning${wearSuffix}`,
+      detail:
+        ssdSmartForecast.summary ||
+        'SSD / NVMe SMART telemetry or chain-data growth forecast crossed a warning threshold. Inspect PC & VPN Protection.',
+      helpKey: 'pc_ssd_smart_forecast',
+    });
+  }
+  const wgTelemetry = state.vpnGuardStatus?.wireGuardTelemetry;
+  if (wgTelemetry?.staleHandshakeWarning === true) {
+    const ifaceSuffix = wgTelemetry.interfaceName ? ` (${wgTelemetry.interfaceName})` : '';
+    const ageSuffix =
+      typeof wgTelemetry.latestHandshakeAgeSec === 'number'
+        ? ` (${wgTelemetry.latestHandshakeAgeSec}s ago)`
+        : '';
+    criticalProtectionAlerts.push({
+      id: 'wireguard_handshake_stale',
+      severity: 'warning',
+      title: `WireGuard Handshake Stale${ifaceSuffix}`,
+      detail:
+        wgTelemetry.detail ||
+        `Native WireGuard telemetry detected a stale peer handshake${ageSuffix} (> 180s). Verify tunnel health in PC & VPN Protection.`,
+    });
+  }
+  if (onBatteryOrUps || upsPower?.quiesceTriggered) {
+    criticalProtectionAlerts.push({
+      id: 'ups_battery_power',
+      severity: upsPower?.quiesceTriggered ? 'critical' : 'warning',
+      title: upsPower?.quiesceTriggered
+        ? 'UPS / Battery Critical Quiesce Triggered'
+        : `Running on ${upsPower?.powerSource === 'ups' ? 'UPS' : 'Battery'} Power${
+            typeof upsPower?.batteryPercent === 'number'
+              ? ` (${Math.round(upsPower.batteryPercent)}%)`
+              : ''
+          }`,
+      detail: upsPower?.quiesceTriggered
+        ? 'Critical power threshold reached — staking quiesce was triggered to protect wallet and LMDB chainstate.'
+        : `Monitoring critical power threshold (${upsPower?.criticalPowerThresholdPct ?? 15}%).${
+            typeof upsPower?.estimatedRuntimeMinutes === 'number'
+              ? ` Est. ~${Math.round(upsPower.estimatedRuntimeMinutes)} min remaining.`
+              : ''
+          }`,
+    });
+  }
+  if (pendingWindowsReboot) {
+    criticalProtectionAlerts.push({
+      id: 'windows_reboot_pending',
+      severity: 'warning',
+      title: 'Windows Update Reboot Pending',
+      detail:
+        state.windowsUpdateGuard?.summary ||
+        'Windows has a pending restart queued. An unattended reboot will lock your Mainnet hot wallet until you sign back in and unlock it.',
+    });
+  }
+  const exposedBackupFiles = state.backupGuard?.exposedBackupFiles ?? [];
+  if (exposedBackupFiles.length > 0) {
+    const fileSnippet = exposedBackupFiles
+      .slice(0, 3)
+      .map((f) => `${f.fileName} (${f.folderCategory})`)
+      .join(', ');
+    const moreSuffix =
+      exposedBackupFiles.length > 3 ? ` (+${exposedBackupFiles.length - 3} more)` : '';
+    criticalProtectionAlerts.push({
+      id: 'backup_exposure_warning',
+      severity: 'warning',
+      title: `Sensitive Backup Files Exposed in Cloud-Sync / Public Folder (${exposedBackupFiles.length})`,
+      detail: `Found ${fileSnippet}${moreSuffix}. Move encrypted backups and recovery sheets to offline storage and remove copies from synced or public folders.`,
+      helpKey: 'vault_cloud_sync_warning',
+      targetTab: 'vault',
+    });
+  }
+  const hasCriticalProtectionAlert = criticalProtectionAlerts.some(
+    (item) => item.severity === 'critical'
+  );
+
+  const runWatchdogToggle = async (
+    key: 'autoResumeAfterReboot' | 'vpnDropGuard',
+    nextEnabled: boolean
+  ) => {
+    if (guardToggleBusy) return;
+    setGuardToggleBusy(key);
+    try {
+      if (key === 'autoResumeAfterReboot') {
+        await onUpdateWatchdog({ autoResumeAfterReboot: nextEnabled });
+      } else {
+        await onUpdateWatchdog({
+          vpnDropGuard: nextEnabled,
+          expressVpnDropGuard: nextEnabled,
+        });
+      }
+      setConfirmDisableProtection(null);
+    } finally {
+      setGuardToggleBusy(null);
+    }
+  };
+
+  const handleRequestWatchdogToggle = (
+    key: 'autoResumeAfterReboot' | 'vpnDropGuard',
+    currentlyEnabled: boolean
+  ) => {
+    if (guardToggleBusy) return;
+    const nextEnabled = !currentlyEnabled;
+    if (isMainnet && !nextEnabled) {
+      setConfirmDisableProtection({
+        key,
+        label:
+          key === 'autoResumeAfterReboot'
+            ? 'Windows Reboot Auto-Resume'
+            : 'VPN Drop Guard (Any VPN · 127.0.0.1)',
+        impact:
+          key === 'autoResumeAfterReboot'
+            ? 'Disabling Auto-Resume turns off the Windows sign-in launch item (HKCU Run) so ML-PoolOps will not automatically open after a Windows restart.'
+            : 'Disabling VPN Drop Guard turns off live VPN tunnel/split-tunnel monitoring and loopback-resilience watchdog supervision for this Mainnet host.',
+      });
+      return;
+    }
+    void runWatchdogToggle(key, nextEnabled);
+  };
+
+  const handleToggleEcoMode = async () => {
+    if (guardToggleBusy) return;
+    setGuardToggleBusy('ecoModeEnabled');
+    try {
+      await onUpdateResourceGuard({
+        ecoModeEnabled: !state.resourceGuard.config.ecoModeEnabled,
+      });
+    } finally {
+      setGuardToggleBusy(null);
+    }
+  };
 
   const runStrategyModeSwitch = async (mode: RewardStrategyMode) => {
     if (strategyBusy || rs.mode === mode) return;
@@ -558,6 +946,78 @@ export function CommandCenter({
 
   return (
     <div className="space-y-6">
+      {/* Critical / High PC & VPN Protection Alert Strip */}
+      {criticalProtectionAlerts.length > 0 && (
+        <section
+          role="alert"
+          aria-label="PC and VPN Protection Alerts"
+          className={`space-y-2 rounded-xl border p-4 ${
+            hasCriticalProtectionAlert
+              ? 'border-rose-500/45 bg-rose-950/25'
+              : 'border-amber-500/45 bg-amber-950/25'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-white">
+              {hasCriticalProtectionAlert ? (
+                <ShieldAlert className="h-4 w-4 shrink-0 text-rose-400" />
+              ) : (
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+              )}
+              <span>
+                PC &amp; VPN Protection Attention ({criticalProtectionAlerts.length}{' '}
+                {criticalProtectionAlerts.length === 1 ? 'Active Alert' : 'Active Alerts'})
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('protection')}
+              className={`inline-flex items-center gap-1 rounded-lg border px-3 py-1 text-xs font-semibold text-white whitespace-nowrap ${
+                hasCriticalProtectionAlert
+                  ? 'border-rose-400/45 bg-rose-600 hover:bg-rose-500'
+                  : 'border-amber-400/45 bg-amber-600 hover:bg-amber-500'
+              }`}
+            >
+              <span>Inspect in PC &amp; VPN Protection</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="space-y-1.5">
+            {criticalProtectionAlerts.map((item) => (
+              <div
+                key={item.id}
+                data-help={item.helpKey}
+                className={`flex items-start justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+                  item.severity === 'critical'
+                    ? 'border-rose-500/45 bg-rose-950/45 text-rose-100'
+                    : 'border-amber-500/40 bg-amber-950/35 text-amber-100'
+                }`}
+              >
+                <div className="flex min-w-0 items-start gap-2">
+                  <AlertTriangle
+                    className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
+                      item.severity === 'critical' ? 'text-rose-400' : 'text-amber-400'
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <strong className="text-white">{item.title}:</strong> {item.detail}
+                  </div>
+                </div>
+                {item.targetTab === 'vault' && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateTab('vault')}
+                    className="shrink-0 rounded border border-amber-400/40 bg-amber-950/60 px-2.5 py-0.5 text-[11px] font-semibold text-amber-100 whitespace-nowrap hover:bg-amber-900/60"
+                  >
+                    Open Vault
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* 1. Prominent Instant "Reward Strategy" Mode Switcher */}
       <section className="rounded-xl border border-slate-800 bg-[#111827] p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -2074,13 +2534,28 @@ export function CommandCenter({
               className="flex w-full items-center justify-between gap-3 px-4 py-3.5 text-left"
             >
               <div className="flex items-center gap-2.5">
-                <Shield className="h-4 w-4 text-emerald-400" />
+                <Shield
+                  className={`h-4 w-4 ${
+                    vpnMeta.severity === 'red' ||
+                    exposedRpcSockets.length > 0 ||
+                    binaryIntegrity?.status === 'mismatch' ||
+                    ssdSmartForecast?.status === 'critical'
+                      ? 'text-rose-400'
+                      : vpnMeta.severity === 'green' &&
+                          state.watchdogStatus.pcWatchdogState === 'protected' &&
+                          ssdSmartForecast?.status !== 'warn' &&
+                          exposedBackupFiles.length === 0
+                        ? 'text-emerald-400'
+                        : 'text-amber-400'
+                  }`}
+                />
                 <div>
                   <div className="text-xs font-semibold text-white">
                     4. Wallets, Keys &amp; PC/VPN Guard
                   </div>
                   <div className="font-mono text-[11px] text-slate-400">
-                    {state.vault.spotCheckVerified ? 'Backup Verified' : 'Backup Needed'} · Reboot &amp; VPN Guard
+                    {state.vault.spotCheckVerified ? 'Backup Verified' : 'Backup Needed'} ·{' '}
+                    <span className={vpnMeta.toneClass}>{vpnMeta.label}</span>
                   </div>
                 </div>
               </div>
@@ -2207,39 +2682,63 @@ export function CommandCenter({
                   </button>
                 </div>
 
+                {/* Live Honest PC & VPN Protection Posture */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#0b1120] px-3 py-2 text-[11px]">
+                  <span className="text-slate-400">Live Guard Posture</span>
+                  <div className="flex flex-wrap items-center gap-2 font-mono font-semibold">
+                    <span className={pcGuardMeta.toneClass}>{pcGuardMeta.label}</span>
+                    <span className="text-slate-600" aria-hidden="true">·</span>
+                    <span className={vpnMeta.toneClass}>{vpnMeta.label}</span>
+                  </div>
+                </div>
+
                 {/* Quick Windows Reboot, VPN Drop Guard (Any VPN) & 3D Eco Toggles */}
                 <div className="space-y-2 border-t border-slate-800 pt-2.5">
                   <label
                     data-help="auto_resume_reboot"
                     className="flex cursor-pointer items-center justify-between gap-2"
                   >
-                    <span className="text-slate-300">Windows Reboot Auto-Resume</span>
+                    <span className="text-slate-300">
+                      Windows Reboot Auto-Resume
+                      {isMainnet && state.watchdogConfig.autoResumeAfterReboot && (
+                        <span className="ml-1.5 font-mono text-[10px] text-slate-500">
+                          (confirm to disable)
+                        </span>
+                      )}
+                    </span>
                     <input
                       type="checkbox"
+                      disabled={guardToggleBusy !== null}
                       checked={state.watchdogConfig.autoResumeAfterReboot}
                       onChange={() =>
-                        void onUpdateWatchdog({
-                          autoResumeAfterReboot: !state.watchdogConfig.autoResumeAfterReboot,
-                        })
+                        handleRequestWatchdogToggle(
+                          'autoResumeAfterReboot',
+                          state.watchdogConfig.autoResumeAfterReboot
+                        )
                       }
-                      className="rounded border-slate-600 bg-slate-900"
+                      className="rounded border-slate-600 bg-slate-900 disabled:opacity-50"
                     />
                   </label>
                   <label
                     data-help="vpn_drop_guard"
                     className="flex cursor-pointer items-center justify-between gap-2"
                   >
-                    <span className="text-slate-300">VPN Drop Guard (Any VPN · 127.0.0.1)</span>
+                    <span className="text-slate-300">
+                      VPN Drop Guard (Any VPN · 127.0.0.1)
+                      {isMainnet && vpnDropGuardEnabled && (
+                        <span className="ml-1.5 font-mono text-[10px] text-slate-500">
+                          (confirm to disable)
+                        </span>
+                      )}
+                    </span>
                     <input
                       type="checkbox"
-                      checked={state.watchdogConfig.expressVpnDropGuard}
+                      disabled={guardToggleBusy !== null}
+                      checked={vpnDropGuardEnabled}
                       onChange={() =>
-                        void onUpdateWatchdog({
-                          vpnDropGuard: !state.watchdogConfig.expressVpnDropGuard,
-                          expressVpnDropGuard: !state.watchdogConfig.expressVpnDropGuard,
-                        })
+                        handleRequestWatchdogToggle('vpnDropGuard', vpnDropGuardEnabled)
                       }
-                      className="rounded border-slate-600 bg-slate-900"
+                      className="rounded border-slate-600 bg-slate-900 disabled:opacity-50"
                     />
                   </label>
                   <label
@@ -2252,13 +2751,10 @@ export function CommandCenter({
                     </span>
                     <input
                       type="checkbox"
+                      disabled={guardToggleBusy !== null}
                       checked={state.resourceGuard.config.ecoModeEnabled}
-                      onChange={() =>
-                        void onUpdateResourceGuard({
-                          ecoModeEnabled: !state.resourceGuard.config.ecoModeEnabled,
-                        })
-                      }
-                      className="rounded border-slate-600 bg-slate-900"
+                      onChange={() => void handleToggleEcoMode()}
+                      className="rounded border-slate-600 bg-slate-900 disabled:opacity-50"
                     />
                   </label>
                 </div>
@@ -2796,6 +3292,44 @@ export function CommandCenter({
         </div>
         );
       })()}
+      {/* Explicit Confirmation Modal: Disable PC / VPN Protection on Live Mainnet */}
+      {confirmDisableProtection && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="w-full max-w-md rounded-xl border border-amber-500/45 bg-[#111827] p-6 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
+              <div className="space-y-2 text-xs text-slate-300">
+                <h3 className="font-display text-lg font-semibold text-white">
+                  Disable {confirmDisableProtection.label} on Live Mainnet?
+                </h3>
+                <p className="leading-relaxed">{confirmDisableProtection.impact}</p>
+                <p className="text-[11px] text-amber-200/90">
+                  Live Mainnet protection guards require explicit confirmation before disabling so
+                  accidental clicks never leave your staking host unprotected.
+                </p>
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={guardToggleBusy !== null}
+                onClick={() => setConfirmDisableProtection(null)}
+                className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+              >
+                Keep Protection ON
+              </button>
+              <button
+                type="button"
+                disabled={guardToggleBusy !== null}
+                onClick={() => void runWatchdogToggle(confirmDisableProtection.key, false)}
+                className="rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-40"
+              >
+                {guardToggleBusy ? 'Updating…' : 'Confirm Disable'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
