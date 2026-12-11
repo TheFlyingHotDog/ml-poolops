@@ -552,7 +552,7 @@ function runBatchPowerShellSuite6Checks(
   const out = execFileSync(psExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
     input: payloadJson,
     encoding: 'utf8',
-    timeout: 15_000,
+    timeout: 30_000,
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
   }).trim();

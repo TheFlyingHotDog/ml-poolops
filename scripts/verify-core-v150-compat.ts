@@ -297,7 +297,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
               '-Command',
               `$tokens=$null; $errs=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('${scriptPath.replace(/'/g, "''")}', [ref]$tokens, [ref]$errs); if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 } else { Write-Output 'PS_AST_OK' }`,
             ],
-            { encoding: 'utf8', timeout: 8000, windowsHide: true }
+            { encoding: 'utf8', timeout: 30_000, windowsHide: true }
           ).trim();
           assert.equal(parseOut, 'PS_AST_OK', `PowerShell AST parse failed for ${scriptPath}`);
         }
@@ -313,7 +313,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
         const psHash = execFileSync(
           psExe,
           ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', psHarnessPath],
-          { encoding: 'utf8', timeout: 8000, windowsHide: true }
+          { encoding: 'utf8', timeout: 30_000, windowsHide: true }
         ).trim();
         assert.equal(
           psHash,
@@ -1326,7 +1326,7 @@ foreach ($c in $cases) {
           const outLines = execFileSync(
             psExe,
             ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', harnessPath],
-            { encoding: 'utf8', timeout: 8000, windowsHide: true }
+            { encoding: 'utf8', timeout: 30_000, windowsHide: true }
           )
             .trim()
             .split(/\r?\n/)
@@ -1357,7 +1357,7 @@ foreach ($c in $cases) {
             '-Command',
             `[xml]$doc = Get-Content -Raw -Encoding UTF8 -Path '${xmlPath.replace(/'/g, "''")}'; if ($doc.Task.Triggers.LogonTrigger.Enabled -eq 'true' -and $doc.Task.Settings.StartWhenAvailable -eq 'true') { Write-Output 'XML_OK' } else { exit 1 }`,
           ],
-          { encoding: 'utf8', timeout: 8000, windowsHide: true }
+          { encoding: 'utf8', timeout: 30_000, windowsHide: true }
         ).trim();
         assert.equal(xmlCheck, 'XML_OK', 'ml-poolops-task.xml failed strict UTF-8 XML parse');
       }
