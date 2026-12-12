@@ -243,7 +243,7 @@ function loadCompiledElectronMainFromPath(
       quit: () => {},
       on: () => {},
       whenReady: () => Promise.resolve(),
-      getVersion: () => '1.5.1',
+      getVersion: () => '1.5.2',
       getPath: () => os.tmpdir(),
       getAppPath: () => appPathOverride,
     },

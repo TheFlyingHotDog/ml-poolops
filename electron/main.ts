@@ -904,6 +904,70 @@ function resolveSafeSpawnCwd(
   return os.tmpdir();
 }
 
+export const WINDOWS_APP_USER_MODEL_ID = 'org.mintlayer.poolops';
+
+export function resolveDesktopIconCandidates(
+  kind: 'window' | 'tray' | 'notification',
+  platform: NodeJS.Platform = process.platform
+): string[] {
+  if (kind === 'window') {
+    return platform === 'win32'
+      ? ['build/icon.ico', 'build/icon.png']
+      : ['build/icon.png', 'build/icon.ico'];
+  }
+  if (kind === 'tray') {
+    return platform === 'win32'
+      ? ['build/icon.ico', 'build/tray-icon.png', 'build/icon.png']
+      : ['build/tray-icon.png', 'build/icon.png'];
+  }
+  return ['build/icon.png', 'build/icon.ico'];
+}
+
+export function resolveDesktopIconPath(
+  kind: 'window' | 'tray' | 'notification',
+  platform: NodeJS.Platform = process.platform
+): string {
+  const relCandidates = resolveDesktopIconCandidates(kind, platform);
+  for (const rel of relCandidates) {
+    const resolved = resolveAssetPath(rel);
+    try {
+      if (fs.existsSync(resolved)) {
+        return resolved;
+      }
+    } catch {
+      // Try next icon candidate
+    }
+  }
+  return resolveAssetPath(relCandidates[0]);
+}
+
+function loadDesktopNativeIcon(
+  kind: 'window' | 'tray' | 'notification'
+): { path: string; image: Electron.NativeImage } {
+  const relCandidates = resolveDesktopIconCandidates(kind);
+  let fallbackPath = resolveAssetPath(relCandidates[0]);
+  for (const rel of relCandidates) {
+    const resolved = resolveAssetPath(rel);
+    try {
+      if (!fs.existsSync(resolved)) continue;
+      fallbackPath = resolved;
+      const fromPath = nativeImage.createFromPath(resolved);
+      if (fromPath && !fromPath.isEmpty()) {
+        return { path: resolved, image: fromPath };
+      }
+      if (resolved.toLowerCase().endsWith('.png')) {
+        const fromBuf = nativeImage.createFromBuffer(fs.readFileSync(resolved));
+        if (fromBuf && !fromBuf.isEmpty()) {
+          return { path: resolved, image: fromBuf };
+        }
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return { path: fallbackPath, image: nativeImage.createEmpty() };
+}
+
 function resolveAssetPath(relativePath: string): string {
   const appPath = app.getAppPath();
   const unpacked = getUnpackedAppDir(appPath);
@@ -1913,14 +1977,21 @@ function rebuildTrayMenu(): void {
 }
 
 function createSystemTray(): void {
-  const trayIconPath = resolveAssetPath('build/tray-icon.png');
-  const rawIcon = fs.existsSync(trayIconPath)
-    ? nativeImage.createFromPath(trayIconPath)
-    : nativeImage.createEmpty();
-  const icon = rawIcon.isEmpty() ? rawIcon : rawIcon.resize({ width: 16, height: 16 });
+  const loaded = loadDesktopNativeIcon('tray');
+  const trayIconArg: string | Electron.NativeImage =
+    process.platform === 'win32' &&
+    loaded.path.toLowerCase().endsWith('.ico') &&
+    !loaded.path.toLowerCase().includes('.asar' + path.sep) &&
+    !loaded.image.isEmpty()
+      ? loaded.path
+      : !loaded.image.isEmpty()
+        ? process.platform === 'win32'
+          ? loaded.image
+          : loaded.image.resize({ width: 16, height: 16 })
+        : nativeImage.createEmpty();
 
   try {
-    tray = new Tray(icon);
+    tray = new Tray(trayIconArg);
     tray.setToolTip('ML-PoolOps — Mintlayer Autonomous Pool Orchestrator');
     tray.on('double-click', () => showMainWindow());
     tray.on('click', () => showMainWindow());
@@ -2312,7 +2383,16 @@ function attachStrictCspHeaders(): void {
 }
 
 function createMainWindow(serverUrl: string | null): void {
-  const windowIconPath = resolveAssetPath('build/icon.png');
+  const loadedWindowIcon = loadDesktopNativeIcon('window');
+  const windowIconOpt: string | Electron.NativeImage =
+    process.platform === 'win32' &&
+    loadedWindowIcon.path.toLowerCase().endsWith('.ico') &&
+    !loadedWindowIcon.path.toLowerCase().includes('.asar' + path.sep) &&
+    !loadedWindowIcon.image.isEmpty()
+      ? loadedWindowIcon.path
+      : !loadedWindowIcon.image.isEmpty()
+        ? loadedWindowIcon.image
+        : loadedWindowIcon.path;
   const preloadPath = resolvePreloadPath();
   allowedStaticFallbackPath = path.resolve(resolveAssetPath(path.join('dist', 'index.html')));
 
@@ -2323,7 +2403,7 @@ function createMainWindow(serverUrl: string | null): void {
     minHeight: 720,
     title: 'ML-PoolOps — Mintlayer Autonomous Pool & Delegator Orchestrator',
     backgroundColor: '#090d16',
-    icon: windowIconPath,
+    icon: windowIconOpt,
     autoHideMenuBar: true,
     show: false,
     webPreferences: {
@@ -2335,6 +2415,14 @@ function createMainWindow(serverUrl: string | null): void {
       spellcheck: false,
     },
   });
+
+  if (!loadedWindowIcon.image.isEmpty()) {
+    try {
+      mainWindow.setIcon(windowIconOpt);
+    } catch {
+      // Initial BrowserWindow icon option remains active
+    }
+  }
 
   mainWindow.setMenuBarVisibility(false);
 
@@ -2706,16 +2794,16 @@ export function showFriendlyWindowsNotice(
     if (!ElectronNotification.isSupported()) {
       return { ok: false, error: 'Native desktop notifications are not supported on this host.' };
     }
-    const iconCandidate = [
-      path.resolve(app.getAppPath(), 'build', 'icon.png'),
-      path.resolve(__dirname, '..', 'build', 'icon.png'),
-    ].find((p) => {
+    const resolvedNoticeIcon = resolveDesktopIconPath('notification');
+    const iconCandidate = (() => {
       try {
-        return fs.existsSync(p);
+        return resolvedNoticeIcon && fs.existsSync(resolvedNoticeIcon)
+          ? resolvedNoticeIcon
+          : undefined;
       } catch {
-        return false;
+        return undefined;
       }
-    });
+    })();
     const notice = new ElectronNotification({
       title: clean.title,
       body: clean.body,
@@ -3129,7 +3217,7 @@ if (!gotSingleInstanceLock) {
   });
 
   app.whenReady().then(async () => {
-    app.setAppUserModelId('org.mintlayer.poolops');
+    app.setAppUserModelId(WINDOWS_APP_USER_MODEL_ID);
     hydrateDesktopPrefsFromUserProfile();
     registerIpcHandlers();
     armBootCrashLoopGuard();

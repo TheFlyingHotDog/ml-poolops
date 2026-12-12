@@ -37,9 +37,21 @@ interface CompiledElectronMainExports {
     subject?: string;
     reason: string;
   };
+  WINDOWS_APP_USER_MODEL_ID: string;
+  resolveDesktopIconCandidates: (
+    kind: 'window' | 'tray' | 'notification',
+    platform?: NodeJS.Platform
+  ) => string[];
+  resolveDesktopIconPath: (
+    kind: 'window' | 'tray' | 'notification',
+    platform?: NodeJS.Platform
+  ) => string;
 }
 
-function loadCompiledElectronMainWithMock(repoRoot: string): CompiledElectronMainExports {
+function loadCompiledElectronMainWithMock(
+  repoRoot: string,
+  appPathOverride?: string
+): CompiledElectronMainExports {
   const compiledPath = path.join(repoRoot, 'dist-electron', 'main.cjs');
   assert.ok(
     fs.existsSync(compiledPath),
@@ -58,9 +70,9 @@ function loadCompiledElectronMainWithMock(repoRoot: string): CompiledElectronMai
       quit: () => {},
       on: () => {},
       whenReady: () => Promise.resolve(),
-      getVersion: () => '1.5.1',
+      getVersion: () => '1.5.2',
       getPath: () => os.tmpdir(),
-      getAppPath: () => repoRoot,
+      getAppPath: () => appPathOverride || repoRoot,
     },
     BrowserWindow: class {},
     clipboard: {},
@@ -770,6 +782,164 @@ async function runWave2ElectronHardeningSuite(): Promise<void> {
         suite: 'v1.4.6 Packaged Electron icudtl.dat Exemption & Tier 1-3 Cleanup Regressions',
         detail:
           'Verified packaged top-level icudtl.dat clean=true, wallet.dat/sub/icudtl.dat/non-packaged icudtl.dat clean=false, WalletsVault openUserDataFolder wiring + zero dev shareability UI, removed dev cards/scripts/bun.lock, and absent motion/autoprefixer deps.',
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // SUITE 7: Windows 11 Taskbar / PE Icon Integrity, Unpacked Runtime Paths,
+    //          AUMID Alignment & Legacy Per-User Shortcut Cleanup
+    // -------------------------------------------------------------------------
+    {
+      // 7a. Validate build/icon.ico multi-resolution BMP DIB (<256) + PNG (256) structure
+      const icoPath = path.join(repoRoot, 'build', 'icon.ico');
+      assert.ok(fs.existsSync(icoPath), 'build/icon.ico must exist');
+      const icoBuf = fs.readFileSync(icoPath);
+      assert.ok(icoBuf.length > 6 + 8 * 16, 'build/icon.ico must be a non-trivial multi-size ICO');
+      assert.equal(icoBuf.readUInt16LE(0), 0, 'ICO reserved header must be 0');
+      assert.equal(icoBuf.readUInt16LE(2), 1, 'ICO type header must be 1 (icon)');
+      const frameCount = icoBuf.readUInt16LE(4);
+      assert.ok(frameCount >= 8, `Expected at least 8 ICO resolutions, got ${frameCount}`);
+
+      const seenSizes = new Set<number>();
+      const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      for (let i = 0; i < frameCount; i += 1) {
+        const entryOff = 6 + i * 16;
+        const w = icoBuf[entryOff] === 0 ? 256 : icoBuf[entryOff];
+        const h = icoBuf[entryOff + 1] === 0 ? 256 : icoBuf[entryOff + 1];
+        const bpp = icoBuf.readUInt16LE(entryOff + 6);
+        const bytesInRes = icoBuf.readUInt32LE(entryOff + 8);
+        const imgOff = icoBuf.readUInt32LE(entryOff + 12);
+        assert.equal(w, h, `ICO frame ${i} must be square (${w}x${h})`);
+        assert.equal(bpp, 32, `ICO frame ${w}x${h} must be 32-bit RGBA/BGRA`);
+        assert.ok(
+          imgOff >= 6 + frameCount * 16 && imgOff + bytesInRes <= icoBuf.length,
+          `ICO frame ${w}x${h} payload offset/size out of bounds`
+        );
+        seenSizes.add(w);
+        if (w >= 256) {
+          assert.ok(
+            icoBuf.subarray(imgOff, imgOff + 8).equals(pngMagic),
+            '256x256 ICO frame must carry a valid PNG signature'
+          );
+        } else {
+          assert.equal(
+            icoBuf.readUInt32LE(imgOff),
+            40,
+            `ICO frame ${w}x${h} (<256) must use 40-byte BMP BITMAPINFOHEADER for universal Windows compatibility`
+          );
+          assert.equal(icoBuf.readInt32LE(imgOff + 4), w, `BMP DIB width mismatch on ${w}x${h}`);
+          assert.equal(
+            icoBuf.readInt32LE(imgOff + 8),
+            w * 2,
+            `BMP DIB biHeight must equal 2*size (XOR+AND masks) on ${w}x${h}`
+          );
+          assert.equal(icoBuf.readUInt16LE(imgOff + 12), 1, `BMP DIB planes must be 1 on ${w}x${h}`);
+          assert.equal(icoBuf.readUInt16LE(imgOff + 14), 32, `BMP DIB bpp must be 32 on ${w}x${h}`);
+          assert.equal(icoBuf.readUInt32LE(imgOff + 16), 0, `BMP DIB must be BI_RGB on ${w}x${h}`);
+        }
+      }
+      for (const reqSize of [16, 24, 32, 48, 64, 96, 128, 256]) {
+        assert.ok(
+          seenSizes.has(reqSize),
+          `build/icon.ico missing required Windows 11 DPI resolution ${reqSize}x${reqSize}`
+        );
+      }
+
+      // 7b. AUMID 1:1 alignment between electron-builder.yml appId and electron/main.ts
+      const appIdMatch = /^appId:\s*([^\s#]+)/m.exec(builderYml);
+      assert.ok(appIdMatch, 'electron-builder.yml must declare appId');
+      assert.equal(
+        mainMod.WINDOWS_APP_USER_MODEL_ID,
+        appIdMatch[1],
+        'electron/main.ts WINDOWS_APP_USER_MODEL_ID must match electron-builder.yml appId exactly'
+      );
+      assert.ok(
+        mainTsSource.includes('app.setAppUserModelId(WINDOWS_APP_USER_MODEL_ID)'),
+        'electron/main.ts must call app.setAppUserModelId(WINDOWS_APP_USER_MODEL_ID)'
+      );
+      for (const requiredUnpack of ['"build/icon.ico"', '"build/icon.png"', '"build/tray-icon.png"']) {
+        assert.ok(
+          builderYml.includes(requiredUnpack),
+          `electron-builder.yml must unpack ${requiredUnpack} via asarUnpack for Win32/Shell/Toast icon access`
+        );
+      }
+      assert.ok(
+        /icon:\s*build\/icon\.ico/.test(builderYml) &&
+          /installerIcon:\s*build\/icon\.ico/.test(builderYml) &&
+          /uninstallerIcon:\s*build\/icon\.ico/.test(builderYml),
+        'electron-builder.yml must wire build/icon.ico to win.icon, nsis.installerIcon, and nsis.uninstallerIcon'
+      );
+
+      // 7c. Runtime packaged icon resolution prefers unpacked on-disk icons outside app.asar
+      assert.equal(mainMod.resolveDesktopIconCandidates('window', 'win32')[0], 'build/icon.ico');
+      assert.equal(mainMod.resolveDesktopIconCandidates('tray', 'win32')[0], 'build/icon.ico');
+      assert.equal(mainMod.resolveDesktopIconCandidates('notification', 'win32')[0], 'build/icon.png');
+
+      const fakeResourcesDir = path.join(tempRoot, 'packaged-icon-check', 'resources');
+      const fakeAsarPath = path.join(fakeResourcesDir, 'app.asar');
+      const fakeUnpackedBuildDir = path.join(fakeResourcesDir, 'app.asar.unpacked', 'build');
+      fs.mkdirSync(fakeUnpackedBuildDir, { recursive: true });
+      fs.writeFileSync(fakeAsarPath, 'stub-asar', 'utf8');
+      fs.copyFileSync(icoPath, path.join(fakeUnpackedBuildDir, 'icon.ico'));
+      fs.copyFileSync(path.join(repoRoot, 'build', 'icon.png'), path.join(fakeUnpackedBuildDir, 'icon.png'));
+      fs.copyFileSync(
+        path.join(repoRoot, 'build', 'tray-icon.png'),
+        path.join(fakeUnpackedBuildDir, 'tray-icon.png')
+      );
+
+      const prevResourcesPath = (process as unknown as { resourcesPath?: string }).resourcesPath;
+      Object.defineProperty(process, 'resourcesPath', {
+        value: fakeResourcesDir,
+        configurable: true,
+        writable: true,
+      });
+      try {
+        const packagedMainMod = loadCompiledElectronMainWithMock(repoRoot, fakeAsarPath);
+        const resolvedWinIcon = packagedMainMod.resolveDesktopIconPath('window', 'win32');
+        const resolvedTrayIcon = packagedMainMod.resolveDesktopIconPath('tray', 'win32');
+        const resolvedNoticeIcon = packagedMainMod.resolveDesktopIconPath('notification', 'win32');
+        assert.equal(
+          resolvedWinIcon,
+          path.join(fakeUnpackedBuildDir, 'icon.ico'),
+          'Packaged Windows BrowserWindow icon must resolve to unpacked app.asar.unpacked\\build\\icon.ico'
+        );
+        assert.equal(
+          resolvedTrayIcon,
+          path.join(fakeUnpackedBuildDir, 'icon.ico'),
+          'Packaged Windows Tray icon must resolve to unpacked app.asar.unpacked\\build\\icon.ico'
+        );
+        assert.equal(
+          resolvedNoticeIcon,
+          path.join(fakeUnpackedBuildDir, 'icon.png'),
+          'Packaged Windows Notification icon must resolve to unpacked app.asar.unpacked\\build\\icon.png'
+        );
+        assert.equal(
+          resolvedWinIcon.includes(`app.asar${path.sep}`),
+          false,
+          'Packaged Windows BrowserWindow icon must NOT point inside app.asar'
+        );
+      } finally {
+        Object.defineProperty(process, 'resourcesPath', {
+          value: prevResourcesPath,
+          configurable: true,
+          writable: true,
+        });
+      }
+
+      // 7d. build/installer.nsh must remove orphaned pre-v1.4.8 per-user shortcuts and flush shell icon cache
+      assert.ok(
+        installerNsh.includes('WinShell::UninstShortcut "$SMPROGRAMS\\ML-PoolOps.lnk"') &&
+          installerNsh.includes('Delete "$SMPROGRAMS\\ML-PoolOps.lnk"') &&
+          installerNsh.includes('Delete "$SMPROGRAMS\\Mintlayer\\ML-PoolOps.lnk"') &&
+          installerNsh.includes('Delete "$DESKTOP\\ML-PoolOps.lnk"') &&
+          installerNsh.includes("Shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)"),
+        'build/installer.nsh must clean up orphaned pre-v1.4.8 per-user shortcuts and refresh Windows Shell icon cache'
+      );
+
+      results.push({
+        suite: 'Windows 11 Taskbar & PE Icon Integrity, Unpacked Runtime Paths, AUMID & Legacy Shortcut Cleanup',
+        detail:
+          'Verified 8-resolution BMP DIB (16-128) + PNG (256) icon.ico, appId/AUMID alignment, asarUnpack + unpacked runtime icon resolution outside app.asar, and NSIS legacy per-user shortcut cleanup + SHChangeNotify.',
       });
     }
 

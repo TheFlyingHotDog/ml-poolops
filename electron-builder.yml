@@ -9,6 +9,9 @@ directories:
 asar: true
 asarUnpack:
   - "dist-server/**/*"
+  - "build/icon.ico"
+  - "build/icon.png"
+  - "build/tray-icon.png"
 afterPack: scripts/apply-electron-fuses.mjs
 
 files:

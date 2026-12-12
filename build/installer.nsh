@@ -6,6 +6,24 @@
   ; Mintlayer Core binaries are installed under the operator's %LOCALAPPDATA%\ML-PoolOps\bin\.
   SetShellVarContext current
   StrCpy $R1 "$LOCALAPPDATA\ML-PoolOps\bin\node-daemon.exe"
+
+  ; Remove orphaned pre-v1.4.8 per-user Start Menu / Desktop shortcuts that share
+  ; AppUserModelID (org.mintlayer.poolops) and point to a removed per-user install path;
+  ; otherwise Windows 11 Taskbar resolves the stale per-user .lnk first and shows a white-paper icon.
+  ${If} ${FileExists} "$SMPROGRAMS\ML-PoolOps.lnk"
+    WinShell::UninstShortcut "$SMPROGRAMS\ML-PoolOps.lnk"
+    Delete "$SMPROGRAMS\ML-PoolOps.lnk"
+  ${EndIf}
+  ${If} ${FileExists} "$SMPROGRAMS\Mintlayer\ML-PoolOps.lnk"
+    WinShell::UninstShortcut "$SMPROGRAMS\Mintlayer\ML-PoolOps.lnk"
+    Delete "$SMPROGRAMS\Mintlayer\ML-PoolOps.lnk"
+  ${EndIf}
+  RMDir "$SMPROGRAMS\Mintlayer"
+  ${If} ${FileExists} "$DESKTOP\ML-PoolOps.lnk"
+    WinShell::UninstShortcut "$DESKTOP\ML-PoolOps.lnk"
+    Delete "$DESKTOP\ML-PoolOps.lnk"
+  ${EndIf}
+  ClearErrors
   SetShellVarContext all
 
   DetailPrint "Configuring ML-PoolOps least-privilege Windows Firewall rules (node-daemon path: $R1)..."
@@ -30,15 +48,32 @@
   ExecWait '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="ML-PoolOps - Mobile Companion LAN Discovery (UDP 41235)" dir=in action=allow protocol=UDP localport=41235 program="$INSTDIR\ML-PoolOps.exe" enable=yes profile=private,domain remoteip=localsubnet,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10' $0
   IntCmp $0 0 +2
     DetailPrint "Warning: Windows Firewall rule registration for Mobile Companion LAN Discovery (UDP 41235) exited with code $0."
+
+  ; Flush Windows Shell icon cache so Explorer, Start Menu, and Taskbar immediately pick up the refreshed icon
+  System::Call 'Shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'
 !macroend
 
 !macro customUnInstall
   ; Remove any orphaned Windows sign-in auto-start entries written by Electron app.setLoginItemSettings (M7)
+  ; and any legacy pre-v1.4.8 per-user Start Menu / Desktop shortcuts
   SetShellVarContext current
   ClearErrors
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ML-PoolOps"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "electron.app.ML-PoolOps"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "electron.app.org.mintlayer.poolops"
+  ${If} ${FileExists} "$SMPROGRAMS\ML-PoolOps.lnk"
+    WinShell::UninstShortcut "$SMPROGRAMS\ML-PoolOps.lnk"
+    Delete "$SMPROGRAMS\ML-PoolOps.lnk"
+  ${EndIf}
+  ${If} ${FileExists} "$SMPROGRAMS\Mintlayer\ML-PoolOps.lnk"
+    WinShell::UninstShortcut "$SMPROGRAMS\Mintlayer\ML-PoolOps.lnk"
+    Delete "$SMPROGRAMS\Mintlayer\ML-PoolOps.lnk"
+  ${EndIf}
+  RMDir "$SMPROGRAMS\Mintlayer"
+  ${If} ${FileExists} "$DESKTOP\ML-PoolOps.lnk"
+    WinShell::UninstShortcut "$DESKTOP\ML-PoolOps.lnk"
+    Delete "$DESKTOP\ML-PoolOps.lnk"
+  ${EndIf}
   ClearErrors
   SetShellVarContext all
 
@@ -53,4 +88,6 @@
   ExecWait '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="ML-PoolOps - Mobile Companion LAN Discovery (UDP 41235)"' $0
   IntCmp $0 0 +2
     DetailPrint "Note: Firewall rule removal for Mobile Companion LAN Discovery (UDP 41235) returned exit code $0."
+
+  System::Call 'Shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'
 !macroend
