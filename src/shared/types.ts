@@ -165,7 +165,16 @@ export interface VpnAdapterInfo {
   ipv4Addresses: string[];
   ipv6Addresses: string[];
   isDefaultRoute: boolean;
-  tunnelType?: 'wireguard' | 'openvpn' | 'wintun' | 'tap' | 'ras_vpn' | 'tailscale' | 'unknown';
+  tunnelType?:
+    | 'wireguard'
+    | 'openvpn'
+    | 'wintun'
+    | 'tap'
+    | 'ras_vpn'
+    | 'tailscale'
+    | 'packet_filter'
+    | 'router_vpn'
+    | 'unknown';
 }
 
 /**
@@ -188,6 +197,10 @@ export interface VpnNetworkGuardConfig {
   pinnedAdapterName?: string | null;
   /** Consecutive drop probes before auto-pausing staking (default 3). */
   dropHysteresisSamples?: number;
+  /** Opt-in Router-Level VPN mode (GL.iNet / pfSense / Aircove) verified strictly against expectedRouterVpnEgressIp (default false). */
+  routerVpnMode?: boolean;
+  /** Expected static/dedicated egress IP for Router-Level VPN verification (never auto-fakes without exact live match). */
+  expectedRouterVpnEgressIp?: string | null;
 }
 
 /**
@@ -199,6 +212,8 @@ export interface VpnLeakDiagnostics {
   dnsServers: string[];
   dohEnabled: boolean;
   dnsLeakRisk: boolean;
+  /** True when dnsLeakRisk is flagged on the physical NIC while a full-tunnel kernel packet-filter VPN (e.g. ExpressVPN Lightway with Network Lock ON & Split Tunnel OFF) intercepts DNS in-kernel. */
+  kernelVpnDnsIntercepted?: boolean;
   webRtcHardened: boolean;
   lastLeakCheckAt: string | null;
   summary?: string;
@@ -279,6 +294,44 @@ export interface TailscaleExitNodeStatus {
 }
 
 /**
+ * Native ExpressVPN CLI (`expressvpnctl.exe status`) telemetry for Lightway packet-filter /
+ * WFP callout and Dedicated IP connections where Wintun/OpenVPN adapters remain Disconnected.
+ * Never exposes raw Dedicated IP addresses or private `dip-*` subscription identifiers.
+ */
+export interface ExpressVpnTelemetryStatus {
+  connected: boolean;
+  state: 'connected' | 'connecting' | 'disconnected' | 'unavailable';
+  dedicatedIp: boolean;
+  protocol: string | null;
+  networkLockActive: boolean | null;
+  splitTunnelEnabled: boolean | null;
+  lastCheckedAt: string | null;
+  detail: string;
+}
+
+/**
+ * Native Cloudflare WARP CLI (`warp-cli.exe status`) telemetry (strictly Program Files, read-only).
+ */
+export interface CloudflareWarpTelemetryStatus {
+  connected: boolean;
+  state: 'connected' | 'connecting' | 'disconnected' | 'unavailable';
+  proxyOnlyMode: boolean;
+  lastCheckedAt: string | null;
+  detail: string;
+}
+
+/**
+ * Native Mullvad CLI (`mullvad.exe status`) telemetry (strictly Program Files, read-only).
+ */
+export interface MullvadTelemetryStatus {
+  connected: boolean;
+  state: 'connected' | 'connecting' | 'disconnected' | 'blocked' | 'unavailable';
+  protocol: string | null;
+  lastCheckedAt: string | null;
+  detail: string;
+}
+
+/**
  * Live read-only VPN tunnel, route, node-daemon socket coherence, and egress IP status.
  */
 export interface VpnNetworkGuardStatus {
@@ -304,6 +357,9 @@ export interface VpnNetworkGuardStatus {
   leakDiagnostics?: VpnLeakDiagnostics;
   wireGuardTelemetry?: WireGuardTelemetryStatus;
   tailscaleExitNode?: TailscaleExitNodeStatus;
+  expressVpnTelemetry?: ExpressVpnTelemetryStatus;
+  cloudflareWarpTelemetry?: CloudflareWarpTelemetryStatus;
+  mullvadTelemetry?: MullvadTelemetryStatus;
   summary?: string;
 }
 

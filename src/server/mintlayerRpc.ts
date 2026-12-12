@@ -61,7 +61,7 @@ export const BABBAGE_TESTNET_DATADIR_NOTE =
  * (forwarded by Electron main for packaged builds) before reading `package.json` or fallback.
  */
 export function readPoolOpsPackageVersion(): string {
-  const fallback = '1.5.2';
+  const fallback = '1.5.3';
   const envVer = (process.env.ML_POOLOPS_APP_VERSION || '').trim().replace(/^v/i, '');
   if (/^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?$/.test(envVer)) {
     return envVer;
@@ -4426,28 +4426,46 @@ if (-not (Test-Path -LiteralPath $resolvedNodeExe -PathType Leaf)) {
   Write-Warning "[VPN KillSwitch] node-daemon.exe does not yet exist at $resolvedNodeExe - rule will still pin this exact path once installed."
 }
 
-$virtualExcludePattern = '(?i)Hyper-V|vEthernet|\\bWSL\\b|Docker|VMware|VirtualBox|Loopback|Bluetooth|Teredo|isatap'
-$vpnMatchPattern = '(?i)WireGuard|Wintun|OpenVPN|TAP-Windows|Tailscale|Mullvad|Proton|NordLynx|NordVPN|Lightway|ExpressVPN|Surfshark|IVPN|Windscribe|AnyConnect|GlobalProtect|Fortinet|WAN Miniport'
+$virtualExcludePattern = '(?i)Hyper-V|vEthernet|Default Switch|Virtual Switch|\\bWSL\\b|Docker|VMware|VMnet|VirtualBox|VBox|Host-Only|QEMU|KVM|VirtIO|Parallels|Windows Sandbox|Loopback|Bluetooth|Teredo|isatap|6to4|IP-HTTPS|KM-TEST|Npcap|Kernel Debug|Wi-Fi Direct|RAS Async|WAN Miniport \\((?:IP|IPv6|Network Monitor|PPPOE)\\)'
+$vpnMatchPattern = '(?i)WireGuard|Amnezia|Wintun|OpenVPN|ovpn-?dco|TAP-Windows|Tailscale|ZeroTier|NetBird|Twingate|\\bNebula\\d+\\b|\\bNebula\\s+(?:VPN|Tunnel|Overlay)\\b|Mullvad|Proton|NordLynx|NordVPN|Lightway|ExpressVPN|Surfshark|Private Internet Access|\\bwgpia\\d*\\b|\\bpia\\s*(?:vpn|wintun|tap)\\b|CyberGhost|IVPN|IPVanish|VyprVPN|TunnelBear|Hide\\.?me|Mozilla\\s*VPN|AirVPN|Astrill|AdGuard\\s*VPN|Cloudflare\\s*WARP|CloudflareWARP|Hotspot\\s*Shield|Bitdefender\\s*VPN|Norton.*VPN|Avast.*VPN|AVG.*VPN|McAfee.*VPN|Kaspersky.*VPN|SoftEther|OpenConnect|Windscribe|AnyConnect|Cisco\\s+Secure\\s+Client|GlobalProtect|PANGP|Fortinet|FortiSSL|FortiClient|Ivanti|Pulse\\s+Secure|Check\\s*Point|Sophos\\s*(?:Connect|SSL|VPN)|SonicWall|NetExtender|Zscaler|AWS\\s+(?:Client\\s+)?VPN|Azure\\s+VPN|WAN Miniport \\((?:IKEv2|L2TP|SSTP|PPTP)\\)'
 
 if ([string]::IsNullOrWhiteSpace($VpnInterfaceAlias)) {
   $vpnCandidates = @(Get-NetAdapter -ErrorAction Stop | Where-Object {
     $_.Status -eq "Up" -and
     ($_.Name -notmatch $virtualExcludePattern) -and
     ($_.InterfaceDescription -notmatch $virtualExcludePattern) -and
-    (($_.Name -match $vpnMatchPattern) -or ($_.InterfaceDescription -match $vpnMatchPattern))
+    (
+      ($_.Name -match $vpnMatchPattern) -or
+      ($_.InterfaceDescription -match $vpnMatchPattern) -or
+      (($_.HardwareInterface -eq $false) -and (($_.InterfaceType -in @(23, 53, 131)) -or ($_.ifType -in @(23, 53, 131))))
+    )
   })
-  if ($vpnCandidates.Count -eq 1) {
+  if ($vpnCandidates.Count -eq 0) {
+    $rasConnected = @(@(Get-VpnConnection -ErrorAction SilentlyContinue) + @(Get-VpnConnection -AllUserConnection -ErrorAction SilentlyContinue) | Where-Object { $_.ConnectionStatus -eq "Connected" } | Select-Object -ExpandProperty Name -Unique)
+    if ($rasConnected.Count -eq 1) {
+      $VpnInterfaceAlias = [string]$rasConnected[0]
+      Write-Output "[VPN KillSwitch] Auto-detected active Windows RAS VPN connection: $VpnInterfaceAlias"
+    } elseif ($rasConnected.Count -gt 1) {
+      throw "Multiple active Windows RAS VPN connections detected ($($rasConnected -join '; ')). Re-run with -VpnInterfaceAlias '<Exact Adapter Name>'."
+    } else {
+      throw "No active VPN adapter detected. Connect your VPN first or specify -VpnInterfaceAlias '<Exact Adapter Name>'."
+    }
+  } elseif ($vpnCandidates.Count -eq 1) {
     $VpnInterfaceAlias = $vpnCandidates[0].Name
     Write-Output "[VPN KillSwitch] Auto-detected active VPN adapter: $VpnInterfaceAlias ($($vpnCandidates[0].InterfaceDescription))"
-  } elseif ($vpnCandidates.Count -gt 1) {
+  } else {
     $names = ($vpnCandidates | ForEach-Object { "$($_.Name) [$($_.InterfaceDescription)]" }) -join "; "
     throw "Multiple active VPN adapters detected ($names). Re-run with -VpnInterfaceAlias '<Exact Adapter Name>'."
-  } else {
-    throw "No active VPN adapter detected. Connect your VPN first or specify -VpnInterfaceAlias '<Exact Adapter Name>'."
   }
 }
 
-$vpnAdapter = Get-NetAdapter -Name $VpnInterfaceAlias -ErrorAction Stop
+$vpnAdapter = Get-NetAdapter -Name $VpnInterfaceAlias -ErrorAction SilentlyContinue
+if (-not $vpnAdapter) {
+  $rasIpIface = Get-NetIPInterface -InterfaceAlias $VpnInterfaceAlias -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($rasIpIface) {
+    $vpnAdapter = [PSCustomObject]@{ Name = [string]$rasIpIface.InterfaceAlias; InterfaceDescription = "Windows Built-In RAS VPN Interface" }
+  }
+}
 if (-not $vpnAdapter) {
   throw "Specified VPN interface alias '$VpnInterfaceAlias' was not found."
 }

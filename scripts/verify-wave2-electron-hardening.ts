@@ -70,7 +70,7 @@ function loadCompiledElectronMainWithMock(
       quit: () => {},
       on: () => {},
       whenReady: () => Promise.resolve(),
-      getVersion: () => '1.5.2',
+      getVersion: () => '1.5.3',
       getPath: () => os.tmpdir(),
       getAppPath: () => appPathOverride || repoRoot,
     },

@@ -143,6 +143,7 @@ import {
   parsePersistedOutboundProxyConfig,
   parsePersistedSsdSmartGuardConfig,
   parsePersistedThermalGuardConfig,
+  parsePersistedVpnGuardConfig,
   parsePersistedWalletSpendCanaryConfig,
 } from '../src/server/userDataStore.ts';
 import {
@@ -152,14 +153,28 @@ import {
   classifyNetworkAdapters,
   detectIpv6LeakAddresses,
   evaluateDnsLeakRisk,
+  evaluateKernelVpnDnsInterception,
+  evaluateRouterVpnMatch,
   evaluateSplitTunnelCoherence,
   evaluateVpnHysteresis,
   isExcludedVirtualAdapter,
   isGlobalUnicastIpv6,
+  isNonApipaRoutableIp,
+  matchGenericVirtualTunnelAdapter,
   matchVpnVendor,
+  mergeCloudflareWarpClassification,
+  mergeExpressVpnClassification,
+  mergeMullvadClassification,
+  mergeRouterVpnClassification,
+  parseCloudflareWarpStatusOutput,
+  parseExpressVpnStatusOutput,
   parseKillSwitchFirewallRules,
+  parseMullvadStatusOutput,
   parseTailscaleExitNodeStatus,
   parseWireGuardDumpOutput,
+  resolveCloudflareWarpExecutablePath,
+  resolveExpressVpnExecutablePath,
+  resolveMullvadExecutablePath,
 } from '../src/server/vpnNetworkGuard.ts';
 import {
   CANARY_FILE_NAME,
@@ -243,7 +258,7 @@ function loadCompiledElectronMainFromPath(
       quit: () => {},
       on: () => {},
       whenReady: () => Promise.resolve(),
-      getVersion: () => '1.5.2',
+      getVersion: () => '1.5.3',
       getPath: () => os.tmpdir(),
       getAppPath: () => appPathOverride,
     },
@@ -737,6 +752,607 @@ async function runPcVpnProtectionSuite(): Promise<void> {
       assert.equal(leaked.splitTunnelCoherent, false);
       assert.deepEqual(leaked.leakingLocalAddresses, ['192.168.1.50']);
 
+      // 1b-2. ExpressVPN Lightway Packet Filter (WFP/NDIS) + Dedicated IP + Tailscale coexistence + /1 split-half default routes
+      const wifiOnlyBase = classifyNetworkAdapters(
+        [
+          {
+            Name: 'Wi-Fi',
+            InterfaceDescription: 'Intel(R) Wireless-AC 9560 160MHz',
+            InterfaceIndex: 10,
+            Status: 'Up',
+            Ipv4Addresses: ['192.168.10.42'],
+            Ipv6Addresses: ['fe80::1', '2001:db8::1234'],
+          },
+          {
+            Name: 'Local Area Connection 2',
+            InterfaceDescription: 'ExpressVPN Wintun Userspace Tunnel',
+            InterfaceIndex: 23,
+            Status: 'Disconnected',
+            Ipv4Addresses: ['169.254.10.1'],
+          },
+          {
+            Name: 'Local Area Connection',
+            InterfaceDescription: 'OpenVPN Data Channel Offload for ExpressVPN',
+            InterfaceIndex: 18,
+            Status: 'Disconnected',
+            Ipv4Addresses: ['169.254.10.2'],
+          },
+        ],
+        [{ InterfaceIndex: 10, RouteMetric: 0, InterfaceMetric: 55, DestinationPrefix: '0.0.0.0/0' }],
+        []
+      );
+      assert.equal(wifiOnlyBase.vpnAdapters.length, 0, 'Disconnected ExpressVPN adapters must not false-positive');
+      assert.equal(wifiOnlyBase.defaultRouteUsesVpn, false);
+
+      // Disconnected ExpressVPN CLI must never trigger false-positive on regular Wi-Fi
+      const evpnDisconnected = parseExpressVpnStatusOutput('Not connected\n');
+      assert.equal(evpnDisconnected.connected, false);
+      assert.equal(evpnDisconnected.state, 'disconnected');
+      const mergedDisconn = mergeExpressVpnClassification(wifiOnlyBase, evpnDisconnected);
+      assert.equal(mergedDisconn.vpnAdapters.length, 0);
+
+      // Connected ExpressVPN Lightway + Dedicated IP (with synthetic dip-00-deadbeef + ANSI escapes; Split Tunnel disabled)
+      const evpnDedicated = parseExpressVpnStatusOutput(
+        '\x1b[32mConnected to dip-00-deadbeef\x1b[0m\n\nProtocol in use: LightwayUdp\nNetwork Lock: enabled when connected\nSplit Tunnel: disabled\n'
+      );
+      assert.equal(evpnDedicated.connected, true);
+      assert.equal(evpnDedicated.state, 'connected');
+      assert.equal(evpnDedicated.dedicatedIp, true);
+      assert.equal(evpnDedicated.protocol, 'LightwayUdp');
+      assert.equal(evpnDedicated.networkLockActive, true);
+      assert.equal(evpnDedicated.splitTunnelEnabled, false);
+      assert.equal(
+        evpnDedicated.detail.includes('dip-00-deadbeef'),
+        false,
+        'ExpressVPN telemetry detail must never expose raw dip-* subscription identifier'
+      );
+
+      const mergedLightway = mergeExpressVpnClassification(wifiOnlyBase, evpnDedicated);
+      assert.equal(mergedLightway.vpnAdapters.length, 1);
+      assert.equal(mergedLightway.primaryVpnAdapter?.name, 'Wi-Fi (ExpressVPN Packet Filter)');
+      assert.equal(mergedLightway.primaryVpnAdapter?.vendorHint, 'ExpressVPN (LightwayUdp · Dedicated IP)');
+      assert.equal(mergedLightway.primaryVpnAdapter?.tunnelType, 'packet_filter');
+      assert.equal(mergedLightway.defaultRouteUsesVpn, true);
+      assert.deepEqual(mergedLightway.primaryVpnAdapter?.ipv4Addresses, ['192.168.10.42']);
+      assert.deepEqual(
+        mergedLightway.primaryVpnAdapter?.ipv6Addresses,
+        [],
+        'Packet-filter VPN adapter must not bless raw ISP IPv6 addresses as tunneled'
+      );
+
+      // Sockets on filtered carrier IPv4 are coherent; sockets on an unfiltered secondary NIC still flag leak
+      const pfCoherent = evaluateSplitTunnelCoherence(
+        mergedLightway.vpnAdapters,
+        [
+          { LocalAddress: '192.168.10.42', LocalPort: 55001, RemoteAddress: '198.51.100.10', RemotePort: 3031, State: 'Established' },
+        ],
+        mergedLightway.defaultRouteUsesVpn
+      );
+      assert.equal(pfCoherent.nodeDaemonSocketsOnVpn, true);
+      assert.equal(pfCoherent.splitTunnelCoherent, true);
+      const pfOtherNicLeak = evaluateSplitTunnelCoherence(
+        mergedLightway.vpnAdapters,
+        [
+          { LocalAddress: '192.168.99.99', LocalPort: 55002, RemoteAddress: '198.51.100.11', RemotePort: 3031, State: 'Established' },
+        ],
+        mergedLightway.defaultRouteUsesVpn
+      );
+      assert.equal(pfOtherNicLeak.splitTunnelCoherent, false);
+      assert.deepEqual(pfOtherNicLeak.leakingLocalAddresses, ['192.168.99.99']);
+
+      // Connected ExpressVPN Lightway with Split Tunnel enabled -> unverified coherence (no false-green / no false-leak)
+      const evpnSplit = parseExpressVpnStatusOutput(
+        'Connected to USA - New York\nProtocol in use: LightwayTcp\nNetwork Lock: disabled\nSplit Tunnel: enabled\n'
+      );
+      assert.equal(evpnSplit.connected, true);
+      assert.equal(evpnSplit.dedicatedIp, false);
+      assert.equal(evpnSplit.splitTunnelEnabled, true);
+      const mergedSplit = mergeExpressVpnClassification(wifiOnlyBase, evpnSplit);
+      assert.equal(mergedSplit.vpnAdapters.length, 1);
+      assert.equal(mergedSplit.defaultRouteUsesVpn, false);
+      const pfSplitCheck = evaluateSplitTunnelCoherence(
+        mergedSplit.vpnAdapters,
+        [
+          { LocalAddress: '192.168.10.42', LocalPort: 55003, RemoteAddress: '198.51.100.12', RemotePort: 3031, State: 'Established' },
+        ],
+        mergedSplit.defaultRouteUsesVpn
+      );
+      assert.equal(pfSplitCheck.nodeDaemonSocketsOnVpn, null);
+      assert.equal(pfSplitCheck.splitTunnelCoherent, null);
+
+      // Tailscale (Companion mesh, non-default route) + ExpressVPN Lightway Packet Filter coexistence
+      const tailscalePlusWifiBase = classifyNetworkAdapters(
+        [
+          { Name: 'Wi-Fi', InterfaceDescription: 'Intel Wi-Fi', InterfaceIndex: 10, Status: 'Up', Ipv4Addresses: ['192.168.10.42'] },
+          { Name: 'Tailscale', InterfaceDescription: 'Tailscale Tunnel', InterfaceIndex: 42, Status: 'Up', Ipv4Addresses: ['100.64.10.5'] },
+          { Name: 'Local Area Connection 2', InterfaceDescription: 'ExpressVPN Wintun Userspace Tunnel', InterfaceIndex: 23, Status: 'Disconnected', Ipv4Addresses: ['169.254.10.1'] },
+        ],
+        [{ InterfaceIndex: 10, RouteMetric: 0, InterfaceMetric: 55, DestinationPrefix: '0.0.0.0/0' }],
+        []
+      );
+      assert.equal(tailscalePlusWifiBase.vpnAdapters.length, 1);
+      assert.equal(tailscalePlusWifiBase.defaultRouteUsesVpn, false);
+
+      // Tailscale + ExpressVPN Lightway full-tunnel: both preserved, ExpressVPN promoted as default-route primary, zero false split_tunnel_leak
+      const mergedTsFull = mergeExpressVpnClassification(tailscalePlusWifiBase, evpnDedicated);
+      assert.equal(mergedTsFull.vpnAdapters.length, 2, 'Tailscale + ExpressVPN packet-filter must both remain in vpnAdapters');
+      assert.equal(mergedTsFull.primaryVpnAdapter?.name, 'Wi-Fi (ExpressVPN Packet Filter)');
+      assert.equal(mergedTsFull.defaultRouteUsesVpn, true);
+      assert.equal(
+        mergedTsFull.vpnAdapters.find((a) => a.name === 'Tailscale')?.vendorHint,
+        'Tailscale',
+        'Coexisting Tailscale adapter must never be mislabeled as ExpressVPN'
+      );
+      const tsFullCoherence = evaluateSplitTunnelCoherence(
+        mergedTsFull.vpnAdapters,
+        [
+          { LocalAddress: '192.168.10.42', LocalPort: 55004, RemoteAddress: '198.51.100.13', RemotePort: 3031, State: 'Established' },
+        ],
+        mergedTsFull.defaultRouteUsesVpn
+      );
+      assert.equal(tsFullCoherence.nodeDaemonSocketsOnVpn, true);
+      assert.equal(tsFullCoherence.splitTunnelCoherent, true);
+
+      // Tailscale + ExpressVPN Lightway Split Tunnel enabled: must report honest unverified (null), never false split_tunnel_leak
+      const mergedTsSplit = mergeExpressVpnClassification(tailscalePlusWifiBase, evpnSplit);
+      assert.equal(mergedTsSplit.vpnAdapters.length, 2);
+      assert.equal(mergedTsSplit.defaultRouteUsesVpn, false);
+      const tsSplitCoherence = evaluateSplitTunnelCoherence(
+        mergedTsSplit.vpnAdapters,
+        [
+          { LocalAddress: '192.168.10.42', LocalPort: 55005, RemoteAddress: '198.51.100.14', RemotePort: 3031, State: 'Established' },
+        ],
+        mergedTsSplit.defaultRouteUsesVpn
+      );
+      assert.equal(tsSplitCoherence.nodeDaemonSocketsOnVpn, null);
+      assert.equal(tsSplitCoherence.splitTunnelCoherent, null);
+      assert.deepEqual(tsSplitCoherence.leakingLocalAddresses, []);
+
+      // Unrelated Mullvad WireGuard adapter must never be mislabeled as ExpressVPN
+      const mergedWithMullvad = mergeExpressVpnClassification(classified, evpnDedicated);
+      assert.equal(
+        mergedWithMullvad.vpnAdapters.find((a) => a.name === 'Mullvad')?.vendorHint,
+        'Mullvad VPN',
+        'Mullvad adapter must never be mislabeled as ExpressVPN'
+      );
+
+      // Split-half /1 default routes (0.0.0.0/1 + 128.0.0.0/1) on Up ExpressVPN Wintun/OpenVPN adapter
+      const splitHalfClassified = classifyNetworkAdapters(
+        [
+          { Name: 'Wi-Fi', InterfaceDescription: 'Intel Wi-Fi', InterfaceIndex: 10, Status: 'Up', Ipv4Addresses: ['192.168.10.42'] },
+          { Name: 'Local Area Connection 2', InterfaceDescription: 'ExpressVPN Wintun Userspace Tunnel', InterfaceIndex: 23, Status: 'Up', Ipv4Addresses: ['10.180.0.2'] },
+        ],
+        [
+          { InterfaceIndex: 10, RouteMetric: 0, InterfaceMetric: 55, DestinationPrefix: '0.0.0.0/0' },
+          { InterfaceIndex: 23, RouteMetric: 0, InterfaceMetric: 5, DestinationPrefix: '0.0.0.0/1' },
+          { InterfaceIndex: 23, RouteMetric: 0, InterfaceMetric: 5, DestinationPrefix: '128.0.0.0/1' },
+        ],
+        []
+      );
+      assert.equal(splitHalfClassified.defaultRouteIfIndex, 23, 'Split-half 0.0.0.0/1 + 128.0.0.0/1 must override 0.0.0.0/0');
+      assert.equal(splitHalfClassified.defaultRouteUsesVpn, true);
+      const enrichedWintun = mergeExpressVpnClassification(splitHalfClassified, evpnDedicated);
+      assert.equal(enrichedWintun.primaryVpnAdapter?.interfaceIndex, 23);
+      assert.equal(enrichedWintun.primaryVpnAdapter?.tunnelType, 'wintun');
+      assert.equal(enrichedWintun.primaryVpnAdapter?.vendorHint, 'ExpressVPN (LightwayUdp · Dedicated IP)');
+
+      const evpnExe = resolveExpressVpnExecutablePath();
+      if (evpnExe !== null) {
+        assert.ok(
+          /^[A-Za-z]:\\Program Files(?: \(x86\))?\\ExpressVPN\\(?:expressvpnctl\.exe|services\\ExpressVPN\.CLI\.exe)$/i.test(
+            evpnExe
+          ),
+          `resolveExpressVpnExecutablePath must only resolve absolute Program Files binaries (got ${evpnExe})`
+        );
+      }
+
+      // 1b-3. Universal Windows VPN Coverage Matrix (40+ vendors, native RAS/PPP/IKEv2/SSTP,
+      // vendor-agnostic virtual tunnels, IPv6 /1 split-half routes, Cloudflare WARP & Mullvad CLIs,
+      // strict zero-false-positive exclusions, and fail-closed opt-in Router-Level VPN Mode)
+      const universalVpnMatrix: Array<[string, string]> = [
+        ['NordLynx', 'NordLynx Tunnel'],
+        ['ProtonVPN', 'ProtonVPN WireGuard Tunnel'],
+        ['Mullvad', 'Mullvad WireGuard'],
+        ['SurfsharkWireGuard', 'Surfshark Tunnel'],
+        ['wgpia0', 'Private Internet Access Network Adapter'],
+        ['CyberGhost', 'CyberGhost WireGuard'],
+        ['WindscribeWireguard', 'Windscribe Wintun'],
+        ['IVPN', 'IVPN WireGuard Tunnel'],
+        ['IPVanish', 'IPVanish WireGuard'],
+        ['VyprVPN', 'VyprVPN Adapter'],
+        ['TunnelBear', 'TunnelBear WireGuard'],
+        ['Hide.me', 'Hide.me VPN Tunnel'],
+        ['MozillaVPN', 'Mozilla VPN WireGuard'],
+        ['AirVPN', 'AirVPN WireGuard'],
+        ['Astrill', 'Astrill OpenVPN Adapter'],
+        ['AdGuard VPN', 'AdGuard VPN Wintun'],
+        ['CloudflareWARP', 'Cloudflare WARP Wintun'],
+        ['Hotspot Shield', 'Hotspot Shield Hydra VPN'],
+        ['PrivateVPN', 'PrivateVPN TAP'],
+        ['PureVPN', 'PureVPN WireGuard'],
+        ['TorGuard', 'TorGuard WireGuard'],
+        ['Bitdefender VPN', 'Bitdefender VPN Tunnel'],
+        ['Norton VPN', 'Norton Secure VPN'],
+        ['Avast SecureLine', 'Avast SecureLine VPN'],
+        ['AVG Secure VPN', 'AVG Secure VPN'],
+        ['McAfee Safe Connect', 'McAfee VPN'],
+        ['Kaspersky VPN', 'Kaspersky Secure Connection'],
+        ['AmneziaWG', 'AmneziaWG Tunnel'],
+        ['VPN - VPN Client', 'VPN Client Adapter - VPN'],
+        ['OpenConnect', 'OpenConnect Wintun'],
+        ['Tailscale', 'Tailscale Tunnel'],
+        ['ZeroTier One', 'ZeroTier Virtual Port'],
+        ['wt0', 'NetBird WireGuard'],
+        ['Twingate', 'Twingate Wintun Adapter'],
+        ['nebula1', 'Nebula Overlay Tunnel'],
+        ['Cisco AnyConnect', 'Cisco AnyConnect Secure Mobility Client Virtual Miniport Adapter'],
+        ['Cisco Secure Client', 'Cisco Secure Client Virtual Adapter'],
+        ['Ethernet 5', 'PANGP Virtual Ethernet Adapter Secure'],
+        ['fortissl', 'Fortinet SSL VPN Virtual Ethernet Adapter'],
+        ['Pulse Secure', 'Ivanti Virtual Adapter'],
+        ['Check Point VPN', 'Check Point Virtual Network Adapter'],
+        ['Sophos Connect', 'Sophos SSL VPN Adapter'],
+        ['SonicWall', 'SonicWall NetExtender Adapter'],
+        ['Zscaler', 'Zscaler Client Connector Wintun'],
+        ['AWS Client VPN', 'AWS Client VPN Adapter'],
+        ['Azure VPN', 'Azure VPN Client'],
+        ['WAN Miniport (IKEv2)', 'WAN Miniport (IKEv2)'],
+      ];
+      for (const [name, desc] of universalVpnMatrix) {
+        assert.equal(isExcludedVirtualAdapter(name, desc), false, `Universal VPN "${name}" must not be excluded`);
+        assert.notEqual(matchVpnVendor(name, desc), null, `Universal VPN "${name}" / "${desc}" must match`);
+      }
+
+      // Expanded strict anti-false-positive virtual / non-VPN exclusions
+      const expandedExclusions: Array<[string, string]> = [
+        ['Default Switch', 'Hyper-V Virtual Switch'],
+        ['Microsoft IP-HTTPS Platform Adapter', 'IP-HTTPS Interface'],
+        ['VirtualBox Host-Only Ethernet Adapter #2', 'Host-Only Network'],
+        ['QEMU VirtIO', 'Red Hat VirtIO Ethernet Adapter'],
+        ['Parallels Network', 'Parallels Virtual Ethernet Adapter'],
+        ['Windows Sandbox', 'vEthernet (Windows Sandbox)'],
+        ['RAS Async Adapter', 'RAS Async Adapter'],
+        ['Local Area Connection* 10', 'Microsoft Wi-Fi Direct Virtual Adapter'],
+        ['WAN Miniport (IP)', 'WAN Miniport (IP)'],
+        ['WAN Miniport (PPPOE)', 'WAN Miniport (PPPOE)'],
+      ];
+      for (const [name, desc] of expandedExclusions) {
+        assert.equal(isExcludedVirtualAdapter(name, desc), true, `Non-VPN "${name}" must be excluded`);
+        assert.equal(matchVpnVendor(name, desc), null, `Non-VPN "${name}" must never match as VPN`);
+      }
+
+      // Windows built-in RAS / PPP / IKEv2 / SSTP VPN omitted from Get-NetAdapter, present via Get-NetIPInterface + Get-VpnConnection
+      const rasViaIpIface = classifyNetworkAdapters(
+        [
+          {
+            Name: 'Ethernet',
+            InterfaceDescription: 'Intel(R) Ethernet Controller I225-V',
+            InterfaceIndex: 12,
+            InterfaceType: 6,
+            HardwareInterface: true,
+            Status: 'Up',
+            Ipv4Addresses: ['192.168.10.20'],
+          },
+        ],
+        [
+          { InterfaceIndex: 12, RouteMetric: 25, InterfaceMetric: 25, DestinationPrefix: '0.0.0.0/0' },
+          { InterfaceIndex: 55, RouteMetric: 0, InterfaceMetric: 5, DestinationPrefix: '0.0.0.0/0' },
+        ],
+        [{ Name: 'Home IKEv2 VPN', ConnectionStatus: 'Connected', TunnelType: 'Ikev2' }],
+        null,
+        [
+          {
+            InterfaceAlias: 'Home IKEv2 VPN',
+            InterfaceIndex: 55,
+            AddressFamily: 'IPv4',
+            ConnectionState: 'Connected',
+            Ipv4Addresses: ['10.200.0.4'],
+          },
+          {
+            InterfaceAlias: 'Home IKEv2 VPN',
+            InterfaceIndex: 55,
+            AddressFamily: 'IPv6',
+            ConnectionState: 'Connected',
+            Ipv6Addresses: ['fd00:200::4'],
+          },
+          // Disconnected IP interface must be ignored
+          {
+            InterfaceAlias: 'Old SSTP VPN',
+            InterfaceIndex: 56,
+            AddressFamily: 'IPv4',
+            ConnectionState: 'Disconnected',
+            Ipv4Addresses: ['10.201.0.2'],
+          },
+        ]
+      );
+      assert.equal(rasViaIpIface.vpnAdapters.length, 1);
+      assert.equal(rasViaIpIface.primaryVpnAdapter?.name, 'Home IKEv2 VPN');
+      assert.equal(rasViaIpIface.primaryVpnAdapter?.tunnelType, 'ras_vpn');
+      assert.equal(rasViaIpIface.defaultRouteUsesVpn, true);
+      assert.deepEqual(rasViaIpIface.primaryVpnAdapter?.ipv4Addresses, ['10.200.0.4']);
+      assert.deepEqual(rasViaIpIface.primaryVpnAdapter?.ipv6Addresses, ['fd00:200::4']);
+
+      // Windows built-in RAS VPN omitted from BOTH Get-NetAdapter & Get-NetIPInterface -> synthesized via Get-VpnConnection + os.networkInterfaces() fallback
+      const rasViaOsFallback = classifyNetworkAdapters(
+        [
+          {
+            Name: 'Wi-Fi',
+            InterfaceDescription: 'Intel Wi-Fi 6E',
+            InterfaceIndex: 10,
+            InterfaceType: 71,
+            HardwareInterface: true,
+            Status: 'Up',
+            Ipv4Addresses: ['192.168.10.21'],
+          },
+        ],
+        [{ InterfaceIndex: 10, RouteMetric: 0, InterfaceMetric: 45, DestinationPrefix: '0.0.0.0/0' }],
+        [
+          { Name: 'Office SSTP', ConnectionStatus: 'Connected', TunnelType: 'Sstp' },
+          { Name: 'Idle L2TP', ConnectionStatus: 'Disconnected', TunnelType: 'L2tp' },
+        ],
+        null,
+        [],
+        {
+          'Office SSTP': [
+            {
+              address: '10.210.1.8',
+              netmask: '255.255.255.255',
+              family: 'IPv4',
+              mac: '00:00:00:00:00:00',
+              internal: false,
+              cidr: '10.210.1.8/32',
+            },
+          ],
+        }
+      );
+      assert.equal(rasViaOsFallback.vpnAdapters.length, 1);
+      assert.equal(rasViaOsFallback.primaryVpnAdapter?.name, 'Office SSTP');
+      assert.equal(rasViaOsFallback.primaryVpnAdapter?.vendorHint, 'Windows VPN (Sstp)');
+      assert.deepEqual(rasViaOsFallback.primaryVpnAdapter?.ipv4Addresses, ['10.210.1.8']);
+
+      // Vendor-agnostic virtual tunnel detection (IF_TYPE_PPP 23, IF_TYPE_PROP_VIRTUAL 53, IF_TYPE_TUNNEL 131)
+      // vs strict rejection of hardware NICs, APIPA-only virtual NICs, and excluded virtual switches
+      assert.equal(isNonApipaRoutableIp('10.77.0.2'), true);
+      assert.equal(isNonApipaRoutableIp('fd12:3456::2'), true);
+      assert.equal(isNonApipaRoutableIp('169.254.10.1'), false);
+      assert.equal(isNonApipaRoutableIp('127.0.0.1'), false);
+      assert.equal(isNonApipaRoutableIp('fe80::1'), false);
+      assert.equal(
+        matchGenericVirtualTunnelAdapter(
+          { Name: 'No-VPN Ethernet', InterfaceDescription: 'Intel I225-V', InterfaceType: 53, HardwareInterface: true },
+          ['192.168.10.5'],
+          []
+        ),
+        null,
+        'HardwareInterface:true must never match generic virtual tunnel'
+      );
+      assert.equal(
+        matchGenericVirtualTunnelAdapter(
+          { Name: 'UnknownVirt0', InterfaceDescription: 'Acme Driver', InterfaceType: 53, HardwareInterface: false },
+          ['169.254.42.10'],
+          ['fe80::1']
+        ),
+        null,
+        'APIPA/link-local-only virtual adapter must never match generic virtual tunnel'
+      );
+      assert.equal(
+        matchGenericVirtualTunnelAdapter(
+          { Name: 'RAS Async Adapter', InterfaceDescription: 'RAS Async Adapter', InterfaceType: 23, HardwareInterface: false },
+          ['10.10.10.1'],
+          []
+        ),
+        null,
+        'RAS Async Adapter (type 23) must stay excluded'
+      );
+
+      const unknownVendorClassified = classifyNetworkAdapters(
+        [
+          {
+            Name: 'Ethernet',
+            InterfaceDescription: 'Realtek PCIe 2.5GbE Family Controller',
+            InterfaceIndex: 12,
+            InterfaceType: 6,
+            HardwareInterface: true,
+            Status: 'Up',
+            Ipv4Addresses: ['192.168.10.25'],
+          },
+          {
+            Name: 'No-VPN Wi-Fi',
+            InterfaceDescription: 'Intel Wi-Fi 6E AX211',
+            InterfaceIndex: 13,
+            InterfaceType: 71,
+            HardwareInterface: true,
+            Status: 'Up',
+            Ipv4Addresses: ['192.168.10.26'],
+          },
+          {
+            Name: 'AcmeStealth0',
+            InterfaceDescription: 'Acme Custom Kernel Virtual Interface',
+            InterfaceIndex: 70,
+            InterfaceType: 53,
+            HardwareInterface: false,
+            Status: 'Up',
+            Ipv4Addresses: ['10.88.7.2'],
+          },
+          {
+            Name: 'CustomPpp0',
+            InterfaceDescription: 'Custom Dialer Interface',
+            InterfaceIndex: 71,
+            InterfaceType: 23,
+            HardwareInterface: false,
+            Status: 'Up',
+            Ipv4Addresses: ['10.89.1.9'],
+          },
+          {
+            Name: 'CustomIpTun0',
+            InterfaceDescription: 'Custom Encap Driver',
+            InterfaceIndex: 72,
+            InterfaceType: 131,
+            HardwareInterface: false,
+            Status: 'Up',
+            Ipv6Addresses: ['fd77:1234::9'],
+          },
+          {
+            Name: 'IdleVirtualApipa',
+            InterfaceDescription: 'Unused Virtual Miniport',
+            InterfaceIndex: 73,
+            InterfaceType: 53,
+            HardwareInterface: false,
+            Status: 'Up',
+            Ipv4Addresses: ['169.254.22.5'],
+          },
+        ],
+        [
+          { InterfaceIndex: 12, RouteMetric: 25, InterfaceMetric: 25, DestinationPrefix: '0.0.0.0/0' },
+          { InterfaceIndex: 70, RouteMetric: 0, InterfaceMetric: 5, DestinationPrefix: '0.0.0.0/0' },
+        ],
+        []
+      );
+      assert.equal(unknownVendorClassified.vpnAdapters.length, 3, 'Generic types 53, 23, 131 with routable IPs must match');
+      assert.equal(unknownVendorClassified.primaryVpnAdapter?.name, 'AcmeStealth0');
+      assert.equal(unknownVendorClassified.defaultRouteUsesVpn, true);
+      assert.equal(
+        unknownVendorClassified.vpnAdapters.some((a) => a.name === 'IdleVirtualApipa' || a.name === 'No-VPN Wi-Fi'),
+        false,
+        'APIPA virtual adapters and physical Wi-Fi renamed No-VPN must never false-positive'
+      );
+
+      // IPv6 split-half default routes (::/1 + 8000::/1) override ::/0 on IPv6-only tunnel
+      const ipv6SplitHalf = classifyNetworkAdapters(
+        [
+          { Name: 'Ethernet', InterfaceDescription: 'Intel Ethernet', InterfaceIndex: 12, InterfaceType: 6, HardwareInterface: true, Status: 'Up', Ipv6Addresses: ['2001:db8::10'] },
+          { Name: 'wg-v6', InterfaceDescription: 'WireGuard Tunnel', InterfaceIndex: 80, InterfaceType: 53, HardwareInterface: false, Status: 'Up', Ipv6Addresses: ['fd00:wg::2'] },
+        ],
+        [
+          { InterfaceIndex: 12, RouteMetric: 25, InterfaceMetric: 25, DestinationPrefix: '::/0' },
+          { InterfaceIndex: 80, RouteMetric: 0, InterfaceMetric: 5, DestinationPrefix: '::/1' },
+          { InterfaceIndex: 80, RouteMetric: 0, InterfaceMetric: 5, DestinationPrefix: '8000::/1' },
+        ],
+        []
+      );
+      assert.equal(ipv6SplitHalf.defaultRouteIfIndex, 80, 'IPv6 ::/1 + 8000::/1 split-half must override ::/0');
+      assert.equal(ipv6SplitHalf.defaultRouteUsesVpn, true);
+
+      // Cloudflare WARP CLI parser & enrichment: full tunnel vs local Proxy-only mode vs disconnected
+      const warpConnected = parseCloudflareWarpStatusOutput('Status update: Connected\nSuccess\n');
+      assert.equal(warpConnected.connected, true);
+      assert.equal(warpConnected.state, 'connected');
+      assert.equal(warpConnected.proxyOnlyMode, false);
+
+      const warpProxyOnly = parseCloudflareWarpStatusOutput('Status update: Connected\nMode: Proxy\n');
+      assert.equal(warpProxyOnly.connected, false, 'WARP local Proxy-only mode must NEVER claim host-wide VPN protection');
+      assert.equal(warpProxyOnly.proxyOnlyMode, true);
+      assert.equal(warpProxyOnly.state, 'connected');
+
+      const warpDnsOnlyDoh = parseCloudflareWarpStatusOutput('Status update: Connected\nMode: DoH\n');
+      assert.equal(warpDnsOnlyDoh.connected, false, 'WARP DNS-only (DoH) mode must NEVER claim host-wide VPN protection');
+      assert.equal(warpDnsOnlyDoh.state, 'connected');
+      const warpDnsOnly1111 = parseCloudflareWarpStatusOutput('Status update: Connected\n1.1.1.1 (DNS only)\n');
+      assert.equal(warpDnsOnly1111.connected, false, 'WARP 1.1.1.1 (DNS only) mode must NEVER claim host-wide VPN protection');
+
+      // Verify Windows 11 PowerShell probe reads $_.InterfaceType (not $_.ifType alone, which is $null on Win11 Get-NetAdapter)
+      const vpnGuardSource = fs.readFileSync(path.join(repoRoot, 'src/server/vpnNetworkGuard.ts'), 'utf8');
+      assert.ok(
+        vpnGuardSource.includes('$null -ne $_.InterfaceType') && vpnGuardSource.includes('[int]$_.InterfaceType'),
+        'vpnNetworkGuard.ts PowerShell probe must read $_.InterfaceType before falling back to $_.ifType'
+      );
+
+      const warpDisconnected = parseCloudflareWarpStatusOutput('Status update: Disconnected\nReason: Manual\n');
+      assert.equal(warpDisconnected.connected, false);
+      assert.equal(warpDisconnected.state, 'disconnected');
+
+      const warpBase = classifyNetworkAdapters(
+        [
+          { Name: 'CloudflareWARP', InterfaceDescription: 'Cloudflare WARP Wintun', InterfaceIndex: 61, InterfaceType: 53, HardwareInterface: false, Status: 'Up', Ipv4Addresses: ['172.16.0.2'] },
+        ],
+        [{ InterfaceIndex: 61, RouteMetric: 0, InterfaceMetric: 5, DestinationPrefix: '0.0.0.0/0' }],
+        []
+      );
+      const warpMerged = mergeCloudflareWarpClassification(warpBase, warpConnected);
+      assert.equal(warpMerged.primaryVpnAdapter?.vendorHint, 'Cloudflare WARP (Verified)');
+      // Proxy-only mode must NOT synthesize a VPN tunnel on plain Wi-Fi
+      const warpProxyOnWifi = mergeCloudflareWarpClassification(wifiOnlyBase, warpProxyOnly);
+      assert.equal(warpProxyOnWifi.vpnAdapters.length, 0);
+      const warpExe = resolveCloudflareWarpExecutablePath();
+      if (warpExe !== null) {
+        assert.ok(/^[A-Za-z]:\\Program Files(?: \(x86\))?\\Cloudflare\\Cloudflare WARP\\warp-cli\.exe$/i.test(warpExe));
+      }
+
+      // Mullvad CLI parser & enrichment: Connected vs Blocked vs Disconnected
+      const mullvadConnected = parseMullvadStatusOutput('Connected\nRelay: synthetic-wg-001 (WireGuard)\n');
+      assert.equal(mullvadConnected.connected, true);
+      assert.equal(mullvadConnected.state, 'connected');
+      assert.equal(mullvadConnected.protocol, 'WireGuard');
+      const mullvadBlocked = parseMullvadStatusOutput('Blocked: Failure to establish tunnel\n');
+      assert.equal(mullvadBlocked.connected, false);
+      assert.equal(mullvadBlocked.state, 'blocked');
+      const mullvadDisconn = parseMullvadStatusOutput('Disconnected\n');
+      assert.equal(mullvadDisconn.connected, false);
+      assert.equal(mullvadDisconn.state, 'disconnected');
+      const mullvadEnriched = mergeMullvadClassification(classified, mullvadConnected);
+      assert.equal(mullvadEnriched.primaryVpnAdapter?.vendorHint, 'Mullvad VPN (WireGuard)');
+      const mullvadExe = resolveMullvadExecutablePath();
+      if (mullvadExe !== null) {
+        assert.ok(/^[A-Za-z]:\\Program Files(?: \(x86\))?\\Mullvad VPN\\(?:resources\\)?mullvad\.exe$/i.test(mullvadExe));
+      }
+
+      // Opt-in Router-Level VPN Mode (GL.iNet / pfSense / ExpressVPN Aircove): strictly fail-closed!
+      assert.equal(
+        evaluateRouterVpnMatch({ routerVpnMode: false, expectedRouterVpnEgressIp: '198.51.100.77' }, '198.51.100.77').verified,
+        false,
+        'Router-Level VPN Mode OFF must never trigger'
+      );
+      assert.equal(
+        evaluateRouterVpnMatch({ routerVpnMode: true, expectedRouterVpnEgressIp: null }, '198.51.100.77').verified,
+        false,
+        'Router-Level VPN Mode without expected IP must fail-closed'
+      );
+      assert.equal(
+        evaluateRouterVpnMatch({ routerVpnMode: true, expectedRouterVpnEgressIp: '198.51.100.77' }, null).verified,
+        false,
+        'Router-Level VPN Mode without live measured IP must fail-closed'
+      );
+      assert.equal(
+        evaluateRouterVpnMatch({ routerVpnMode: true, expectedRouterVpnEgressIp: '198.51.100.77' }, '203.0.113.9').verified,
+        false,
+        'Router-Level VPN Mode with mismatched ISP egress IP must fail-closed'
+      );
+      assert.equal(
+        evaluateRouterVpnMatch({ routerVpnMode: true, expectedRouterVpnEgressIp: '198.51.100.77' }, '198.51.100.77').verified,
+        true,
+        'Router-Level VPN Mode with exact expected egress IP match must verify'
+      );
+
+      const routerMatched = mergeRouterVpnClassification(
+        wifiOnlyBase,
+        { routerVpnMode: true, expectedRouterVpnEgressIp: '198.51.100.77' },
+        '198.51.100.77'
+      );
+      assert.equal(routerMatched.vpnAdapters.length, 1);
+      assert.equal(routerMatched.primaryVpnAdapter?.tunnelType, 'router_vpn');
+      assert.equal(routerMatched.defaultRouteUsesVpn, true);
+
+      const routerDropped = mergeRouterVpnClassification(
+        wifiOnlyBase,
+        { routerVpnMode: true, expectedRouterVpnEgressIp: '198.51.100.77' },
+        '203.0.113.9'
+      );
+      assert.equal(routerDropped.vpnAdapters.length, 0, 'Dropped router VPN (mismatched IP) must report not_detected');
+
+      // Persisted Router-Level VPN config round-trip & invalid IP rejection
+      const persistedRouterCfg = parsePersistedVpnGuardConfig({
+        requireVpnForStaking: true,
+        routerVpnMode: true,
+        expectedRouterVpnEgressIp: '198.51.100.77',
+      });
+      assert.equal(persistedRouterCfg?.routerVpnMode, true);
+      assert.equal(persistedRouterCfg?.expectedRouterVpnEgressIp, '198.51.100.77');
+      const persistedBadIpCfg = parsePersistedVpnGuardConfig({
+        routerVpnMode: true,
+        expectedRouterVpnEgressIp: 'not-a-valid-ip',
+      });
+      assert.equal(persistedBadIpCfg?.expectedRouterVpnEgressIp, null);
+
       // 1c. 3-sample hysteresis + staking pause latch + manual resume
       const strictCfg: VpnNetworkGuardConfig = {
         requireVpnForStaking: true,
@@ -911,6 +1527,62 @@ async function runPcVpnProtectionSuite(): Promise<void> {
       );
       assert.equal(dnsDohProtected.dohEnabled, true);
       assert.equal(dnsDohProtected.dnsLeakRisk, false);
+
+      // 1e-2. Kernel packet-filter VPN DNS interception helper (strict fail-closed criteria)
+      assert.equal(
+        evaluateKernelVpnDnsInterception(true, mergedLightway.vpnAdapters, evpnDedicated),
+        true,
+        'Full-tunnel packet_filter + ExpressVPN Network Lock ON + Split Tunnel OFF + dnsLeakRisk must set kernelVpnDnsIntercepted=true'
+      );
+      assert.equal(
+        evaluateKernelVpnDnsInterception(false, mergedLightway.vpnAdapters, evpnDedicated),
+        false,
+        'dnsLeakRisk=false must return kernelVpnDnsIntercepted=false'
+      );
+      assert.equal(
+        evaluateKernelVpnDnsInterception(true, mergedSplit.vpnAdapters, evpnSplit),
+        false,
+        'Split Tunnel ON must return kernelVpnDnsIntercepted=false'
+      );
+      assert.equal(
+        evaluateKernelVpnDnsInterception(true, mergedLightway.vpnAdapters, {
+          ...evpnDedicated,
+          splitTunnelEnabled: null,
+        }),
+        false,
+        'Unknown Split Tunnel state must fail closed (false)'
+      );
+      assert.equal(
+        evaluateKernelVpnDnsInterception(true, mergedLightway.vpnAdapters, {
+          ...evpnDedicated,
+          networkLockActive: false,
+        }),
+        false,
+        'Network Lock OFF must return kernelVpnDnsIntercepted=false'
+      );
+      assert.equal(
+        evaluateKernelVpnDnsInterception(true, mergedLightway.vpnAdapters, {
+          ...evpnDedicated,
+          networkLockActive: null,
+        }),
+        false,
+        'Unknown Network Lock state must fail closed (false)'
+      );
+      assert.equal(
+        evaluateKernelVpnDnsInterception(true, mergedLightway.vpnAdapters, evpnDisconnected),
+        false,
+        'Disconnected ExpressVPN must return kernelVpnDnsIntercepted=false'
+      );
+      assert.equal(
+        evaluateKernelVpnDnsInterception(true, classified.vpnAdapters, evpnDedicated),
+        false,
+        'Non-packet_filter VPN adapter list must return kernelVpnDnsIntercepted=false'
+      );
+      assert.equal(
+        evaluateKernelVpnDnsInterception(true, mergedLightway.vpnAdapters, null),
+        false,
+        'Null ExpressVPN telemetry must fail closed (false)'
+      );
 
       // 1f. ML-PoolOps-VPN-KillSwitch firewall rule parser
       assert.equal(VPN_KILLSWITCH_FIREWALL_GROUP, 'ML-PoolOps-VPN-KillSwitch');
@@ -2603,6 +3275,33 @@ async function runPcVpnProtectionSuite(): Promise<void> {
         });
         assert.equal(vpnCfgRes.status, 200);
 
+        const vpnRouterBadIpRes = await rawHttpRequest({
+          port,
+          method: 'POST',
+          path: '/api/vpn-guard/config',
+          headers: authHeaders,
+          body: JSON.stringify({ routerVpnMode: true, expectedRouterVpnEgressIp: 'invalid-ip-string' }),
+        });
+        assert.equal(vpnRouterBadIpRes.status, 400);
+
+        const vpnRouterOkRes = await rawHttpRequest({
+          port,
+          method: 'POST',
+          path: '/api/vpn-guard/config',
+          headers: authHeaders,
+          body: JSON.stringify({ routerVpnMode: true, expectedRouterVpnEgressIp: '198.51.100.77' }),
+        });
+        assert.equal(vpnRouterOkRes.status, 200);
+
+        const vpnRouterResetRes = await rawHttpRequest({
+          port,
+          method: 'POST',
+          path: '/api/vpn-guard/config',
+          headers: authHeaders,
+          body: JSON.stringify({ routerVpnMode: false, expectedRouterVpnEgressIp: null }),
+        });
+        assert.equal(vpnRouterResetRes.status, 200);
+
         const vpnResumeNoConfirm = await rawHttpRequest({
           port,
           method: 'POST',
@@ -3623,7 +4322,18 @@ async function runPcVpnProtectionSuite(): Promise<void> {
         assert.equal(tsStopped.active, false);
         assert.equal(tsStopped.online, false);
 
-        return 'Verified loopback-only proxy validation, live RFC 1928 SOCKS5h ATYP=0x03 handshake + Content-Length/chunked/3xx-block, fail-closed + local loopback bypass, WireGuard dump parsing (zero key leaks & >180s stale detection), and Tailscale exit-node status parsing.';
+        // 10e. ExpressVPN CLI status parsing (Connecting / Empty / Unrecognized error / ANSI stripping)
+        const evpnConn = parseExpressVpnStatusOutput('Connecting...\n');
+        assert.equal(evpnConn.connected, false);
+        assert.equal(evpnConn.state, 'connecting');
+        const evpnEmpty = parseExpressVpnStatusOutput('');
+        assert.equal(evpnEmpty.connected, false);
+        assert.equal(evpnEmpty.state, 'unavailable');
+        const evpnErrOut = parseExpressVpnStatusOutput('Error: daemon socket unreachable\n');
+        assert.equal(evpnErrOut.connected, false);
+        assert.equal(evpnErrOut.state, 'unavailable');
+
+        return 'Verified loopback-only proxy validation, live RFC 1928 SOCKS5h ATYP=0x03 handshake + Content-Length/chunked/3xx-block, fail-closed + local loopback bypass, WireGuard dump parsing (zero key leaks & >180s stale detection), Tailscale exit-node status parsing, and ExpressVPN CLI status parsing.';
       }
     );
 

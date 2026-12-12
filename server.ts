@@ -2,6 +2,7 @@ import 'dotenv/config';
 import crypto from 'crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import http from 'http';
+import net from 'net';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
@@ -1585,6 +1586,7 @@ async function startServer() {
       'egressIpProbeEnabled',
       'killSwitchPolicyInstalled',
       'manualResumeRequired',
+      'routerVpnMode',
     ] as const;
     for (const key of boolKeys) {
       if (body[key] !== undefined) {
@@ -1613,6 +1615,24 @@ async function startServer() {
         return;
       }
       partial.dropHysteresisSamples = Math.round(n);
+    }
+    if (body.expectedRouterVpnEgressIp !== undefined) {
+      if (body.expectedRouterVpnEgressIp === null) {
+        partial.expectedRouterVpnEgressIp = null;
+      } else if (typeof body.expectedRouterVpnEgressIp === 'string') {
+        const cleanIp = body.expectedRouterVpnEgressIp.trim().slice(0, 64);
+        if (!cleanIp) {
+          partial.expectedRouterVpnEgressIp = null;
+        } else if (net.isIP(cleanIp) === 0) {
+          res.status(400).json({ error: 'expectedRouterVpnEgressIp must be a valid IPv4 or IPv6 address (or null).' });
+          return;
+        } else {
+          partial.expectedRouterVpnEgressIp = cleanIp;
+        }
+      } else {
+        res.status(400).json({ error: 'expectedRouterVpnEgressIp must be a string or null.' });
+        return;
+      }
     }
     res.json(engine.updateVpnGuardConfig(partial));
   });

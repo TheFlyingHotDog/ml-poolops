@@ -1,9 +1,13 @@
 import { execFile } from 'child_process';
 import fs from 'fs';
 import net from 'net';
+import os from 'os';
 import path from 'path';
 import type {
   AuditLogEntry,
+  CloudflareWarpTelemetryStatus,
+  ExpressVpnTelemetryStatus,
+  MullvadTelemetryStatus,
   TailscaleExitNodeStatus,
   VpnAdapterInfo,
   VpnLeakDiagnostics,
@@ -45,9 +49,24 @@ type LogCallback = (
 export interface RawNetAdapterInput {
   Name?: string;
   InterfaceDescription?: string;
+  DriverDescription?: string;
   ifIndex?: number;
   InterfaceIndex?: number;
+  InterfaceType?: number | string;
+  HardwareInterface?: boolean;
+  Virtual?: boolean;
   Status?: string;
+  Ipv4Addresses?: string[] | string;
+  Ipv6Addresses?: string[] | string;
+}
+
+export interface RawIpInterfaceInput {
+  InterfaceAlias?: string;
+  InterfaceIndex?: number;
+  ifIndex?: number;
+  AddressFamily?: number | string;
+  ConnectionState?: string;
+  NlMtu?: number;
   Ipv4Addresses?: string[] | string;
   Ipv6Addresses?: string[] | string;
 }
@@ -159,30 +178,39 @@ export interface VpnNetworkGuardOptions {
 const EXCLUDED_VIRTUAL_ADAPTER_PATTERNS: RegExp[] = [
   /\bhyper-v\b/i,
   /\bvethernet\b/i,
+  /\bdefault\s+switch\b/i,
+  /\bvirtual\s+switch\b/i,
   /\bwsl\d*\b/i,
   /\bdocker/i,
   /\bvmware\b/i,
   /\bvmnet\d*\b/i,
   /\bvirtualbox\b/i,
   /\bvbox(?:net\d*)?\b/i,
+  /\bhost-only\b/i,
+  /\b(?:qemu|kvm|virtio|parallels)\b/i,
+  /\bwindows\s+sandbox\b/i,
   /\bloopback\b/i,
   /\bbluetooth\b/i,
   /\bteredo\b/i,
   /\bisatap\b/i,
   /\b6to4\b/i,
+  /\bip-?https\b/i,
   /\bkm-test\b/i,
   /\bnpcap\b/i,
   /\bmicrosoft kernel debug\b/i,
-  /\bmicrosoft wi-fi direct\b/i,
+  /\bmicrosoft wi-?fi direct\b/i,
+  /\bwi-?fi\s+direct\b/i,
+  /\bras\s+async\s+adapter\b/i,
   /\bwan miniport\s*\((?:ip|ipv6|network monitor|pppoe)\)/i,
 ];
 
-// Known VPN tunnel drivers, vendors, and Windows RAS VPN miniports
+// Known VPN tunnel drivers, vendors, protocols, and Windows RAS VPN miniports
 const VPN_MATCH_RULES: Array<{
   pattern: RegExp;
   vendorHint: string;
   tunnelType: NonNullable<VpnAdapterInfo['tunnelType']>;
 }> = [
+  // Consumer & Privacy VPNs
   { pattern: /\bnordlynx\b/i, vendorHint: 'NordVPN (NordLynx)', tunnelType: 'wireguard' },
   { pattern: /\bnordvpn\b/i, vendorHint: 'NordVPN', tunnelType: 'openvpn' },
   { pattern: /\bmullvad\b/i, vendorHint: 'Mullvad VPN', tunnelType: 'wireguard' },
@@ -190,16 +218,82 @@ const VPN_MATCH_RULES: Array<{
   { pattern: /\blightway\b/i, vendorHint: 'ExpressVPN (Lightway)', tunnelType: 'wintun' },
   { pattern: /\bexpressvpn\b/i, vendorHint: 'ExpressVPN', tunnelType: 'wintun' },
   { pattern: /\bsurfshark\b/i, vendorHint: 'Surfshark', tunnelType: 'wireguard' },
-  { pattern: /\bivpn\b/i, vendorHint: 'IVPN', tunnelType: 'wireguard' },
+  {
+    pattern: /\bprivate\s+internet\s+access\b|\bwgpia\d*\b|\bpia(?:\s+vpn|\s+network|\s+wintun|\s+wireguard)\b/i,
+    vendorHint: 'Private Internet Access',
+    tunnelType: 'wireguard',
+  },
+  { pattern: /\bcyberghost\b/i, vendorHint: 'CyberGhost VPN', tunnelType: 'wireguard' },
   { pattern: /\bwindscribe\b/i, vendorHint: 'Windscribe', tunnelType: 'wireguard' },
+  { pattern: /\bivpn\b/i, vendorHint: 'IVPN', tunnelType: 'wireguard' },
+  { pattern: /\bipvanish\b/i, vendorHint: 'IPVanish', tunnelType: 'wireguard' },
+  { pattern: /\bvyprvpn\b|\bchameleon\s+vpn\b/i, vendorHint: 'VyprVPN', tunnelType: 'openvpn' },
+  { pattern: /\btunnelbear\b/i, vendorHint: 'TunnelBear', tunnelType: 'wireguard' },
+  { pattern: /\bhide\.me\b|\bhideme\b/i, vendorHint: 'Hide.me VPN', tunnelType: 'wireguard' },
+  { pattern: /\bmozilla\s*vpn\b/i, vendorHint: 'Mozilla VPN', tunnelType: 'wireguard' },
+  { pattern: /\bairvpn\b|\beddie\s*vpn\b/i, vendorHint: 'AirVPN', tunnelType: 'wireguard' },
+  { pattern: /\bastrill\b/i, vendorHint: 'Astrill VPN', tunnelType: 'openvpn' },
+  { pattern: /\badguard\s*vpn\b/i, vendorHint: 'AdGuard VPN', tunnelType: 'wintun' },
+  { pattern: /\bcloudflare\s*warp\b|\bcloudflarewarp\b/i, vendorHint: 'Cloudflare WARP', tunnelType: 'wireguard' },
+  { pattern: /\bhotspot\s*shield\b|\bhydra\s*vpn\b|\bpango\s*vpn\b/i, vendorHint: 'Hotspot Shield', tunnelType: 'wintun' },
+  { pattern: /\bprivatevpn\b/i, vendorHint: 'PrivateVPN', tunnelType: 'openvpn' },
+  { pattern: /\bpurevpn\b/i, vendorHint: 'PureVPN', tunnelType: 'wireguard' },
+  { pattern: /\batlas\s*vpn\b/i, vendorHint: 'Atlas VPN', tunnelType: 'wireguard' },
+  { pattern: /\btorguard\b/i, vendorHint: 'TorGuard VPN', tunnelType: 'wireguard' },
+  { pattern: /\bperfect\s*privacy\b/i, vendorHint: 'Perfect Privacy', tunnelType: 'openvpn' },
+  { pattern: /\bovpn\b/i, vendorHint: 'OVPN', tunnelType: 'wireguard' },
+  { pattern: /\bcactusvpn\b/i, vendorHint: 'CactusVPN', tunnelType: 'openvpn' },
+  { pattern: /\bstrongvpn\b/i, vendorHint: 'StrongVPN', tunnelType: 'wireguard' },
+  { pattern: /\bprivadovpn\b/i, vendorHint: 'PrivadoVPN', tunnelType: 'wireguard' },
+  { pattern: /\bhma(?:\s+vpn|\s+pro\s+vpn)\b|\bhidemyass\b/i, vendorHint: 'HMA VPN', tunnelType: 'openvpn' },
+  // Antivirus / Security-Suite VPNs
+  { pattern: /\bbitdefender\s*vpn\b/i, vendorHint: 'Bitdefender VPN', tunnelType: 'wintun' },
+  { pattern: /\bnorton\s*(?:secure\s*)?vpn\b/i, vendorHint: 'Norton VPN', tunnelType: 'wireguard' },
+  { pattern: /\bavast\s*(?:secureline\s*)?vpn\b|\bsecureline\b/i, vendorHint: 'Avast SecureLine VPN', tunnelType: 'wireguard' },
+  { pattern: /\bavg\s*(?:secure\s*)?vpn\b/i, vendorHint: 'AVG Secure VPN', tunnelType: 'wireguard' },
+  { pattern: /\bmcafee\s*(?:safe\s*connect|vpn)\b/i, vendorHint: 'McAfee VPN', tunnelType: 'wintun' },
+  { pattern: /\bkaspersky\s*(?:secure\s*connection|vpn)\b/i, vendorHint: 'Kaspersky VPN', tunnelType: 'wintun' },
+  { pattern: /\bmalwarebytes\s*(?:privacy\s*)?vpn\b|\bmbam\s*vpn\b/i, vendorHint: 'Malwarebytes Privacy VPN', tunnelType: 'wireguard' },
+  { pattern: /\btotalvpn\b/i, vendorHint: 'TotalVPN', tunnelType: 'openvpn' },
+  // Mesh / Self-Hosted / Zero-Trust VPNs
   { pattern: /\btailscale\b/i, vendorHint: 'Tailscale', tunnelType: 'tailscale' },
-  { pattern: /\bwireguard\b/i, vendorHint: 'WireGuard', tunnelType: 'wireguard' },
-  { pattern: /\bwintun\b/i, vendorHint: 'Wintun Tunnel', tunnelType: 'wintun' },
+  { pattern: /\bzerotier\b/i, vendorHint: 'ZeroTier', tunnelType: 'tap' },
+  { pattern: /\bnetbird\b|\bwt0\b/i, vendorHint: 'NetBird', tunnelType: 'wireguard' },
+  { pattern: /\btwingate\b/i, vendorHint: 'Twingate', tunnelType: 'wintun' },
+  { pattern: /\bnebula\d+\b|\bnebula\s+(?:vpn|tunnel|overlay)\b/i, vendorHint: 'Nebula Overlay VPN', tunnelType: 'wintun' },
+  { pattern: /\bamnezia(?:wg|vpn)?\b/i, vendorHint: 'AmneziaWG / AmneziaVPN', tunnelType: 'wireguard' },
+  { pattern: /\bsoftether\b|\bvpn\s+client\s+adapter\b/i, vendorHint: 'SoftEther VPN', tunnelType: 'tap' },
+  { pattern: /\bopenconnect\b/i, vendorHint: 'OpenConnect VPN', tunnelType: 'wintun' },
+  { pattern: /\boutline\s*(?:vpn|tap)\b/i, vendorHint: 'Outline VPN', tunnelType: 'tap' },
+  // Enterprise / Corporate VPNs
+  {
+    pattern: /\bcisco\s+(?:anyconnect|secure\s+client)\b|\banyconnect\b|\bcsc_vpn\b/i,
+    vendorHint: 'Cisco AnyConnect / Secure Client',
+    tunnelType: 'ras_vpn',
+  },
+  { pattern: /\bglobalprotect\b|\bpangp\b/i, vendorHint: 'Palo Alto GlobalProtect', tunnelType: 'ras_vpn' },
+  { pattern: /\bfortinet\b|\bfortissl\b|\bforticlient\b|\bfortivpn\b/i, vendorHint: 'Fortinet FortiClient', tunnelType: 'ras_vpn' },
+  {
+    pattern: /\bivanti\b|\bpulse\s*secure\b|\bjuniper\s*(?:network|vpn)\b/i,
+    vendorHint: 'Ivanti / Pulse Secure VPN',
+    tunnelType: 'ras_vpn',
+  },
+  { pattern: /\bcheck\s*point\b|\bcheckpoint\s*vpn\b/i, vendorHint: 'Check Point VPN', tunnelType: 'ras_vpn' },
+  { pattern: /\bsophos\s*(?:connect|ssl|vpn)\b/i, vendorHint: 'Sophos Connect VPN', tunnelType: 'openvpn' },
+  { pattern: /\bsonicwall\b|\bnetextender\b/i, vendorHint: 'SonicWall NetExtender', tunnelType: 'ras_vpn' },
+  { pattern: /\bzscaler\b/i, vendorHint: 'Zscaler Client Connector', tunnelType: 'wintun' },
+  { pattern: /\baws\s+(?:client\s+)?vpn\b/i, vendorHint: 'AWS Client VPN', tunnelType: 'openvpn' },
+  { pattern: /\bazure\s+vpn\b/i, vendorHint: 'Azure VPN Client', tunnelType: 'ras_vpn' },
+  { pattern: /\bf5\s+(?:networks\s+)?vpn\b|\bbig-?ip\s+edge\b/i, vendorHint: 'F5 BIG-IP Edge VPN', tunnelType: 'ras_vpn' },
+  { pattern: /\bwatchguard\b/i, vendorHint: 'WatchGuard Mobile VPN', tunnelType: 'openvpn' },
+  { pattern: /\bbarracuda\b/i, vendorHint: 'Barracuda VPN', tunnelType: 'ras_vpn' },
+  { pattern: /\bcitrix\s+(?:gateway|vpn)\b|\bnetscaler\b/i, vendorHint: 'Citrix / NetScaler Gateway', tunnelType: 'ras_vpn' },
+  // Generic Protocol & Tunnel Drivers
+  { pattern: /\bwireguard\b|\bwg-quick\b|\bwg\d+\b/i, vendorHint: 'WireGuard', tunnelType: 'wireguard' },
+  { pattern: /\bopenvpn\s+data\s+channel\s+offload\b|\bovpn-dco\b/i, vendorHint: 'OpenVPN (DCO)', tunnelType: 'openvpn' },
   { pattern: /\bopenvpn\b/i, vendorHint: 'OpenVPN', tunnelType: 'openvpn' },
-  { pattern: /\btap-win(?:dows|32)\b|\btap\s+adapter\b/i, vendorHint: 'TAP-Windows VPN', tunnelType: 'tap' },
-  { pattern: /\bcisco\s+anyconnect\b|\banyconnect\b/i, vendorHint: 'Cisco AnyConnect', tunnelType: 'ras_vpn' },
-  { pattern: /\bglobalprotect\b|\bpangp\b/i, vendorHint: 'GlobalProtect', tunnelType: 'ras_vpn' },
-  { pattern: /\bfortinet\b|\bfortissl\b/i, vendorHint: 'Fortinet VPN', tunnelType: 'ras_vpn' },
+  { pattern: /\bwintun\b/i, vendorHint: 'Wintun Tunnel', tunnelType: 'wintun' },
+  { pattern: /\btap-win(?:dows|32)\b|\btap\s+adapter\b|\btap-?vpn\b/i, vendorHint: 'TAP-Windows VPN', tunnelType: 'tap' },
   {
     pattern: /\bwan miniport\s*\((?:ikev2|l2tp|sstp|pptp)\)/i,
     vendorHint: 'Windows VPN (WAN Miniport)',
@@ -233,20 +327,25 @@ export function normalizeIpAddress(addr: string): string {
   return withoutZone;
 }
 
-export function isExcludedVirtualAdapter(name: string, description = ''): boolean {
-  const combined = `${name || ''} ${description || ''}`.trim();
+export function isExcludedVirtualAdapter(
+  name: string,
+  description = '',
+  driverDescription = ''
+): boolean {
+  const combined = `${name || ''} ${description || ''} ${driverDescription || ''}`.trim();
   if (!combined) return false;
   return EXCLUDED_VIRTUAL_ADAPTER_PATTERNS.some((rx) => rx.test(combined));
 }
 
 export function matchVpnVendor(
   name: string,
-  description = ''
+  description = '',
+  driverDescription = ''
 ): { vendorHint: string; tunnelType: NonNullable<VpnAdapterInfo['tunnelType']> } | null {
-  if (isExcludedVirtualAdapter(name, description)) {
+  if (isExcludedVirtualAdapter(name, description, driverDescription)) {
     return null;
   }
-  const combined = `${name || ''} ${description || ''}`.trim();
+  const combined = `${name || ''} ${description || ''} ${driverDescription || ''}`.trim();
   if (!combined) return null;
   for (const rule of VPN_MATCH_RULES) {
     if (rule.pattern.test(combined)) {
@@ -262,34 +361,95 @@ function isAdapterUpStatus(status: string | undefined): boolean {
 }
 
 /**
- * Pure deterministic classifier for Windows network adapters, default routes (`0.0.0.0/0`),
- * and `Get-VpnConnection` entries. Explicitly excludes Hyper-V/WSL/Docker/VMware/VirtualBox/
- * Loopback/Bluetooth/Teredo/ISATAP adapters before any VPN vendor check.
+ * Returns true when an IPv4/IPv6 address is a real routable tunnel IP (excluding loopback,
+ * unspecified, IPv4 APIPA 169.254.0.0/16, IPv6 link-local fe80::/10, and IPv6 multicast ff00::/8).
  */
-export function classifyNetworkAdapters(
-  rawAdapters: RawNetAdapterInput[],
-  rawDefaultRoutes: RawDefaultRouteInput[] = [],
-  rawVpnConnections: RawVpnConnectionInput[] = [],
-  pinnedAdapterName?: string | null
-): AdapterClassificationResult {
-  const connectedRasNames = new Set<string>();
-  const rasTunnelHints = new Map<string, string>();
-  for (const conn of rawVpnConnections || []) {
-    const connName = String(conn?.Name || '').trim();
-    const status = String(conn?.ConnectionStatus || '').trim().toLowerCase();
-    if (connName && status === 'connected') {
-      connectedRasNames.add(connName.toLowerCase());
-      if (conn.TunnelType) {
-        rasTunnelHints.set(connName.toLowerCase(), String(conn.TunnelType).trim());
-      }
-    }
+export function isNonApipaRoutableIp(rawIp: string): boolean {
+  const ip = normalizeIpAddress(rawIp);
+  if (!ip) return false;
+  if (net.isIPv4(ip)) {
+    if (ip === '0.0.0.0') return false;
+    if (ip.startsWith('127.')) return false;
+    if (ip.startsWith('169.254.')) return false;
+    return true;
   }
+  if (net.isIPv6(ip)) {
+    if (ip === '::' || ip === '::1') return false;
+    if (ip.startsWith('::ffff:')) return false;
+    if (/^fe[89ab][0-9a-f]:/i.test(ip)) return false;
+    if (/^ff[0-9a-f]{2}:/i.test(ip)) return false;
+    return true;
+  }
+  return false;
+}
 
-  // Pick lowest total metric default route (0.0.0.0/0)
-  let defaultRouteIfIndex: number | null = null;
-  let lowestMetric = Number.POSITIVE_INFINITY;
-  for (const r of rawDefaultRoutes || []) {
-    if (r.DestinationPrefix && r.DestinationPrefix !== '0.0.0.0/0') continue;
+function parseInterfaceTypeNumber(rawType: number | string | undefined): number | null {
+  if (typeof rawType === 'number' && Number.isFinite(rawType)) {
+    return Math.trunc(rawType);
+  }
+  if (typeof rawType === 'string') {
+    const clean = rawType.trim().toLowerCase();
+    if (!clean) return null;
+    if (/^\d+$/.test(clean)) {
+      const parsed = Number.parseInt(clean, 10);
+      return Number.isFinite(parsed) ? parsed : null;
+    }
+    if (clean === 'ppp' || clean === 'if_type_ppp') return 23;
+    if (clean === 'propvirtual' || clean === 'if_type_prop_virtual') return 53;
+    if (clean === 'tunnel' || clean === 'if_type_tunnel') return 131;
+  }
+  return null;
+}
+
+/**
+ * Vendor-agnostic fallback matcher for unknown/custom Windows virtual VPN tunnel adapters
+ * (`IF_TYPE_PPP` = 23, `IF_TYPE_PROP_VIRTUAL` = 53, `IF_TYPE_TUNNEL` = 131).
+ * Strictly rejects hardware NICs (`HardwareInterface === true`), excluded virtual adapters,
+ * and adapters lacking a real non-APIPA/non-link-local IP address.
+ */
+export function matchGenericVirtualTunnelAdapter(
+  raw: RawNetAdapterInput,
+  ipv4Addresses: string[],
+  ipv6Addresses: string[]
+): { vendorHint: string; tunnelType: NonNullable<VpnAdapterInfo['tunnelType']> } | null {
+  if (raw.HardwareInterface === true) return null;
+  const name = String(raw.Name || '').trim();
+  const description = String(raw.InterfaceDescription || '').trim();
+  const driverDescription = String(raw.DriverDescription || '').trim();
+  if (isExcludedVirtualAdapter(name, description, driverDescription)) return null;
+
+  const ifType = parseInterfaceTypeNumber(raw.InterfaceType);
+  if (ifType !== 23 && ifType !== 53 && ifType !== 131) return null;
+
+  const hasRoutableIp =
+    ipv4Addresses.some(isNonApipaRoutableIp) || ipv6Addresses.some(isNonApipaRoutableIp);
+  if (!hasRoutableIp) return null;
+
+  if (ifType === 23) {
+    return { vendorHint: 'Generic PPP/RAS VPN Tunnel', tunnelType: 'ras_vpn' };
+  }
+  if (ifType === 131) {
+    return { vendorHint: 'IP Tunnel VPN (Generic)', tunnelType: 'wintun' };
+  }
+  return { vendorHint: 'Virtual Tunnel VPN (Generic)', tunnelType: 'wintun' };
+}
+
+function resolveFamilyDefaultRoute(
+  rawRoutes: RawDefaultRouteInput[],
+  zeroPrefix: string,
+  lowHalfPrefix: string,
+  highHalfPrefix: string
+): number | null {
+  const halfLowMetricByIf = new Map<number, number>();
+  const halfHighMetricByIf = new Map<number, number>();
+  let defaultZeroIfIndex: number | null = null;
+  let lowestZeroMetric = Number.POSITIVE_INFINITY;
+
+  for (const r of rawRoutes || []) {
+    const rawPrefix = String(r.DestinationPrefix || '0.0.0.0/0').trim().toLowerCase();
+    if (rawPrefix !== zeroPrefix && rawPrefix !== lowHalfPrefix && rawPrefix !== highHalfPrefix) {
+      continue;
+    }
     const idx =
       typeof r.InterfaceIndex === 'number'
         ? r.InterfaceIndex
@@ -297,25 +457,134 @@ export function classifyNetworkAdapters(
           ? r.ifIndex
           : null;
     if (idx === null || !Number.isFinite(idx)) continue;
-    const routeMetric = typeof r.RouteMetric === 'number' && Number.isFinite(r.RouteMetric) ? r.RouteMetric : 0;
+    const routeMetric =
+      typeof r.RouteMetric === 'number' && Number.isFinite(r.RouteMetric) ? r.RouteMetric : 0;
     const ifaceMetric =
       typeof r.InterfaceMetric === 'number' && Number.isFinite(r.InterfaceMetric)
         ? r.InterfaceMetric
         : 0;
     const total = routeMetric + ifaceMetric;
-    if (total < lowestMetric) {
-      lowestMetric = total;
-      defaultRouteIfIndex = idx;
+
+    if (rawPrefix === lowHalfPrefix) {
+      const prev = halfLowMetricByIf.get(idx);
+      if (prev === undefined || total < prev) halfLowMetricByIf.set(idx, total);
+    } else if (rawPrefix === highHalfPrefix) {
+      const prev = halfHighMetricByIf.get(idx);
+      if (prev === undefined || total < prev) halfHighMetricByIf.set(idx, total);
+    } else if (total < lowestZeroMetric) {
+      lowestZeroMetric = total;
+      defaultZeroIfIndex = idx;
     }
   }
+
+  let splitHalfIfIndex: number | null = null;
+  let lowestSplitHalfMetric = Number.POSITIVE_INFINITY;
+  for (const [idx, lowMetric] of halfLowMetricByIf.entries()) {
+    const highMetric = halfHighMetricByIf.get(idx);
+    if (highMetric === undefined) continue;
+    const combinedMetric = Math.max(lowMetric, highMetric);
+    if (combinedMetric < lowestSplitHalfMetric) {
+      lowestSplitHalfMetric = combinedMetric;
+      splitHalfIfIndex = idx;
+    }
+  }
+
+  return splitHalfIfIndex ?? defaultZeroIfIndex;
+}
+
+function lookupOsInterfaceIps(
+  fallbackOsInterfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> | null | undefined,
+  alias: string
+): { ipv4: string[]; ipv6: string[] } {
+  const ipv4: string[] = [];
+  const ipv6: string[] = [];
+  if (!fallbackOsInterfaces || !alias) return { ipv4, ipv6 };
+  const target = alias.trim().toLowerCase();
+  for (const [key, entries] of Object.entries(fallbackOsInterfaces)) {
+    if (key.trim().toLowerCase() !== target || !Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if (!entry || entry.internal) continue;
+      const ip = normalizeIpAddress(entry.address || '');
+      if (!ip) continue;
+      if (net.isIPv4(ip) && !ipv4.includes(ip)) ipv4.push(ip);
+      else if (net.isIPv6(ip) && !ipv6.includes(ip)) ipv6.push(ip);
+    }
+  }
+  return { ipv4, ipv6 };
+}
+
+function mergeUniqueStrings(primary: string[], extra: string[]): string[] {
+  const out = [...primary];
+  for (const item of extra) {
+    if (item && !out.includes(item)) out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Pure deterministic classifier for Windows network adapters, default routes
+ * (IPv4 `0.0.0.0/0` + `/1` split-halves and IPv6 `::/0` + `::/1`/`8000::/1` split-halves),
+ * `Get-VpnConnection` entries, `Get-NetIPInterface` RAS/PPP tunnels omitted by `Get-NetAdapter`,
+ * and optional `os.networkInterfaces()` fallback.
+ * Explicitly excludes Hyper-V/WSL/Docker/VMware/VirtualBox/Loopback/Bluetooth/Teredo/ISATAP/
+ * IP-HTTPS/RAS Async adapters before any VPN vendor or generic tunnel check.
+ */
+export function classifyNetworkAdapters(
+  rawAdapters: RawNetAdapterInput[],
+  rawDefaultRoutes: RawDefaultRouteInput[] = [],
+  rawVpnConnections: RawVpnConnectionInput[] = [],
+  pinnedAdapterName?: string | null,
+  rawIpInterfaces: RawIpInterfaceInput[] = [],
+  fallbackOsInterfaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]> | null
+): AdapterClassificationResult {
+  const connectedRasNames = new Set<string>();
+  const connectedRasEntries = new Map<string, { name: string; tunnelType: string | null }>();
+  const rasTunnelHints = new Map<string, string>();
+  for (const conn of rawVpnConnections || []) {
+    const connName = String(conn?.Name || '').trim();
+    const status = String(conn?.ConnectionStatus || '').trim().toLowerCase();
+    if (connName && status === 'connected') {
+      const lower = connName.toLowerCase();
+      const tunnelType = conn.TunnelType ? String(conn.TunnelType).trim() : null;
+      connectedRasNames.add(lower);
+      if (!connectedRasEntries.has(lower)) {
+        connectedRasEntries.set(lower, { name: connName, tunnelType });
+      }
+      if (tunnelType) {
+        rasTunnelHints.set(lower, tunnelType);
+      }
+    }
+  }
+
+  // Pick effective default route:
+  // 1) IPv4 split-half override (`0.0.0.0/1` + `128.0.0.0/1`) beats `0.0.0.0/0`.
+  // 2) IPv6 split-half override (`::/1` + `8000::/1`) beats `::/0`.
+  // 3) IPv4 default route remains authoritative when present on dual-stack hosts so an IPv6-only
+  //    route never masks an untunneled IPv4 default route; IPv6 applies when no IPv4 default exists.
+  const ipv4DefaultIfIndex = resolveFamilyDefaultRoute(
+    rawDefaultRoutes,
+    '0.0.0.0/0',
+    '0.0.0.0/1',
+    '128.0.0.0/1'
+  );
+  const ipv6DefaultIfIndex = resolveFamilyDefaultRoute(
+    rawDefaultRoutes,
+    '::/0',
+    '::/1',
+    '8000::/1'
+  );
+  const defaultRouteIfIndex: number | null = ipv4DefaultIfIndex ?? ipv6DefaultIfIndex;
 
   const vpnAdapters: VpnAdapterInfo[] = [];
   const nonVpnPhysicalAdapters: VpnAdapterInfo[] = [];
   const excludedVirtualAdapters: string[] = [];
+  const seenIfIndices = new Set<number>();
+  const seenNamesLower = new Set<string>();
 
   for (const raw of rawAdapters || []) {
     const name = String(raw?.Name || '').trim();
     const description = String(raw?.InterfaceDescription || '').trim();
+    const driverDescription = String(raw?.DriverDescription || '').trim();
     const ifIndex =
       typeof raw?.InterfaceIndex === 'number'
         ? raw.InterfaceIndex
@@ -325,8 +594,10 @@ export function classifyNetworkAdapters(
     const status = String(raw?.Status || 'Unknown').trim() || 'Unknown';
     if (!name && !description) continue;
 
-    if (isExcludedVirtualAdapter(name, description)) {
+    if (isExcludedVirtualAdapter(name, description, driverDescription)) {
       excludedVirtualAdapters.push(name || description);
+      if (ifIndex >= 0) seenIfIndices.add(ifIndex);
+      if (name) seenNamesLower.add(name.toLowerCase());
       continue;
     }
 
@@ -334,33 +605,48 @@ export function classifyNetworkAdapters(
       continue;
     }
 
-    const ipv4Addresses = toStringArray(raw.Ipv4Addresses).map(normalizeIpAddress).filter((ip) => net.isIPv4(ip));
-    const ipv6Addresses = toStringArray(raw.Ipv6Addresses).map(normalizeIpAddress).filter((ip) => net.isIPv6(ip));
+    if (ifIndex >= 0) seenIfIndices.add(ifIndex);
+    if (name) seenNamesLower.add(name.toLowerCase());
+
+    const osIps = lookupOsInterfaceIps(fallbackOsInterfaces, name);
+    const ipv4Addresses = mergeUniqueStrings(
+      toStringArray(raw.Ipv4Addresses).map(normalizeIpAddress).filter((ip) => net.isIPv4(ip)),
+      osIps.ipv4
+    );
+    const ipv6Addresses = mergeUniqueStrings(
+      toStringArray(raw.Ipv6Addresses).map(normalizeIpAddress).filter((ip) => net.isIPv6(ip)),
+      osIps.ipv6
+    );
     const isDefaultRoute = defaultRouteIfIndex !== null && ifIndex === defaultRouteIfIndex;
 
-    const vendorMatch = matchVpnVendor(name, description);
+    const vendorMatch = matchVpnVendor(name, description, driverDescription);
     const isConnectedRas = connectedRasNames.has(name.toLowerCase());
+    const genericTunnelMatch =
+      !vendorMatch && !isConnectedRas
+        ? matchGenericVirtualTunnelAdapter(raw, ipv4Addresses, ipv6Addresses)
+        : null;
 
-    if (vendorMatch || isConnectedRas) {
+    if (vendorMatch || isConnectedRas || genericTunnelMatch) {
       const rasType = rasTunnelHints.get(name.toLowerCase());
+      const resolvedMatch = vendorMatch ?? genericTunnelMatch;
       const info: VpnAdapterInfo = {
         name: name || description,
-        description,
+        description: description || driverDescription,
         interfaceIndex: ifIndex,
         status: 'Up',
         vendorHint:
-          vendorMatch?.vendorHint ??
+          resolvedMatch?.vendorHint ??
           (rasType ? `Windows VPN (${rasType})` : 'Windows VPN Connection'),
         ipv4Addresses,
         ipv6Addresses,
         isDefaultRoute,
-        tunnelType: vendorMatch?.tunnelType ?? 'ras_vpn',
+        tunnelType: resolvedMatch?.tunnelType ?? 'ras_vpn',
       };
       vpnAdapters.push(info);
     } else {
       nonVpnPhysicalAdapters.push({
         name: name || description,
-        description,
+        description: description || driverDescription,
         interfaceIndex: ifIndex,
         status: 'Up',
         vendorHint: null,
@@ -370,6 +656,101 @@ export function classifyNetworkAdapters(
         tunnelType: 'unknown',
       });
     }
+  }
+
+  // Merge Connected IP interfaces omitted by Get-NetAdapter (common for Windows built-in
+  // RAS / PPP / IKEv2 / SSTP / L2TP VPN connections and some UWP VPN plugins).
+  const coalescedIpIfaces = new Map<
+    string,
+    { alias: string; ifIndex: number; ipv4: string[]; ipv6: string[] }
+  >();
+  for (const rawIf of rawIpInterfaces || []) {
+    const alias = String(rawIf?.InterfaceAlias || '').trim();
+    if (!alias) continue;
+    if (rawIf?.ConnectionState !== undefined && !isAdapterUpStatus(String(rawIf.ConnectionState))) {
+      continue;
+    }
+    const ifIndex =
+      typeof rawIf?.InterfaceIndex === 'number'
+        ? rawIf.InterfaceIndex
+        : typeof rawIf?.ifIndex === 'number'
+          ? rawIf.ifIndex
+          : -1;
+    if (ifIndex >= 0 && seenIfIndices.has(ifIndex)) continue;
+    if (seenNamesLower.has(alias.toLowerCase())) continue;
+    if (isExcludedVirtualAdapter(alias)) continue;
+
+    const key = ifIndex >= 0 ? `idx:${ifIndex}` : `alias:${alias.toLowerCase()}`;
+    const existing = coalescedIpIfaces.get(key) ?? {
+      alias,
+      ifIndex,
+      ipv4: [],
+      ipv6: [],
+    };
+    const v4 = toStringArray(rawIf.Ipv4Addresses)
+      .map(normalizeIpAddress)
+      .filter((ip) => net.isIPv4(ip));
+    const v6 = toStringArray(rawIf.Ipv6Addresses)
+      .map(normalizeIpAddress)
+      .filter((ip) => net.isIPv6(ip));
+    existing.ipv4 = mergeUniqueStrings(existing.ipv4, v4);
+    existing.ipv6 = mergeUniqueStrings(existing.ipv6, v6);
+    coalescedIpIfaces.set(key, existing);
+  }
+
+  for (const iface of coalescedIpIfaces.values()) {
+    const lowerAlias = iface.alias.toLowerCase();
+    const isConnectedRas = connectedRasNames.has(lowerAlias);
+    const vendorMatch = matchVpnVendor(iface.alias);
+    if (!isConnectedRas && !vendorMatch) continue;
+
+    const osIps = lookupOsInterfaceIps(fallbackOsInterfaces, iface.alias);
+    const ipv4Addresses = mergeUniqueStrings(iface.ipv4, osIps.ipv4);
+    const ipv6Addresses = mergeUniqueStrings(iface.ipv6, osIps.ipv6);
+    const isDefaultRoute =
+      defaultRouteIfIndex !== null && iface.ifIndex >= 0 && iface.ifIndex === defaultRouteIfIndex;
+    const rasType = rasTunnelHints.get(lowerAlias);
+
+    vpnAdapters.push({
+      name: iface.alias,
+      description: isConnectedRas
+        ? `Windows Built-In VPN${rasType ? ` (${rasType})` : ' (RAS/PPP)'}`
+        : `${vendorMatch?.vendorHint ?? 'VPN'} IP Interface`,
+      interfaceIndex: iface.ifIndex,
+      status: 'Up',
+      vendorHint:
+        vendorMatch?.vendorHint ??
+        (rasType ? `Windows VPN (${rasType})` : 'Windows VPN Connection'),
+      ipv4Addresses,
+      ipv6Addresses,
+      isDefaultRoute,
+      tunnelType: vendorMatch?.tunnelType ?? 'ras_vpn',
+    });
+    if (iface.ifIndex >= 0) seenIfIndices.add(iface.ifIndex);
+    seenNamesLower.add(lowerAlias);
+  }
+
+  // Synthesize any remaining Connected Get-VpnConnection profiles that were omitted from both
+  // Get-NetAdapter and Get-NetIPInterface, enriching IPs from os.networkInterfaces() when available.
+  for (const [lowerName, entry] of connectedRasEntries.entries()) {
+    if (seenNamesLower.has(lowerName)) continue;
+    if (isExcludedVirtualAdapter(entry.name)) continue;
+    const vendorMatch = matchVpnVendor(entry.name);
+    const osIps = lookupOsInterfaceIps(fallbackOsInterfaces, entry.name);
+    vpnAdapters.push({
+      name: entry.name,
+      description: `Windows Built-In VPN${entry.tunnelType ? ` (${entry.tunnelType})` : ' (RAS)'}`,
+      interfaceIndex: -1,
+      status: 'Up',
+      vendorHint:
+        vendorMatch?.vendorHint ??
+        (entry.tunnelType ? `Windows VPN (${entry.tunnelType})` : 'Windows VPN Connection'),
+      ipv4Addresses: osIps.ipv4,
+      ipv6Addresses: osIps.ipv6,
+      isDefaultRoute: false,
+      tunnelType: vendorMatch?.tunnelType ?? 'ras_vpn',
+    });
+    seenNamesLower.add(lowerName);
   }
 
   const normalizedPinned = (pinnedAdapterName || '').trim().toLowerCase();
@@ -451,6 +832,10 @@ export function evaluateSplitTunnelCoherence(
     for (const ip of adapter.ipv6Addresses) vpnIps.add(normalizeIpAddress(ip));
   }
 
+  const hasUnboundedPacketFilter = vpnAdapters.some(
+    (a) => a.tunnelType === 'packet_filter' && a.ipv4Addresses.length === 0
+  );
+
   if (outboundSockets.length === 0) {
     return {
       outboundSocketCount: 0,
@@ -472,6 +857,18 @@ export function evaluateSplitTunnelCoherence(
   }
 
   const leakingLocalAddresses = Array.from(leakingSet);
+  // If an unbounded kernel packet-filter VPN (e.g. ExpressVPN Lightway with Split Tunnel enabled,
+  // alone or coexisting with Tailscale) is present, per-process WFP routing cannot be proven from
+  // socket local IPs alone — report unverified (null) instead of falsely flagging split_tunnel_leak.
+  if (leakingLocalAddresses.length > 0 && hasUnboundedPacketFilter) {
+    return {
+      outboundSocketCount: outboundSockets.length,
+      nodeDaemonSocketsOnVpn: null,
+      splitTunnelCoherent: null,
+      leakingLocalAddresses: [],
+    };
+  }
+
   const allOnVpn = leakingLocalAddresses.length === 0 && onVpnCount > 0;
   return {
     outboundSocketCount: outboundSockets.length,
@@ -663,6 +1060,30 @@ export function evaluateDnsLeakRisk(
 }
 
 /**
+ * Pure helper determining whether a physical-NIC `dnsLeakRisk` is currently mitigated in-kernel
+ * by a full-tunnel kernel packet-filter VPN (ExpressVPN Lightway with Network Lock ON and
+ * Split Tunnel strictly OFF). Fails closed (`false`) whenever Split Tunnel is enabled/unknown,
+ * Network Lock is disabled/unknown, VPN is disconnected, no `packet_filter` adapter is active,
+ * or `dnsLeakRisk` is false.
+ */
+export function evaluateKernelVpnDnsInterception(
+  dnsLeakRisk: boolean,
+  activeAdapters: VpnAdapterInfo[] | undefined,
+  expressVpnTelemetry: ExpressVpnTelemetryStatus | null | undefined
+): boolean {
+  if (!dnsLeakRisk) return false;
+  const hasPacketFilterAdapter = Boolean(
+    activeAdapters?.some((a) => a.tunnelType === 'packet_filter')
+  );
+  if (!hasPacketFilterAdapter) return false;
+  return Boolean(
+    expressVpnTelemetry?.connected === true &&
+      expressVpnTelemetry.networkLockActive === true &&
+      expressVpnTelemetry.splitTunnelEnabled === false
+  );
+}
+
+/**
  * Pure parser for `Get-NetFirewallRule -Group 'ML-PoolOps-VPN-KillSwitch'` JSON output.
  */
 export function parseKillSwitchFirewallRules(rawJson: string): {
@@ -761,6 +1182,36 @@ export function resolveWireGuardExecutablePath(): string | null {
  */
 export function resolveTailscaleExecutablePathForVpnGuard(): string | null {
   return resolveProgramFilesExecutable(['Tailscale', 'tailscale.exe']);
+}
+
+/**
+ * Resolves official ExpressVPN CLI (`expressvpnctl.exe` or legacy `services\ExpressVPN.CLI.exe`)
+ * strictly from absolute Program Files directories. Never resolves bare commands from untrusted PATH.
+ */
+export function resolveExpressVpnExecutablePath(): string | null {
+  return (
+    resolveProgramFilesExecutable(['ExpressVPN', 'expressvpnctl.exe']) ??
+    resolveProgramFilesExecutable(['ExpressVPN', 'services', 'ExpressVPN.CLI.exe'])
+  );
+}
+
+/**
+ * Resolves official Cloudflare WARP CLI (`warp-cli.exe`) strictly from absolute Program Files
+ * directories. Never resolves bare commands from untrusted PATH.
+ */
+export function resolveCloudflareWarpExecutablePath(): string | null {
+  return resolveProgramFilesExecutable(['Cloudflare', 'Cloudflare WARP', 'warp-cli.exe']);
+}
+
+/**
+ * Resolves official Mullvad VPN CLI (`mullvad.exe`) strictly from absolute Program Files
+ * directories. Never resolves bare commands from untrusted PATH.
+ */
+export function resolveMullvadExecutablePath(): string | null {
+  return (
+    resolveProgramFilesExecutable(['Mullvad VPN', 'resources', 'mullvad.exe']) ??
+    resolveProgramFilesExecutable(['Mullvad VPN', 'mullvad.exe'])
+  );
 }
 
 function truncateWireGuardPublicKey(rawKey: string): string {
@@ -1273,12 +1724,792 @@ export function probeTailscaleExitNode(timeoutMs = 3_000): Promise<TailscaleExit
   });
 }
 
+const ANSI_CSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+
+/**
+ * Pure parser for official `expressvpnctl.exe status` (and legacy `ExpressVPN.CLI.exe status`) output.
+ * Strips ANSI CSI escapes, recognizes ExpressVPN Lightway (NDIS Packet Filter / WFP Callout),
+ * OpenVPN, WireGuard, and Dedicated IP (`dip-*`) sessions while never exposing raw Dedicated IP
+ * tokens or public IPs.
+ */
+export function parseExpressVpnStatusOutput(
+  rawStatus: string,
+  nowIso?: string
+): ExpressVpnTelemetryStatus {
+  const checkedAt = nowIso || new Date().toISOString();
+  const trimmed = String(rawStatus || '')
+    .replace(ANSI_CSI_ESCAPE_RE, '')
+    .trim();
+  if (!trimmed) {
+    return {
+      connected: false,
+      state: 'unavailable',
+      dedicatedIp: false,
+      protocol: null,
+      networkLockActive: null,
+      splitTunnelEnabled: null,
+      lastCheckedAt: checkedAt,
+      detail: 'Empty output returned by ExpressVPN CLI status probe.',
+    };
+  }
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const firstLine = lines[0] || '';
+
+  let connected = false;
+  let state: ExpressVpnTelemetryStatus['state'] = 'unavailable';
+  let dedicatedIp = false;
+
+  const connectedMatch = /^connected(?:\s+to\s+(.+))?$/i.exec(firstLine);
+  if (connectedMatch) {
+    connected = true;
+    state = 'connected';
+    const target = String(connectedMatch[1] || '').trim();
+    if (/^dip-/i.test(target) || /\bdedicated\s*ip\b/i.test(target)) {
+      dedicatedIp = true;
+    }
+  } else if (/^(?:connecting|reconnecting)\b/i.test(firstLine)) {
+    connected = false;
+    state = 'connecting';
+  } else if (/^(?:not\s+connected|disconnected|interrupted|disconnecting)\b/i.test(firstLine)) {
+    connected = false;
+    state = 'disconnected';
+  } else if (lines.some((l) => /^connected\s+to\s+/i.test(l))) {
+    const matchLine = lines.find((l) => /^connected\s+to\s+/i.test(l)) || '';
+    connected = true;
+    state = 'connected';
+    const target = matchLine.replace(/^connected\s+to\s+/i, '').trim();
+    if (/^dip-/i.test(target) || /\bdedicated\s*ip\b/i.test(target)) {
+      dedicatedIp = true;
+    }
+  } else if (lines.some((l) => /^(?:not\s+connected|disconnected|interrupted|disconnecting)\b/i.test(l))) {
+    connected = false;
+    state = 'disconnected';
+  } else if (lines.some((l) => /^(?:connecting|reconnecting)\b/i.test(l))) {
+    connected = false;
+    state = 'connecting';
+  }
+
+  let protocol: string | null = null;
+  let networkLockActive: boolean | null = null;
+  let splitTunnelEnabled: boolean | null = null;
+
+  for (const line of lines) {
+    const protoMatch = /^protocol(?:\s+in\s+use)?\s*:\s*(.+)$/i.exec(line);
+    if (protoMatch) {
+      const cleanProto = protoMatch[1].trim().replace(/[^A-Za-z0-9 ._/-]/g, '').slice(0, 48);
+      if (cleanProto) protocol = cleanProto;
+      continue;
+    }
+    const lockMatch = /^network\s+lock\s*:\s*(.+)$/i.exec(line);
+    if (lockMatch) {
+      const val = lockMatch[1].trim();
+      if (/disabled|off|false|none/i.test(val)) {
+        networkLockActive = false;
+      } else if (/enabled|on|true|active|always/i.test(val)) {
+        networkLockActive = true;
+      }
+      continue;
+    }
+    const splitMatch = /^split\s+tunnel(?:ing)?\s*:\s*(.+)$/i.exec(line);
+    if (splitMatch) {
+      const val = splitMatch[1].trim();
+      if (/disabled|off|false|none/i.test(val)) {
+        splitTunnelEnabled = false;
+      } else if (/enabled|on|true|active|bypass|exclude|only|allow|app/i.test(val)) {
+        splitTunnelEnabled = true;
+      }
+      continue;
+    }
+    if (/\bdedicated\s*ip\b/i.test(line) && !/not\s+using|disabled|none/i.test(line)) {
+      dedicatedIp = true;
+    }
+  }
+
+  let detail: string;
+  if (connected) {
+    const parts: string[] = [];
+    if (dedicatedIp) parts.push('Dedicated IP');
+    if (networkLockActive === true) parts.push('Network Lock on');
+    else if (networkLockActive === false) parts.push('Network Lock off');
+    if (splitTunnelEnabled === false) parts.push('Split Tunnel off');
+    else if (splitTunnelEnabled === true) parts.push('Split Tunnel enabled');
+    const protoSuffix = protocol ? ` via ${protocol}` : '';
+    detail = `ExpressVPN connected${protoSuffix}${parts.length > 0 ? ` (${parts.join(' · ')})` : ''}.`;
+  } else if (state === 'connecting') {
+    detail = 'ExpressVPN is currently connecting/reconnecting.';
+  } else if (state === 'disconnected') {
+    detail = 'ExpressVPN CLI reports tunnel is disconnected.';
+  } else {
+    detail = 'ExpressVPN CLI status output was unrecognized.';
+  }
+
+  return {
+    connected,
+    state,
+    dedicatedIp,
+    protocol,
+    networkLockActive,
+    splitTunnelEnabled,
+    lastCheckedAt: checkedAt,
+    detail,
+  };
+}
+
+/**
+ * Probes official ExpressVPN CLI (`expressvpnctl.exe --timeout 3 status`, read-only) when installed
+ * in Program Files. Gracefully degrades on non-Windows hosts or when ExpressVPN is not installed.
+ */
+export function probeExpressVpnStatus(timeoutMs = 3_000): Promise<ExpressVpnTelemetryStatus> {
+  const nowIso = new Date().toISOString();
+  const exePath = resolveExpressVpnExecutablePath();
+  if (!exePath) {
+    return Promise.resolve({
+      connected: false,
+      state: 'unavailable',
+      dedicatedIp: false,
+      protocol: null,
+      networkLockActive: null,
+      splitTunnelEnabled: null,
+      lastCheckedAt: nowIso,
+      detail:
+        process.platform === 'win32'
+          ? 'ExpressVPN CLI (expressvpnctl.exe) not found in Program Files.'
+          : 'Native Windows ExpressVPN CLI probe is unavailable on non-Windows hosts.',
+    });
+  }
+
+  const args = exePath.toLowerCase().endsWith('expressvpnctl.exe')
+    ? ['--timeout', '3', 'status']
+    : ['status'];
+
+  return new Promise<ExpressVpnTelemetryStatus>((resolve) => {
+    try {
+      execFile(
+        exePath,
+        args,
+        {
+          encoding: 'utf8',
+          timeout: Math.max(500, Math.min(10_000, Math.round(timeoutMs))),
+          maxBuffer: 256 * 1024,
+          windowsHide: true,
+        },
+        (err, stdout, stderr) => {
+          const checkedAt = new Date().toISOString();
+          const combinedStdout = String(stdout || '').trim();
+          if (combinedStdout) {
+            const parsed = parseExpressVpnStatusOutput(combinedStdout, checkedAt);
+            if (!err || parsed.state !== 'unavailable') {
+              resolve(parsed);
+              return;
+            }
+          }
+          const msg = String(stderr || combinedStdout || err?.message || 'ExpressVPN status probe failed')
+            .replace(ANSI_CSI_ESCAPE_RE, '')
+            .trim()
+            .slice(0, 160);
+          resolve({
+            connected: false,
+            state: 'unavailable',
+            dedicatedIp: false,
+            protocol: null,
+            networkLockActive: null,
+            splitTunnelEnabled: null,
+            lastCheckedAt: checkedAt,
+            detail: `ExpressVPN CLI probe unavailable (${msg}).`,
+          });
+        }
+      );
+    } catch (err) {
+      resolve({
+        connected: false,
+        state: 'unavailable',
+        dedicatedIp: false,
+        protocol: null,
+        networkLockActive: null,
+        splitTunnelEnabled: null,
+        lastCheckedAt: new Date().toISOString(),
+        detail: `Unable to execute ExpressVPN CLI (${err instanceof Error ? err.message : 'launch failed'}).`,
+      });
+    }
+  });
+}
+
+const OTHER_VPN_VENDOR_RE =
+  /\b(?:mullvad|nordlynx|nordvpn|proton|surfshark|ivpn|windscribe|tailscale|anyconnect|globalprotect|pangp|fortinet|fortissl|forticlient|cloudflare\s*warp|cloudflarewarp|cyberghost|private\s+internet\s+access|wgpia\d*|ipvanish|vyprvpn|tunnelbear|hide\.me|hideme|mozilla\s*vpn|airvpn|astrill|adguard\s*vpn|hotspot\s*shield|privatevpn|purevpn|torguard|bitdefender\s*vpn|norton\s*(?:secure\s*)?vpn|avast\s*(?:secureline\s*)?vpn|zerotier|netbird|twingate|nebula|amnezia|softether|openconnect|ivanti|pulse\s*secure|check\s*point|sophos|sonicwall|netextender|zscaler|watchguard|barracuda|netscaler)\b/i;
+
+function isExpressVpnVirtualAdapter(adapter: VpnAdapterInfo): boolean {
+  const hay = `${adapter.name} ${adapter.description} ${adapter.vendorHint || ''}`;
+  if (/\b(?:expressvpn|lightway)\b/i.test(hay)) {
+    return true;
+  }
+  if (OTHER_VPN_VENDOR_RE.test(hay)) {
+    return false;
+  }
+  return (
+    adapter.isDefaultRoute &&
+    (adapter.tunnelType === 'wintun' ||
+      adapter.tunnelType === 'openvpn' ||
+      adapter.tunnelType === 'wireguard' ||
+      adapter.tunnelType === 'tap')
+  );
+}
+
+/**
+ * Merges live `expressvpnctl status` telemetry into `classifyNetworkAdapters` results.
+ * Handles modern ExpressVPN Lightway (including Dedicated IP) on Windows 11, where ExpressVPN
+ * tunnels traffic through its kernel NDIS Packet Filter (`expressvpn-pkf.sys`) + WFP Callout
+ * (`expressvpnwfpcallout.sys`) on the physical NIC while leaving Wintun/OpenVPN adapters Disconnected,
+ * including coexistence with non-default-route mesh VPNs like Tailscale.
+ * Never produces false positives when ExpressVPN is disconnected or unavailable.
+ */
+export function mergeExpressVpnClassification(
+  classified: AdapterClassificationResult,
+  expressVpn: ExpressVpnTelemetryStatus | null | undefined,
+  pinnedAdapterName?: string | null
+): AdapterClassificationResult {
+  if (!expressVpn || !expressVpn.connected) {
+    return classified;
+  }
+
+  const protoLabel = expressVpn.protocol || 'Lightway';
+  const vendorHint = `ExpressVPN (${protoLabel}${expressVpn.dedicatedIp ? ' · Dedicated IP' : ''})`;
+  const normalizedPinned = (pinnedAdapterName || '').trim().toLowerCase();
+
+  // Case A: An ExpressVPN virtual tunnel adapter (or default-route generic Wintun/OpenVPN/WireGuard
+  // adapter without another vendor's name) is already Up. Enrich ONLY matching adapter(s) in place
+  // so coexisting adapters like Mullvad or Tailscale are never mislabeled.
+  const hasMatchingExpressVirtualAdapter = classified.vpnAdapters.some(isExpressVpnVirtualAdapter);
+  if (hasMatchingExpressVirtualAdapter) {
+    const updatedAdapters = classified.vpnAdapters.map((adapter) =>
+      isExpressVpnVirtualAdapter(adapter) ? { ...adapter, vendorHint } : adapter
+    );
+    const updatedPrimary = classified.primaryVpnAdapter
+      ? updatedAdapters.find(
+          (a) =>
+            a.interfaceIndex === classified.primaryVpnAdapter?.interfaceIndex &&
+            a.name === classified.primaryVpnAdapter?.name
+        ) ?? updatedAdapters[0] ?? null
+      : updatedAdapters[0] ?? null;
+
+    return {
+      ...classified,
+      vpnAdapters: updatedAdapters,
+      primaryVpnAdapter: updatedPrimary,
+    };
+  }
+
+  // Case B: ExpressVPN is Connected via kernel NDIS Packet Filter / WFP Callout (no Up ExpressVPN NIC).
+  // Preserve any coexisting non-ExpressVPN adapters (e.g., Tailscale Companion mesh) alongside the
+  // synthesized packet-filter tunnel on the default-route physical carrier NIC.
+  const carrier =
+    classified.nonVpnPhysicalAdapters.find((a) => a.isDefaultRoute) ??
+    classified.nonVpnPhysicalAdapters[0] ??
+    null;
+  const fullTunnelActive = expressVpn.splitTunnelEnabled === false;
+  const syntheticName = carrier
+    ? `${carrier.name} (ExpressVPN Packet Filter)`
+    : 'ExpressVPN Lightway Tunnel';
+  const syntheticAdapter: VpnAdapterInfo = {
+    name: syntheticName,
+    description: `ExpressVPN ${protoLabel} Kernel Packet Filter (expressvpn-pkf / WFP${expressVpn.dedicatedIp ? ' · Dedicated IP' : ''})`,
+    interfaceIndex: carrier ? carrier.interfaceIndex : -1,
+    status: 'Up',
+    vendorHint,
+    // Only bind carrier NIC IPv4s as tunneled when ExpressVPN explicitly reports Split Tunnel disabled.
+    // Keep ipv6Addresses empty so raw ISP global IPv6 sockets are never falsely blessed as tunneled.
+    ipv4Addresses: fullTunnelActive && carrier ? [...carrier.ipv4Addresses] : [],
+    ipv6Addresses: [],
+    isDefaultRoute: fullTunnelActive,
+    tunnelType: 'packet_filter',
+  };
+
+  const mergedAdapters = [syntheticAdapter, ...classified.vpnAdapters];
+  let primaryVpnAdapter: VpnAdapterInfo | null = null;
+  if (normalizedPinned) {
+    primaryVpnAdapter =
+      mergedAdapters.find(
+        (a) =>
+          a.name.toLowerCase() === normalizedPinned ||
+          a.description.toLowerCase() === normalizedPinned
+      ) ?? null;
+  }
+  if (!primaryVpnAdapter) {
+    primaryVpnAdapter =
+      mergedAdapters.find((a) => a.isDefaultRoute) ?? syntheticAdapter;
+  }
+
+  const existingDefaultVpn = classified.defaultRouteUsesVpn === true;
+  const defaultRouteUsesVpn =
+    existingDefaultVpn || fullTunnelActive
+      ? true
+      : expressVpn.splitTunnelEnabled === true
+        ? false
+        : classified.defaultRouteUsesVpn;
+
+  return {
+    ...classified,
+    vpnAdapters: mergedAdapters,
+    primaryVpnAdapter,
+    defaultRouteUsesVpn,
+  };
+}
+
+/**
+ * Pure parser for official `warp-cli.exe status` output.
+ * Distinguishes full-tunnel WARP mode from local SOCKS5 Proxy-only mode so proxy-only mode
+ * NEVER falsely claims host-wide VPN tunneling.
+ */
+export function parseCloudflareWarpStatusOutput(
+  rawStatus: string,
+  nowIso?: string
+): CloudflareWarpTelemetryStatus {
+  const checkedAt = nowIso || new Date().toISOString();
+  const trimmed = String(rawStatus || '')
+    .replace(ANSI_CSI_ESCAPE_RE, '')
+    .trim();
+  if (!trimmed) {
+    return {
+      connected: false,
+      state: 'unavailable',
+      proxyOnlyMode: false,
+      lastCheckedAt: checkedAt,
+      detail: 'Empty output returned by Cloudflare WARP CLI status probe.',
+    };
+  }
+
+  const proxyOnlyMode =
+    /\bmode\s*:\s*proxy\b/i.test(trimmed) ||
+    /\bwarp\+?\s*\(\s*proxy\s*\)/i.test(trimmed) ||
+    /\blocal\s+proxy\s+mode\b/i.test(trimmed) ||
+    /\bsocks5?\s+proxy\s+only\b/i.test(trimmed);
+  const dnsOnlyMode =
+    /\bmode\s*:\s*(?:doh|dot|dns(?:\s+only)?)\b/i.test(trimmed) ||
+    /\b1\.1\.1\.1\s*\(\s*dns\s*only\s*\)/i.test(trimmed);
+
+  let state: CloudflareWarpTelemetryStatus['state'] = 'unavailable';
+  if (/\b(?:unable\s+to\s+connect|disconnected|registration\s+missing|paused|stopped)\b/i.test(trimmed)) {
+    state = 'disconnected';
+  } else if (/\b(?:connecting|reconnecting)\b/i.test(trimmed)) {
+    state = 'connecting';
+  } else if (/\bconnected\b/i.test(trimmed)) {
+    state = 'connected';
+  }
+
+  const connected = state === 'connected' && !proxyOnlyMode && !dnsOnlyMode;
+  let detail: string;
+  if (state === 'connected' && proxyOnlyMode) {
+    detail =
+      'Cloudflare WARP is running in local Proxy-only mode (not a host-wide kernel VPN tunnel).';
+  } else if (state === 'connected' && dnsOnlyMode) {
+    detail =
+      'Cloudflare WARP is running in DNS-only (DoH/DoT) mode (not a host-wide kernel VPN tunnel).';
+  } else if (connected) {
+    detail = 'Cloudflare WARP tunnel connected.';
+  } else if (state === 'connecting') {
+    detail = 'Cloudflare WARP is currently connecting.';
+  } else if (state === 'disconnected') {
+    detail = 'Cloudflare WARP CLI reports tunnel is disconnected.';
+  } else {
+    detail = 'Cloudflare WARP CLI status output was unrecognized.';
+  }
+
+  return {
+    connected,
+    state,
+    proxyOnlyMode,
+    lastCheckedAt: checkedAt,
+    detail,
+  };
+}
+
+/**
+ * Probes official Cloudflare WARP CLI (`warp-cli.exe status`, read-only) strictly from Program Files.
+ */
+export function probeCloudflareWarpStatus(timeoutMs = 3_000): Promise<CloudflareWarpTelemetryStatus> {
+  const nowIso = new Date().toISOString();
+  const exePath = resolveCloudflareWarpExecutablePath();
+  if (!exePath) {
+    return Promise.resolve({
+      connected: false,
+      state: 'unavailable',
+      proxyOnlyMode: false,
+      lastCheckedAt: nowIso,
+      detail:
+        process.platform === 'win32'
+          ? 'Cloudflare WARP CLI (warp-cli.exe) not found in Program Files.'
+          : 'Native Windows Cloudflare WARP CLI probe is unavailable on non-Windows hosts.',
+    });
+  }
+
+  return new Promise<CloudflareWarpTelemetryStatus>((resolve) => {
+    try {
+      execFile(
+        exePath,
+        ['status'],
+        {
+          encoding: 'utf8',
+          timeout: Math.max(500, Math.min(10_000, Math.round(timeoutMs))),
+          maxBuffer: 256 * 1024,
+          windowsHide: true,
+        },
+        (err, stdout, stderr) => {
+          const checkedAt = new Date().toISOString();
+          const combinedStdout = String(stdout || '').trim();
+          if (combinedStdout) {
+            const parsed = parseCloudflareWarpStatusOutput(combinedStdout, checkedAt);
+            if (!err || parsed.state !== 'unavailable') {
+              resolve(parsed);
+              return;
+            }
+          }
+          const msg = String(stderr || combinedStdout || err?.message || 'WARP status probe failed')
+            .replace(ANSI_CSI_ESCAPE_RE, '')
+            .trim()
+            .slice(0, 160);
+          resolve({
+            connected: false,
+            state: 'unavailable',
+            proxyOnlyMode: false,
+            lastCheckedAt: checkedAt,
+            detail: `Cloudflare WARP CLI probe unavailable (${msg}).`,
+          });
+        }
+      );
+    } catch (err) {
+      resolve({
+        connected: false,
+        state: 'unavailable',
+        proxyOnlyMode: false,
+        lastCheckedAt: new Date().toISOString(),
+        detail: `Unable to execute Cloudflare WARP CLI (${err instanceof Error ? err.message : 'launch failed'}).`,
+      });
+    }
+  });
+}
+
+/**
+ * Enriches an active CloudflareWARP tunnel adapter with verified `warp-cli.exe status` telemetry.
+ * Never synthesizes a tunnel in Proxy-only mode or when WARP is disconnected/unavailable.
+ */
+export function mergeCloudflareWarpClassification(
+  classified: AdapterClassificationResult,
+  warpTelemetry: CloudflareWarpTelemetryStatus | null | undefined
+): AdapterClassificationResult {
+  if (!warpTelemetry || !warpTelemetry.connected || warpTelemetry.proxyOnlyMode) {
+    return classified;
+  }
+  const hasWarpAdapter = classified.vpnAdapters.some((a) =>
+    /\bcloudflare\s*warp\b|\bcloudflarewarp\b/i.test(`${a.name} ${a.description} ${a.vendorHint || ''}`)
+  );
+  if (!hasWarpAdapter) {
+    return classified;
+  }
+  const updatedAdapters = classified.vpnAdapters.map((a) =>
+    /\bcloudflare\s*warp\b|\bcloudflarewarp\b/i.test(`${a.name} ${a.description} ${a.vendorHint || ''}`)
+      ? { ...a, vendorHint: 'Cloudflare WARP (Verified)' }
+      : a
+  );
+  const updatedPrimary = classified.primaryVpnAdapter
+    ? updatedAdapters.find(
+        (a) =>
+          a.interfaceIndex === classified.primaryVpnAdapter?.interfaceIndex &&
+          a.name === classified.primaryVpnAdapter?.name
+      ) ?? updatedAdapters[0] ?? null
+    : updatedAdapters[0] ?? null;
+
+  return {
+    ...classified,
+    vpnAdapters: updatedAdapters,
+    primaryVpnAdapter: updatedPrimary,
+  };
+}
+
+/**
+ * Pure parser for official `mullvad.exe status` output (never exposes relay IPs or account IDs).
+ */
+export function parseMullvadStatusOutput(
+  rawStatus: string,
+  nowIso?: string
+): MullvadTelemetryStatus {
+  const checkedAt = nowIso || new Date().toISOString();
+  const trimmed = String(rawStatus || '')
+    .replace(ANSI_CSI_ESCAPE_RE, '')
+    .trim();
+  if (!trimmed) {
+    return {
+      connected: false,
+      state: 'unavailable',
+      protocol: null,
+      lastCheckedAt: checkedAt,
+      detail: 'Empty output returned by Mullvad CLI status probe.',
+    };
+  }
+
+  const firstLine =
+    trimmed
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)[0] || '';
+
+  let state: MullvadTelemetryStatus['state'] = 'unavailable';
+  if (/^connected\b/i.test(firstLine) || /\bstatus\s*:\s*connected\b/i.test(trimmed)) {
+    state = 'connected';
+  } else if (/^(?:connecting|reconnecting)\b/i.test(firstLine)) {
+    state = 'connecting';
+  } else if (/^blocked\b/i.test(firstLine)) {
+    state = 'blocked';
+  } else if (/^(?:disconnected|not\s+connected)\b/i.test(firstLine)) {
+    state = 'disconnected';
+  }
+
+  let protocol: string | null = null;
+  if (/\bwireguard\b/i.test(trimmed)) {
+    protocol = 'WireGuard';
+  } else if (/\bopenvpn\b/i.test(trimmed)) {
+    protocol = 'OpenVPN';
+  }
+
+  const connected = state === 'connected';
+  let detail: string;
+  if (connected) {
+    detail = `Mullvad VPN connected${protocol ? ` via ${protocol}` : ''}.`;
+  } else if (state === 'connecting') {
+    detail = 'Mullvad VPN is currently connecting.';
+  } else if (state === 'blocked') {
+    detail = 'Mullvad VPN is in Blocked / lockdown state (no active tunnel).';
+  } else if (state === 'disconnected') {
+    detail = 'Mullvad CLI reports tunnel is disconnected.';
+  } else {
+    detail = 'Mullvad CLI status output was unrecognized.';
+  }
+
+  return {
+    connected,
+    state,
+    protocol,
+    lastCheckedAt: checkedAt,
+    detail,
+  };
+}
+
+/**
+ * Probes official Mullvad CLI (`mullvad.exe status`, read-only) strictly from Program Files.
+ */
+export function probeMullvadStatus(timeoutMs = 3_000): Promise<MullvadTelemetryStatus> {
+  const nowIso = new Date().toISOString();
+  const exePath = resolveMullvadExecutablePath();
+  if (!exePath) {
+    return Promise.resolve({
+      connected: false,
+      state: 'unavailable',
+      protocol: null,
+      lastCheckedAt: nowIso,
+      detail:
+        process.platform === 'win32'
+          ? 'Mullvad CLI (mullvad.exe) not found in Program Files.'
+          : 'Native Windows Mullvad CLI probe is unavailable on non-Windows hosts.',
+    });
+  }
+
+  return new Promise<MullvadTelemetryStatus>((resolve) => {
+    try {
+      execFile(
+        exePath,
+        ['status'],
+        {
+          encoding: 'utf8',
+          timeout: Math.max(500, Math.min(10_000, Math.round(timeoutMs))),
+          maxBuffer: 256 * 1024,
+          windowsHide: true,
+        },
+        (err, stdout, stderr) => {
+          const checkedAt = new Date().toISOString();
+          const combinedStdout = String(stdout || '').trim();
+          if (combinedStdout) {
+            const parsed = parseMullvadStatusOutput(combinedStdout, checkedAt);
+            if (!err || parsed.state !== 'unavailable') {
+              resolve(parsed);
+              return;
+            }
+          }
+          const msg = String(stderr || combinedStdout || err?.message || 'Mullvad status probe failed')
+            .replace(ANSI_CSI_ESCAPE_RE, '')
+            .trim()
+            .slice(0, 160);
+          resolve({
+            connected: false,
+            state: 'unavailable',
+            protocol: null,
+            lastCheckedAt: checkedAt,
+            detail: `Mullvad CLI probe unavailable (${msg}).`,
+          });
+        }
+      );
+    } catch (err) {
+      resolve({
+        connected: false,
+        state: 'unavailable',
+        protocol: null,
+        lastCheckedAt: new Date().toISOString(),
+        detail: `Unable to execute Mullvad CLI (${err instanceof Error ? err.message : 'launch failed'}).`,
+      });
+    }
+  });
+}
+
+/**
+ * Enriches an active Mullvad tunnel adapter with verified `mullvad.exe status` protocol telemetry.
+ * Never synthesizes a tunnel when Mullvad is disconnected, blocked, or unavailable.
+ */
+export function mergeMullvadClassification(
+  classified: AdapterClassificationResult,
+  mullvadTelemetry: MullvadTelemetryStatus | null | undefined
+): AdapterClassificationResult {
+  if (!mullvadTelemetry || !mullvadTelemetry.connected) {
+    return classified;
+  }
+  const hasMullvadAdapter = classified.vpnAdapters.some((a) =>
+    /\bmullvad\b/i.test(`${a.name} ${a.description} ${a.vendorHint || ''}`)
+  );
+  if (!hasMullvadAdapter) {
+    return classified;
+  }
+  const vendorHint = mullvadTelemetry.protocol
+    ? `Mullvad VPN (${mullvadTelemetry.protocol})`
+    : 'Mullvad VPN (Verified)';
+  const updatedAdapters = classified.vpnAdapters.map((a) =>
+    /\bmullvad\b/i.test(`${a.name} ${a.description} ${a.vendorHint || ''}`)
+      ? { ...a, vendorHint }
+      : a
+  );
+  const updatedPrimary = classified.primaryVpnAdapter
+    ? updatedAdapters.find(
+        (a) =>
+          a.interfaceIndex === classified.primaryVpnAdapter?.interfaceIndex &&
+          a.name === classified.primaryVpnAdapter?.name
+      ) ?? updatedAdapters[0] ?? null
+    : updatedAdapters[0] ?? null;
+
+  return {
+    ...classified,
+    vpnAdapters: updatedAdapters,
+    primaryVpnAdapter: updatedPrimary,
+  };
+}
+
+/**
+ * Pure fail-closed verifier for opt-in Router-Level VPN Mode (GL.iNet / pfSense / ExpressVPN Aircove).
+ * Returns `verified: true` ONLY when `routerVpnMode === true`, `expectedRouterVpnEgressIp` is a valid IP,
+ * AND the live measured egress IP matches it exactly.
+ */
+export function evaluateRouterVpnMatch(
+  config: Pick<VpnNetworkGuardConfig, 'routerVpnMode' | 'expectedRouterVpnEgressIp'>,
+  liveMeasuredEgressIp: string | null | undefined
+): { enabled: boolean; verified: boolean; reason: string | null } {
+  if (config.routerVpnMode !== true) {
+    return { enabled: false, verified: false, reason: null };
+  }
+  const expected = normalizeIpAddress(config.expectedRouterVpnEgressIp || '');
+  if (!expected || net.isIP(expected) === 0) {
+    return {
+      enabled: true,
+      verified: false,
+      reason:
+        'Router-Level VPN mode is enabled, but no valid expected static egress IP is configured (fail-closed).',
+    };
+  }
+  const observed = normalizeIpAddress(liveMeasuredEgressIp || '');
+  if (!observed || net.isIP(observed) === 0) {
+    return {
+      enabled: true,
+      verified: false,
+      reason:
+        'Router-Level VPN verification failed: unable to confirm live public egress IP (fail-closed).',
+    };
+  }
+  if (observed !== expected) {
+    return {
+      enabled: true,
+      verified: false,
+      reason:
+        'Router-Level VPN verification failed: live public egress IP does not match configured expected router VPN IP.',
+    };
+  }
+  return { enabled: true, verified: true, reason: null };
+}
+
+/**
+ * Merges verified opt-in Router-Level VPN Mode into adapter classification.
+ * Never activates unless `routerVpnMode === true` AND live egress IP matches `expectedRouterVpnEgressIp`.
+ */
+export function mergeRouterVpnClassification(
+  classified: AdapterClassificationResult,
+  config: Pick<VpnNetworkGuardConfig, 'routerVpnMode' | 'expectedRouterVpnEgressIp' | 'pinnedAdapterName'>,
+  liveMeasuredEgressIp: string | null | undefined
+): AdapterClassificationResult {
+  const evalRes = evaluateRouterVpnMatch(config, liveMeasuredEgressIp);
+  if (!evalRes.verified) {
+    return classified;
+  }
+  if (classified.vpnAdapters.length > 0 && classified.defaultRouteUsesVpn === true) {
+    return classified;
+  }
+
+  const carrier =
+    classified.nonVpnPhysicalAdapters.find((a) => a.isDefaultRoute) ??
+    classified.nonVpnPhysicalAdapters[0] ??
+    null;
+  const syntheticAdapter: VpnAdapterInfo = {
+    name: carrier ? `${carrier.name} (Router-Level VPN)` : 'Router-Level VPN',
+    description: 'Router-Level VPN (Verified Pinned Egress IP)',
+    interfaceIndex: carrier ? carrier.interfaceIndex : -1,
+    status: 'Up',
+    vendorHint: 'Router-Level VPN (Verified Egress IP)',
+    ipv4Addresses: carrier ? [...carrier.ipv4Addresses] : [],
+    ipv6Addresses: [],
+    isDefaultRoute: true,
+    tunnelType: 'router_vpn',
+  };
+
+  const mergedAdapters = [syntheticAdapter, ...classified.vpnAdapters];
+  const normalizedPinned = (config.pinnedAdapterName || '').trim().toLowerCase();
+  let primaryVpnAdapter: VpnAdapterInfo | null = null;
+  if (normalizedPinned) {
+    primaryVpnAdapter =
+      mergedAdapters.find(
+        (a) =>
+          a.name.toLowerCase() === normalizedPinned ||
+          a.description.toLowerCase() === normalizedPinned
+      ) ?? null;
+  }
+  if (!primaryVpnAdapter) {
+    primaryVpnAdapter = syntheticAdapter;
+  }
+
+  return {
+    ...classified,
+    vpnAdapters: mergedAdapters,
+    primaryVpnAdapter,
+    defaultRouteUsesVpn: true,
+  };
+}
+
 function buildDefaultConfig(initial?: Partial<VpnNetworkGuardConfig>): VpnNetworkGuardConfig {
   const hysteresisRaw = initial?.dropHysteresisSamples;
   const dropHysteresisSamples =
     typeof hysteresisRaw === 'number' && Number.isFinite(hysteresisRaw)
       ? Math.max(1, Math.min(20, Math.round(hysteresisRaw)))
       : DEFAULT_DROP_HYSTERESIS_SAMPLES;
+  const rawExpectedRouterIp =
+    typeof initial?.expectedRouterVpnEgressIp === 'string'
+      ? initial.expectedRouterVpnEgressIp.trim()
+      : '';
+  const expectedRouterVpnEgressIp =
+    rawExpectedRouterIp && net.isIP(rawExpectedRouterIp) !== 0 ? rawExpectedRouterIp : null;
 
   return {
     requireVpnForStaking: initial?.requireVpnForStaking === true,
@@ -1292,6 +2523,8 @@ function buildDefaultConfig(initial?: Partial<VpnNetworkGuardConfig>): VpnNetwor
         ? initial.pinnedAdapterName.trim().slice(0, 128)
         : null,
     dropHysteresisSamples,
+    routerVpnMode: initial?.routerVpnMode === true,
+    expectedRouterVpnEgressIp,
   };
 }
 
@@ -1433,6 +2666,15 @@ export class VpnNetworkGuard {
             tailscaleIps: [...this.status.tailscaleExitNode.tailscaleIps],
           }
         : undefined,
+      expressVpnTelemetry: this.status.expressVpnTelemetry
+        ? { ...this.status.expressVpnTelemetry }
+        : undefined,
+      cloudflareWarpTelemetry: this.status.cloudflareWarpTelemetry
+        ? { ...this.status.cloudflareWarpTelemetry }
+        : undefined,
+      mullvadTelemetry: this.status.mullvadTelemetry
+        ? { ...this.status.mullvadTelemetry }
+        : undefined,
     };
   }
 
@@ -1454,6 +2696,10 @@ export class VpnNetworkGuard {
         partial.pinnedAdapterName === undefined
           ? this.config.pinnedAdapterName
           : partial.pinnedAdapterName,
+      expectedRouterVpnEgressIp:
+        partial.expectedRouterVpnEgressIp === undefined
+          ? this.config.expectedRouterVpnEgressIp
+          : partial.expectedRouterVpnEgressIp,
     });
     this.config = next;
     // If operator explicitly disabled Require VPN or Auto-Pause, clear latched pause lock cleanly
@@ -1466,7 +2712,7 @@ export class VpnNetworkGuard {
     this.log?.(
       'watchdog',
       'Updated VPN & Network Guard policy',
-      `Require VPN for staking: ${next.requireVpnForStaking ? 'ON' : 'OFF'} · Auto-pause on drop: ${next.autoPauseStakingOnVpnDrop ? 'ON' : 'OFF'} (hysteresis ${next.dropHysteresisSamples} samples) · Egress IP probe: ${next.egressIpProbeEnabled ? 'ON' : 'OFF'}.`,
+      `Require VPN for staking: ${next.requireVpnForStaking ? 'ON' : 'OFF'} · Auto-pause on drop: ${next.autoPauseStakingOnVpnDrop ? 'ON' : 'OFF'} (hysteresis ${next.dropHysteresisSamples} samples) · Egress IP probe: ${next.egressIpProbeEnabled ? 'ON' : 'OFF'} · Router VPN mode: ${next.routerVpnMode ? 'ON' : 'OFF'}.`,
       'info'
     );
     return this.getConfig();
@@ -1482,6 +2728,8 @@ export class VpnNetworkGuard {
       manualResumeRequired: this.config.manualResumeRequired !== false,
       pinnedAdapterName: this.config.pinnedAdapterName ?? null,
       dropHysteresisSamples: this.config.dropHysteresisSamples ?? DEFAULT_DROP_HYSTERESIS_SAMPLES,
+      routerVpnMode: this.config.routerVpnMode === true,
+      expectedRouterVpnEgressIp: this.config.expectedRouterVpnEgressIp ?? null,
     };
   }
 
@@ -1628,9 +2876,18 @@ export class VpnNetworkGuard {
     const nowIso = new Date().toISOString();
 
     if (process.platform !== 'win32') {
-      const [wireGuardTelemetry, tailscaleExitNode] = await Promise.all([
+      const [
+        wireGuardTelemetry,
+        tailscaleExitNode,
+        expressVpnTelemetry,
+        cloudflareWarpTelemetry,
+        mullvadTelemetry,
+      ] = await Promise.all([
         probeWireGuardTelemetry(3_000),
         probeTailscaleExitNode(3_000),
+        probeExpressVpnStatus(3_000),
+        probeCloudflareWarpStatus(3_000),
+        probeMullvadStatus(3_000),
       ]);
       this.status = {
         ...this.status,
@@ -1647,13 +2904,18 @@ export class VpnNetworkGuard {
         probeError: 'Live Windows VPN adapter probe is unavailable on non-Windows OS.',
         wireGuardTelemetry,
         tailscaleExitNode,
+        expressVpnTelemetry,
+        cloudflareWarpTelemetry,
+        mullvadTelemetry,
         summary: 'VPN detection unavailable on non-Windows host (status unknown).',
       };
       return this.getStatus();
     }
 
-    // Single read-only batch PowerShell probe gathering Up adapters + IPs, default routes,
-    // RAS VPN connections, node-daemon sockets, and kill-switch firewall rule presence.
+    // Single read-only batch PowerShell probe gathering Up adapters + interface types + IPs,
+    // Connected IP interfaces (catching RAS/PPP/IKEv2/SSTP/L2TP tunnels omitted by Get-NetAdapter),
+    // IPv4 & IPv6 default/split-half routes, per-user & all-user RAS VPN connections,
+    // node-daemon sockets, and kill-switch firewall rule presence.
     const psScript = [
       '$ErrorActionPreference = "SilentlyContinue"',
       '$allV4 = @{}',
@@ -1673,27 +2935,53 @@ export class VpnNetworkGuard {
       '  [PSCustomObject]@{',
       '    Name = [string]$_.Name',
       '    InterfaceDescription = [string]$_.InterfaceDescription',
+      '    DriverDescription = [string]$_.DriverDescription',
       '    InterfaceIndex = $idx',
+      '    InterfaceType = if ($null -ne $_.InterfaceType) { [int]$_.InterfaceType } elseif ($null -ne $_.ifType) { [int]$_.ifType } else { 0 }',
+      '    HardwareInterface = [bool]$_.HardwareInterface',
+      '    Virtual = if ($null -ne $_.Virtual) { [bool]$_.Virtual } else { -not [bool]$_.HardwareInterface }',
       '    Status = [string]$_.Status',
       '    Ipv4Addresses = if ($allV4.ContainsKey($idx)) { $allV4[$idx] } else { @() }',
       '    Ipv6Addresses = if ($allV6.ContainsKey($idx)) { $allV6[$idx] } else { @() }',
       '  }',
       '})',
-      '$routes = @(Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Select-Object InterfaceIndex,RouteMetric,InterfaceMetric,NextHop,DestinationPrefix)',
-      '$vpnConns = @(Get-VpnConnection -ErrorAction SilentlyContinue | Select-Object Name,ConnectionStatus,TunnelType)',
+      '$ipIfaces = @(Get-NetIPInterface -ErrorAction SilentlyContinue | Where-Object { $_.ConnectionState -eq "Connected" } | ForEach-Object {',
+      '  $idx = [int]$_.InterfaceIndex',
+      '  [PSCustomObject]@{',
+      '    InterfaceAlias = [string]$_.InterfaceAlias',
+      '    InterfaceIndex = $idx',
+      '    AddressFamily = [string]$_.AddressFamily',
+      '    ConnectionState = [string]$_.ConnectionState',
+      '    NlMtu = [int]$_.NlMtu',
+      '    Ipv4Addresses = if ($allV4.ContainsKey($idx)) { $allV4[$idx] } else { @() }',
+      '    Ipv6Addresses = if ($allV6.ContainsKey($idx)) { $allV6[$idx] } else { @() }',
+      '  }',
+      '})',
+      '$routes = @(Get-NetRoute -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -in @("0.0.0.0/0","0.0.0.0/1","128.0.0.0/1","::/0","::/1","8000::/1") } | Select-Object InterfaceIndex,RouteMetric,InterfaceMetric,NextHop,DestinationPrefix)',
+      '$vpnConns = @(@(Get-VpnConnection -ErrorAction SilentlyContinue) + @(Get-VpnConnection -AllUserConnection -ErrorAction SilentlyContinue) | Select-Object Name,ConnectionStatus,TunnelType)',
       '$nodePids = @(Get-Process -Name "node-daemon" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)',
       '$sockets = @()',
       'if ($nodePids.Count -gt 0) {',
       '  $sockets = @(Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { $nodePids -contains $_.OwningProcess } | Select-Object LocalAddress,LocalPort,RemoteAddress,RemotePort,State,OwningProcess)',
       '}',
       `$ksRules = @(Get-NetFirewallRule -Group '${VPN_KILLSWITCH_FIREWALL_GROUP}' -ErrorAction SilentlyContinue | Select-Object Name,DisplayName,Enabled,Direction,Action)`,
-      '[PSCustomObject]@{ adapters = $adapters; routes = $routes; vpnConnections = $vpnConns; nodeSockets = $sockets; killSwitchRules = $ksRules } | ConvertTo-Json -Depth 5 -Compress',
+      '[PSCustomObject]@{ adapters = $adapters; ipInterfaces = $ipIfaces; routes = $routes; vpnConnections = $vpnConns; nodeSockets = $sockets; killSwitchRules = $ksRules } | ConvertTo-Json -Depth 5 -Compress',
     ].join('\n');
 
-    const [probeRes, wireGuardTelemetry, tailscaleExitNode] = await Promise.all([
+    const [
+      probeRes,
+      wireGuardTelemetry,
+      tailscaleExitNode,
+      expressVpnTelemetry,
+      cloudflareWarpTelemetry,
+      mullvadTelemetry,
+    ] = await Promise.all([
       runReadOnlyPowerShell(psScript, 10_000),
       probeWireGuardTelemetry(3_000),
       probeTailscaleExitNode(3_000),
+      probeExpressVpnStatus(3_000),
+      probeCloudflareWarpStatus(3_000),
+      probeMullvadStatus(3_000),
     ]);
     if (this.disposed) return this.getStatus();
 
@@ -1718,6 +3006,9 @@ export class VpnNetworkGuard {
         manualResumeRequired: hyst.manualResumeRequired,
         wireGuardTelemetry,
         tailscaleExitNode,
+        expressVpnTelemetry,
+        cloudflareWarpTelemetry,
+        mullvadTelemetry,
         summary: 'Unable to verify VPN tunnel state (Windows network probe failed).',
       };
       return this.getStatus();
@@ -1725,6 +3016,7 @@ export class VpnNetworkGuard {
 
     let payload: {
       adapters?: unknown;
+      ipInterfaces?: unknown;
       routes?: unknown;
       vpnConnections?: unknown;
       nodeSockets?: unknown;
@@ -1740,12 +3032,16 @@ export class VpnNetworkGuard {
         probeError: 'Malformed JSON returned by Windows network adapter probe.',
         wireGuardTelemetry,
         tailscaleExitNode,
+        expressVpnTelemetry,
+        cloudflareWarpTelemetry,
+        mullvadTelemetry,
         summary: 'Unable to parse Windows network adapter telemetry.',
       };
       return this.getStatus();
     }
 
     const rawAdapters = normalizeArrayJson<RawNetAdapterInput>(payload.adapters);
+    const rawIpInterfaces = normalizeArrayJson<RawIpInterfaceInput>(payload.ipInterfaces);
     const rawRoutes = normalizeArrayJson<RawDefaultRouteInput>(payload.routes);
     const rawVpnConns = normalizeArrayJson<RawVpnConnectionInput>(payload.vpnConnections);
     const rawSockets = normalizeArrayJson<RawNodeSocketInput>(payload.nodeSockets);
@@ -1753,12 +3049,55 @@ export class VpnNetworkGuard {
       payload.killSwitchRules ? JSON.stringify(payload.killSwitchRules) : ''
     );
 
-    const classified = classifyNetworkAdapters(
+    const adapterClassified = classifyNetworkAdapters(
       rawAdapters,
       rawRoutes,
       rawVpnConns,
+      this.config.pinnedAdapterName,
+      rawIpInterfaces,
+      os.networkInterfaces()
+    );
+    const withExpress = mergeExpressVpnClassification(
+      adapterClassified,
+      expressVpnTelemetry,
       this.config.pinnedAdapterName
     );
+    const withWarp = mergeCloudflareWarpClassification(withExpress, cloudflareWarpTelemetry);
+    let classified = mergeMullvadClassification(withWarp, mullvadTelemetry);
+
+    // Strictly opt-in egress IP check (zero unrequested external pings when both egressIpProbeEnabled
+    // and routerVpnMode are false). When routerVpnMode is enabled with expectedRouterVpnEgressIp,
+    // verify against the live measured IP from THIS probe cycle (never a stale cached IP).
+    let baselineEgressIp = this.status.baselineEgressIp;
+    let currentEgressIp = this.status.currentEgressIp;
+    let egressIpChanged = this.status.egressIpChanged;
+    let freshMeasuredIp: string | null = null;
+    let egressChangeAlertArgs: { baseline: string; measured: string } | null = null;
+    const shouldCheckEgress =
+      this.config.egressIpProbeEnabled === true ||
+      opts?.checkEgressIp === true ||
+      (this.config.routerVpnMode === true && Boolean(this.config.expectedRouterVpnEgressIp));
+    if (shouldCheckEgress) {
+      const measuredIp = await this.probeOptionalEgressIp();
+      freshMeasuredIp = measuredIp;
+      if (measuredIp) {
+        const previousIp = currentEgressIp;
+        currentEgressIp = measuredIp;
+        if (!baselineEgressIp) {
+          baselineEgressIp = measuredIp;
+          egressIpChanged = false;
+        } else {
+          egressIpChanged = measuredIp !== baselineEgressIp;
+          if (egressIpChanged && previousIp && previousIp !== measuredIp && this.config.egressIpAlertEnabled) {
+            egressChangeAlertArgs = { baseline: baselineEgressIp, measured: measuredIp };
+          }
+        }
+      }
+    }
+
+    const routerVpnEval = evaluateRouterVpnMatch(this.config, freshMeasuredIp);
+    classified = mergeRouterVpnClassification(classified, this.config, freshMeasuredIp);
+
     const splitCheck = evaluateSplitTunnelCoherence(
       classified.vpnAdapters,
       rawSockets,
@@ -1785,41 +3124,18 @@ export class VpnNetworkGuard {
       config: this.config,
     });
 
-    // Strictly opt-in egress IP check (zero unrequested external pings when egressIpProbeEnabled is false)
-    let baselineEgressIp = this.status.baselineEgressIp;
-    let currentEgressIp = this.status.currentEgressIp;
-    let egressIpChanged = this.status.egressIpChanged;
-    const shouldCheckEgress =
-      this.config.egressIpProbeEnabled === true || opts?.checkEgressIp === true;
-    if (shouldCheckEgress) {
-      const measuredIp = await this.probeOptionalEgressIp();
-      if (measuredIp) {
-        const previousIp = currentEgressIp;
-        currentEgressIp = measuredIp;
-        if (!baselineEgressIp) {
-          baselineEgressIp = measuredIp;
-          egressIpChanged = false;
-        } else {
-          egressIpChanged = measuredIp !== baselineEgressIp;
-          if (egressIpChanged && previousIp && previousIp !== measuredIp && this.config.egressIpAlertEnabled) {
-            this.log?.(
-              'watchdog',
-              'Egress IP change detected',
-              `Observed egress IP changed from baseline ${baselineEgressIp} to ${measuredIp}. Verify your pinned VPN server/city did not drop or hop.`,
-              'warning'
-            );
-            this.onEgressIpChanged?.(baselineEgressIp, measuredIp, this.getStatus());
-          }
-        }
-      }
-    }
-
     const primary = classified.primaryVpnAdapter;
     let summary: string;
     if (vpnLinkState === 'split_tunnel_leak') {
       summary = `Split-tunnel leak detected: VPN adapter "${primary?.name}" is Up, but node-daemon.exe outbound sockets are bound to non-VPN IP(s): ${splitCheck.leakingLocalAddresses.join(', ')}.`;
     } else if (vpnLinkState === 'detected' && primary) {
-      summary = `VPN tunnel detected (${primary.vendorHint || primary.name} · ${primary.name}${classified.defaultRouteUsesVpn ? ' · default route via VPN' : ' · split-tunnel route'}).`;
+      const lockNote =
+        primary.tunnelType === 'packet_filter' && expressVpnTelemetry.networkLockActive === true
+          ? ' · Network Lock on'
+          : '';
+      summary = `VPN tunnel detected (${primary.vendorHint || primary.name} · ${primary.name}${classified.defaultRouteUsesVpn ? ' · default route via VPN' : ' · split-tunnel route'}${lockNote}).`;
+    } else if (routerVpnEval.enabled && !routerVpnEval.verified && routerVpnEval.reason) {
+      summary = routerVpnEval.reason;
     } else {
       summary =
         'No active VPN tunnel adapter detected (excluded virtual adapters such as Hyper-V/WSL/Docker are ignored).';
@@ -1848,9 +3164,26 @@ export class VpnNetworkGuard {
       probeError: null,
       wireGuardTelemetry,
       tailscaleExitNode,
+      expressVpnTelemetry,
+      cloudflareWarpTelemetry,
+      mullvadTelemetry,
       summary,
     };
     this.config.killSwitchPolicyInstalled = killSwitchParsed.installed;
+
+    if (egressChangeAlertArgs) {
+      this.log?.(
+        'watchdog',
+        'Egress IP change detected',
+        `Observed egress IP changed from baseline ${egressChangeAlertArgs.baseline} to ${egressChangeAlertArgs.measured}. Verify your pinned VPN server/city did not drop or hop.`,
+        'warning'
+      );
+      this.onEgressIpChanged?.(
+        egressChangeAlertArgs.baseline,
+        egressChangeAlertArgs.measured,
+        this.getStatus()
+      );
+    }
 
     if (prevLinkState !== vpnLinkState) {
       this.onVpnStateChange?.(prevLinkState, vpnLinkState, this.getStatus());
@@ -1956,12 +3289,13 @@ export class VpnNetworkGuard {
         ipv6Addresses: toStringArray(a.ipv6Addresses),
       }));
 
-      const vpnIndices = new Set<number>(
-        (this.status.activeAdapters || []).map((a) => a.interfaceIndex)
+      // Exclude only dedicated virtual VPN tunnel interfaces from physical-NIC IPv6/DNS leak checks
+      // (preserve IPv6/DNS leak scanning on carrier NICs wrapped by kernel packet-filter or router VPNs).
+      const dedicatedVpnAdapters = (this.status.activeAdapters || []).filter(
+        (a) => a.tunnelType !== 'packet_filter' && a.tunnelType !== 'router_vpn'
       );
-      const vpnNames = new Set<string>(
-        (this.status.activeAdapters || []).map((a) => a.name)
-      );
+      const vpnIndices = new Set<number>(dedicatedVpnAdapters.map((a) => a.interfaceIndex));
+      const vpnNames = new Set<string>(dedicatedVpnAdapters.map((a) => a.name));
 
       const ipv6Check = detectIpv6LeakAddresses(rawAdapters, vpnIndices, vpnNames);
       const dnsCheck = evaluateDnsLeakRisk(
@@ -1969,6 +3303,11 @@ export class VpnNetworkGuard {
         normalizeArrayJson<RawDohServerEntry>(parsed.doh),
         vpnIndices,
         this.status.vpnDetected
+      );
+      const kernelVpnDnsIntercepted = evaluateKernelVpnDnsInterception(
+        dnsCheck.dnsLeakRisk,
+        this.status.activeAdapters,
+        this.status.expressVpnTelemetry
       );
 
       const findings: string[] = [];
@@ -1978,7 +3317,11 @@ export class VpnNetworkGuard {
         );
       }
       if (dnsCheck.dnsLeakRisk) {
-        findings.push('Plaintext non-VPN DNS detected without DoH');
+        findings.push(
+          kernelVpnDnsIntercepted
+            ? 'Kernel VPN DNS active (Network Lock on) — physical NIC still lists plaintext fallback DNS without Windows DoH'
+            : 'Plaintext non-VPN DNS detected without DoH'
+        );
       }
       if (!this.webRtcHardened) {
         findings.push('WebRTC non-proxied UDP hardening not reported active');
@@ -1990,6 +3333,7 @@ export class VpnNetworkGuard {
         dnsServers: dnsCheck.dnsServers,
         dohEnabled: dnsCheck.dohEnabled,
         dnsLeakRisk: dnsCheck.dnsLeakRisk,
+        kernelVpnDnsIntercepted,
         webRtcHardened: this.webRtcHardened,
         lastLeakCheckAt: nowIso,
         probeError: null,

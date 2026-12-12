@@ -597,6 +597,14 @@ export function PcVpnProtection({
     }
   }, [upsPower?.criticalPowerThresholdPct]);
 
+  // Opt-in Router-Level VPN expected static egress IP draft
+  const [routerVpnIpDraft, setRouterVpnIpDraft] = useState<string>(
+    vpnConfig.expectedRouterVpnEgressIp ?? ''
+  );
+  useEffect(() => {
+    setRouterVpnIpDraft(vpnConfig.expectedRouterVpnEgressIp ?? '');
+  }, [vpnConfig.expectedRouterVpnEgressIp]);
+
   // Alerting form state (write-only secret input, synced cleanly with non-secret server state)
   const [alertEnabledDraft, setAlertEnabledDraft] = useState<boolean>(
     Boolean(alertStatus?.enabled)
@@ -1169,7 +1177,12 @@ export function PcVpnProtection({
                 void runControlAction('vpn_leak', async () => {
                   const res = await runVpnLeakDiagnostics();
                   onStateChange(res.state);
-                  const hasLeak = res.diagnostics.ipv6LeakRisk || res.diagnostics.dnsLeakRisk;
+                  const isKernelInterceptedDns = Boolean(
+                    res.diagnostics.dnsLeakRisk && res.diagnostics.kernelVpnDnsIntercepted
+                  );
+                  const hasActiveLeak =
+                    res.diagnostics.ipv6LeakRisk ||
+                    (res.diagnostics.dnsLeakRisk && !isKernelInterceptedDns);
                   setInlineNotice(
                     res.diagnostics.probeError
                       ? {
@@ -1177,12 +1190,18 @@ export function PcVpnProtection({
                           text: `Probe Failed — Unverified: ${res.diagnostics.probeError}`,
                         }
                       : {
-                          type: hasLeak ? 'warn' : 'ok',
+                          type: hasActiveLeak
+                            ? 'warn'
+                            : isKernelInterceptedDns
+                              ? 'info'
+                              : 'ok',
                           text:
                             res.diagnostics.summary ||
-                            (hasLeak
+                            (hasActiveLeak
                               ? 'Potential IPv6 or plaintext DNS leak risk detected — review diagnostics below.'
-                              : 'IPv6, DNS/DoH, and WebRTC leak check completed with no active leak risks detected.'),
+                              : isKernelInterceptedDns
+                                ? 'Kernel VPN DNS is active via Network Lock; physical NIC still lists plaintext fallback DNS without Windows DoH.'
+                                : 'IPv6, DNS/DoH, and WebRTC leak check completed with no active leak risks detected.'),
                         }
                   );
                 })
@@ -1365,7 +1384,9 @@ export function PcVpnProtection({
                     : !leakDiag?.lastLeakCheckAt
                       ? 'text-slate-400'
                       : leakDiag.dnsLeakRisk
-                        ? 'text-amber-300'
+                        ? leakDiag.kernelVpnDnsIntercepted
+                          ? 'text-sky-300'
+                          : 'text-amber-300'
                         : 'text-emerald-400'
                 }`}
               >
@@ -1374,11 +1395,18 @@ export function PcVpnProtection({
                   : !leakDiag?.lastLeakCheckAt
                     ? 'Not Checked'
                     : leakDiag.dnsLeakRisk
-                      ? 'Plaintext / Non-VPN DNS Risk'
+                      ? leakDiag.kernelVpnDnsIntercepted
+                        ? 'Kernel VPN DNS Active (Fallback Plaintext)'
+                        : 'Plaintext / Non-VPN DNS Risk'
                       : leakDiag.dohEnabled
                         ? 'DoH / VPN DNS Protected'
                         : 'No DNS Leak Detected'}
               </div>
+              {!leakProbeFailed && leakDiag?.dnsLeakRisk && leakDiag?.kernelVpnDnsIntercepted && (
+                <div className="mt-0.5 text-[10px] leading-snug text-slate-400">
+                  ExpressVPN Network Lock routes DNS in-kernel; enable Windows DoH for encrypted fallback if VPN disconnects.
+                </div>
+              )}
               {leakDiag && leakDiag.dnsServers.length > 0 && (
                 <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500" title={leakDiag.dnsServers.join(', ')}>
                   Servers: {leakDiag.dnsServers.slice(0, 3).join(', ')}
@@ -1670,6 +1698,75 @@ export function PcVpnProtection({
                   }`}
                 />
               </button>
+            </div>
+
+            <div className="space-y-2 py-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-0.5 text-xs">
+                  <div className="font-semibold text-white">
+                    Router-Level VPN Mode (GL.iNet / pfSense / Aircove)
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Off by default. For VPNs running on your router (no Windows adapter), verifies live public egress IP strictly against your expected static/dedicated VPN IP (fails closed on mismatch).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={Boolean(vpnConfig.routerVpnMode)}
+                  disabled={Boolean(busyControls.vpn_routerVpnMode)}
+                  onClick={() =>
+                    void runControlAction('vpn_routerVpnMode', async () => {
+                      const nextVal = !Boolean(vpnConfig.routerVpnMode);
+                      const trimmedIp = routerVpnIpDraft.trim();
+                      const next = await updateVpnGuardConfig({
+                        routerVpnMode: nextVal,
+                        ...(nextVal && trimmedIp ? { expectedRouterVpnEgressIp: trimmedIp } : {}),
+                        ...(nextVal ? { egressIpProbeEnabled: true } : {}),
+                      });
+                      onStateChange(next);
+                    })
+                  }
+                  className={`relative mt-0.5 inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
+                    vpnConfig.routerVpnMode ? 'bg-indigo-600' : 'bg-slate-700'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                      vpnConfig.routerVpnMode ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+              {vpnConfig.routerVpnMode && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <input
+                    type="text"
+                    value={routerVpnIpDraft}
+                    onChange={(e) => setRouterVpnIpDraft(e.target.value)}
+                    placeholder="Expected static router VPN egress IP (e.g. 198.51.100.42)"
+                    className="min-w-[240px] flex-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={Boolean(busyControls.vpn_routerVpnIpSave)}
+                    onClick={() =>
+                      void runControlAction('vpn_routerVpnIpSave', async () => {
+                        const trimmedIp = routerVpnIpDraft.trim();
+                        const next = await updateVpnGuardConfig({
+                          routerVpnMode: true,
+                          expectedRouterVpnEgressIp: trimmedIp || null,
+                          egressIpProbeEnabled: true,
+                        });
+                        onStateChange(next);
+                      })
+                    }
+                    className="rounded border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-50"
+                  >
+                    Save Expected IP
+                  </button>
+                </div>
+              )}
             </div>
           </div>
 

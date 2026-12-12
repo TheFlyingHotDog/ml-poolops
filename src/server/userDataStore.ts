@@ -1,6 +1,7 @@
 import { execFileSync } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
+import net from 'net';
 import os from 'os';
 import path from 'path';
 import {
@@ -424,7 +425,10 @@ export function parsePersistedVpnGuardConfig(raw: unknown): VpnNetworkGuardConfi
     typeof obj.manualResumeRequired === 'boolean' ||
     typeof obj.pinnedAdapterName === 'string' ||
     obj.pinnedAdapterName === null ||
-    typeof obj.dropHysteresisSamples === 'number';
+    typeof obj.dropHysteresisSamples === 'number' ||
+    typeof obj.routerVpnMode === 'boolean' ||
+    typeof obj.expectedRouterVpnEgressIp === 'string' ||
+    obj.expectedRouterVpnEgressIp === null;
   if (!hasAny) return undefined;
 
   const out: VpnNetworkGuardConfig = {
@@ -452,6 +456,15 @@ export function parsePersistedVpnGuardConfig(raw: unknown): VpnNetworkGuardConfi
   }
   if (typeof obj.dropHysteresisSamples === 'number' && Number.isFinite(obj.dropHysteresisSamples)) {
     out.dropHysteresisSamples = Math.max(1, Math.min(10, Math.round(obj.dropHysteresisSamples)));
+  }
+  if (typeof obj.routerVpnMode === 'boolean') {
+    out.routerVpnMode = obj.routerVpnMode;
+  }
+  if (obj.expectedRouterVpnEgressIp === null) {
+    out.expectedRouterVpnEgressIp = null;
+  } else if (typeof obj.expectedRouterVpnEgressIp === 'string') {
+    const cleanIp = obj.expectedRouterVpnEgressIp.trim().slice(0, 64);
+    out.expectedRouterVpnEgressIp = cleanIp && net.isIP(cleanIp) !== 0 ? cleanIp : null;
   }
   return out;
 }
