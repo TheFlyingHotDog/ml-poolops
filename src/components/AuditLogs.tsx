@@ -2,11 +2,9 @@ import { Clock, Download, FileSpreadsheet, FileText, Search } from 'lucide-react
 import { useState } from 'react';
 import { api, downloadTextFile, formatBlocksToEta, formatMl, formatUsd } from '../lib/api';
 import type { AuditLogEntry, OrchestratorState } from '../shared/types';
-import { NoviceTerm } from './NoviceTerm';
 
 interface AuditLogsProps {
   state: OrchestratorState;
-  noviceMode: boolean;
 }
 
 type CategoryFilter = 'all' | AuditLogEntry['category'];
@@ -32,7 +30,7 @@ export function escapeCsvSafe(raw: string | number | null | undefined): string {
   return neutralized;
 }
 
-export function AuditLogs({ state, noviceMode }: AuditLogsProps) {
+export function AuditLogs({ state }: AuditLogsProps) {
   const [filter, setFilter] = useState<CategoryFilter>('all');
   const [query, setQuery] = useState('');
   const [exportingTaxCsv, setExportingTaxCsv] = useState(false);
@@ -40,11 +38,9 @@ export function AuditLogs({ state, noviceMode }: AuditLogsProps) {
   const [exportError, setExportError] = useState<string | null>(null);
 
   const activeBlockHeight =
-    state.mode === 'mainnet'
-      ? state.benchmark.liveChainHeight ??
-        state.configSync.indexer.liveChainHeight ??
-        state.sharedNodeDaemon.chainHeight
-      : state.simBlockHeight;
+    state.benchmark.liveChainHeight ??
+    state.configSync.indexer.liveChainHeight ??
+    state.sharedNodeDaemon.chainHeight;
 
   const handleExportTaxCsv = async () => {
     setExportingTaxCsv(true);
@@ -112,7 +108,7 @@ export function AuditLogs({ state, noviceMode }: AuditLogsProps) {
     const rows = state.auditLogs.map((l) =>
       [
         escapeCsvSafe(l.timestamp),
-        escapeCsvSafe(l.simBlockHeight),
+        escapeCsvSafe(l.blockHeight),
         escapeCsvSafe(l.category),
         escapeCsvSafe(l.rpcMethod || ''),
         escapeCsvSafe(l.severity),
@@ -128,17 +124,16 @@ export function AuditLogs({ state, noviceMode }: AuditLogsProps) {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl font-semibold text-white">
-            Audit Ledger &amp; 7,200-Block Unbonding Tracker
+            Activity &amp; Tax Ledger
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Complete record of official Mintlayer RPC broadcasts, self-delegation harvests, oversaturation transitions, watchdog recoveries, and decommissioning locks. Zero private keys are ever logged.
+            Complete record of Mintlayer RPC broadcasts, reward harvests, oversaturation transitions, and 7,200-block unbonding locks. Zero private keys are ever logged.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            data-help="tax_csv_export"
             disabled={exportingTaxCsv || exportingTaxJson}
             onClick={() => void handleExportTaxCsv()}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap hover:bg-emerald-500 disabled:opacity-50"
@@ -194,8 +189,7 @@ export function AuditLogs({ state, noviceMode }: AuditLogsProps) {
           </div>
           <div className="flex flex-wrap items-center gap-3 font-mono text-xs">
             <span className="text-emerald-300">
-              Rewards: {state.safeguards.taxLedgerSummary.totalTaxableRewardsMl.toLocaleString()}{' '}
-              {state.mode === 'simulation' ? 'simML' : 'ML'} (
+              Rewards: {state.safeguards.taxLedgerSummary.totalTaxableRewardsMl.toLocaleString()} ML (
               {formatUsd(state.safeguards.taxLedgerSummary.totalTaxableRewardsUsd)})
             </span>
             <span className="text-slate-400">{state.taxLedger.length} events</span>
@@ -265,13 +259,14 @@ export function AuditLogs({ state, noviceMode }: AuditLogsProps) {
         <div className="flex items-center justify-between border-b border-slate-800 pb-3">
           <div className="flex items-center gap-2">
             <Clock className="h-4 w-4 text-rose-400" />
-            <h2 className="font-display text-base font-semibold text-white">
-              <NoviceTerm
-                termKey="unbonding_lock"
-                label="Decommissioning & 7,200-Block (~10-Day) Maturity Queue"
-                noviceMode={noviceMode}
-              />
-            </h2>
+            <div>
+              <h2 className="font-display text-base font-semibold text-white">
+                Decommissioning &amp; 7,200-Block (~10-Day) Maturity Queue
+              </h2>
+              <p className="text-xs text-slate-400">
+                Protocol maturity timelock before decommissioned pool funds become spendable at your Cold Decommission address.
+              </p>
+            </div>
           </div>
           <span className="font-mono text-xs text-slate-400">
             {unbondingPools.length} Tracked
@@ -280,7 +275,7 @@ export function AuditLogs({ state, noviceMode }: AuditLogsProps) {
 
         {unbondingPools.length === 0 ? (
           <div className="py-6 text-center text-xs text-slate-400">
-            No pools are currently in the 7,200-block unbonding lock. Trigger a simulated oversaturation timer expiration or manual decommission in Simulation Mode to test end-to-end maturity tracking and cold sweep.
+            No pools are currently in the 7,200-block unbonding lock.
           </div>
         ) : (
           <div className="mt-4 space-y-3">
@@ -355,7 +350,7 @@ export function AuditLogs({ state, noviceMode }: AuditLogsProps) {
                 ['rpc', 'Mintlayer RPC'],
                 ['harvest', 'Harvests'],
                 ['oversaturation', 'Oversaturation'],
-                ['watchdog', 'PC & VPN'],
+                ['watchdog', 'System & Watchdog'],
                 ['security', 'Security'],
               ] as [CategoryFilter, string][]
             ).map(([cat, label]) => (
@@ -419,7 +414,7 @@ export function AuditLogs({ state, noviceMode }: AuditLogsProps) {
                     )}
                   </div>
                   <div className="font-mono text-[11px] text-slate-500">
-                    Block #{log.simBlockHeight.toLocaleString()} ·{' '}
+                    Block #{log.blockHeight.toLocaleString()} ·{' '}
                     {new Date(log.timestamp).toLocaleTimeString()}
                   </div>
                 </div>

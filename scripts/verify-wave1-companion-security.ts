@@ -533,7 +533,6 @@ async function runWave1CompanionSecuritySuite(): Promise<void> {
           watchdogStatus: { peerCount: 20 },
           safeguards: { peerFirewall: { activePeerCount: 20, minHealthyPeers: 8 }, clockDrift: { alertActive: false } },
           resourceGuard: { lowDiskBrake: { emergencyBrakeActive: false, emergencyThresholdGb: 5 }, hardwareLimit: {}, metrics: {} },
-          fullStackUpdater: { appSelfUpdate: { currentAppVersion: 'v1.5.3' } },
           dashboardTelemetry: {
             nodeHealth: { nodeDaemonReachable: true, walletDaemonReachable: true, isInitialBlockDownload: false, uptimeSeconds: 100 },
             networkPulse: { currentHeight: 100, targetBlockTimeSeconds: 120, observedAvgBlockTimeSeconds: 120, lastBlockTimestamp: '', sampleCount: 1 },
@@ -706,9 +705,9 @@ async function runWave1CompanionSecuritySuite(): Promise<void> {
         const revealUnauth = await rawHttpRequest({
           port: unsetPort,
           method: 'POST',
-          path: '/api/vault/reveal-for-backup',
+          path: '/api/vault/addresses',
           headers: { 'X-PoolOps-HUD': '1' },
-          body: JSON.stringify({ confirmReveal: true }),
+          body: JSON.stringify({ mainWalletDepositAddress: '', coldDecommissionAddress: '' }),
         });
         assert.equal(revealUnauth.status, 401);
       } finally {

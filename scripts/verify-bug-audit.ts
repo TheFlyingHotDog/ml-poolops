@@ -7,7 +7,6 @@ import { fileURLToPath } from 'node:url';
 import { generateDeterministicMintlayerAddress } from '../src/shared/bech32.ts';
 import { ConfigUpdateEngine } from '../src/server/configUpdateEngine.ts';
 import { OrchestratorEngine } from '../src/server/orchestratorEngine.ts';
-import { runShareabilityScan } from '../src/server/shareabilityScanner.ts';
 import { LocalUserDataStore } from '../src/server/userDataStore.ts';
 
 function listenMockHttpServer(
@@ -125,83 +124,24 @@ async function runBugAuditVerification(): Promise<void> {
     });
 
     // -------------------------------------------------------------------------
-    // SUITE 2: Unbonding Maturity Cold Wallet Separation + Pre-Decommission & Manual Harvest Accounting
+    // SUITE 2: Mainnet-Only Clean Boot & Zero Synthetic State Verification
     // -------------------------------------------------------------------------
     const engineDataDir = path.join(tempRoot, 'engine-user-data');
     process.env.ML_POOLOPS_USER_DATA_DIR = engineDataDir;
 
     const engine = new OrchestratorEngine();
     try {
-      // Seed pending self-delegation rewards on Pool #02 and test manual harvest_now
       const state0 = engine.getState();
-      const pool2 = state0.pools[1];
-      assert.ok(pool2, 'Pool #02 must exist');
-      const pool2Id = pool2.id;
-      pool2.selfDelegation.pendingRewardsMl = 15.5;
-      const sweptBeforeManual = state0.rewardStrategy.totalSweptToMainWalletMl;
-
-      const manualRes = await engine.performPoolAction(pool2Id, 'harvest_now');
-      assert.equal(manualRes.ok, true);
-      const stateAfterManual = engine.getState();
-      assert.equal(
-        Number((stateAfterManual.rewardStrategy.totalSweptToMainWalletMl - sweptBeforeManual).toFixed(4)),
-        15.5,
-        'Manual harvest_now must increment totalSweptToMainWalletMl'
-      );
-
-      // Seed pending self-delegation rewards on Pool #01 and permanently decommission it
-      const pool1 = stateAfterManual.pools[0];
-      assert.ok(pool1, 'Pool #01 must exist');
-      const pool1Id = pool1.id;
-      pool1.selfDelegation.pendingRewardsMl = 12.25;
-      const sweptBeforeDecomm = stateAfterManual.rewardStrategy.totalSweptToMainWalletMl;
-      const harvestTaxCountBefore = stateAfterManual.taxLedger.filter(
-        (e) => e.eventType === 'reward_harvest'
-      ).length;
-
-      const decommRes = await engine.performPoolAction(pool1Id, 'decommission_permanent');
-      assert.equal(decommRes.ok, true);
-
-      const stateAfterDecomm = engine.getState();
-      assert.equal(
-        Number((stateAfterDecomm.rewardStrategy.totalSweptToMainWalletMl - sweptBeforeDecomm).toFixed(4)),
-        12.25,
-        'Pre-decommission self-delegation sweep must increment totalSweptToMainWalletMl'
-      );
-      const harvestTaxCountAfter = stateAfterDecomm.taxLedger.filter(
-        (e) => e.eventType === 'reward_harvest'
-      ).length;
-      assert.equal(
-        harvestTaxCountAfter,
-        harvestTaxCountBefore + 1,
-        'Pre-decommission self-delegation sweep must record a reward_harvest tax event'
-      );
-
-      // Fast-forward Pool #01 to 1 block remaining and step simulation to complete 7,200-block unbonding
-      const decommPool = stateAfterDecomm.pools.find((p) => p.id === pool1Id)!;
-      assert.equal(decommPool.state, 'UNBONDING_LOCK');
-      decommPool.unbondingBlocksRemaining = 1;
-      const stagingBeforeUnlock = stateAfterDecomm.vault.stagingVaultBalanceMl;
-
-      // Invoke stepSimulation(1.5) via 1000x simSpeed
-      engine.setSimSpeed(1000);
-      (engine as unknown as { stepSimulation: (wallSeconds: number) => void }).stepSimulation(1.5);
-
-      const stateAfterUnlock = engine.getState();
-      const finishedPool = stateAfterUnlock.pools.find((p) => p.id === pool1Id)!;
-      assert.equal(finishedPool.state, 'SWEPT_COMPLETE');
-      assert.ok(
-        stateAfterUnlock.vault.stagingVaultBalanceMl < stagingBeforeUnlock + 1_000,
-        `Decommissioned 50,000+ pledge must route to Cold Wallet, NOT hot stagingVaultBalanceMl (got ${stateAfterUnlock.vault.stagingVaultBalanceMl})`
-      );
-      assert.ok(
-        stateAfterUnlock.taxLedger.some((e) => e.eventType === 'unbonding_maturity_sweep'),
-        'Unbonding maturity must record unbonding_maturity_sweep tax event to Cold Decommission Address'
-      );
+      assert.equal(state0.mode, 'mainnet', 'Default boot must start in Mainnet mode');
+      assert.equal(state0.autopilotEnabled, false, 'Fresh Mainnet boot must keep autopilot paused');
+      assert.equal(state0.pools.length, 0, 'Mainnet-only boot must have 0 synthetic pools');
+      assert.equal(state0.vault.stagingVaultBalanceMl, 0, 'Mainnet-only boot must have 0 synthetic staging balance');
+      assert.equal(state0.taxLedger.length, 0, 'Mainnet-only boot must have 0 synthetic tax ledger rows');
+      assert.ok(state0.daemonManager, 'OrchestratorState must expose daemonManager');
 
       results.push({
-        suite: 'Unbonding Cold-Wallet Separation & Harvest Accounting',
-        detail: '50k+ pledge excluded from hot Staging Vault; manual & pre-decommission harvests recorded in KPI + tax ledger',
+        suite: 'Mainnet-Only Clean Boot & Zero Synthetic State',
+        detail: 'Verified paused Mainnet boot with 0 synthetic pools, 0 staging balance, 0 tax rows, and active daemonManager state',
       });
 
       // -----------------------------------------------------------------------
@@ -256,33 +196,15 @@ async function runBugAuditVerification(): Promise<void> {
       });
 
       // -----------------------------------------------------------------------
-      // SUITE 4: Live Mainnet Block Height Propagation & Drill Cleanup on Mode Switch
+      // SUITE 4: Live Mainnet Block Height Propagation to Daemon & Audit Logs
       // -----------------------------------------------------------------------
       const testMainAddr = generateDeterministicMintlayerAddress('mtc', 'bug-audit-main-wallet');
       const testColdAddr = generateDeterministicMintlayerAddress('mtc', 'bug-audit-cold-wallet');
+
+      // Inject live chain height 814,250 into configSync indexer before triggering a Mainnet audit log
+      engineRestarted.configUpdateEngine.getState().indexer.liveChainHeight = 814_250;
       const addrRes = engineRestarted.updateWalletAddresses(testMainAddr, testColdAddr);
       assert.equal(addrRes.ok, true);
-
-      // Inject simulation drills first, then switch to Live Mainnet and verify drills auto-clear
-      engineRestarted.pcResourceGuard.triggerDrill('low_disk_emergency_brake');
-      engineRestarted.triggerSafeguardDrill('clock_drift');
-      assert.equal(engineRestarted.getState().resourceGuard.lowDiskBrake.emergencyBrakeActive, true);
-      assert.equal(engineRestarted.getState().safeguards.clockDrift.alertActive, true);
-
-      const backupPkg = engineRestarted.vaultCrypto.revealBackupPayloadForUser();
-      engineRestarted.markBackupExported();
-      const [idxA, idxB] = engineRestarted.getState().vault.spotCheckIndices;
-      const spotRes = engineRestarted.verifyBackupSpotCheck(
-        backupPkg.words[idxA - 1],
-        backupPkg.words[idxB - 1],
-        backupPkg.checksumSha256.slice(0, 6)
-      );
-      assert.equal(spotRes.verified, true);
-
-      // Inject live chain height 814,250 into configSync indexer before switching to Mainnet
-      engineRestarted.configUpdateEngine.getState().indexer.liveChainHeight = 814_250;
-      const modeRes = engineRestarted.setMode('mainnet');
-      assert.equal(modeRes.ok, true, modeRes.error);
 
       const mainnetState = engineRestarted.getState();
       assert.equal(mainnetState.mode, 'mainnet');
@@ -292,47 +214,37 @@ async function runBugAuditVerification(): Promise<void> {
         'Live Mainnet mode must propagate liveChainHeight to sharedNodeDaemon.chainHeight'
       );
       assert.equal(
-        mainnetState.auditLogs[0].simBlockHeight,
+        mainnetState.auditLogs[0].blockHeight,
         814_250,
         'Live Mainnet audit logs must record live chain height instead of frozen 742,000'
       );
-      assert.equal(
-        mainnetState.resourceGuard.metrics.telemetrySource,
-        'live_os',
-        'Switching to Live Mainnet must clear simulation drill_override'
-      );
-      assert.equal(
-        mainnetState.safeguards.clockDrift.alertActive,
-        false,
-        'Switching to Live Mainnet must clear simulated clock drift drill'
-      );
 
       results.push({
-        suite: 'Live Mainnet Block Height & Drill Reset',
-        detail: 'Block #814,250 propagated to sharedNodeDaemon & audit logs; simulation drill overrides cleared on Mainnet switch',
+        suite: 'Live Mainnet Block Height Propagation',
+        detail: 'Block #814,250 propagated to sharedNodeDaemon.chainHeight and auditLogs[0].blockHeight',
       });
 
       // -----------------------------------------------------------------------
-      // SUITE 5: 8-Point Pre-Flight Smoke-Test Suite & Zero-Personal-Data Shareability Scan
+      // SUITE 5: Isolated UserDataStore & Zero-Personal-Data Repo Hygiene Check
       // -----------------------------------------------------------------------
-      engineRestarted.setMode('simulation');
-      const smokeRes = await engineRestarted.runAutomatedSmokeTest();
-      assert.equal(smokeRes.ok, true);
-      assert.ok(smokeRes.report);
-      assert.equal(smokeRes.report.failedCount, 0, `Smoke test had failures: ${JSON.stringify(smokeRes.report.checks)}`);
-      assert.equal(smokeRes.report.totalCount, 8);
-
       const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-      const shareScan = runShareabilityScan(new LocalUserDataStore(repoRoot));
+      const isolatedStore = new LocalUserDataStore(repoRoot);
       assert.equal(
-        shareScan.clean,
-        true,
-        `Shareability scan failed: ${shareScan.summaryBanner}`
+        isolatedStore.userDataDir,
+        engineDataDir,
+        'Isolated ML_POOLOPS_USER_DATA_DIR must resolve outside repo root'
       );
+      for (const forbidden of ['.env', 'vault.mlvault', 'node-rpc-cookie', 'wallet-rpc-cookie']) {
+        assert.equal(
+          fs.existsSync(path.join(repoRoot, forbidden)),
+          false,
+          `Repo root must not contain personal/runtime artifact ${forbidden}`
+        );
+      }
 
       results.push({
-        suite: '8-Point Pre-Flight Smoke Test & Zero-Leak Repo Scan',
-        detail: `${smokeRes.report.passedCount}/${smokeRes.report.totalCount} smoke checks passed (0 failed) · repo shareability clean = ${shareScan.clean} (${shareScan.scannedFileCount} files)`,
+        suite: 'Isolated UserDataStore & Zero-Leak Repo Hygiene',
+        detail: 'User data isolated outside repo root; 0 personal secrets/cookies/vault artifacts in repository root',
       });
     } finally {
       engineRestarted.dispose();

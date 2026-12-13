@@ -1,0 +1,1201 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { validateMintlayerAddress } from '../shared/bech32.ts';
+import type {
+  AuditLogEntry,
+  OrchestratorState,
+  PendingColdDecommissionRequest,
+  StakingPool,
+  TaxEventType,
+} from '../shared/types.ts';
+import {
+  buildColdDecommissionDeepLink,
+  renderQrDataUrlSafe,
+} from './companionInterop.ts';
+import {
+  buildMintlayerRpcPayload,
+  type MintlayerRpcMethod,
+} from './mintlayerRpc.ts';
+import {
+  atomsToMlNumberFloor,
+  decodeBech32mPayloadHex,
+  encodeScaleCompactSmall,
+  extractScaleV1TransactionBodyFromPtx,
+  mlToAtomsFloor,
+  UNBONDING_BLOCKS,
+} from './orchestratorMath.ts';
+import { writeJsonAtomically } from './userDataStore.ts';
+
+export interface PersistedColdDecommMeta {
+  poolId: string;
+  poolLabel: string;
+  outputAddress: string;
+  unsignedHex: string;
+  unsignedHexSha256: string;
+  broadcastNonce: string;
+  callbackUrl?: string;
+  deepLinkUri: string;
+  createdAt: string;
+}
+
+export interface ColdDecommissionHost {
+  getState: () => OrchestratorState;
+  getUserDataDir: () => string;
+  isOutsideAppDir: () => boolean;
+  getModeEpoch: () => number;
+  hasConfirmedMainnetTipHeight: () => boolean;
+  getActiveBlockHeight: () => number;
+  getEffectiveMainWalletForDisplay: () => string;
+  resolveCompanionBroadcastCallbackUrl: (explicitCallbackUrl?: string) => string | undefined;
+  callLocalMintlayerRpc: (
+    target: 'wallet' | 'node',
+    method: MintlayerRpcMethod,
+    params: Record<string, unknown> | unknown[],
+    timeoutOverrideMs?: number
+  ) => Promise<{ ok: boolean; result?: unknown; error?: string }>;
+  extractAddressList: (raw: unknown) => string[];
+  extractPoolIdSet: (raw: unknown) => Set<string>;
+  fetchLiveDaemonHotAddresses: () => Promise<Set<string>>;
+  resolveActualMainnetTxFeeMl: (rpcResult: unknown, txId?: string | null) => Promise<number>;
+  deleteIndexerCacheEntry: (poolAddress: string) => void;
+  recalcPoolMetrics: (pool: StakingPool) => void;
+  persistMainnetPoolsSafe: (expectedEpoch?: number) => void;
+  saveMainnetPools: (pools: StakingPool[]) => void;
+  recomputeDerivedState: () => void;
+  withMainnetTxLock: <T>(fn: () => Promise<T>) => Promise<T>;
+  recordTaxEvent: (
+    eventType: TaxEventType | 'delegation_stake',
+    poolLabel: string,
+    mlAmount: number,
+    feeMl: number,
+    destinationAddress: string,
+    notes: string,
+    txHash?: string
+  ) => void;
+  appendLog: (
+    category: AuditLogEntry['category'],
+    summary: string,
+    detail: string,
+    severity?: AuditLogEntry['severity'],
+    rpcMethod?: string,
+    poolId?: string
+  ) => void;
+}
+
+export class ColdDecommissionService {
+  private readonly host: ColdDecommissionHost;
+  private readonly pendingColdDecommMeta = new Map<string, PersistedColdDecommMeta>();
+  private readonly deferredSelfDelegationSweepPoolIds = new Set<string>();
+
+  constructor(host: ColdDecommissionHost) {
+    this.host = host;
+  }
+
+  private getPendingColdDecommFilePath(): string {
+    return path.join(this.host.getUserDataDir(), 'pending-cold-decommission.json');
+  }
+
+  public persistPendingColdDecommStore(): void {
+    if (!this.host.isOutsideAppDir()) return;
+    const filePath = this.getPendingColdDecommFilePath();
+    const payload = {
+      schemaVersion: 1,
+      updatedAt: new Date().toISOString(),
+      items: Array.from(this.pendingColdDecommMeta.values()),
+    };
+    writeJsonAtomically(filePath, payload, 'pending-cold-decommission');
+  }
+
+  public syncLegacyPendingColdDecommissionPointer(): void {
+    const state = this.host.getState();
+    const entries = Object.values(state.pendingColdDecommissionRequests);
+    if (entries.length === 0) {
+      state.pendingColdDecommissionRequest = null;
+      return;
+    }
+    entries.sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+    state.pendingColdDecommissionRequest = entries[0];
+  }
+
+  public clearPendingRequest(poolId: string): void {
+    const state = this.host.getState();
+    if (state.pendingColdDecommissionRequests[poolId] || this.pendingColdDecommMeta.has(poolId)) {
+      delete state.pendingColdDecommissionRequests[poolId];
+      this.pendingColdDecommMeta.delete(poolId);
+      this.syncLegacyPendingColdDecommissionPointer();
+      this.persistPendingColdDecommStore();
+    }
+  }
+
+  public hasDeferredSweep(poolId: string): boolean {
+    return this.deferredSelfDelegationSweepPoolIds.has(poolId);
+  }
+
+  public hydratePendingColdDecommStore(): void {
+    const state = this.host.getState();
+    this.pendingColdDecommMeta.clear();
+    state.pendingColdDecommissionRequests = {};
+    state.pendingColdDecommissionRequest = null;
+    if (!this.host.isOutsideAppDir()) return;
+    try {
+      const filePath = this.getPendingColdDecommFilePath();
+      if (!fs.existsSync(filePath)) return;
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const parsed = JSON.parse(raw) as { items?: unknown };
+      if (!Array.isArray(parsed?.items)) return;
+      for (const item of parsed.items) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Partial<PersistedColdDecommMeta>;
+        const poolId = String(rec.poolId || '').trim();
+        const outputAddress = String(rec.outputAddress || '').trim();
+        const unsignedHex = String(rec.unsignedHex || '').trim();
+        const broadcastNonce = String(rec.broadcastNonce || '').trim();
+        const createdAt = String(rec.createdAt || '').trim() || new Date().toISOString();
+        if (
+          !validateMintlayerAddress(poolId, ['mpool']).valid ||
+          !validateMintlayerAddress(outputAddress, ['mtc']).valid ||
+          !/^[0-9a-fA-F]{20,}$/.test(unsignedHex) ||
+          !/^[0-9a-f]{64}$/.test(broadcastNonce)
+        ) {
+          continue;
+        }
+        const unsignedHexSha256 = crypto
+          .createHash('sha256')
+          .update(unsignedHex.toLowerCase(), 'utf8')
+          .digest('hex');
+        if (rec.unsignedHexSha256 && rec.unsignedHexSha256 !== unsignedHexSha256) {
+          continue;
+        }
+        const callbackUrl =
+          typeof rec.callbackUrl === 'string' && rec.callbackUrl.trim()
+            ? rec.callbackUrl.trim()
+            : undefined;
+        const deepLinkUri =
+          typeof rec.deepLinkUri === 'string' && rec.deepLinkUri.trim()
+            ? rec.deepLinkUri.trim()
+            : buildColdDecommissionDeepLink({
+                scheme: 'mintlayeraio',
+                poolId,
+                outputAddress,
+                unsignedHex,
+                callbackUrl,
+                broadcastNonce,
+              });
+        const poolLabel = String(rec.poolLabel || '').trim() || poolId;
+        const meta: PersistedColdDecommMeta = {
+          poolId,
+          poolLabel,
+          outputAddress,
+          unsignedHex,
+          unsignedHexSha256,
+          broadcastNonce,
+          callbackUrl,
+          deepLinkUri,
+          createdAt,
+        };
+        this.pendingColdDecommMeta.set(poolId, meta);
+        state.pendingColdDecommissionRequests[poolId] = {
+          poolId,
+          poolLabel,
+          outputAddress,
+          unsignedHex,
+          deepLinkUri,
+          deepLinkQrDataUrl: null,
+          createdAt,
+        };
+      }
+      this.syncLegacyPendingColdDecommissionPointer();
+      // Lazily populate QR data URLs in background for restored requests
+      for (const meta of this.pendingColdDecommMeta.values()) {
+        void renderQrDataUrlSafe(meta.deepLinkUri).then((qr) => {
+          const cur = this.host.getState().pendingColdDecommissionRequests[meta.poolId];
+          if (cur && !cur.deepLinkQrDataUrl) {
+            cur.deepLinkQrDataUrl = qr;
+            this.syncLegacyPendingColdDecommissionPointer();
+          }
+        });
+      }
+    } catch {
+      // Preserve clean fallback on corrupt file
+    }
+  }
+
+  public async setPendingColdDecommissionCallback(
+    poolId: string,
+    callbackUrl: string
+  ): Promise<{
+    ok: boolean;
+    deepLinkUri?: string;
+    deepLinkQrDataUrl?: string | null;
+    error?: string;
+  }> {
+    const cleanPoolId = (poolId || '').trim();
+    const poolCheck = validateMintlayerAddress(cleanPoolId, ['mpool']);
+    if (!poolCheck.valid) {
+      return {
+        ok: false,
+        error: `Invalid Pool ID (mpool1...): ${poolCheck.error}`,
+      };
+    }
+    const meta = this.pendingColdDecommMeta.get(cleanPoolId);
+    const pendingReq = this.host.getState().pendingColdDecommissionRequests[cleanPoolId];
+    if (!meta || !pendingReq) {
+      return {
+        ok: false,
+        error: `No active pending cold-decommission request exists for pool ${cleanPoolId}.`,
+      };
+    }
+    const resolvedCb = this.host.resolveCompanionBroadcastCallbackUrl(callbackUrl);
+    meta.callbackUrl = resolvedCb;
+    const deepLinkUri = buildColdDecommissionDeepLink({
+      scheme: 'mintlayeraio',
+      poolId: meta.poolId,
+      outputAddress: meta.outputAddress,
+      unsignedHex: meta.unsignedHex,
+      callbackUrl: resolvedCb,
+      broadcastNonce: meta.broadcastNonce,
+    });
+    const deepLinkQrDataUrl = await renderQrDataUrlSafe(deepLinkUri);
+    meta.deepLinkUri = deepLinkUri;
+    pendingReq.deepLinkUri = deepLinkUri;
+    pendingReq.deepLinkQrDataUrl = deepLinkQrDataUrl;
+    this.syncLegacyPendingColdDecommissionPointer();
+    this.persistPendingColdDecommStore();
+    return { ok: true, deepLinkUri, deepLinkQrDataUrl };
+  }
+
+  private async verifySignedDecommissionTxMatchesPending(
+    cleanHex: string,
+    pending: PendingColdDecommissionRequest
+  ): Promise<{ ok: boolean; error?: string }> {
+    const signedLower = cleanHex.toLowerCase();
+    const unsignedLower = (pending.unsignedHex || '').trim().toLowerCase();
+    if (!unsignedLower) {
+      return {
+        ok: false,
+        error: `Pending cold-decommission request for ${pending.poolId} is missing its unsigned PTX reference.`,
+      };
+    }
+    if (signedLower === unsignedLower) {
+      return {
+        ok: false,
+        error:
+          'Refused to broadcast raw unsigned PTX — transaction must be signed by your Cold Decommission Vault first.',
+      };
+    }
+
+    // Optional daemon-assisted inspection if supported by local wallet-rpc-daemon
+    let daemonInspectVerified = false;
+    const inspectRpc = await this.host.callLocalMintlayerRpc('wallet', 'transaction_inspect', {
+      transaction: cleanHex,
+    });
+    if (inspectRpc.ok && inspectRpc.result && typeof inspectRpc.result === 'object') {
+      const rec = inspectRpc.result as Record<string, unknown>;
+      const inspectedPoolId = String(rec.pool_id ?? rec.poolId ?? '').trim();
+      if (inspectedPoolId && inspectedPoolId !== pending.poolId) {
+        return {
+          ok: false,
+          error: `Signed transaction references pool ${inspectedPoolId}, which does not match pending pool ${pending.poolId}.`,
+        };
+      }
+      const inspectedOutputs: string[] = [];
+      const singleDest = String(
+        rec.output_address ?? rec.outputAddress ?? rec.destination ?? ''
+      ).trim();
+      if (singleDest) inspectedOutputs.push(singleDest);
+      if (Array.isArray(rec.outputs)) {
+        for (const out of rec.outputs) {
+          if (typeof out === 'string' && out.trim()) {
+            inspectedOutputs.push(out.trim());
+          } else if (out && typeof out === 'object') {
+            const oRec = out as Record<string, unknown>;
+            const addr = String(
+              oRec.destination ?? oRec.address ?? oRec.output_address ?? ''
+            ).trim();
+            if (addr) inspectedOutputs.push(addr);
+          }
+        }
+      }
+      if (inspectedOutputs.length > 0) {
+        const expectedLower = pending.outputAddress.trim().toLowerCase();
+        const hasExpectedDest = inspectedOutputs.some((a) => a.toLowerCase() === expectedLower);
+        const hasUnexpectedDest = inspectedOutputs.some((a) => a.toLowerCase() !== expectedLower);
+        if (!hasExpectedDest || hasUnexpectedDest) {
+          return {
+            ok: false,
+            error: `Signed transaction destination does not strictly match anchored Cold Decommission address ${pending.outputAddress}.`,
+          };
+        }
+      }
+      if (inspectedPoolId === pending.poolId && inspectedOutputs.length > 0) {
+        daemonInspectVerified = true;
+      }
+    }
+
+    if (daemonInspectVerified) {
+      return { ok: true };
+    }
+
+    // Structural cryptographic check against Mintlayer SCALE PartiallySignedTransaction::V1 & anchored Cold destination.
+    // NOTE: Mintlayer SignedTransaction encodes ONLY (txBytes || witnesses), stripping PTX input_utxos & pool_info;
+    // TxInput::Utxo contains (source_id, vout), NOT pool_id, so we bind byte-for-byte on txBodyHex rather than pool_id.
+    const destBytesHex = decodeBech32mPayloadHex(pending.outputAddress);
+    const destCoreHex =
+      destBytesHex && destBytesHex.length >= 42 ? destBytesHex.slice(2) : destBytesHex;
+
+    if (unsignedLower.startsWith('4001')) {
+      const ptxBuf = Buffer.from(unsignedLower, 'hex');
+      const parsedPtx =
+        extractScaleV1TransactionBodyFromPtx(ptxBuf, destCoreHex) ??
+        extractScaleV1TransactionBodyFromPtx(ptxBuf);
+      if (!parsedPtx) {
+        return {
+          ok: false,
+          error: `Pending unsigned PartiallySignedTransaction::V1 for ${pending.poolId} failed strict SCALE Transaction::V1 boundary verification. Broadcast aborted and pending request preserved.`,
+        };
+      }
+
+      const { txBodyHex, numInputs } = parsedPtx;
+      if (destCoreHex && !txBodyHex.includes(destCoreHex)) {
+        return {
+          ok: false,
+          error: `Pending cold-decommission transaction body does not pay to anchored Cold Decommission address ${pending.outputAddress}. Broadcast aborted.`,
+        };
+      }
+
+      // SignedTransaction starts verbatim with txBodyHex at byte 0 (or byte 1 if wrapped with non-PTX outer version tag)
+      const matchesAt0 = signedLower.startsWith(txBodyHex);
+      const matchesAt1 =
+        !matchesAt0 &&
+        signedLower.slice(0, 2) !== '40' &&
+        signedLower.length > txBodyHex.length + 2 &&
+        signedLower.slice(2).startsWith(txBodyHex);
+      if (!matchesAt0 && !matchesAt1) {
+        return {
+          ok: false,
+          error: `Signed transaction body does not match pending unsigned Cold Decommission transaction for ${pending.poolId} (inputs, outputs, return amount, destination, or timelock altered). Broadcast aborted and pending request preserved.`,
+        };
+      }
+
+      const bodyEndChars = matchesAt0 ? txBodyHex.length : txBodyHex.length + 2;
+      const witnessTailHex = signedLower.slice(bodyEndChars);
+      const emptyUnsignedWitnessHex = `${encodeScaleCompactSmall(numInputs)}${'00'.repeat(numInputs)}`;
+      if (
+        witnessTailHex.length <= 4 ||
+        witnessTailHex === emptyUnsignedWitnessHex ||
+        witnessTailHex.startsWith(emptyUnsignedWitnessHex)
+      ) {
+        return {
+          ok: false,
+          error: `Signed transaction for ${pending.poolId} is missing a non-empty signature witness. Broadcast aborted and pending request preserved.`,
+        };
+      }
+      return { ok: true };
+    }
+
+    // Fallback for non-0x4001 payloads: require BOTH anchored destination PKH match AND core transaction body match
+    // (never accept a transaction solely because it mentions the destination address).
+    const signedHasDest = Boolean(destCoreHex && signedLower.includes(destCoreHex));
+    if (destCoreHex && !signedHasDest) {
+      return {
+        ok: false,
+        error: `Signed transaction output does not match anchored Cold Decommission address ${pending.outputAddress}. Broadcast aborted and pending request preserved.`,
+      };
+    }
+
+    const corePrefix = unsignedLower.startsWith('00')
+      ? unsignedLower.slice(2, Math.min(unsignedLower.length, 82))
+      : unsignedLower.slice(0, Math.min(unsignedLower.length, 80));
+    const matchesBody =
+      corePrefix.length >= 32 &&
+      (signedLower.startsWith(corePrefix) ||
+        (signedLower.slice(0, 2) !== '40' && signedLower.slice(2).startsWith(corePrefix)));
+
+    if (!matchesBody || signedLower.length <= corePrefix.length + 4) {
+      return {
+        ok: false,
+        error: `Signed transaction payload does not match pending unsigned Cold Decommission PTX for ${pending.poolId}. Broadcast aborted and pending request preserved.`,
+      };
+    }
+    return { ok: true };
+  }
+
+  public async executeDeferredSelfDelegationSweepForPool(
+    pool: StakingPool,
+    reasonPrefix = 'Post-decommission'
+  ): Promise<boolean> {
+    const state = this.host.getState();
+    const hasSelfDelegation =
+      pool.selfDelegation.enabled &&
+      Boolean(pool.selfDelegation.delegationId) &&
+      (pool.selfDelegation.stakedMl > 0 || pool.selfDelegation.pendingRewardsMl > 0);
+    if (!hasSelfDelegation || !pool.selfDelegation.delegationId) {
+      this.deferredSelfDelegationSweepPoolIds.delete(pool.poolAddress);
+      return false;
+    }
+
+    const delgCheck = validateMintlayerAddress(pool.selfDelegation.delegationId, ['mdelg']);
+    if (!delgCheck.valid) {
+      this.host.appendLog(
+        'rpc',
+        `Deferred self-delegation sweep skipped for ${pool.label} — invalid delegation ID`,
+        delgCheck.error || 'Delegation ID failed strict mdelg1... Bech32m validation.',
+        'warning',
+        'staking_sweep_delegation',
+        pool.id
+      );
+      return false;
+    }
+
+    const mainDest = state.vault.mainWalletDepositAddress.trim();
+    const mainCheck = validateMintlayerAddress(mainDest, ['mtc']);
+    if (!mainCheck.valid) {
+      this.host.appendLog(
+        'rpc',
+        `Deferred self-delegation sweep skipped for ${pool.label} — invalid Main Wallet address`,
+        mainCheck.error || 'Main Wallet destination is invalid.',
+        'warning',
+        'staking_sweep_delegation',
+        pool.id
+      );
+      return false;
+    }
+
+    const sweepRpc = await this.host.callLocalMintlayerRpc('wallet', 'staking_sweep_delegation', {
+      account: 0,
+      destination_address: mainDest,
+      delegation_id: pool.selfDelegation.delegationId,
+      options: {},
+    });
+    if (!sweepRpc.ok) {
+      this.host.appendLog(
+        'rpc',
+        `Deferred Live Mainnet staking_sweep_delegation failed for ${pool.label}`,
+        sweepRpc.error || 'Local daemon error.',
+        'warning',
+        'staking_sweep_delegation',
+        pool.id
+      );
+      return false;
+    }
+
+    const now = new Date().toISOString();
+    const sweepTxId = String(
+      (sweepRpc.result as Record<string, unknown> | undefined)?.tx_id || ''
+    ).trim();
+    const pendingRewardsAtoms = mlToAtomsFloor(pool.selfDelegation.pendingRewardsMl);
+    const pendingRewards = atomsToMlNumberFloor(pendingRewardsAtoms, 6);
+    const sweptSelf = atomsToMlNumberFloor(
+      mlToAtomsFloor(pool.selfDelegation.stakedMl) + pendingRewardsAtoms,
+      6
+    );
+    pool.selfDelegation.totalHarvestedMl = atomsToMlNumberFloor(
+      mlToAtomsFloor(pool.selfDelegation.totalHarvestedMl) + pendingRewardsAtoms,
+      6
+    );
+    if (pendingRewards > 0) {
+      state.rewardStrategy.totalSweptToMainWalletMl = atomsToMlNumberFloor(
+        mlToAtomsFloor(state.rewardStrategy.totalSweptToMainWalletMl) + pendingRewardsAtoms,
+        6
+      );
+      this.host.recordTaxEvent(
+        'reward_harvest',
+        pool.label,
+        pendingRewards,
+        await this.host.resolveActualMainnetTxFeeMl(sweepRpc.result, sweepTxId),
+        mainDest,
+        `${reasonPrefix} self-delegation reward sweep for ${pool.label}`,
+        sweepTxId || ''
+      );
+    }
+    pool.selfDelegation.pendingRewardsMl = 0;
+    pool.selfDelegation.stakedMl = 0;
+    pool.selfDelegation.enabled = false;
+    pool.selfDelegation.lastHarvestAt = now;
+    pool.selfDelegation.pendingHarvestTxId = null;
+    pool.selfDelegation.preHarvestBalanceMl = null;
+    pool.selfDelegation.pendingHarvestAmountMl = null;
+    this.deferredSelfDelegationSweepPoolIds.delete(pool.poolAddress);
+    this.host.deleteIndexerCacheEntry(pool.poolAddress);
+    this.host.recalcPoolMetrics(pool);
+    this.host.persistMainnetPoolsSafe();
+    this.host.appendLog(
+      'rpc',
+      `${reasonPrefix} swept self-delegation (${sweptSelf} ML) for ${pool.label}`,
+      `Executed staking_sweep_delegation (${pool.selfDelegation.delegationId}) -> ${mainDest}${sweepTxId ? ` (tx ${sweepTxId})` : ''}.`,
+      'success',
+      'staking_sweep_delegation',
+      pool.id
+    );
+    return true;
+  }
+
+  public async initiateDecommissionUnlocked(
+    pool: StakingPool,
+    reason: string
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    requiresColdSignature?: boolean;
+    pendingColdDecommission?: PendingColdDecommissionRequest;
+  }> {
+    const state = this.host.getState();
+    const now = new Date().toISOString();
+    const hasSelfDelegation =
+      pool.selfDelegation.enabled &&
+      (pool.selfDelegation.stakedMl > 0 || pool.selfDelegation.pendingRewardsMl > 0);
+    const mainDest = this.host.getEffectiveMainWalletForDisplay();
+    let selfDelegationAlreadyRecorded = false;
+    let decommTxId = '';
+    let actualDecommFeeMl = 0;
+
+    const recordCompletedSelfDelegationSweep = (txId?: string, actualFeeMl?: number) => {
+      if (selfDelegationAlreadyRecorded || !hasSelfDelegation) return;
+      selfDelegationAlreadyRecorded = true;
+      const pendingRewardsAtoms = mlToAtomsFloor(pool.selfDelegation.pendingRewardsMl);
+      const pendingRewards = atomsToMlNumberFloor(pendingRewardsAtoms, 6);
+      const sweptSelf = atomsToMlNumberFloor(
+        mlToAtomsFloor(pool.selfDelegation.stakedMl) + pendingRewardsAtoms,
+        6
+      );
+      pool.selfDelegation.totalHarvestedMl = atomsToMlNumberFloor(
+        mlToAtomsFloor(pool.selfDelegation.totalHarvestedMl) + pendingRewardsAtoms,
+        6
+      );
+      if (pendingRewards > 0) {
+        state.rewardStrategy.totalSweptToMainWalletMl = atomsToMlNumberFloor(
+          mlToAtomsFloor(state.rewardStrategy.totalSweptToMainWalletMl) + pendingRewardsAtoms,
+          6
+        );
+        this.host.recordTaxEvent(
+          'reward_harvest',
+          pool.label,
+          pendingRewards,
+          actualFeeMl ?? 0,
+          mainDest,
+          `Pre-decommission self-delegation reward sweep for ${pool.label}`,
+          txId || ''
+        );
+      }
+      pool.selfDelegation.pendingRewardsMl = 0;
+      pool.selfDelegation.stakedMl = 0;
+      pool.selfDelegation.enabled = false;
+      pool.selfDelegation.lastHarvestAt = now;
+      pool.selfDelegation.pendingHarvestTxId = null;
+      pool.selfDelegation.preHarvestBalanceMl = null;
+      pool.selfDelegation.pendingHarvestAmountMl = null;
+      this.host.deleteIndexerCacheEntry(pool.poolAddress);
+      this.host.appendLog(
+        'rpc',
+        `Swept self-delegation (${sweptSelf} ML) prior to decommissioning ${pool.label}`,
+        JSON.stringify(
+          buildMintlayerRpcPayload('staking_sweep_delegation', {
+            account: 0,
+            destination_address: mainDest,
+            delegation_id: pool.selfDelegation.delegationId,
+            options: {},
+          })
+        ),
+        'info',
+        'staking_sweep_delegation',
+        pool.id
+      );
+    };
+
+    // Verify RPC calls against local wallet-rpc-daemon before mutating state
+    const poolIdCheck = validateMintlayerAddress(pool.poolAddress, ['mpool']);
+    if (!poolIdCheck.valid) {
+      return {
+        ok: false,
+        error: `Invalid Pool ID (mpool1...) for decommissioning: ${poolIdCheck.error}`,
+      };
+    }
+    // Check whether coldDecommissionAddress is owned by local wallet-rpc-daemon FIRST so we can build
+    // the unsigned cold-decommission hex BEFORE sweeping self-delegation (prevents orphaned sweep on hex error).
+    const addrShowRpc = await this.host.callLocalMintlayerRpc('wallet', 'address_show', {
+      account: 0,
+      include_change_addresses: true,
+    });
+    const daemonAddresses = this.host.extractAddressList(addrShowRpc.ok ? addrShowRpc.result : []);
+    const isColdKeyOwnedByDaemon = daemonAddresses.some(
+      (a) => a.toLowerCase() === pool.coldDecommissionAddress.trim().toLowerCase()
+    );
+
+    if (!isColdKeyOwnedByDaemon) {
+      // 1. Build & persist anchored unsigned Cold Decommission PTX with single-use broadcastNonce & callbackUrl.
+      //    DO NOT sweep self-delegation here: defer staking_sweep_delegation until AFTER cold signing & broadcast
+      //    succeed so an aborted cold signing never prematurely locks self-delegated ML for 7,200 blocks.
+      const reqRes = await this.requestColdDecommissionHex(pool.poolAddress);
+      if (!reqRes.ok || !reqRes.unsignedHex || !reqRes.pendingColdDecommission) {
+        return {
+          ok: false,
+          error: reqRes.error || 'Unable to build unsigned cold-decommission request.',
+        };
+      }
+
+      if (hasSelfDelegation && pool.selfDelegation.delegationId) {
+        this.deferredSelfDelegationSweepPoolIds.add(pool.poolAddress);
+        this.host.appendLog(
+          'lifecycle',
+          `Deferred self-delegation sweep on ${pool.label} until Cold Decommission broadcasts`,
+          `Self-delegation (${pool.selfDelegation.delegationId}) remains untouched while awaiting Cold Vault signature so aborting never triggers a premature 7,200-block lockup.`,
+          'info',
+          undefined,
+          pool.id
+        );
+      }
+
+      const pendingReq = reqRes.pendingColdDecommission;
+      pool.state = 'DECOMMISSIONING';
+      pool.lastUpdatedAt = now;
+      this.host.recalcPoolMetrics(pool);
+      this.host.persistMainnetPoolsSafe();
+      this.host.appendLog(
+        'rpc',
+        `Action Required in Mintlayer AIO: Sign Cold Decommission for ${pool.label}`,
+        `Cold Decommission key (${pool.coldDecommissionAddress}) is protected externally outside this PC. Open Wallets & Keys Vault to scan the generated QR code with Mintlayer AIO Cold Decommission Vault and broadcast.`,
+        'critical',
+        'staking_decommission_pool_request',
+        pool.id
+      );
+      this.host.recomputeDerivedState();
+      return {
+        ok: true,
+        requiresColdSignature: true,
+        pendingColdDecommission: pendingReq,
+      };
+    }
+
+    // Daemon owns decommission key: sweep self-delegation first, then decommission directly
+    if (hasSelfDelegation && pool.selfDelegation.delegationId) {
+      const delgCheck = validateMintlayerAddress(pool.selfDelegation.delegationId, ['mdelg']);
+      if (!delgCheck.valid) {
+        return {
+          ok: false,
+          error: `Invalid Self-Delegation ID (mdelg1...): ${delgCheck.error}`,
+        };
+      }
+      const mainCheck = validateMintlayerAddress(mainDest, ['mtc']);
+      if (!mainCheck.valid) {
+        return {
+          ok: false,
+          error: `Invalid Main Wallet destination for self-delegation sweep: ${mainCheck.error}`,
+        };
+      }
+      const sweepRpc = await this.host.callLocalMintlayerRpc('wallet', 'staking_sweep_delegation', {
+        account: 0,
+        destination_address: mainDest,
+        delegation_id: pool.selfDelegation.delegationId,
+        options: {},
+      });
+      if (!sweepRpc.ok) {
+        this.host.appendLog(
+          'rpc',
+          `Live Mainnet staking_sweep_delegation failed for ${pool.label}`,
+          sweepRpc.error || 'Local daemon unreachable.',
+          'warning',
+          'staking_sweep_delegation',
+          pool.id
+        );
+        return { ok: false, error: sweepRpc.error };
+      }
+      const sweepTxId = String(
+        (sweepRpc.result as Record<string, unknown> | undefined)?.tx_id || ''
+      ).trim();
+      const actualSweepFeeMl = await this.host.resolveActualMainnetTxFeeMl(sweepRpc.result, sweepTxId);
+      recordCompletedSelfDelegationSweep(sweepTxId, actualSweepFeeMl);
+      this.host.saveMainnetPools(state.pools);
+    }
+
+    const decommRpc = await this.host.callLocalMintlayerRpc('wallet', 'staking_decommission_pool', {
+      account: 0,
+      pool_id: pool.poolAddress,
+      output_address: pool.coldDecommissionAddress,
+      options: {},
+    });
+    if (!decommRpc.ok) {
+      this.host.appendLog(
+        'rpc',
+        `Live Mainnet staking_decommission_pool failed for ${pool.label}`,
+        decommRpc.error || 'Local daemon unreachable.',
+        'warning',
+        'staking_decommission_pool',
+        pool.id
+      );
+      return { ok: false, error: decommRpc.error };
+    }
+    decommTxId = String(
+      (decommRpc.result as Record<string, unknown> | undefined)?.tx_id || ''
+    ).trim();
+    actualDecommFeeMl = await this.host.resolveActualMainnetTxFeeMl(decommRpc.result, decommTxId);
+
+    // Step 1: Record self-delegation withdrawal if not already recorded above
+    recordCompletedSelfDelegationSweep();
+
+    // Step 2: Broadcast staking_decommission_pool and begin 7,200-block unbonding lock
+    const existingUnbondStart =
+      typeof pool.unbondingStartHeight === 'number' &&
+      Number.isFinite(pool.unbondingStartHeight) &&
+      pool.unbondingStartHeight > 0
+        ? pool.unbondingStartHeight
+        : null;
+    pool.state = 'UNBONDING_LOCK';
+    pool.unbondingStartHeight =
+      existingUnbondStart ??
+      (this.host.hasConfirmedMainnetTipHeight() ? this.host.getActiveBlockHeight() : null);
+    pool.unbondingBlocksRemaining = UNBONDING_BLOCKS;
+    pool.unbondingTotalBlocks = UNBONDING_BLOCKS;
+    pool.holdRemainingSeconds = null;
+    pool.oversaturationDeadlineMs = null;
+    pool.externalDelegatedMl = 0;
+    this.host.recalcPoolMetrics(pool);
+    delete state.pendingColdDecommissionRequests[pool.poolAddress];
+    this.pendingColdDecommMeta.delete(pool.poolAddress);
+    this.deferredSelfDelegationSweepPoolIds.delete(pool.poolAddress);
+    this.syncLegacyPendingColdDecommissionPointer();
+    this.persistPendingColdDecommStore();
+    this.host.persistMainnetPoolsSafe();
+
+    const decommAmountMl = atomsToMlNumberFloor(
+      mlToAtomsFloor(pool.pledgeMl) + mlToAtomsFloor(pool.compoundedPledgeRewardsMl),
+      6
+    );
+    this.host.recordTaxEvent(
+      'pool_decommission',
+      pool.label,
+      decommAmountMl,
+      actualDecommFeeMl,
+      pool.coldDecommissionAddress,
+      `${reason} Entered 7,200-block (~10-day) unbonding lock.`,
+      decommTxId || undefined
+    );
+
+    this.host.appendLog(
+      'rpc',
+      `Decommissioned ${pool.label} — 7,200-block (~10-day) lockup started`,
+      `${reason} Broadcasted staking_decommission_pool (${pool.poolAddress}) -> Cold Decommission Address ${pool.coldDecommissionAddress}.`,
+      'critical',
+      'staking_decommission_pool',
+      pool.id
+    );
+    return { ok: true };
+  }
+
+  public async requestColdDecommissionHex(
+    poolId: string,
+    outputAddressOrOpts?:
+      | string
+      | {
+          outputAddress?: string;
+          callbackUrl?: string;
+        }
+  ): Promise<{
+    ok: boolean;
+    unsignedHex?: string;
+    unsignedHexSha256?: string;
+    poolId?: string;
+    outputAddress?: string;
+    broadcastNonce?: string;
+    callbackUrl?: string;
+    deepLinkUri?: string;
+    deepLinkQrDataUrl?: string | null;
+    pendingColdDecommission?: PendingColdDecommissionRequest;
+    error?: string;
+  }> {
+    const state = this.host.getState();
+    const cleanPoolId = (poolId || '').trim();
+    const poolCheck = validateMintlayerAddress(cleanPoolId, ['mpool']);
+    if (!poolCheck.valid) {
+      return {
+        ok: false,
+        error: `Invalid Pool ID (mpool1...): ${poolCheck.error}`,
+      };
+    }
+
+    const operatedPool = state.pools.find(
+      (p) =>
+        p.poolAddress === cleanPoolId &&
+        p.state !== 'SWEPT_COMPLETE' &&
+        p.state !== 'CREATING_POOL'
+    );
+    if (!operatedPool) {
+      return {
+        ok: false,
+        error: `Pool ${cleanPoolId} is not an active operated Mainnet pool in this orchestrator.`,
+      };
+    }
+
+    // Anchor output_address strictly to this pool's verified on-chain decommission_destination
+    const anchoredDest = (
+      operatedPool.coldDecommissionAddress ||
+      state.vault.coldDecommissionAddress ||
+      ''
+    ).trim();
+    const addrCheck = validateMintlayerAddress(anchoredDest, ['mtc']);
+    if (!addrCheck.valid) {
+      return {
+        ok: false,
+        error: `Invalid anchored Cold Decommission output address: ${addrCheck.error}`,
+      };
+    }
+
+    const requestedOutputAddress =
+      typeof outputAddressOrOpts === 'string'
+        ? outputAddressOrOpts.trim()
+        : (outputAddressOrOpts?.outputAddress || '').trim();
+    if (
+      requestedOutputAddress &&
+      requestedOutputAddress.toLowerCase() !== anchoredDest.toLowerCase()
+    ) {
+      return {
+        ok: false,
+        error: `Cold decommission destination is strictly anchored to pool's verified Cold Decommission Address (${anchoredDest}); arbitrary destination overrides are blocked.`,
+      };
+    }
+
+    const mainClean = state.vault.mainWalletDepositAddress.trim();
+    if (mainClean && anchoredDest.toLowerCase() === mainClean.toLowerCase()) {
+      return {
+        ok: false,
+        error:
+          'Cold Decommission destination cannot match Main Wallet Deposit Address — custody separation required.',
+      };
+    }
+    const daemonHotAddrs = await this.host.fetchLiveDaemonHotAddresses();
+    if (daemonHotAddrs.has(anchoredDest.toLowerCase())) {
+      return {
+        ok: false,
+        error:
+          'Cold Decommission destination belongs to local PC wallet-rpc-daemon hot wallet — external Cold Vault destination required.',
+      };
+    }
+
+    const rpc = await this.host.callLocalMintlayerRpc('wallet', 'staking_decommission_pool_request', {
+      account: 0,
+      pool_id: cleanPoolId,
+      output_address: anchoredDest,
+      options: {},
+    });
+    if (!rpc.ok) {
+      this.host.appendLog(
+        'rpc',
+        `Cold decommission request failed for ${cleanPoolId}`,
+        rpc.error || 'RPC error',
+        'warning',
+        'staking_decommission_pool_request'
+      );
+      return { ok: false, error: rpc.error };
+    }
+
+    const resObj = rpc.result as Record<string, unknown> | string | undefined;
+    const unsignedHex = (
+      typeof resObj === 'string'
+        ? resObj
+        : String(resObj?.tx || resObj?.hex || resObj?.partially_signed_transaction || '')
+    )
+      .trim()
+      .replace(/^0x/i, '');
+
+    if (
+      unsignedHex.length < 20 ||
+      unsignedHex.length % 2 !== 0 ||
+      !/^[0-9a-fA-F]+$/.test(unsignedHex)
+    ) {
+      return {
+        ok: false,
+        error: 'wallet-rpc-daemon returned an empty or malformed unsigned decommission PTX.',
+      };
+    }
+
+    const unsignedHexSha256 = crypto
+      .createHash('sha256')
+      .update(unsignedHex.toLowerCase(), 'utf8')
+      .digest('hex');
+    const broadcastNonce = crypto.randomBytes(32).toString('hex');
+    const explicitCallbackUrl =
+      typeof outputAddressOrOpts === 'object' ? outputAddressOrOpts?.callbackUrl : undefined;
+    const callbackUrl = this.host.resolveCompanionBroadcastCallbackUrl(explicitCallbackUrl);
+    const createdAt = new Date().toISOString();
+    const deepLinkUri = buildColdDecommissionDeepLink({
+      scheme: 'mintlayeraio',
+      poolId: cleanPoolId,
+      outputAddress: anchoredDest,
+      unsignedHex,
+      callbackUrl,
+      broadcastNonce,
+    });
+    const deepLinkQrDataUrl = await renderQrDataUrlSafe(deepLinkUri);
+
+    const pendingReq: PendingColdDecommissionRequest = {
+      poolId: cleanPoolId,
+      poolLabel: operatedPool.label,
+      outputAddress: anchoredDest,
+      unsignedHex,
+      deepLinkUri,
+      deepLinkQrDataUrl,
+      createdAt,
+    };
+    const meta: PersistedColdDecommMeta = {
+      poolId: cleanPoolId,
+      poolLabel: operatedPool.label,
+      outputAddress: anchoredDest,
+      unsignedHex,
+      unsignedHexSha256,
+      broadcastNonce,
+      callbackUrl,
+      deepLinkUri,
+      createdAt,
+    };
+
+    this.pendingColdDecommMeta.set(cleanPoolId, meta);
+    state.pendingColdDecommissionRequests[cleanPoolId] = pendingReq;
+    this.syncLegacyPendingColdDecommissionPointer();
+    this.persistPendingColdDecommStore();
+    this.host.recomputeDerivedState();
+
+    this.host.appendLog(
+      'rpc',
+      `Generated anchored unsigned Cold Decommission request for ${cleanPoolId}`,
+      `Output destination: ${anchoredDest} · PTX SHA-256: ${unsignedHexSha256.slice(0, 16)}… · Single-use broadcast nonce issued.`,
+      'success',
+      'staking_decommission_pool_request',
+      operatedPool.id
+    );
+    return {
+      ok: true,
+      unsignedHex,
+      unsignedHexSha256,
+      poolId: cleanPoolId,
+      outputAddress: anchoredDest,
+      broadcastNonce,
+      callbackUrl,
+      deepLinkUri,
+      deepLinkQrDataUrl,
+      pendingColdDecommission: pendingReq,
+    };
+  }
+
+  public async broadcastSignedTransaction(
+    signedTxHex: string,
+    opts: {
+      expectedPoolId?: string;
+      requirePendingMatch?: boolean;
+      broadcastNonce?: string;
+      requireBroadcastNonce?: boolean;
+    } = {}
+  ): Promise<{ ok: boolean; txId?: string; result?: unknown; error?: string }> {
+    return this.host.withMainnetTxLock(async () => {
+      const state = this.host.getState();
+      const epoch = this.host.getModeEpoch();
+
+      const cleanHex = (signedTxHex || '').trim().replace(/^0x/i, '');
+      if (
+        cleanHex.length < 20 ||
+        cleanHex.length > 200_000 ||
+        cleanHex.length % 2 !== 0 ||
+        !/^[0-9a-fA-F]+$/.test(cleanHex)
+      ) {
+        return {
+          ok: false,
+          error: 'Signed transaction must be a valid even-length hex string (20–200,000 chars).',
+        };
+      }
+
+      const expectedPoolId = opts.expectedPoolId?.trim() || '';
+      if (expectedPoolId) {
+        const expectedPoolCheck = validateMintlayerAddress(expectedPoolId, ['mpool']);
+        if (!expectedPoolCheck.valid) {
+          return {
+            ok: false,
+            error: `Invalid expectedPoolId (mpool1...): ${expectedPoolCheck.error}`,
+          };
+        }
+      }
+      // Default to strict pending cold-decommission matching (never blindly submit unrelated txs)
+      const requirePendingMatch = opts.requirePendingMatch !== false;
+      const requireBroadcastNonce = Boolean(opts.requireBroadcastNonce);
+
+      let matchedPending: PendingColdDecommissionRequest | null = null;
+      if (expectedPoolId) {
+        matchedPending = state.pendingColdDecommissionRequests[expectedPoolId] ?? null;
+        if (!matchedPending && state.pendingColdDecommissionRequest?.poolId === expectedPoolId) {
+          matchedPending = state.pendingColdDecommissionRequest;
+        }
+      } else {
+        const allPending = Object.values(state.pendingColdDecommissionRequests);
+        if (allPending.length === 1) {
+          matchedPending = allPending[0];
+        } else if (allPending.length > 1) {
+          return {
+            ok: false,
+            error:
+              'Multiple cold-decommission requests are pending — specify expectedPoolId to prevent ambiguous state transitions.',
+          };
+        }
+      }
+
+      if ((requirePendingMatch || requireBroadcastNonce || expectedPoolId) && !matchedPending) {
+        return {
+          ok: false,
+          error: expectedPoolId
+            ? `No active pending cold-decommission request matches pool ${expectedPoolId}.`
+            : 'No active pending cold-decommission request exists to broadcast.',
+        };
+      }
+
+      const matchedMeta = matchedPending
+        ? this.pendingColdDecommMeta.get(matchedPending.poolId) ?? null
+        : null;
+
+      // Single-use 256-bit broadcast nonce check (timing-safe); NEVER clear pending request on failure
+      const providedNonce = typeof opts.broadcastNonce === 'string' ? opts.broadcastNonce.trim() : '';
+      if (requireBroadcastNonce || providedNonce.length > 0) {
+        const expectedNonce = matchedMeta?.broadcastNonce || '';
+        const providedBuf = Buffer.from(providedNonce, 'utf8');
+        const expectedBuf = Buffer.from(expectedNonce, 'utf8');
+        const nonceValid =
+          expectedBuf.length === 64 &&
+          providedBuf.length === expectedBuf.length &&
+          crypto.timingSafeEqual(providedBuf, expectedBuf);
+        if (!nonceValid) {
+          this.host.appendLog(
+            'security',
+            'Blocked cold-decommission broadcast with missing or invalid single-use nonce',
+            `Rejected broadcast attempt for ${matchedPending?.poolId || expectedPoolId || 'unknown pool'} without altering pending request state.`,
+            'warning',
+            'node_submit_transaction'
+          );
+          return {
+            ok: false,
+            error:
+              'Invalid, missing, or already-used cold-decommission broadcast nonce. Pending request preserved.',
+          };
+        }
+      }
+
+      // Cryptographically/structurally verify signedTxHex matches matchedPending BEFORE calling node_submit_transaction
+      if (matchedPending) {
+        const matchCheck = await this.verifySignedDecommissionTxMatchesPending(
+          cleanHex,
+          matchedPending
+        );
+        if (this.host.getModeEpoch() !== epoch) {
+          return { ok: false, error: 'Operating mode changed during broadcast verification.' };
+        }
+        if (!matchCheck.ok) {
+          this.host.appendLog(
+            'security',
+            `Blocked mismatched signed transaction for ${matchedPending.poolId}`,
+            matchCheck.error || 'Signed transaction failed verification against pending cold-decommission PTX.',
+            'warning',
+            'node_submit_transaction'
+          );
+          return { ok: false, error: matchCheck.error };
+        }
+      }
+
+      const rpc = await this.host.callLocalMintlayerRpc('wallet', 'node_submit_transaction', {
+        tx: cleanHex,
+        do_not_store: false,
+        options: {},
+      });
+      if (!rpc.ok) {
+        this.host.appendLog(
+          'rpc',
+          'Broadcast of signed cold-decommission transaction failed',
+          rpc.error || 'RPC error',
+          'warning',
+          'node_submit_transaction'
+        );
+        // Never clear pendingColdDecommissionRequests on failed broadcast
+        return { ok: false, error: rpc.error };
+      }
+
+      const txId =
+        String((rpc.result as Record<string, unknown> | undefined)?.tx_id || '').trim() || undefined;
+      const actualBroadcastFeeMl = await this.host.resolveActualMainnetTxFeeMl(rpc.result, txId);
+
+      // Verify on-chain pool exit via staking_list_pools BEFORE moving pool to UNBONDING_LOCK or logging a tax event.
+      // Only operate on the verified matchedPending pool — NEVER clear unrelated pending pools.
+      if (matchedPending) {
+        const candidatePoolId = matchedPending.poolId;
+        await this.host.callLocalMintlayerRpc('wallet', 'wallet_sync', []);
+        const poolsAfterRpc = await this.host.callLocalMintlayerRpc('wallet', 'staking_list_pools', {
+          account: 0,
+        });
+        if (this.host.getModeEpoch() !== epoch) {
+          return { ok: true, txId, result: rpc.result };
+        }
+        const remainingIds = poolsAfterRpc.ok
+          ? this.host.extractPoolIdSet(poolsAfterRpc.result)
+          : null;
+
+        const pendingReq = state.pendingColdDecommissionRequests[candidatePoolId];
+        const matchedPool = state.pools.find((p) => p.poolAddress === candidatePoolId);
+        if (remainingIds && !remainingIds.has(candidatePoolId)) {
+          if (matchedPool && matchedPool.state !== 'UNBONDING_LOCK' && matchedPool.state !== 'SWEPT_COMPLETE') {
+            const preservedStartH =
+              typeof matchedPool.unbondingStartHeight === 'number' &&
+              Number.isFinite(matchedPool.unbondingStartHeight) &&
+              matchedPool.unbondingStartHeight > 0
+                ? matchedPool.unbondingStartHeight
+                : null;
+            matchedPool.state = 'UNBONDING_LOCK';
+            matchedPool.unbondingStartHeight =
+              preservedStartH ??
+              (this.host.hasConfirmedMainnetTipHeight() ? this.host.getActiveBlockHeight() : null);
+            matchedPool.unbondingBlocksRemaining = UNBONDING_BLOCKS;
+            matchedPool.unbondingTotalBlocks = UNBONDING_BLOCKS;
+            matchedPool.holdRemainingSeconds = null;
+            matchedPool.oversaturationDeadlineMs = null;
+            matchedPool.externalDelegatedMl = 0;
+            this.host.recalcPoolMetrics(matchedPool);
+            const decommAmtMl = atomsToMlNumberFloor(
+              mlToAtomsFloor(matchedPool.pledgeMl) +
+                mlToAtomsFloor(matchedPool.compoundedPledgeRewardsMl),
+              6
+            );
+            this.host.recordTaxEvent(
+              'pool_decommission',
+              matchedPool.label,
+              decommAmtMl,
+              actualBroadcastFeeMl,
+              pendingReq?.outputAddress || matchedPool.coldDecommissionAddress,
+              'Signed cold-decommission confirmed on-chain — entered 7,200-block (~10-day) unbonding lock.',
+              txId || ''
+            );
+          }
+        }
+        // Consume single-use broadcastNonce and clear the matched pending request now that node_submit_transaction succeeded
+        delete state.pendingColdDecommissionRequests[candidatePoolId];
+        this.pendingColdDecommMeta.delete(candidatePoolId);
+        this.syncLegacyPendingColdDecommissionPointer();
+        this.persistPendingColdDecommStore();
+        this.host.persistMainnetPoolsSafe(epoch);
+
+        // Execute deferred self-delegation sweep NOW that Cold Decommission broadcast succeeded
+        if (
+          matchedPool &&
+          (this.deferredSelfDelegationSweepPoolIds.has(candidatePoolId) ||
+            (matchedPool.selfDelegation.enabled &&
+              matchedPool.selfDelegation.delegationId &&
+              (matchedPool.selfDelegation.stakedMl > 0 ||
+                matchedPool.selfDelegation.pendingRewardsMl > 0)))
+        ) {
+          await this.executeDeferredSelfDelegationSweepForPool(matchedPool, 'Post-decommission');
+        }
+      }
+
+      this.host.recomputeDerivedState();
+      this.host.appendLog(
+        'rpc',
+        'Broadcasted signed transaction via local wallet-rpc-daemon',
+        txId ? `Transaction ${txId} accepted by local node.` : 'Transaction accepted by local node.',
+        'success',
+        'node_submit_transaction'
+      );
+      return { ok: true, txId, result: rpc.result };
+    });
+  }
+}

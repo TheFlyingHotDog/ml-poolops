@@ -1,8 +1,6 @@
 import type {
   DesktopPowerEventPayload,
   HostPowerSource,
-  HudSecurityConfig,
-  HudSecurityRuntimeStatus,
   SafeShutdownResult,
   ShutdownMode,
 } from '../shared/types';
@@ -12,9 +10,6 @@ export interface DesktopPreferencesPayload {
   keepPcAwakeWhileStaking?: boolean;
   autoResumeAfterReboot?: boolean;
   stakingActive?: boolean;
-  contentProtectionEnabled?: boolean;
-  idleLockMinutes?: number;
-  lockOnWindowsLockScreen?: boolean;
 }
 
 export interface DesktopAutoUpdateStatus {
@@ -28,11 +23,6 @@ export interface DesktopAutoUpdateStatus {
 export interface DesktopPowerStatus {
   onBattery: boolean;
   systemIdleSeconds: number;
-}
-
-export interface HudLockRequestedPayload {
-  reason: 'idle_timeout' | 'windows_lock_screen' | 'manual';
-  idleSeconds?: number;
 }
 
 export interface DesktopRuntimeStatus {
@@ -51,7 +41,6 @@ export interface DesktopRuntimeStatus {
   webRtcHardened?: boolean;
   powerSource?: HostPowerSource;
   onBattery?: boolean;
-  hudSecurity?: HudSecurityRuntimeStatus;
 }
 
 export interface MlDesktopBridge {
@@ -80,13 +69,7 @@ export interface MlDesktopBridge {
   }>;
   clearClipboard?: () => Promise<{ ok: boolean }>;
   quitSafely: (mode?: ShutdownMode) => Promise<SafeShutdownResult | void>;
-  setContentProtection?: (
-    payload: { enabled: boolean } | boolean
-  ) => Promise<{ ok: boolean; enabled: boolean; supported: boolean }>;
-  getHudSecurity?: () => Promise<HudSecurityRuntimeStatus>;
-  syncHudSecurity?: (config: Partial<HudSecurityConfig>) => Promise<HudSecurityRuntimeStatus>;
   getPowerStatus?: () => Promise<DesktopPowerStatus>;
-  onHudLockRequested?: (listener: (payload: HudLockRequestedPayload) => void) => () => void;
   onPowerEvent?: (listener: (payload: DesktopPowerEventPayload) => void) => () => void;
 }
 

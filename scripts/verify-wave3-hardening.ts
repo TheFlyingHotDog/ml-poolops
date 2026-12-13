@@ -24,17 +24,24 @@ import {
 } from '../src/server/configUpdateEngine.ts';
 import { parseDecimalToAtoms } from '../src/server/mintlayerRpc.ts';
 import {
+  DPAPI_V2_ENTROPY_LABEL,
+  dpapiProtectUtf8,
+  dpapiProtectUtf8Async,
+  dpapiUnprotectUtf8Async,
+  dpapiUnprotectUtf8WithMeta,
+  resolveWindowsPowerShellPath,
+} from '../src/server/dpapi.ts';
+import {
+  OrchestratorEngine,
   ATOMS_PER_ML,
   MAINNET_FINAL_SUPPLY_ML,
   OPTIMAL_POOL_SATURATION_CAP_ML,
-  OrchestratorEngine,
   computeEffectivePoolBalanceAtoms,
   computeEffectivePoolBalanceMl,
   computeEffectiveYieldEfficiencyRatio,
   computePoolSaturationPercent,
   validateLocalLoopbackBindAddress,
 } from '../src/server/orchestratorEngine.ts';
-import { runShareabilityScan } from '../src/server/shareabilityScanner.ts';
 import { escapeSafeCsvCell } from '../src/server/stakingSafeguards.ts';
 import {
   LocalUserDataStore,
@@ -42,16 +49,6 @@ import {
   resolveSystem32Binary,
   writeJsonAtomically,
 } from '../src/server/userDataStore.ts';
-import {
-  MAINNET_CORE_SEED_SEPARATION_NOTICE,
-  MAINNET_REGISTRY_BUNDLE_SCHEMA,
-  VaultCryptoManager,
-  dpapiProtectUtf8,
-  dpapiProtectUtf8Async,
-  dpapiUnprotectUtf8Async,
-  dpapiUnprotectUtf8WithMeta,
-  resolveWindowsPowerShellPath,
-} from '../src/server/vaultCrypto.ts';
 
 // Minimal Bech32m encoder to synthesize exact-length test vectors for arbitrary HRPs
 const BECH32_CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
@@ -108,15 +105,6 @@ function encodeBech32mBytes(hrp: string, payload: Uint8Array): string {
 function unlockMainnetGates(engine: OrchestratorEngine, mainAddr: string, coldAddr: string): void {
   const res = engine.updateWalletAddresses(mainAddr, coldAddr);
   assert.equal(res.ok, true, `updateWalletAddresses failed: ${res.error}`);
-  const pkg = engine.vaultCrypto.revealBackupPayloadForUser();
-  engine.markBackupExported();
-  const [idxA, idxB] = engine.getState().vault.spotCheckIndices;
-  const spot = engine.verifyBackupSpotCheck(
-    pkg.words[idxA - 1],
-    pkg.words[idxB - 1],
-    pkg.checksumSha256.slice(0, 6)
-  );
-  assert.equal(spot.verified, true, 'Spot-check verification must pass');
 }
 
 async function waitForHttpServer(port: number, token: string, timeoutMs = 15_000): Promise<void> {
@@ -198,9 +186,47 @@ async function runWave3HardeningSuite(): Promise<void> {
       const engine = new OrchestratorEngine();
       const companion = new PoolOpsCompanionService(engine, 3000);
       try {
+        assert.equal(engine.getState().mode, 'mainnet');
         const mainAddr = generateDeterministicMintlayerAddress('mtc', 'wave3-s1-main');
         const coldAddr = generateDeterministicMintlayerAddress('mtc', 'wave3-s1-cold');
         assert.equal(engine.updateWalletAddresses(mainAddr, coldAddr).ok, true);
+
+        const st = engine.getState();
+        const nowIso = new Date().toISOString();
+        st.pools = [
+          {
+            id: 'pool-wave3-s1',
+            poolAddress: generateDeterministicMintlayerAddress('mpool', 'wave3-s1-pool'),
+            label: 'Pool #01',
+            state: 'STAKING_ACTIVE',
+            pledgeMl: 40_000,
+            compoundedPledgeRewardsMl: 0,
+            externalDelegatedMl: 150_000,
+            totalStakeMl: 200_000,
+            effectiveBalanceMl: 185_000,
+            saturationPct: 33.3,
+            yieldDilutionPct: 0,
+            costPerBlockMl: 2,
+            marginRatioPct: 3.5,
+            coldDecommissionAddress: coldAddr,
+            selfDelegation: {
+              enabled: true,
+              delegationId: null,
+              stakedMl: 10_000,
+              pendingRewardsMl: 0,
+              totalHarvestedMl: 0,
+              lastHarvestAt: null,
+            },
+            oversaturationThresholdPct: 100,
+            holdPolicy: { type: 'days', days: 7 },
+            holdRemainingSeconds: null,
+            unbondingBlocksRemaining: 0,
+            unbondingTotalBlocks: 7200,
+            blocksSigned: 12,
+            createdAt: nowIso,
+            lastUpdatedAt: nowIso,
+          },
+        ];
 
         const payload = companion.buildPoolsPayload() as {
           pools: Array<{
@@ -298,7 +324,7 @@ async function runWave3HardeningSuite(): Promise<void> {
     }
 
     // -------------------------------------------------------------------------
-    // SUITE 3: P2-1 & P2-2 — DPAPI v2 Entropy, Legacy Re-Seal, Win32 Fail-Closed, SID Regex & Mainnet .mlvault Schema
+    // SUITE 3: P2-1 — DPAPI v2 Entropy, Legacy Re-Seal, Async Crypto & SID Regex
     // -------------------------------------------------------------------------
     {
       if (process.platform === 'win32') {
@@ -323,6 +349,7 @@ async function runWave3HardeningSuite(): Promise<void> {
         'S-1-12-1-3456789012-1234567890-987654321-1234567890'
       );
       assert.equal(parseWindowsUserSid('invalid-output-without-sid'), null);
+      assert.equal(DPAPI_V2_ENTROPY_LABEL, 'ML-PoolOps:DPAPI:v2:entropy');
 
       if (process.platform === 'win32') {
         // Sync & async DPAPI v2 entropy round-trip
@@ -359,99 +386,12 @@ async function runWave3HardeningSuite(): Promise<void> {
         assert.ok(unsealedLegacy, 'Pre-Wave-3 null-entropy DPAPI blob must still unseal gracefully');
         assert.equal(unsealedLegacy.value, secret);
         assert.equal(unsealedLegacy.usedLegacyNullEntropy, true);
-
-        // Verify VaultCryptoManager fails closed on win32 if persisted vault claims non-DPAPI keyProtection
-        const failClosedDir = path.join(tempRoot, 'dpapi-fail-closed');
-        const vcmInit = new VaultCryptoManager(failClosedDir, null);
-        const persisted = vcmInit.exportPersistedVaultFile(false, false);
-        assert.equal(
-          persisted.encryptedAtRestEnvelope.dpapiEntropyVersion,
-          2,
-          'Fresh Windows vault must be sealed with DPAPI v2 application entropy'
-        );
-        const downgradedRecord = {
-          ...persisted,
-          encryptedAtRestEnvelope: {
-            ...persisted.encryptedAtRestEnvelope,
-            keyProtection: 'OS-User-Isolated AES-256-GCM (Windows DPAPI on Win11)' as const,
-            dpapiProtectedKeyBase64: undefined,
-          },
-        };
-        const vcmDowngraded = new VaultCryptoManager(failClosedDir, downgradedRecord);
-        assert.equal(
-          vcmDowngraded.hasPersistedVaultRecoveryError(),
-          true,
-          'Win32 must fail closed when persisted vault attempts non-DPAPI downgrade'
-        );
       }
 
-      // Mainnet .mlvault schema clarity (P2-2): omit 128-word simulation practice phrase in Mainnet mode
-      const mainVaultDir = path.join(tempRoot, 'mainnet-mlvault-schema');
-      const vcm = new VaultCryptoManager(mainVaultDir, null);
-      const simWords = vcm.revealBackupPayloadForUser().words;
-      assert.equal(simWords.length, 24);
-      const mainAddr = generateDeterministicMintlayerAddress('mtc', 'wave3-mlvault-main');
-      const coldAddr = generateDeterministicMintlayerAddress('mtc', 'wave3-mlvault-cold');
-      const hotAddr = generateDeterministicMintlayerAddress('mtc', 'wave3-mlvault-hot');
-      const delgOwner = generateDeterministicMintlayerAddress('mtc', 'wave3-mlvault-delg-owner');
-      const pass = 'Wave3-Strong-Passphrase!2026';
-
-      // First export Simulation v1 bundle to verify backward compatibility
-      const simBundle = await vcm.createEncryptedBundleAsync(pass, coldAddr, mainAddr, true, []);
-      const simVerify = await vcm.verifyEncryptedBundleAsync(simBundle.bundleJson, pass);
-      assert.equal(simVerify.verified, true, `Simulation v1 bundle failed verify: ${simVerify.message}`);
-
-      // Switch context to Live Mainnet and export clean v2 registry-only bundle
-      vcm.setLiveMainnetContext(true, hotAddr, delgOwner);
-      const mainnetBundle = await vcm.createEncryptedBundleAsync(pass, coldAddr, mainAddr, true, [
-        {
-          label: 'Pool #01',
-          poolAddress: generateDeterministicMintlayerAddress('mpool', 'wave3-mlvault-pool-1'),
-          status: 'STAKING_ACTIVE',
-          pledgeMl: 40_000,
-          selfDelegationMl: 100,
-          coldDecommissionAddress: coldAddr,
-        },
-      ]);
-      const parsedEnv = JSON.parse(mainnetBundle.bundleJson) as {
-        schema?: string;
-        format?: string;
-        containsMnemonic?: boolean;
-        coreSeedNotice?: string;
-      };
-      assert.equal(parsedEnv.schema, MAINNET_REGISTRY_BUNDLE_SCHEMA);
-      assert.equal(parsedEnv.containsMnemonic, false);
-      assert.equal(parsedEnv.coreSeedNotice, MAINNET_CORE_SEED_SEPARATION_NOTICE);
-      const recoveryText = mainnetBundle.recoverySheetText || '';
-      assert.ok(
-        recoveryText.includes('MAINNET HOT WALLET SEED SEPARATION NOTICE') &&
-          recoveryText.includes('24-word BIP-39'),
-        'Mainnet RECOVERY_INSTRUCTIONS.txt must include Core BIP-39 seed separation notice'
-      );
-      assert.equal(
-        recoveryText.includes(simWords.join(' ')),
-        false,
-        'Mainnet RECOVERY_INSTRUCTIONS.txt must NOT contain simulation practice mnemonic words'
-      );
-      const mainnetVerify = await vcm.verifyEncryptedBundleAsync(
-        mainnetBundle.bundleJson,
-        pass
-      );
-      assert.equal(
-        mainnetVerify.verified,
-        true,
-        `Mainnet v2 registry bundle verification failed: ${mainnetVerify.message}`
-      );
-      const wrongPassVerify = await vcm.verifyEncryptedBundleAsync(
-        mainnetBundle.bundleJson,
-        'Wrong-Passphrase-9999'
-      );
-      assert.equal(wrongPassVerify.verified, false, 'Wrong passphrase must fail verification');
-
       results.push({
-        suite: 'P2-1 & P2-2 DPAPI v2 Entropy, Entra ID SIDs, Async Crypto & Mainnet .mlvault Schema',
+        suite: 'P2-1 DPAPI v2 Entropy, Entra ID SIDs & Async Crypto',
         detail:
-          'Verified absolute System32 paths, Entra ID S-1-12-* SIDs, DPAPI v2 entropy + legacy $null fallback, win32 non-DPAPI fail-closed, and Mainnet registry-only .mlvault omitting practice phrase.',
+          'Verified absolute System32 paths, Entra ID S-1-12-* SIDs, and DPAPI v2 entropy + legacy $null fallback.',
       });
     }
 
@@ -622,8 +562,7 @@ async function runWave3HardeningSuite(): Promise<void> {
       try {
         engine = new OrchestratorEngine();
         unlockMainnetGates(engine, mainAddr, coldAddr);
-        const modeRes = engine.setMode('mainnet');
-        assert.equal(modeRes.ok, true, `setMode mainnet failed: ${modeRes.error}`);
+        assert.equal(engine.getState().mode, 'mainnet');
         await engine.syncLiveMainnetFromWalletRpc(true);
 
         // 1. Create Mainnet pool with deferred 250 ML self-delegation
@@ -725,45 +664,6 @@ async function runWave3HardeningSuite(): Promise<void> {
           `Expected non-loopback refusal error, got: ${failClosedProbe.error}`
         );
 
-        // 5. Verify P2-9 live updater & startup block simulated setTimeout transitions in Mainnet mode
-        engine.fullStackUpdateEngine.executeSafeCoreBinarySwap('v1.9.0', {
-          reason: 'Should be blocked in Mainnet',
-        });
-        assert.equal(
-          engine.fullStackUpdateEngine.getState().coreBinaryUpdate.phase,
-          'idle_up_to_date',
-          'FullStackUpdateEngine must refuse simulated swap timers in Live Mainnet mode'
-        );
-        engine.fullStackUpdateEngine.performRollbackToPrevious('Should be blocked in Mainnet');
-        assert.equal(
-          engine.fullStackUpdateEngine.getState().coreBinaryUpdate.phase,
-          'idle_up_to_date',
-          'FullStackUpdateEngine must refuse simulated rollback timers in Live Mainnet mode'
-        );
-        engine.fullStackUpdateEngine.applyAppSelfUpdate('v1.9.9');
-        assert.equal(
-          engine.fullStackUpdateEngine.getState().appSelfUpdate.status,
-          'up_to_date',
-          'FullStackUpdateEngine must refuse simulated app self-update timers in Live Mainnet mode'
-        );
-        engine.startupController.runFullStartupSequence('Should be blocked in Mainnet');
-        assert.notEqual(
-          engine.startupController.getState().phase,
-          'verifying_binaries',
-          'StartupController must refuse simulated startup timers in Live Mainnet mode'
-        );
-        engine.startupController.triggerGracefulRestart();
-        assert.notEqual(
-          engine.startupController.getState().phase,
-          'shutting_down',
-          'StartupController must refuse simulated restart timers in Live Mainnet mode'
-        );
-        engine.startupController.simulateNodeCrashRecovery();
-        assert.notEqual(
-          engine.startupController.getState().phase,
-          'recovering_node_crash',
-          'StartupController must refuse simulated crash recovery timers in Live Mainnet mode'
-        );
       } finally {
         engine?.dispose();
         globalThis.fetch = origFetch;
@@ -774,7 +674,7 @@ async function runWave3HardeningSuite(): Promise<void> {
       results.push({
         suite: 'P2-8, P2-9 & P3-4 Tax Ledger Real tx_id/Fees, Deferred Stake, Persistent Unbonding & Fail-Closed RPC',
         detail:
-          'Verified real tx_id + RPC/receipt fees, deferred delegation_stake logging, zero fabricated Mainnet hashes, persistent unbondingStartHeight (500,000 -> 6,950 rem), non-loopback RPC refusal, and live Mainnet setTimeout blocking.',
+          'Verified real tx_id + RPC/receipt fees, deferred delegation_stake logging, zero fabricated Mainnet hashes, persistent unbondingStartHeight (500,000 -> 6,950 rem), and non-loopback RPC refusal.',
       });
     }
 
@@ -865,81 +765,17 @@ async function runWave3HardeningSuite(): Promise<void> {
       assert.equal(escapeSafeCsvCell('\u00A0@SUM(A1:A2)'), `'\u00A0@SUM(A1:A2)`);
       assert.equal(escapeSafeCsvCell('\t-2+3'), `'\t-2+3`);
 
-      // 5c. P2-10 shareabilityScanner.ts scanning a 2.5 MB dist-server/server.mjs bundle
-      const syntheticAppRoot = path.join(tempRoot, 'synthetic-app-root');
-      const syntheticUserData = path.join(tempRoot, 'synthetic-user-data');
-      fs.mkdirSync(path.join(syntheticAppRoot, 'dist-server'), { recursive: true });
-      fs.writeFileSync(
-        path.join(syntheticAppRoot, '.gitignore'),
-        '*.mlvault\nuser-data/\n.env\n*-rpc-cookie\n*.dat\n',
-        'utf8'
-      );
-      fs.writeFileSync(
-        path.join(syntheticAppRoot, 'electron-builder.yml'),
-        'files:\n  - "!**/*.mlvault"\n  - "!**/.env"\n  - "!**/user-data/**"\n',
-        'utf8'
-      );
-      const leakedAddr = generateDeterministicMintlayerAddress('mtc', 'wave3-leaked-in-2mb-bundle');
-      // Place address across a chunk boundary (~512KB) AND past 2.1MB in a 2.5MB bundle
-      const prefixChunk = '/* pad */'.repeat(260_000); // ~2.34 MB -> total ~2.69 MB (> 2.5 MiB)
-      const bigBundleContent = `${prefixChunk}\nconst secretAddr = "${leakedAddr}";\n${'a'.repeat(350_000)}`;
-      assert.ok(
-        Buffer.byteLength(bigBundleContent, 'utf8') > 2.4 * 1024 * 1024,
-        'Synthetic dist-server/server.mjs must exceed 2.4 MB'
-      );
-      fs.writeFileSync(
-        path.join(syntheticAppRoot, 'dist-server', 'server.mjs'),
-        bigBundleContent,
-        'utf8'
-      );
-      fs.writeFileSync(path.join(syntheticAppRoot, 'leaked-cert.pem'), 'CERT', 'utf8');
-      fs.writeFileSync(path.join(syntheticAppRoot, 'companion-tls.json'), '{}', 'utf8');
-
-      process.env.ML_POOLOPS_INSTALL_ROOT = syntheticAppRoot;
-      process.env.ML_POOLOPS_USER_DATA_DIR = syntheticUserData;
-      try {
-        const store = new LocalUserDataStore();
-        const scanReport = runShareabilityScan(store);
-        assert.equal(scanReport.clean, false, 'Shareability scan must flag 2.5 MB bundle leak & TLS files');
-        const addrCheck = scanReport.checks.find((c) => c.id === 'zero-hardcoded-addresses');
-        assert.equal(addrCheck?.passed, false, '2.5 MB dist-server/server.mjs address must be detected');
-        assert.ok(
-          (addrCheck?.offendingPaths || []).some((p) => p.includes('dist-server/server.mjs')),
-          `Expected dist-server/server.mjs in offendingPaths, got: ${JSON.stringify(addrCheck?.offendingPaths)}`
-        );
-        const dbCheck = scanReport.checks.find((c) => c.id === 'zero-user-data-and-dbs');
-        assert.equal(dbCheck?.passed, false, 'TLS cert/key/companion-tls.json files must be flagged');
-        assert.ok((dbCheck?.offendingPaths || []).includes('leaked-cert.pem'));
-        assert.ok((dbCheck?.offendingPaths || []).includes('companion-tls.json'));
-
-        // Verify atomic maintenance-window.json persistence
-        assert.equal(
-          store.saveMaintenanceWindow({
-            enabled: true,
-            startHour: 3,
-            endHour: 6,
-            allowUrgentOverride: false,
-          }),
-          true
-        );
-        const loadedMw = store.loadMaintenanceWindow();
-        assert.ok(loadedMw, 'loadMaintenanceWindow must return persisted config');
-        assert.equal(loadedMw.enabled, true);
-        assert.equal(loadedMw.startHour, 3);
-        assert.equal(loadedMw.endHour, 6);
-        assert.equal(loadedMw.allowUrgentOverride, false);
-        assert.ok(typeof loadedMw.updatedAt === 'string' && loadedMw.updatedAt.length > 0);
-        const strayTmps = fs
-          .readdirSync(store.userDataDir)
-          .filter((name) => name.endsWith('.tmp'));
-        assert.equal(strayTmps.length, 0, 'Atomic writes must leave zero stray .tmp files');
-
-        const atomicTestFile = path.join(store.userDataDir, 'atomic-test.json');
-        assert.equal(writeJsonAtomically(atomicTestFile, { ok: true }, 'atomic-test.json'), true);
-        assert.equal(JSON.parse(fs.readFileSync(atomicTestFile, 'utf8')).ok, true);
-      } finally {
-        delete process.env.ML_POOLOPS_INSTALL_ROOT;
-      }
+      // 5c. Atomic UserDataStore writes
+      const atomicTestUserData = path.join(tempRoot, 'atomic-user-data');
+      process.env.ML_POOLOPS_USER_DATA_DIR = atomicTestUserData;
+      const store = new LocalUserDataStore();
+      const atomicTestFile = path.join(store.userDataDir, 'atomic-test.json');
+      assert.equal(writeJsonAtomically(atomicTestFile, { ok: true }, 'atomic-test.json'), true);
+      assert.equal(JSON.parse(fs.readFileSync(atomicTestFile, 'utf8')).ok, true);
+      const strayTmps = fs
+        .readdirSync(store.userDataDir)
+        .filter((name) => name.endsWith('.tmp'));
+      assert.equal(strayTmps.length, 0, 'Atomic writes must leave zero stray .tmp files');
 
       // 5d. Companion error sanitization & SSE ID hardening
       const sanitizedErr = sanitizeCompanionErrorMessage(
@@ -995,57 +831,28 @@ async function runWave3HardeningSuite(): Promise<void> {
           `Production CSP header must exclude Google Fonts (got: ${csp})`
         );
 
-        // Verify async /api/vault/export-bundle & /api/vault/verify-bundle
         const authHeaders = {
           'Content-Type': 'application/json',
           'X-PoolOps-Desktop-Token': desktopToken,
           'X-PoolOps-HUD': '1',
         };
-        const expRes = await fetch(`http://127.0.0.1:${serverTestPort}/api/vault/export-bundle`, {
-          method: 'POST',
-          headers: authHeaders,
-          body: JSON.stringify({
-            passphrase: 'Wave3-Async-Export-Pass!2026',
-            includeRecoverySheet: false,
-          }),
-        });
-        assert.equal(expRes.status, 200, 'Async /api/vault/export-bundle must return 200');
-        const expJson = (await expRes.json()) as {
-          bundle?: { bundleJson?: string };
-        };
-        assert.ok(expJson.bundle?.bundleJson);
 
-        const verRes = await fetch(`http://127.0.0.1:${serverTestPort}/api/vault/verify-bundle`, {
-          method: 'POST',
-          headers: authHeaders,
-          body: JSON.stringify({
-            bundleJson: expJson.bundle.bundleJson,
-            passphrase: 'Wave3-Async-Export-Pass!2026',
-          }),
-        });
-        assert.equal(verRes.status, 200, 'Async /api/vault/verify-bundle must return 200');
-        const verJson = (await verRes.json()) as { verified?: boolean };
-        assert.equal(verJson.verified, true);
-
-        // Verify strict targeted rate limit (3/min) on /api/vault/generate-fresh -> 4th returns 429
-        for (let i = 1; i <= 3; i += 1) {
-          const r = await fetch(`http://127.0.0.1:${serverTestPort}/api/vault/generate-fresh`, {
+        // Verify strict targeted rate limit (12/min) on /api/mainnet/wallet/unlock -> 13th returns 429
+        let rateLimitedRes: globalThis.Response | null = null;
+        for (let i = 1; i <= 15; i += 1) {
+          const r = await fetch(`http://127.0.0.1:${serverTestPort}/api/mainnet/wallet/unlock`, {
             method: 'POST',
             headers: authHeaders,
+            body: JSON.stringify({ password: 'invalid-password' }),
           });
-          assert.equal(r.status, 200, `Fresh vault reset #${i} should succeed (got ${r.status})`);
-        }
-        const rateLimitedRes = await fetch(
-          `http://127.0.0.1:${serverTestPort}/api/vault/generate-fresh`,
-          {
-            method: 'POST',
-            headers: authHeaders,
+          if (r.status === 429) {
+            rateLimitedRes = r;
+            break;
           }
-        );
-        assert.equal(
-          rateLimitedRes.status,
-          429,
-          '4th /api/vault/generate-fresh within 60s must be rate-limited (HTTP 429)'
+        }
+        assert.ok(
+          rateLimitedRes && rateLimitedRes.status === 429,
+          'Repeated /api/mainnet/wallet/unlock within 60s must be rate-limited (HTTP 429)'
         );
         assert.ok(
           Number(rateLimitedRes.headers.get('retry-after')) >= 1,
@@ -1060,9 +867,9 @@ async function runWave3HardeningSuite(): Promise<void> {
       }
 
       results.push({
-        suite: 'P2-9, P2-10, P3-2, P3-3 & Strict CSP — Bundle Scan, Hygiene, Atomic Writes & Rate Limits',
+        suite: 'P2-9, P2-10, P3-2, P3-3 & Strict CSP — Hygiene, Atomic Writes & Rate Limits',
         detail:
-          'Verified honest cookie detection, absolute bin probing, System32 netsh/w32tm + CSV escaping, 2.5 MB dist-server/server.mjs leak detection, atomic writes, sanitized companion errors/SSE IDs, font-free CSP, async scrypt routes, and 429 fresh-vault rate limit.',
+          'Verified honest cookie detection, absolute bin probing, System32 netsh/w32tm + CSV escaping, atomic writes, sanitized companion errors/SSE IDs, font-free CSP, and 429 brute-force rate limit.',
       });
     }
 

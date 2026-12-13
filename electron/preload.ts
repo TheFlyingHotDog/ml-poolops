@@ -2,8 +2,6 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import type {
   DesktopPowerEventPayload,
   HostPowerSource,
-  HudSecurityConfig,
-  HudSecurityRuntimeStatus,
   SafeShutdownResult,
   ShutdownMode,
 } from '../src/shared/types';
@@ -13,9 +11,6 @@ export interface DesktopPreferencesPayload {
   keepPcAwakeWhileStaking?: boolean;
   autoResumeAfterReboot?: boolean;
   stakingActive?: boolean;
-  contentProtectionEnabled?: boolean;
-  idleLockMinutes?: number;
-  lockOnWindowsLockScreen?: boolean;
 }
 
 export interface DesktopAutoUpdateStatus {
@@ -29,11 +24,6 @@ export interface DesktopAutoUpdateStatus {
 export interface DesktopPowerStatus {
   onBattery: boolean;
   systemIdleSeconds: number;
-}
-
-export interface HudLockRequestedPayload {
-  reason: 'idle_timeout' | 'windows_lock_screen' | 'manual';
-  idleSeconds?: number;
 }
 
 export interface DesktopRuntimeStatus {
@@ -52,7 +42,6 @@ export interface DesktopRuntimeStatus {
   webRtcHardened?: boolean;
   powerSource?: HostPowerSource;
   onBattery?: boolean;
-  hudSecurity?: HudSecurityRuntimeStatus;
 }
 
 const desktopBridge = {
@@ -90,28 +79,8 @@ const desktopBridge = {
     ipcRenderer.invoke('ml-desktop:clear-clipboard'),
   quitSafely: (mode?: ShutdownMode): Promise<SafeShutdownResult | void> =>
     ipcRenderer.invoke('ml-desktop:quit-safely', mode),
-  setContentProtection: (
-    payload: { enabled: boolean } | boolean
-  ): Promise<{ ok: boolean; enabled: boolean; supported: boolean }> =>
-    ipcRenderer.invoke(
-      'ml-desktop:set-content-protection',
-      typeof payload === 'boolean' ? { enabled: payload } : { enabled: Boolean(payload?.enabled) }
-    ),
-  getHudSecurity: (): Promise<HudSecurityRuntimeStatus> =>
-    ipcRenderer.invoke('ml-desktop:get-hud-security'),
-  syncHudSecurity: (config: Partial<HudSecurityConfig>): Promise<HudSecurityRuntimeStatus> =>
-    ipcRenderer.invoke('ml-desktop:sync-hud-security', config),
   getPowerStatus: (): Promise<DesktopPowerStatus> =>
     ipcRenderer.invoke('ml-desktop:get-power-status'),
-  onHudLockRequested: (listener: (payload: HudLockRequestedPayload) => void): (() => void) => {
-    const wrapped = (_event: IpcRendererEvent, payload: HudLockRequestedPayload) => {
-      listener(payload);
-    };
-    ipcRenderer.on('ml-desktop:hud-lock-requested', wrapped);
-    return () => {
-      ipcRenderer.removeListener('ml-desktop:hud-lock-requested', wrapped);
-    };
-  },
   onPowerEvent: (listener: (payload: DesktopPowerEventPayload) => void): (() => void) => {
     const wrapped = (_event: IpcRendererEvent, payload: DesktopPowerEventPayload) => {
       listener(payload);

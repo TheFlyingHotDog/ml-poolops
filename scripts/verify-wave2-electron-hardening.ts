@@ -12,8 +12,6 @@ import {
   computePoolEffectiveApyPercent,
 } from '../src/server/companionInterop.ts';
 import { OrchestratorEngine } from '../src/server/orchestratorEngine.ts';
-import { runShareabilityScan } from '../src/server/shareabilityScanner.ts';
-import { LocalUserDataStore } from '../src/server/userDataStore.ts';
 
 interface CompiledElectronMainExports {
   ALLOWED_AUTO_UPDATE_HOSTS: Set<string>;
@@ -507,20 +505,82 @@ async function runWave2ElectronHardeningSuite(): Promise<void> {
       const engine = new OrchestratorEngine();
       const companion = new PoolOpsCompanionService(engine, 3000);
       try {
+        assert.equal(engine.getState().mode, 'mainnet');
         const mainAddr = generateDeterministicMintlayerAddress('mtc', 'wave2-main-harvest');
         const coldAddr = generateDeterministicMintlayerAddress('mtc', 'wave2-cold-vault');
         assert.equal(engine.updateWalletAddresses(mainAddr, coldAddr).ok, true);
 
         const st = engine.getState();
-        st.simBlockHeight = 700_000; // Year 3 -> 113 ML/block
+        st.sharedNodeDaemon.chainHeight = 700_000; // Year 3 -> 113 ML/block
+        st.benchmark.liveChainHeight = 700_000;
         st.benchmark.liveNetworkStakeMl = 200_000_000;
-        st.pools[0].costPerBlockMl = 2;
-        st.pools[0].marginRatioPct = 3.5;
-        st.pools[0].yieldDilutionPct = 0;
-        // Make Pool #02 predatory (cost 150 ML/block > 113 ML subsidy, 0% margin)
-        st.pools[1].costPerBlockMl = 150;
-        st.pools[1].marginRatioPct = 0;
-        st.pools[1].yieldDilutionPct = 0;
+        const nowIso = new Date().toISOString();
+        st.pools = [
+          {
+            id: 'pool-healthy',
+            poolAddress: generateDeterministicMintlayerAddress('mpool', 'wave2-pool-healthy'),
+            label: 'Pool #01',
+            state: 'STAKING_ACTIVE',
+            pledgeMl: 50_000,
+            compoundedPledgeRewardsMl: 0,
+            externalDelegatedMl: 150_000,
+            totalStakeMl: 200_000,
+            effectiveBalanceMl: 200_000,
+            saturationPct: 33.3,
+            yieldDilutionPct: 0,
+            costPerBlockMl: 2,
+            marginRatioPct: 3.5,
+            coldDecommissionAddress: coldAddr,
+            selfDelegation: {
+              enabled: true,
+              delegationId: null,
+              stakedMl: 0,
+              pendingRewardsMl: 0,
+              totalHarvestedMl: 0,
+              lastHarvestAt: null,
+            },
+            oversaturationThresholdPct: 100,
+            holdPolicy: { type: 'days', days: 7 },
+            holdRemainingSeconds: null,
+            unbondingBlocksRemaining: 0,
+            unbondingTotalBlocks: 7200,
+            blocksSigned: 10,
+            createdAt: nowIso,
+            lastUpdatedAt: nowIso,
+          },
+          {
+            id: 'pool-predatory',
+            poolAddress: generateDeterministicMintlayerAddress('mpool', 'wave2-pool-predatory'),
+            label: 'Pool #02',
+            state: 'STAKING_ACTIVE',
+            pledgeMl: 50_000,
+            compoundedPledgeRewardsMl: 0,
+            externalDelegatedMl: 150_000,
+            totalStakeMl: 200_000,
+            effectiveBalanceMl: 200_000,
+            saturationPct: 33.3,
+            yieldDilutionPct: 0,
+            costPerBlockMl: 150, // predatory: > 113 ML subsidy, 0% margin
+            marginRatioPct: 0,
+            coldDecommissionAddress: coldAddr,
+            selfDelegation: {
+              enabled: true,
+              delegationId: null,
+              stakedMl: 0,
+              pendingRewardsMl: 0,
+              totalHarvestedMl: 0,
+              lastHarvestAt: null,
+            },
+            oversaturationThresholdPct: 100,
+            holdPolicy: { type: 'days', days: 7 },
+            holdRemainingSeconds: null,
+            unbondingBlocksRemaining: 0,
+            unbondingTotalBlocks: 7200,
+            blocksSigned: 2,
+            createdAt: nowIso,
+            lastUpdatedAt: nowIso,
+          },
+        ];
 
         const payload = companion.buildPoolsPayload() as {
           pools: Array<{
@@ -566,7 +626,7 @@ async function runWave2ElectronHardeningSuite(): Promise<void> {
     }
 
     // -------------------------------------------------------------------------
-    // SUITE 5: .gitignore `build/*` Tracking & Zero-Leak Shareability Verification
+    // SUITE 5: .gitignore `build/*` Tracking Verification
     // -------------------------------------------------------------------------
     {
       const gitignoreLines = gitignore.split(/\r?\n/).map((l) => l.trim());
@@ -598,122 +658,17 @@ async function runWave2ElectronHardeningSuite(): Promise<void> {
         'git check-ignore must NOT ignore build/installer.nsh'
       );
 
-      const scan = runShareabilityScan(new LocalUserDataStore(repoRoot));
-      assert.equal(scan.clean, true, `Shareability scan failed: ${scan.summaryBanner}`);
-
       results.push({
-        suite: '.gitignore build/* Tracking & Zero-Leak Repo Shareability',
-        detail: `Confirmed build/installer.nsh is tracked by Git and shareability scan clean (${scan.scannedFileCount} files).`,
+        suite: '.gitignore build/* Tracking',
+        detail: 'Confirmed build/installer.nsh is tracked by Git via !build/installer.nsh exception.',
       });
     }
 
     // -------------------------------------------------------------------------
-    // SUITE 6: v1.4.6 Packaged Electron `icudtl.dat` Exemption & WalletsVault UI Cleanup
+    // SUITE 6: WalletsVault UI Cleanup & Unused Dependency / Dev Script Removals
     // -------------------------------------------------------------------------
     {
-      const prevPackaged = process.env.ML_POOLOPS_PACKAGED;
-      const prevInstallRoot = process.env.ML_POOLOPS_INSTALL_ROOT;
-      const prevSuiteUserData = process.env.ML_POOLOPS_USER_DATA_DIR;
-      const isolatedUserData = path.join(tempRoot, 'v146-isolated-user-data');
-
-      const createPackagedDir = (name: string): string => {
-        const dir = path.join(tempRoot, name);
-        fs.mkdirSync(path.join(dir, 'resources'), { recursive: true });
-        fs.writeFileSync(path.join(dir, 'resources', 'app.asar'), 'asar-placeholder', 'utf8');
-        fs.writeFileSync(path.join(dir, 'icudtl.dat'), 'chromium-icu-data-placeholder', 'utf8');
-        return dir;
-      };
-
-      const createNonPackagedRepoDir = (name: string): string => {
-        const dir = path.join(tempRoot, name);
-        fs.mkdirSync(path.join(dir, 'build'), { recursive: true });
-        fs.writeFileSync(
-          path.join(dir, '.gitignore'),
-          '*.mlvault\nuser-data/\n.env\n*-rpc-cookie\n*.dat\nbuild/*\n!build/installer.nsh\n',
-          'utf8'
-        );
-        fs.writeFileSync(
-          path.join(dir, 'electron-builder.yml'),
-          'files:\n  - "!**/*.mlvault"\n  - "!**/.env"\n  - "!**/user-data/**"\n',
-          'utf8'
-        );
-        fs.writeFileSync(path.join(dir, 'build', 'installer.nsh'), '; clean installer nsh\n', 'utf8');
-        fs.writeFileSync(path.join(dir, 'icudtl.dat'), 'unexpected-repo-dat-file', 'utf8');
-        return dir;
-      };
-
-      try {
-        // 6a. Packaged Electron dir with top-level icudtl.dat -> clean: true
-        const packagedCleanDir = createPackagedDir('v146-packaged-clean');
-        process.env.ML_POOLOPS_USER_DATA_DIR = isolatedUserData;
-        process.env.ML_POOLOPS_INSTALL_ROOT = packagedCleanDir;
-        process.env.ML_POOLOPS_PACKAGED = '1';
-        const packagedCleanScan = runShareabilityScan(new LocalUserDataStore(packagedCleanDir));
-        assert.equal(
-          packagedCleanScan.clean,
-          true,
-          `Packaged Electron directory with top-level icudtl.dat must return clean: true (got: ${packagedCleanScan.summaryBanner})`
-        );
-
-        // 6b. Packaged Electron dir with wallet.dat -> MUST still return clean: false
-        const packagedWalletDatDir = createPackagedDir('v146-packaged-wallet-dat');
-        fs.writeFileSync(path.join(packagedWalletDatDir, 'wallet.dat'), 'secret-wallet-db', 'utf8');
-        process.env.ML_POOLOPS_INSTALL_ROOT = packagedWalletDatDir;
-        process.env.ML_POOLOPS_PACKAGED = '1';
-        const walletDatScan = runShareabilityScan(new LocalUserDataStore(packagedWalletDatDir));
-        assert.equal(walletDatScan.clean, false, 'Packaged directory with wallet.dat must return clean: false');
-        const walletDbChk = walletDatScan.checks.find((c) => c.id === 'zero-user-data-and-dbs');
-        assert.equal(walletDbChk?.passed, false, 'wallet.dat must fail zero-user-data-and-dbs check');
-        assert.ok(
-          (walletDbChk?.offendingPaths || []).includes('wallet.dat'),
-          `Expected wallet.dat in offendingPaths, got: ${JSON.stringify(walletDbChk?.offendingPaths)}`
-        );
-
-        // 6c. Packaged Electron dir with nested sub/icudtl.dat -> MUST still return clean: false
-        const packagedNestedIcuDir = createPackagedDir('v146-packaged-nested-icu');
-        fs.mkdirSync(path.join(packagedNestedIcuDir, 'sub'), { recursive: true });
-        fs.writeFileSync(path.join(packagedNestedIcuDir, 'sub', 'icudtl.dat'), 'nested-dat', 'utf8');
-        process.env.ML_POOLOPS_INSTALL_ROOT = packagedNestedIcuDir;
-        process.env.ML_POOLOPS_PACKAGED = '1';
-        const nestedIcuScan = runShareabilityScan(new LocalUserDataStore(packagedNestedIcuDir));
-        assert.equal(
-          nestedIcuScan.clean,
-          false,
-          'Packaged directory with nested sub/icudtl.dat must return clean: false'
-        );
-        const nestedChk = nestedIcuScan.checks.find((c) => c.id === 'zero-user-data-and-dbs');
-        assert.equal(nestedChk?.passed, false, 'nested sub/icudtl.dat must fail zero-user-data-and-dbs check');
-        assert.ok(
-          (nestedChk?.offendingPaths || []).includes('sub/icudtl.dat'),
-          `Expected sub/icudtl.dat in offendingPaths, got: ${JSON.stringify(nestedChk?.offendingPaths)}`
-        );
-
-        // 6d. Non-packaged repo dir with top-level icudtl.dat -> MUST still return clean: false
-        const nonPackagedIcuDir = createNonPackagedRepoDir('v146-repo-icudtl');
-        delete process.env.ML_POOLOPS_PACKAGED;
-        process.env.ML_POOLOPS_INSTALL_ROOT = nonPackagedIcuDir;
-        const repoIcuScan = runShareabilityScan(new LocalUserDataStore(nonPackagedIcuDir));
-        assert.equal(
-          repoIcuScan.clean,
-          false,
-          'Non-packaged repository directory containing icudtl.dat must return clean: false'
-        );
-        const repoIcuChk = repoIcuScan.checks.find((c) => c.id === 'zero-user-data-and-dbs');
-        assert.equal(repoIcuChk?.passed, false, 'Non-packaged repo icudtl.dat must fail zero-user-data-and-dbs check');
-        assert.ok(
-          (repoIcuChk?.offendingPaths || []).includes('icudtl.dat'),
-          `Expected icudtl.dat in offendingPaths, got: ${JSON.stringify(repoIcuChk?.offendingPaths)}`
-        );
-      } finally {
-        if (prevPackaged === undefined) delete process.env.ML_POOLOPS_PACKAGED;
-        else process.env.ML_POOLOPS_PACKAGED = prevPackaged;
-        if (prevInstallRoot === undefined) delete process.env.ML_POOLOPS_INSTALL_ROOT;
-        else process.env.ML_POOLOPS_INSTALL_ROOT = prevInstallRoot;
-        if (prevSuiteUserData === undefined) delete process.env.ML_POOLOPS_USER_DATA_DIR;
-        else process.env.ML_POOLOPS_USER_DATA_DIR = prevSuiteUserData;
-      }
-
-      // 6e. Zero developer shareability warning/button UI strings & Tier 1-3 cleanup regressions
+      // 6a. Zero developer shareability warning/button UI strings & openUserDataFolder wiring
       const walletsVaultSrc = fs.readFileSync(
         path.join(repoRoot, 'src', 'components', 'WalletsVault.tsx'),
         'utf8'
@@ -738,7 +693,7 @@ async function runWave2ElectronHardeningSuite(): Promise<void> {
         'WalletsVault.tsx must wire window.mlDesktop?.openUserDataFolder to the Open Folder button'
       );
 
-      // 6f. Removed dev UI components, dead scripts, bun.lock, and unused npm deps
+      // 6b. Removed dev UI components, dead scripts, bun.lock, and unused npm deps
       const removedPaths = [
         'src/components/StageAndVerifyPanel.tsx',
         'src/components/SmokeTestRunnerCard.tsx',
@@ -779,9 +734,9 @@ async function runWave2ElectronHardeningSuite(): Promise<void> {
       }
 
       results.push({
-        suite: 'v1.4.6 Packaged Electron icudtl.dat Exemption & Tier 1-3 Cleanup Regressions',
+        suite: 'WalletsVault UI Cleanup & Dev Artifact / Dependency Removal Regressions',
         detail:
-          'Verified packaged top-level icudtl.dat clean=true, wallet.dat/sub/icudtl.dat/non-packaged icudtl.dat clean=false, WalletsVault openUserDataFolder wiring + zero dev shareability UI, removed dev cards/scripts/bun.lock, and absent motion/autoprefixer deps.',
+          'Verified WalletsVault openUserDataFolder wiring + zero dev shareability UI, removed dev cards/scripts/bun.lock, and absent motion/autoprefixer deps.',
       });
     }
 

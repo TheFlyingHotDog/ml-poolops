@@ -1,0 +1,1680 @@
+import { validateMintlayerAddress } from '../shared/bech32.ts';
+import { getAverageBlockRewardOverSpan } from '../shared/blockReward.ts';
+import type {
+  AuditLogEntry,
+  DashboardAnomalyItem,
+  DashboardTelemetryState,
+  HoldDurationOption,
+  LiveDaemonWalletState,
+  OperatingMode,
+  OrchestratorState,
+  PoolWalletRegistryState,
+  StakingPool,
+  TaxEventType,
+} from '../shared/types.ts';
+import type { LocalRpcTelemetrySnapshot } from './hotWalletRpcService.ts';
+import {
+  type MintlayerRpcMethod,
+  parseDecimalToAtoms,
+  parseMarginRatioPct,
+  parseOptionalDecimal,
+  probeMainnetPoolAndDelegationIndexer,
+  RECOMMENDED_CORE_VERSION,
+} from './mintlayerRpc.ts';
+import {
+  atomsToMlNumberFloor,
+  AUTOPILOT_HARVEST_PACING_MS,
+  AUTOPILOT_MAX_HARVESTS_PER_TICK,
+  BLOCK_TIME_SECONDS,
+  INDEXER_BATCH_CONCURRENCY,
+  INDEXER_BATCH_PACING_MS,
+  INDEXER_CACHE_TTL_MS,
+  INDEXER_MAX_POOLS_PER_TICK,
+  MIN_PLEDGE_ML,
+  mlToAtomsFloor,
+  SELF_DELEGATION_MAX_ADVANCES_PER_TICK,
+  SELF_DELEGATION_PACING_MS,
+  UNBONDING_BLOCKS,
+} from './orchestratorMath.ts';
+import type { LocalUserDataStore } from './userDataStore.ts';
+
+export interface MainnetIndexerPoolMetrics {
+  totalStakeMl: number | null;
+  pledgeMl: number | null;
+  delegationBalanceMl: number | null;
+  costPerBlockMl: number | null;
+  marginRatioPct: number | null;
+  decommissionDestination: string | null;
+  decommissioned: boolean | null;
+}
+
+export interface MainnetSyncHost {
+  getState: () => OrchestratorState;
+  getPublicState: () => OrchestratorState;
+  getStorageIsolationInfo: () => ReturnType<LocalUserDataStore['getStorageIsolationInfo']>;
+  getEffectiveMainWalletForDisplay: () => string;
+  getEffectiveColdAddressForPool: () => string;
+  getWalletLockState: () => 'unlocked' | 'locked' | 'unknown';
+  getRpcTelemetry: () => LocalRpcTelemetrySnapshot;
+  getModeEpoch: () => number;
+  getEngineStartedAt: () => { ms: number; iso: string };
+  isNodeDaemonReachable: () => boolean;
+  setNodeDaemonReachable: (reachable: boolean) => void;
+  isLiveWalletRpcConnected: () => boolean;
+  getIsInitialBlockDownload: () => boolean | null;
+  setIsInitialBlockDownload: (ibd: boolean | null) => void;
+  hasConfirmedMainnetTipHeight: () => boolean;
+  setHasConfirmedMainnetTipHeight: (confirmed: boolean) => void;
+  getActiveBlockHeight: () => number;
+  getMainnetAccountTotalBlocksProduced: () => number;
+  setMainnetAccountTotalBlocksProduced: (count: number) => void;
+  setPeerCountRpcState: (stale: boolean, error: string | null) => void;
+  getAutopilotTelemetry: () => {
+    lastMainnetAutopilotWallMs: number | null;
+    lastHarvestBatchDispatched: number;
+    lastHarvestBatchRunAt: string | null;
+  };
+  getPendingSelfDelegationTx: (poolId: string) =>
+    | {
+        delegationId: string;
+        baselineBalanceAtoms: bigint;
+        targetAtoms: bigint;
+      }
+    | undefined;
+  deletePendingSelfDelegationTx: (poolId: string) => void;
+  clearPendingColdRequest: (poolId: string) => void;
+  hasDeferredColdSweep: (poolId: string) => boolean;
+  executeDeferredSelfDelegationSweepForPool: (
+    pool: StakingPool,
+    reasonPrefix?: string
+  ) => Promise<boolean>;
+  callLocalMintlayerRpc: (
+    target: 'node' | 'wallet',
+    method: MintlayerRpcMethod,
+    params: unknown[] | Record<string, unknown>,
+    timeoutOverrideMs?: number
+  ) => Promise<{ ok: boolean; result?: unknown; error?: string }>;
+  probeLiveDaemonWallet: () => Promise<{
+    ok: boolean;
+    liveDaemonWallet: LiveDaemonWalletState;
+    error?: string;
+  }>;
+  checkPendingTxStatus: (
+    txId: string
+  ) => Promise<'confirmed' | 'mempool' | 'not_found' | 'unknown'>;
+  ensureMainnetStakingStarted: () => Promise<boolean>;
+  advancePendingMainnetSelfDelegation: (pool: StakingPool) => Promise<boolean>;
+  getNextPoolNumber: () => number;
+  createMainnetPoolObject: (opts: {
+    index: number;
+    poolAddress: string;
+    pledgeMl: number;
+    selfDelegationMl: number;
+    externalDelegatedMl: number;
+    costPerBlockMl: number;
+    marginRatioPct: number;
+    oversaturationThresholdPct: number;
+    holdPolicy: HoldDurationOption;
+    coldDecommissionAddress: string;
+    delegationId?: string | null;
+    state?: StakingPool['state'];
+    pendingCreationTxId?: string | null;
+    pendingSelfDelegationTargetMl?: number | null;
+  }) => StakingPool;
+  recalcPoolMetrics: (pool: StakingPool) => void;
+  persistMainnetPoolsSafe: (expectedEpoch?: number) => void;
+  recomputeDerivedState: () => void;
+  withMainnetTxLock: <T>(fn: () => Promise<T>) => Promise<T>;
+  recordTaxEvent: (
+    eventType: TaxEventType | 'delegation_stake',
+    poolLabel: string,
+    mlAmount: number,
+    feeMl: number,
+    destinationAddress: string,
+    notes: string,
+    txHash?: string
+  ) => void;
+  appendLog: (
+    category: AuditLogEntry['category'],
+    summary: string,
+    detail: string,
+    severity?: AuditLogEntry['severity'],
+    rpcMethod?: string,
+    poolId?: string
+  ) => void;
+}
+
+export class MainnetSyncService {
+  private readonly host: MainnetSyncHost;
+  private readonly mainnetIndexerCache = new Map<
+    string,
+    MainnetIndexerPoolMetrics & { fetchedAtMs: number }
+  >();
+  private mainnetIndexerCursor = 0;
+  private indexer429Count = 0;
+  private indexerErrorCount = 0;
+  private indexerLastBatchDurationMs: number | null = null;
+  private indexerLastBatchAt: string | null = null;
+  private lastBlockTimestampIso: string | null = null;
+  private readonly blockTipSamples: Array<{ height: number; timestampSec: number }> = [];
+  private lastObservedCreatedBlockCount: number | null = null;
+  private readonly blockProductionEvents: Array<{
+    timestampMs: number;
+    count: number;
+    mode: OperatingMode;
+  }> = [];
+
+  constructor(host: MainnetSyncHost) {
+    this.host = host;
+  }
+
+  public deleteIndexerCacheEntry(poolAddress: string): void {
+    this.mainnetIndexerCache.delete(poolAddress);
+  }
+
+  public recordBlockTipObservation(height: number, timestampSec: number | null): void {
+    if (!Number.isFinite(height) || height <= 0) return;
+    const roundedHeight = Math.round(height);
+    if (timestampSec !== null && Number.isFinite(timestampSec) && timestampSec > 1_600_000_000) {
+      this.lastBlockTimestampIso = new Date(timestampSec * 1000).toISOString();
+      const last = this.blockTipSamples[this.blockTipSamples.length - 1];
+      if (!last || roundedHeight > last.height) {
+        this.blockTipSamples.push({ height: roundedHeight, timestampSec });
+        if (this.blockTipSamples.length > 10) {
+          this.blockTipSamples.shift();
+        }
+      }
+    }
+  }
+
+  public recordBlockProductionEvent(count: number, mode: OperatingMode): void {
+    if (!Number.isFinite(count) || count <= 0) return;
+    const nowMs = Date.now();
+    this.blockProductionEvents.push({ timestampMs: nowMs, count: Math.round(count), mode });
+    const cutoff30d = nowMs - 30 * 86_400_000;
+    while (
+      this.blockProductionEvents.length > 0 &&
+      this.blockProductionEvents[0].timestampMs < cutoff30d
+    ) {
+      this.blockProductionEvents.shift();
+    }
+  }
+
+  public buildPoolWalletRegistrySnapshot(): PoolWalletRegistryState {
+    const state = this.host.getState();
+    const walletLockState = this.host.getWalletLockState();
+    const opSource = 'live_wallet_rpc' as const;
+    const isolation = this.host.getStorageIsolationInfo();
+    const mainAddr = this.host.getEffectiveMainWalletForDisplay();
+    const coldAddr = this.host.getEffectiveColdAddressForPool();
+    const liveWallet = state.liveDaemonWallet;
+    const hotAddressForRegistry =
+      liveWallet.primaryDepositAddress || 'Open or create hot wallet in wallet-rpc-daemon';
+    const delgOwnerForRegistry =
+      liveWallet.delegationOwnerAddress ||
+      liveWallet.primaryDepositAddress ||
+      'Open or create hot wallet in wallet-rpc-daemon';
+    const hotMask = liveWallet.walletOpen
+      ? `DAEMON-WALLET:${(liveWallet.walletId || 'OPEN').slice(0, 12)}`
+      : 'WALLET-RPC-DAEMON (NOT LOADED)';
+    const delgMask = liveWallet.walletOpen
+      ? 'DAEMON-ACCOUNT-0 (AUTO-HARVEST SIGNER)'
+      : 'WALLET-RPC-DAEMON (NOT LOADED)';
+    const coldMask = 'EXTERNAL COLD STORAGE (NO LOCAL PRIVATE KEY)';
+    const encLabel = 'Official Mintlayer wallet-rpc-daemon SQLite';
+    const now = new Date().toISOString();
+
+    return {
+      executionMode: opSource,
+      executionBadgeLabel: `LIVE wallet-rpc-daemon (${state.sharedNodeDaemon.walletRpcBindAddress})`,
+      executionExplanation: `Live Mainnet mode routes staking, funding, and reward harvesting strictly through your local 127.0.0.1 wallet-rpc-daemon (${liveWallet.managedWalletPath}).`,
+      storageDisplayPath: `${isolation.windowsDisplayPath}pool-wallet-registry.json`,
+      vaultFileDisplayPath: liveWallet.managedWalletPath,
+      vaultProtectionLabel: encLabel,
+      dpapiActive: false,
+      rawPrivateKeysMasked: true,
+      lastSyncedAt: now,
+      wallets: [
+        {
+          id: 'reg-wallet-hot',
+          role: 'hot_staking',
+          label: 'PC Hot Staking Wallet (wallet-rpc-daemon)',
+          publicAddress: hotAddressForRegistry,
+          maskedKeyRef: hotMask,
+          storageLocation: liveWallet.managedWalletPath,
+          encryptionStatus: liveWallet.walletOpen
+            ? liveWallet.walletLocked || walletLockState === 'locked'
+              ? 'wallet-rpc-daemon Encrypted (Locked)'
+              : walletLockState === 'unlocked'
+                ? 'wallet-rpc-daemon Active (Unlocked)'
+                : 'wallet-rpc-daemon Open (Lock Status Unverified)'
+            : 'wallet-rpc-daemon Not Loaded',
+          operationSource: opSource,
+        },
+        {
+          id: 'reg-wallet-delg',
+          role: 'delegation_withdrawal',
+          label: 'Self-Delegation Owner (PC Auto-Harvester)',
+          publicAddress: delgOwnerForRegistry,
+          maskedKeyRef: delgMask,
+          storageLocation: liveWallet.managedWalletPath,
+          encryptionStatus: 'Owned by PC wallet-rpc-daemon Account 0; Payouts Sweep to Main Wallet',
+          operationSource: opSource,
+        },
+        {
+          id: 'reg-wallet-main',
+          role: 'main_harvest',
+          label: 'Main Wallet Deposit Destination',
+          publicAddress: mainAddr,
+          maskedKeyRef: 'EXTERNAL DESTINATION (NO LOCAL PRIVATE KEY)',
+          storageLocation: `${isolation.windowsDisplayPath}user-profile.json`,
+          encryptionStatus: 'Public Bech32m Address Only',
+          operationSource: opSource,
+        },
+        {
+          id: 'reg-wallet-cold',
+          role: 'cold_decommission',
+          label: 'Cold Decommission Wallet (Pledge Recovery)',
+          publicAddress: coldAddr,
+          maskedKeyRef: coldMask,
+          storageLocation: `${isolation.windowsDisplayPath}user-profile.json`,
+          encryptionStatus: 'External Cold Storage (Zero Local Private Key)',
+          operationSource: opSource,
+        },
+      ],
+      pools: state.pools.map((p) => ({
+        poolId: p.id,
+        label: p.label,
+        poolAddress: p.poolAddress,
+        status: p.state,
+        pledgeMl: p.pledgeMl,
+        selfDelegationMl: p.selfDelegation.stakedMl,
+        externalDelegatedMl: p.externalDelegatedMl,
+        totalStakeMl: p.totalStakeMl,
+        coldDecommissionAddress: p.coldDecommissionAddress,
+        delegationId: p.selfDelegation.delegationId,
+        maskedSigningKeyRef: hotMask,
+        operationSource: opSource,
+        lastUpdatedAt: p.lastUpdatedAt,
+      })),
+    };
+  }
+
+  public computeDashboardTelemetry(): DashboardTelemetryState {
+    const state = this.host.getState();
+    const walletLockState = this.host.getWalletLockState();
+    const engineStartedAt = this.host.getEngineStartedAt();
+    const isInitialBlockDownload = this.host.getIsInitialBlockDownload();
+    const autopilotTelemetry = this.host.getAutopilotTelemetry();
+    const nowMs = Date.now();
+    const activePools = state.pools.filter((p) => p.state !== 'SWEPT_COMPLETE');
+    const rs = state.rewardStrategy;
+    const lw = state.liveDaemonWallet;
+    const rg = state.resourceGuard;
+
+    // 1. Node & Sync Health (strict live reachability on 127.0.0.1)
+    const nodeDaemonReachable = this.host.isNodeDaemonReachable();
+    const walletDaemonReachable = lw.daemonReachable || this.host.isLiveWalletRpcConnected();
+
+    // 2. Network Pulse (observed average block time from passive tip ring buffer)
+    let observedAvgBlockTimeSeconds: number | null = null;
+    if (this.blockTipSamples.length >= 2) {
+      const first = this.blockTipSamples[0];
+      const last = this.blockTipSamples[this.blockTipSamples.length - 1];
+      const deltaBlocks = last.height - first.height;
+      const deltaSec = last.timestampSec - first.timestampSec;
+      if (deltaBlocks > 0 && deltaSec > 0) {
+        const avg = deltaSec / deltaBlocks;
+        if (avg >= 10 && avg <= 1200) {
+          observedAvgBlockTimeSeconds = Number(avg.toFixed(1));
+        }
+      }
+    }
+    const currentHeight =
+      state.benchmark.liveChainHeight ??
+      state.configSync.indexer.liveChainHeight ??
+      state.sharedNodeDaemon.chainHeight;
+
+    // 3. Fleet Yield & Block Production
+    const totalPledgeMl = Number(activePools.reduce((s, p) => s + p.pledgeMl, 0).toFixed(2));
+    const totalCompoundedMl = Number(
+      activePools.reduce((s, p) => s + p.compoundedPledgeRewardsMl, 0).toFixed(2)
+    );
+    const totalSelfDelegatedMl = Number(
+      activePools.reduce((s, p) => s + p.selfDelegation.stakedMl, 0).toFixed(2)
+    );
+    const totalExternalDelegatedMl = Number(
+      activePools.reduce((s, p) => s + p.externalDelegatedMl, 0).toFixed(2)
+    );
+    const totalFleetStakeMl = Number(
+      activePools.reduce((s, p) => s + p.totalStakeMl, 0).toFixed(2)
+    );
+    const perPoolBlocksProduced = state.pools.reduce((s, p) => s + (p.blocksSigned || 0), 0);
+    const totalBlocksProduced = Math.max(
+      perPoolBlocksProduced,
+      this.host.getMainnetAccountTotalBlocksProduced()
+    );
+
+    const cut24h = nowMs - 86_400_000;
+    const cut7d = nowMs - 7 * 86_400_000;
+    const cut30d = nowMs - 30 * 86_400_000;
+    let blocks24h = 0;
+    let blocks7d = 0;
+    let blocks30d = 0;
+    for (const ev of this.blockProductionEvents) {
+      if (ev.mode !== state.mode) continue;
+      if (ev.timestampMs >= cut30d) blocks30d += ev.count;
+      if (ev.timestampMs >= cut7d) blocks7d += ev.count;
+      if (ev.timestampMs >= cut24h) blocks24h += ev.count;
+    }
+
+    const networkTotalStakeMl = state.benchmark.liveNetworkStakeMl ?? 189_000_000;
+    const blocksPerMonth = 21_600; // 720 blocks/day * 30 days
+    const avgRewardMl = getAverageBlockRewardOverSpan(currentHeight, blocksPerMonth);
+    let estMonthlyYieldMl = 0;
+    for (const pool of activePools) {
+      if (pool.state !== 'STAKING_ACTIVE' && pool.state !== 'OVERSATURATED_HOLD') continue;
+      if (pool.totalStakeMl <= 0) continue;
+      const expectedBlocksMonth = blocksPerMonth * (pool.effectiveBalanceMl / networkTotalStakeMl);
+      const grossMonthMl = expectedBlocksMonth * avgRewardMl;
+      const costFeeMl = Math.min(grossMonthMl, expectedBlocksMonth * pool.costPerBlockMl);
+      const remainder = Math.max(0, grossMonthMl - costFeeMl);
+      const marginFeeMl = remainder * (pool.marginRatioPct / 100);
+      const delegatorPoolShare = remainder - marginFeeMl;
+      const operatorOwnRatio =
+        (pool.pledgeMl + pool.compoundedPledgeRewardsMl + pool.selfDelegation.stakedMl) /
+        pool.totalStakeMl;
+      estMonthlyYieldMl += costFeeMl + marginFeeMl + delegatorPoolShare * operatorOwnRatio;
+    }
+    estMonthlyYieldMl = Number(estMonthlyYieldMl.toFixed(2));
+    const estDailyYieldMl = Number((estMonthlyYieldMl / 30).toFixed(2));
+
+    // 4. Autopilot & Harvest Queue
+    const activeHarvestTriggerMl =
+      rs.mode === 'hold_and_accumulate' ? rs.harvestThresholdMl : rs.sweepThresholdMl;
+    let eligiblePoolCount = 0;
+    let inMempoolCooldownCount = 0;
+    let latestHarvestMs = 0;
+    let latestHarvestIso: string | null = null;
+    let totalAutoHarvestedMl = 0;
+    for (const pool of state.pools) {
+      totalAutoHarvestedMl += pool.selfDelegation.totalHarvestedMl;
+      if (pool.selfDelegation.lastHarvestAt) {
+        const ts = Date.parse(pool.selfDelegation.lastHarvestAt);
+        if (Number.isFinite(ts) && ts > latestHarvestMs) {
+          latestHarvestMs = ts;
+          latestHarvestIso = pool.selfDelegation.lastHarvestAt;
+        }
+      }
+      if (pool.state !== 'STAKING_ACTIVE' && pool.state !== 'OVERSATURATED_HOLD') continue;
+      if (!pool.selfDelegation.enabled) continue;
+      if (!pool.selfDelegation.delegationId) continue;
+      const lastMs = pool.selfDelegation.lastHarvestAt
+        ? Date.parse(pool.selfDelegation.lastHarvestAt)
+        : 0;
+      const inCooldown =
+        Boolean(pool.selfDelegation.pendingHarvestTxId) ||
+        (Number.isFinite(lastMs) && lastMs > 0 && nowMs - lastMs < 300_000);
+      if (inCooldown) {
+        inMempoolCooldownCount += 1;
+        continue;
+      }
+      if (pool.selfDelegation.pendingRewardsMl >= activeHarvestTriggerMl) {
+        eligiblePoolCount += 1;
+      }
+    }
+    const nextBatchCount = Math.min(eligiblePoolCount, AUTOPILOT_MAX_HARVESTS_PER_TICK);
+    const remainingAfterNextBatch = Math.max(0, eligiblePoolCount - nextBatchCount);
+    const nextAutopilotSyncInSeconds =
+      autopilotTelemetry.lastMainnetAutopilotWallMs !== null
+        ? Math.max(
+            0,
+            Math.ceil((autopilotTelemetry.lastMainnetAutopilotWallMs + 30_000 - nowMs) / 1000)
+          )
+        : null;
+
+    // 5. RPC & Indexer Telemetry (100% passive from existing calls & 120s cache)
+    const rpcTelemetry = this.host.getRpcTelemetry();
+    let indexerFreshPoolCount = 0;
+    let indexerStalePoolCount = 0;
+    const activeOnChainCount = activePools.filter(
+      (p) => !p.poolAddress.startsWith('pending-tx:')
+    ).length;
+    for (const cached of this.mainnetIndexerCache.values()) {
+      if (nowMs - cached.fetchedAtMs < INDEXER_CACHE_TTL_MS) {
+        indexerFreshPoolCount += 1;
+      } else {
+        indexerStalePoolCount += 1;
+      }
+    }
+    const uncachedActive = Math.max(0, activeOnChainCount - this.mainnetIndexerCache.size);
+    if (uncachedActive > 0) {
+      indexerStalePoolCount += uncachedActive;
+    }
+
+    // 6. Fleet Alerts & Anomalies
+    const anomalies: DashboardAnomalyItem[] = [];
+    if (rg.lowDiskBrake.emergencyBrakeActive) {
+      anomalies.push({
+        id: 'low-disk-brake',
+        severity: 'critical',
+        title: `Low-Disk Emergency Brake (${rg.metrics.ssdFreeGb.toFixed(1)} GB free)`,
+        detail: 'Free SSD space dropped under 5 GB — new pool launches paused.',
+        targetTab: 'system',
+      });
+    }
+    if (rg.hardwareLimit.liveRamPressureBlocked) {
+      anomalies.push({
+        id: 'ram-pressure-brake',
+        severity: 'critical',
+        title: `Live RAM Pressure Gate (${rg.metrics.ramUsedPct}% used)`,
+        detail: `RAM exceeded the ${rg.hardwareLimit.liveRamPressureBrakePct}% threshold — new pool creation paused.`,
+        targetTab: 'system',
+      });
+    }
+    if (state.safeguards.clockDrift.alertActive) {
+      anomalies.push({
+        id: 'clock-drift',
+        severity: 'critical',
+        title: `PoS Clock Drift Exceeded (${(state.safeguards.clockDrift.driftMs / 1000).toFixed(2)}s)`,
+        detail: `System clock exceeds Mintlayer ±${(state.safeguards.clockDrift.maxAllowedDriftMs / 1000).toFixed(1)}s PoS slot tolerance — resync Windows Time.`,
+        targetTab: 'system',
+      });
+    }
+    const exposedAnom = state.hostExposureAudit?.exposedRpcSockets ?? [];
+    if (exposedAnom.length > 0) {
+      anomalies.push({
+        id: 'exposed-rpc-socket',
+        severity: 'critical',
+        title: `Exposed Non-Loopback RPC Socket (${exposedAnom.length})`,
+        detail: exposedAnom
+          .map((s) => `${s.processName} listening on ${s.localAddress}:${s.localPort}`)
+          .join('; '),
+        targetTab: 'system',
+      });
+    }
+    if (
+      state.upsPower &&
+      (state.upsPower.powerSource === 'battery' || state.upsPower.powerSource === 'ups')
+    ) {
+      anomalies.push({
+        id: 'power-on-battery',
+        severity: state.upsPower.quiesceTriggered ? 'critical' : 'warning',
+        title: `Host Running on ${state.upsPower.powerSource.toUpperCase()} Power${state.upsPower.batteryPercent !== null ? ` (${state.upsPower.batteryPercent}%)` : ''}`,
+        detail: state.upsPower.quiesceTriggered
+          ? 'Critical battery/UPS threshold reached — graceful daemon quiesce triggered.'
+          : `Monitoring battery/UPS threshold (${state.upsPower.criticalPowerThresholdPct}%) for safe graceful quiesce.`,
+        targetTab: 'system',
+      });
+    }
+    if (lw.walletLocked || walletLockState === 'locked') {
+      anomalies.push({
+        id: 'wallet-locked',
+        severity: 'critical',
+        title: 'PC Hot Staking Wallet Locked',
+        detail: 'Unlock wallet-rpc-daemon in Wallets & Keys to resume signing & harvesting.',
+        targetTab: 'wallets',
+      });
+    } else if (lw.daemonReachable && lw.walletOpen && walletLockState === 'unknown') {
+      anomalies.push({
+        id: 'wallet-lock-unverified',
+        severity: 'warning',
+        title: 'PC Hot Wallet Lock Status Unverified',
+        detail:
+          'Explicitly unlock wallet-rpc-daemon or confirm active staking before creating pools or harvesting.',
+        targetTab: 'wallets',
+      });
+    } else if (!lw.daemonReachable) {
+      anomalies.push({
+        id: 'daemon-offline',
+        severity: 'critical',
+        title: 'Local wallet-rpc-daemon Unreachable',
+        detail: lw.lastError || `No response on ${state.sharedNodeDaemon.walletRpcBindAddress}.`,
+        targetTab: 'system',
+      });
+    }
+    if (state.configSync.coreUpdater.daemonVersionSkewDetected) {
+      anomalies.push({
+        id: 'daemon-version-skew',
+        severity: state.configSync.coreUpdater.daemonVersionSkewCritical ? 'critical' : 'warning',
+        title: state.configSync.coreUpdater.daemonVersionSkewCritical
+          ? 'Mixed Core <1.5.0 / >=1.5.0 Daemons Detected'
+          : 'Mintlayer Core Daemon Version Skew',
+        detail:
+          state.configSync.coreUpdater.daemonVersionSkewWarning ||
+          'node-daemon.exe and wallet-rpc-daemon.exe versions do not match — upgrade both binaries together.',
+        targetTab: 'system',
+      });
+    }
+    const coreCompatAnom = state.configSync.coreUpdater.coreCompatibility;
+    if (
+      state.configSync.coreUpdater.status === 'unsupported_newer_core' ||
+      coreCompatAnom?.status === 'unsupported_newer_core' ||
+      coreCompatAnom?.status === 'prerelease_blocked'
+    ) {
+      anomalies.push({
+        id: 'core-compatibility-blocked',
+        severity: 'critical',
+        title: coreCompatAnom?.headline || 'Unsupported Mintlayer Core Version Detected',
+        detail:
+          coreCompatAnom?.detail ||
+          'A Mintlayer Core release outside ML-PoolOps’s tested compatibility range (>=1.5.0 <1.6.0) was detected. Check TheFlyingHotDog/ml-poolops GitHub Releases before upgrading Core.',
+        targetTab: 'system',
+      });
+    }
+    const v150Upgrade = state.configSync.coreUpdater.v150UpgradeReadiness;
+    if (v150Upgrade?.upgradeRequired && !state.configSync.coreUpdater.daemonVersionSkewCritical) {
+      anomalies.push({
+        id: 'core-v150-upgrade',
+        severity: v150Upgrade.severity === 'critical' ? 'critical' : 'warning',
+        title:
+          v150Upgrade.blocksRemaining !== null
+            ? `Core v1.5.x (${RECOMMENDED_CORE_VERSION}) Upgrade Needed (${v150Upgrade.blocksRemaining.toLocaleString()} blocks to #806,500)`
+            : `Core v1.5.x (${RECOMMENDED_CORE_VERSION}) Upgrade Needed Before Block #806,500`,
+        detail: v150Upgrade.detail,
+        targetTab: 'system',
+      });
+    }
+    if (state.sharedNodeDaemon.syncProgressPct < 100 || isInitialBlockDownload === true) {
+      anomalies.push({
+        id: 'sync-drift',
+        severity: 'warning',
+        title: `Node Syncing (${state.sharedNodeDaemon.syncProgressPct.toFixed(1)}%)`,
+        detail:
+          isInitialBlockDownload === true
+            ? 'Initial Block Download (IBD) active — block production, launches, and binary swaps wait until 100% sync. Never force-kill node-daemon during IBD.'
+            : 'Block production & new launches wait until shared node-daemon reaches 100% tip sync.',
+        targetTab: 'system',
+      });
+    }
+    if (state.safeguards.peerFirewall.peerWarningActive) {
+      anomalies.push({
+        id: 'low-peers',
+        severity: 'warning',
+        title: `Low P2P Peer Count (${state.safeguards.peerFirewall.activePeerCount} peers)`,
+        detail:
+          'Below recommended 4-peer minimum — check Windows Firewall rule for node-daemon.exe (TCP 3031) or router connectivity.',
+        targetTab: 'system',
+      });
+    }
+    const pendingColdMap = state.pendingColdDecommissionRequests;
+    const pendingColdList = Object.values(pendingColdMap);
+    for (const req of pendingColdList) {
+      anomalies.push({
+        id: `cold-decomm-${req.poolId}`,
+        severity: 'warning',
+        title: `Cold Decommission Signature Pending (${req.poolLabel})`,
+        detail: 'Scan the unsigned PTX QR with Mintlayer AIO Cold Vault to complete decommission.',
+        targetTab: 'wallets',
+        poolId: req.poolId,
+      });
+    }
+    for (const pool of activePools) {
+      if (pool.state === 'DECOMMISSIONING' && !pendingColdMap[pool.poolAddress]) {
+        anomalies.push({
+          id: `decomm-${pool.id}`,
+          severity: 'warning',
+          title: `${pool.label} Awaiting Decommission Confirmation`,
+          detail: 'Pool decommission initiated — awaiting Cold Vault broadcast & on-chain confirmation.',
+          targetTab: 'wallets',
+          poolId: pool.id,
+        });
+      }
+      if (pool.state === 'CREATING_POOL') {
+        const ageMs = nowMs - Date.parse(pool.createdAt || engineStartedAt.iso);
+        if (Number.isFinite(ageMs) && ageMs > 10 * 60_000) {
+          anomalies.push({
+            id: `stuck-create-${pool.id}`,
+            severity: 'warning',
+            title: `${pool.label} Confirmation Delayed (>10m)`,
+            detail: 'CreateStakePool tx still awaiting block confirmation in wallet-rpc-daemon.',
+            targetTab: 'overview',
+            poolId: pool.id,
+          });
+        }
+      }
+      if (pool.state === 'OVERSATURATED_HOLD') {
+        anomalies.push({
+          id: `oversat-${pool.id}`,
+          severity: 'warning',
+          title: `${pool.label} Oversaturated (${pool.saturationPct.toFixed(1)}%)`,
+          detail:
+            pool.holdPolicy.type === 'indefinite'
+              ? `Holding indefinitely (${pool.yieldDilutionPct.toFixed(1)}% yield dilution).`
+              : `Hold countdown active before auto-decommission (${pool.yieldDilutionPct.toFixed(1)}% dilution).`,
+          targetTab: 'overview',
+          poolId: pool.id,
+        });
+      }
+      if (
+        pool.state === 'STAKING_ACTIVE' &&
+        pool.selfDelegation.enabled &&
+        pool.selfDelegation.stakedMl > 0 &&
+        pool.selfDelegation.pendingRewardsMl === 0
+      ) {
+        const refIso = pool.selfDelegation.lastHarvestAt || pool.createdAt;
+        const stalledMs = refIso ? nowMs - Date.parse(refIso) : 0;
+        if (Number.isFinite(stalledMs) && stalledMs > 48 * 3_600_000) {
+          anomalies.push({
+            id: `stalled-rewards-${pool.id}`,
+            severity: 'warning',
+            title: `${pool.label} Stalled Rewards (>48h)`,
+            detail: 'No pending self-delegation rewards observed in >48h — verify staking_status & peers.',
+            targetTab: 'overview',
+            poolId: pool.id,
+          });
+        }
+      }
+    }
+    if (this.indexer429Count > 0) {
+      anomalies.push({
+        id: 'indexer-429',
+        severity: 'warning',
+        title: `Indexer Rate-Limit Hits (${this.indexer429Count} × HTTP 429)`,
+        detail:
+          'Staggered 120s cache is throttling external requests; local wallet-rpc-daemon balances remain live.',
+        targetTab: 'activity',
+      });
+    }
+    if (rpcTelemetry.walletRpcErrorCount > 0 && rpcTelemetry.walletRpcLastError) {
+      anomalies.push({
+        id: 'rpc-errors',
+        severity: 'warning',
+        title: `Recent Local RPC Errors (${rpcTelemetry.walletRpcErrorCount})`,
+        detail: rpcTelemetry.walletRpcLastError.slice(0, 140),
+        targetTab: 'activity',
+      });
+    }
+
+    return {
+      nodeHealth: {
+        nodeDaemonReachable,
+        walletDaemonReachable,
+        isInitialBlockDownload,
+        uptimeSeconds: Math.max(0, Math.floor((nowMs - engineStartedAt.ms) / 1000)),
+        engineStartedAt: engineStartedAt.iso,
+      },
+      networkPulse: {
+        currentHeight,
+        targetBlockTimeSeconds: BLOCK_TIME_SECONDS,
+        observedAvgBlockTimeSeconds,
+        lastBlockTimestamp: this.lastBlockTimestampIso,
+        sampleCount: this.blockTipSamples.length,
+      },
+      fleetYield: {
+        activePoolCount: activePools.length,
+        totalPledgeMl,
+        totalCompoundedMl,
+        totalSelfDelegatedMl,
+        totalExternalDelegatedMl,
+        totalFleetStakeMl,
+        blocks24h,
+        blocks7d,
+        blocks30d,
+        totalBlocksProduced,
+        windowSource: 'observed_session',
+        estDailyYieldMl,
+        estMonthlyYieldMl,
+      },
+      harvestQueue: {
+        eligiblePoolCount,
+        nextBatchCount,
+        remainingAfterNextBatch,
+        inMempoolCooldownCount,
+        maxPerTick: AUTOPILOT_MAX_HARVESTS_PER_TICK,
+        pacingMs: AUTOPILOT_HARVEST_PACING_MS,
+        lastHarvestAt: latestHarvestIso,
+        lastBatchDispatchedCount: autopilotTelemetry.lastHarvestBatchDispatched,
+        lastBatchRunAt: autopilotTelemetry.lastHarvestBatchRunAt,
+        totalAutoHarvestedMl: Number(totalAutoHarvestedMl.toFixed(2)),
+        nextAutopilotSyncInSeconds,
+      },
+      rpcIndexer: {
+        walletRpcLastLatencyMs: rpcTelemetry.walletRpcLastLatencyMs,
+        walletRpcAvgLatencyMs: rpcTelemetry.walletRpcAvgLatencyMs,
+        walletRpcTotalCalls: rpcTelemetry.walletRpcTotalCalls,
+        walletRpcErrorCount: rpcTelemetry.walletRpcErrorCount,
+        walletRpcLastError: rpcTelemetry.walletRpcLastError,
+        walletRpcLastSuccessAt: rpcTelemetry.walletRpcLastSuccessAt,
+        nodeRpcLastLatencyMs: rpcTelemetry.nodeRpcLastLatencyMs,
+        indexerFreshPoolCount,
+        indexerStalePoolCount,
+        indexerTotalTrackedPools: this.mainnetIndexerCache.size,
+        indexerBatchSizePerTick: INDEXER_MAX_POOLS_PER_TICK,
+        indexerCacheTtlSeconds: Math.round(INDEXER_CACHE_TTL_MS / 1000),
+        indexerCursorIndex: this.mainnetIndexerCursor,
+        indexer429Count: this.indexer429Count,
+        indexerErrorCount: this.indexerErrorCount,
+        indexerLastBatchDurationMs: this.indexerLastBatchDurationMs,
+        indexerLastBatchAt: this.indexerLastBatchAt,
+      },
+      anomalies: anomalies.slice(0, 12),
+    };
+  }
+
+  /**
+   * Staggered rolling-batch indexer fetcher for external delegation & balance metrics.
+   * Prevents 100-250 pool fleets from issuing 200-500 HTTPS requests every 30s tick:
+   * - Caches each pool's indexer response for 120s (one Mintlayer block interval).
+   * - Refreshes at most `maxPerTick` stale pools per sync using round-robin cursoring,
+   *   bounded concurrency (3), and 150ms inter-batch pacing.
+   * - Non-refreshed pools reuse cached indexer metrics or fall back cleanly to local wallet-rpc-daemon balances.
+   */
+  public async fetchStaggeredIndexerMetricsForPools(
+    entries: Array<{ poolId: string; delegationId?: string | null }>,
+    maxPerTick = INDEXER_MAX_POOLS_PER_TICK
+  ): Promise<Map<string, MainnetIndexerPoolMetrics>> {
+    const resultMap = new Map<string, MainnetIndexerPoolMetrics>();
+    if (entries.length === 0) return resultMap;
+
+    const nowMs = Date.now();
+    const staleToFetch: Array<{ poolId: string; delegationId?: string | null }> = [];
+    const total = entries.length;
+    const startIdx = this.mainnetIndexerCursor % total;
+    let inspected = 0;
+
+    for (let offset = 0; offset < total; offset++) {
+      const entry = entries[(startIdx + offset) % total];
+      const cached = this.mainnetIndexerCache.get(entry.poolId);
+      if (cached) {
+        resultMap.set(entry.poolId, {
+          totalStakeMl: cached.totalStakeMl,
+          pledgeMl: cached.pledgeMl,
+          delegationBalanceMl: cached.delegationBalanceMl,
+          costPerBlockMl: cached.costPerBlockMl,
+          marginRatioPct: cached.marginRatioPct,
+          decommissionDestination: cached.decommissionDestination,
+          decommissioned: cached.decommissioned,
+        });
+      } else {
+        resultMap.set(entry.poolId, {
+          totalStakeMl: null,
+          pledgeMl: null,
+          delegationBalanceMl: null,
+          costPerBlockMl: null,
+          marginRatioPct: null,
+          decommissionDestination: null,
+          decommissioned: null,
+        });
+      }
+      const isStale = !cached || nowMs - cached.fetchedAtMs >= INDEXER_CACHE_TTL_MS;
+      if (isStale && staleToFetch.length < maxPerTick) {
+        staleToFetch.push(entry);
+        inspected = offset + 1;
+      }
+    }
+
+    if (staleToFetch.length > 0) {
+      const batchStartedMs = Date.now();
+      this.mainnetIndexerCursor = (startIdx + Math.max(1, inspected)) % total;
+      for (let i = 0; i < staleToFetch.length; i += INDEXER_BATCH_CONCURRENCY) {
+        if (i > 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, INDEXER_BATCH_PACING_MS));
+        }
+        const chunk = staleToFetch.slice(i, i + INDEXER_BATCH_CONCURRENCY);
+        const batchResults = await Promise.all(
+          chunk.map(async (item) => {
+            const metrics = await probeMainnetPoolAndDelegationIndexer(
+              item.poolId,
+              item.delegationId
+            );
+            return { poolId: item.poolId, metrics };
+          })
+        );
+        const fetchedAtMs = Date.now();
+        let hitRateLimit = false;
+        for (const { poolId, metrics } of batchResults) {
+          this.indexer429Count += metrics.http429Count;
+          this.indexerErrorCount += metrics.errorCount;
+          if (metrics.http429Count > 0) {
+            hitRateLimit = true;
+          }
+          const prior = this.mainnetIndexerCache.get(poolId);
+          // Preserve prior non-null cache metrics on transient error/429 instead of clobbering with null
+          if (metrics.errorCount > 0 && prior) {
+            resultMap.set(poolId, {
+              totalStakeMl: prior.totalStakeMl,
+              pledgeMl: prior.pledgeMl,
+              delegationBalanceMl: prior.delegationBalanceMl,
+              costPerBlockMl: prior.costPerBlockMl,
+              marginRatioPct: prior.marginRatioPct,
+              decommissionDestination: prior.decommissionDestination,
+              decommissioned: prior.decommissioned,
+            });
+          } else if (metrics.errorCount === 0) {
+            this.mainnetIndexerCache.set(poolId, {
+              fetchedAtMs,
+              totalStakeMl: metrics.totalStakeMl,
+              pledgeMl: metrics.pledgeMl,
+              delegationBalanceMl: metrics.delegationBalanceMl,
+              costPerBlockMl: metrics.costPerBlockMl,
+              marginRatioPct: metrics.marginRatioPct,
+              decommissionDestination: metrics.decommissionDestination,
+              decommissioned: metrics.decommissioned,
+            });
+            resultMap.set(poolId, {
+              totalStakeMl: metrics.totalStakeMl,
+              pledgeMl: metrics.pledgeMl,
+              delegationBalanceMl: metrics.delegationBalanceMl,
+              costPerBlockMl: metrics.costPerBlockMl,
+              marginRatioPct: metrics.marginRatioPct,
+              decommissionDestination: metrics.decommissionDestination,
+              decommissioned: metrics.decommissioned,
+            });
+          }
+        }
+        if (hitRateLimit) {
+          break;
+        }
+      }
+      this.indexerLastBatchDurationMs = Math.max(0, Date.now() - batchStartedMs);
+      this.indexerLastBatchAt = new Date().toISOString();
+    }
+
+    // Prune decommissioned pools no longer on-chain from cache
+    const activeIds = new Set(entries.map((e) => e.poolId));
+    for (const cachedKey of this.mainnetIndexerCache.keys()) {
+      if (!activeIds.has(cachedKey)) {
+        this.mainnetIndexerCache.delete(cachedKey);
+      }
+    }
+
+    return resultMap;
+  }
+
+  public async syncLiveMainnetFromWalletRpc(quiet = false): Promise<{
+    ok: boolean;
+    stakingEnabled?: boolean;
+    syncedPools?: number;
+    syncedDelegations?: number;
+    message?: string;
+    error?: string;
+    state?: OrchestratorState;
+  }> {
+    const state = this.host.getState();
+    if (state.mode !== 'mainnet') {
+      return {
+        ok: false,
+        error: 'Switch to Live Mainnet mode before syncing from local wallet-rpc-daemon.',
+      };
+    }
+    const epoch = this.host.getModeEpoch();
+    const isEpochStale = () =>
+      this.host.getState().mode !== 'mainnet' || this.host.getModeEpoch() !== epoch;
+
+    // Ensure wallet-rpc-daemon scans any newly mined blocks before querying balances and pools
+    await this.host.callLocalMintlayerRpc('wallet', 'wallet_sync', []);
+    if (isEpochStale()) {
+      return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+    }
+    const walletProbe = await this.host.probeLiveDaemonWallet();
+    if (isEpochStale()) {
+      return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+    }
+
+    // O(1) constant local RPC calls regardless of pool count (reuses staking_status from probeLiveDaemonWallet)
+    const [poolsRpc, delgsRpc, chainInfoRpc, createdBlocksRpc, peerCountRpc] = await Promise.all([
+      this.host.callLocalMintlayerRpc('wallet', 'staking_list_pools', { account: 0 }),
+      this.host.callLocalMintlayerRpc('wallet', 'delegation_list_ids', { account: 0 }),
+      this.host.callLocalMintlayerRpc('node', 'chainstate_info', []),
+      this.host.callLocalMintlayerRpc('wallet', 'staking_list_created_block_ids', { account: 0 }),
+      this.host.callLocalMintlayerRpc('node', 'p2p_get_peer_count', []),
+    ]);
+    if (isEpochStale()) {
+      return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+    }
+
+    // Process local node-daemon telemetry (chainstate_info & p2p_get_peer_count) BEFORE
+    // early-returning on wallet-RPC failures so node height, IBD, and peer status stay truthful (H7).
+    if (chainInfoRpc.ok && chainInfoRpc.result && typeof chainInfoRpc.result === 'object') {
+      this.host.setNodeDaemonReachable(true);
+      const ci = chainInfoRpc.result as Record<string, unknown>;
+      const liveHeight = Number(ci.best_block_height ?? ci.bestBlockHeight ?? 0);
+      const rawIbd = ci.is_initial_block_download ?? ci.isInitialBlockDownload;
+      if (typeof rawIbd === 'boolean') {
+        this.host.setIsInitialBlockDownload(rawIbd);
+        state.sharedNodeDaemon.syncProgressPct = rawIbd ? 50 : 100;
+      } else {
+        this.host.setIsInitialBlockDownload(false);
+        state.sharedNodeDaemon.syncProgressPct = 100;
+      }
+      const rawTs = ci.best_block_timestamp ?? ci.bestBlockTimestamp;
+      const tsSec =
+        typeof rawTs === 'number'
+          ? rawTs
+          : rawTs &&
+              typeof rawTs === 'object' &&
+              typeof (rawTs as { timestamp?: unknown }).timestamp === 'number'
+            ? (rawTs as { timestamp: number }).timestamp
+            : null;
+      if (Number.isFinite(liveHeight) && liveHeight > 0) {
+        const roundedHeight = Math.round(liveHeight);
+        state.sharedNodeDaemon.chainHeight = roundedHeight;
+        state.benchmark.liveChainHeight = Math.max(
+          roundedHeight,
+          state.benchmark.liveChainHeight ?? 0
+        );
+        this.host.setHasConfirmedMainnetTipHeight(true);
+        this.recordBlockTipObservation(roundedHeight, tsSec);
+      }
+    } else {
+      this.host.setNodeDaemonReachable(false);
+      this.host.setIsInitialBlockDownload(null);
+      state.sharedNodeDaemon.syncProgressPct = 0;
+    }
+
+    if (
+      peerCountRpc.ok &&
+      typeof peerCountRpc.result === 'number' &&
+      Number.isFinite(peerCountRpc.result)
+    ) {
+      state.watchdogStatus.peerCount = Math.max(0, Math.round(peerCountRpc.result));
+      this.host.setPeerCountRpcState(false, null);
+    } else if (this.host.isNodeDaemonReachable()) {
+      // Mark peer count explicitly stale/unknown instead of silently holding an old green count
+      this.host.setPeerCountRpcState(
+        true,
+        peerCountRpc.error ||
+          'p2p_get_peer_count RPC failed while node-daemon is reachable — peer count is stale.'
+      );
+    } else {
+      state.watchdogStatus.peerCount = 0;
+      this.host.setPeerCountRpcState(
+        true,
+        peerCountRpc.error || 'Local node-daemon is unreachable on 127.0.0.1.'
+      );
+    }
+
+    if (!walletProbe.ok && !poolsRpc.ok && !delgsRpc.ok) {
+      this.host.recomputeDerivedState();
+      return {
+        ok: false,
+        error:
+          walletProbe.error ||
+          poolsRpc.error ||
+          'Local wallet-rpc-daemon is unreachable on 127.0.0.1.',
+      };
+    }
+
+    const stakingEnabled = state.liveDaemonWallet.stakingStatus === 'staking';
+
+    const rawPools = Array.isArray(poolsRpc.result) ? poolsRpc.result : [];
+    const rawDelgs = Array.isArray(delgsRpc.result) ? delgsRpc.result : [];
+    const createdBlocksList = Array.isArray(createdBlocksRpc.result)
+      ? createdBlocksRpc.result
+      : [];
+    if (createdBlocksRpc.ok) {
+      this.host.setMainnetAccountTotalBlocksProduced(createdBlocksList.length);
+      if (
+        this.lastObservedCreatedBlockCount !== null &&
+        createdBlocksList.length > this.lastObservedCreatedBlockCount
+      ) {
+        this.recordBlockProductionEvent(
+          createdBlocksList.length - this.lastObservedCreatedBlockCount,
+          'mainnet'
+        );
+      }
+      this.lastObservedCreatedBlockCount = createdBlocksList.length;
+    }
+
+    // Track ALL Account 0 delegations per pool with exact BigInt atoms so rewards never round up into principal
+    const delgsByPool = new Map<
+      string,
+      Array<{ delegationId: string; balanceMl: number; balanceAtoms: bigint }>
+    >();
+    for (const item of rawDelgs) {
+      if (!item || typeof item !== 'object') continue;
+      const d = item as Record<string, unknown>;
+      const poolId = String(d.pool_id || d.poolId || '').trim();
+      const delegationId = String(d.delegation_id || d.delegationId || '').trim();
+      if (
+        !poolId ||
+        !delegationId ||
+        !validateMintlayerAddress(poolId, ['mpool']).valid ||
+        !validateMintlayerAddress(delegationId, ['mdelg']).valid
+      ) {
+        continue;
+      }
+      const balObj = d.balance as { decimal?: string } | undefined;
+      const rawBal =
+        balObj?.decimal ??
+        (typeof d.balance === 'string' || typeof d.balance === 'number' ? d.balance : 0);
+      const balanceAtoms = mlToAtomsFloor(rawBal);
+      const balanceMl = atomsToMlNumberFloor(balanceAtoms, 6);
+      const list = delgsByPool.get(poolId) ?? [];
+      list.push({ delegationId, balanceMl, balanceAtoms });
+      delgsByPool.set(poolId, list);
+    }
+
+    const pickPrimaryDelegation = (
+      poolId: string,
+      preferredDelegationId?: string | null
+    ): {
+      primary?: { delegationId: string; balanceMl: number; balanceAtoms: bigint };
+      allIds: string[];
+      combinedBalanceMl: number;
+      combinedBalanceAtoms: bigint;
+    } => {
+      const list = delgsByPool.get(poolId) ?? [];
+      if (list.length === 0) return { allIds: [], combinedBalanceMl: 0, combinedBalanceAtoms: 0n };
+      const allIds = list.map((x) => x.delegationId);
+      const combinedAtoms = list.reduce((sum, x) => sum + x.balanceAtoms, 0n);
+      const combinedBalanceMl = atomsToMlNumberFloor(combinedAtoms, 6);
+      if (preferredDelegationId) {
+        const matched = list.find((x) => x.delegationId === preferredDelegationId);
+        if (matched) {
+          return {
+            primary: matched,
+            allIds,
+            combinedBalanceMl,
+            combinedBalanceAtoms: combinedAtoms,
+          };
+        }
+      }
+      const sorted = [...list].sort((a, b) =>
+        b.balanceAtoms > a.balanceAtoms ? 1 : b.balanceAtoms < a.balanceAtoms ? -1 : 0
+      );
+      return {
+        primary: sorted[0],
+        allIds,
+        combinedBalanceMl,
+        combinedBalanceAtoms: combinedAtoms,
+      };
+    };
+
+    // Staggered rolling-batch indexer lookup (max 12 stale pools per background tick, 24 on manual sync)
+    const parsedPoolEntries: Array<{
+      poolId: string;
+      pledgeMl: number;
+      pledgeAtoms: bigint;
+      rpcTotalBalanceMl: number | null;
+      rpcTotalBalanceAtoms: bigint | null;
+      rpcCostPerBlockMl: number | null;
+      rpcMarginRatioPct: number | null;
+      rpcDecommissionDest: string | null;
+      rpcDecommissioned: boolean | null;
+      creationTxId: string | null;
+      delg?: { delegationId: string; balanceMl: number; balanceAtoms: bigint };
+      allDelegationIds: string[];
+      combinedOwnedDelgBalMl: number;
+      combinedOwnedDelgAtoms: bigint;
+    }> = [];
+    for (const item of rawPools) {
+      if (!item || typeof item !== 'object') continue;
+      const p = item as Record<string, unknown>;
+      const poolId = String(p.pool_id || p.poolId || '').trim();
+      if (!poolId || !validateMintlayerAddress(poolId, ['mpool']).valid) continue;
+      const parsedPledgeAtoms = parseDecimalToAtoms(p.staker_balance ?? p.pledge);
+      const parsedTotalBalAtoms = parseDecimalToAtoms(p.balance);
+      const pledgeAtoms =
+        parsedPledgeAtoms !== null
+          ? parsedPledgeAtoms
+          : parsedTotalBalAtoms !== null
+            ? parsedTotalBalAtoms
+            : mlToAtomsFloor(MIN_PLEDGE_ML);
+      const pledgeMl = atomsToMlNumberFloor(pledgeAtoms, 6);
+      const rpcTotalBalanceAtoms =
+        parsedTotalBalAtoms !== null && parsedTotalBalAtoms > 0n ? parsedTotalBalAtoms : null;
+      const rpcTotalBalanceMl =
+        rpcTotalBalanceAtoms !== null ? atomsToMlNumberFloor(rpcTotalBalanceAtoms, 6) : null;
+      const rpcCostPerBlockMl = parseOptionalDecimal(p.cost_per_block ?? p.costPerBlock);
+      const rpcMarginRatioPct = parseMarginRatioPct(
+        p.margin_ratio_per_thousand ?? p.marginRatioPerThousand ?? p.margin_ratio
+      );
+      const rawDecomm = String(
+        p.decommission_destination ??
+          p.decommission_key ??
+          p.decommission_address ??
+          p.decommissionDestination ??
+          ''
+      ).trim();
+      const rpcDecommissionDest =
+        rawDecomm && validateMintlayerAddress(rawDecomm, ['mtc']).valid ? rawDecomm : null;
+      const rpcDecommissioned = typeof p.decommissioned === 'boolean' ? p.decommissioned : null;
+      const creationTxId = String(p.creation_tx_id || p.tx_id || '').trim() || null;
+
+      const existingPool = state.pools.find((x) => x.poolAddress === poolId);
+      const picked = pickPrimaryDelegation(poolId, existingPool?.selfDelegation.delegationId);
+      parsedPoolEntries.push({
+        poolId,
+        pledgeMl,
+        pledgeAtoms,
+        rpcTotalBalanceMl,
+        rpcTotalBalanceAtoms,
+        rpcCostPerBlockMl,
+        rpcMarginRatioPct,
+        rpcDecommissionDest,
+        rpcDecommissioned,
+        creationTxId,
+        delg: picked.primary,
+        allDelegationIds: picked.allIds,
+        combinedOwnedDelgBalMl: picked.combinedBalanceMl,
+        combinedOwnedDelgAtoms: picked.combinedBalanceAtoms,
+      });
+    }
+
+    const indexerMetricsByPool = await this.fetchStaggeredIndexerMetricsForPools(
+      parsedPoolEntries.map((e) => ({
+        poolId: e.poolId,
+        delegationId: e.delg?.delegationId,
+      })),
+      quiet ? INDEXER_MAX_POOLS_PER_TICK : INDEXER_MAX_POOLS_PER_TICK * 2
+    );
+    if (isEpochStale()) {
+      return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+    }
+
+    let syncedPools = 0;
+    const onChainPoolIds = new Set<string>();
+    const syncNowMs = Date.now();
+    for (const entry of parsedPoolEntries) {
+      if (isEpochStale()) {
+        return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+      }
+      const {
+        poolId,
+        pledgeAtoms,
+        rpcTotalBalanceMl,
+        rpcTotalBalanceAtoms,
+        rpcCostPerBlockMl,
+        rpcMarginRatioPct,
+        rpcDecommissionDest,
+        rpcDecommissioned,
+        creationTxId,
+        delg,
+        allDelegationIds,
+        combinedOwnedDelgAtoms,
+      } = entry;
+      onChainPoolIds.add(poolId);
+
+      const idxMetrics = indexerMetricsByPool.get(poolId) ?? {
+        totalStakeMl: null,
+        pledgeMl: null,
+        delegationBalanceMl: null,
+        costPerBlockMl: null,
+        marginRatioPct: null,
+        decommissionDestination: null,
+        decommissioned: null,
+      };
+      const effectivePledgeAtoms =
+        idxMetrics.pledgeMl !== null ? mlToAtomsFloor(idxMetrics.pledgeMl) : pledgeAtoms;
+      const effectivePledgeMl = atomsToMlNumberFloor(effectivePledgeAtoms, 6);
+      const effectiveCostPerBlockMl = rpcCostPerBlockMl ?? idxMetrics.costPerBlockMl;
+      const effectiveMarginRatioPct = rpcMarginRatioPct ?? idxMetrics.marginRatioPct;
+      const effectiveDecommissionDest = rpcDecommissionDest ?? idxMetrics.decommissionDestination;
+      const effectiveDecommissioned = rpcDecommissioned ?? idxMetrics.decommissioned;
+      // ALWAYS prefer live local wallet-rpc-daemon delegation_list_ids balance over stale external indexer cache!
+      const effectiveDelgAtoms = delg
+        ? delg.balanceAtoms
+        : mlToAtomsFloor(idxMetrics.delegationBalanceMl ?? 0);
+      const effectiveDelgBalMl = atomsToMlNumberFloor(effectiveDelgAtoms, 6);
+      // Fall back to local staking_list_pools `p.balance` when external indexer is offline/429
+      const confirmedTotalStakeAtoms =
+        idxMetrics.totalStakeMl !== null
+          ? mlToAtomsFloor(idxMetrics.totalStakeMl)
+          : rpcTotalBalanceAtoms;
+      const confirmedTotalStakeMl =
+        confirmedTotalStakeAtoms !== null
+          ? atomsToMlNumberFloor(confirmedTotalStakeAtoms, 6)
+          : rpcTotalBalanceMl;
+
+      let existing = state.pools.find((x) => x.poolAddress === poolId);
+      let promotedFromCreating = false;
+      if (!existing) {
+        // Deterministic CREATING_POOL binding:
+        // 1) Strictly match pendingCreationTxId === creationTxId first.
+        // 2) If multiple CREATING_POOL entries exist and tx_id is unavailable, match uniquely by immutable
+        //    on-chain parameters (pledge, cost_per_block, margin_ratio, decommission_destination) rather than
+        //    blindly binding the first CREATING_POOL.
+        let pendingMatch: StakingPool | undefined;
+        if (creationTxId) {
+          pendingMatch = state.pools.find(
+            (x) =>
+              (x.state === 'CREATING_POOL' || x.poolAddress.startsWith('pending-tx:')) &&
+              x.pendingCreationTxId === creationTxId
+          );
+        }
+        if (!pendingMatch) {
+          const creatingCandidates = state.pools.filter(
+            (x) => x.state === 'CREATING_POOL' || x.poolAddress.startsWith('pending-tx:')
+          );
+          if (creatingCandidates.length === 1) {
+            const sole = creatingCandidates[0];
+            const destCompatible =
+              !effectiveDecommissionDest ||
+              !sole.coldDecommissionAddress ||
+              sole.coldDecommissionAddress.trim().toLowerCase() ===
+                effectiveDecommissionDest.toLowerCase();
+            if (destCompatible) {
+              pendingMatch = sole;
+            }
+          } else if (creatingCandidates.length > 1) {
+            const matchedByParams = creatingCandidates.filter((cand) => {
+              const pledgeMatches = Math.abs(cand.pledgeMl - effectivePledgeMl) <= 0.01;
+              const costMatches =
+                effectiveCostPerBlockMl === null ||
+                Math.abs(cand.costPerBlockMl - effectiveCostPerBlockMl) <= 0.0001;
+              const marginMatches =
+                effectiveMarginRatioPct === null ||
+                Math.abs(cand.marginRatioPct - effectiveMarginRatioPct) <= 0.05;
+              const destMatches =
+                !effectiveDecommissionDest ||
+                cand.coldDecommissionAddress.trim().toLowerCase() ===
+                  effectiveDecommissionDest.toLowerCase();
+              return pledgeMatches && costMatches && marginMatches && destMatches;
+            });
+            if (matchedByParams.length === 1) {
+              pendingMatch = matchedByParams[0];
+            }
+          }
+        }
+        if (pendingMatch) {
+          pendingMatch.poolAddress = poolId;
+          pendingMatch.pendingCreationTxId = null;
+          existing = pendingMatch;
+          promotedFromCreating = true;
+        }
+      }
+      if (existing) {
+        existing.pledgeMl = effectivePledgeMl;
+        // Sync immutable on-chain parameters onto existing pool so decommission_destination, cost, and margin are authoritative
+        if (effectiveCostPerBlockMl !== null) {
+          existing.costPerBlockMl = effectiveCostPerBlockMl;
+        }
+        if (effectiveMarginRatioPct !== null) {
+          existing.marginRatioPct = effectiveMarginRatioPct;
+        }
+        if (effectiveDecommissionDest) {
+          existing.coldDecommissionAddress = effectiveDecommissionDest;
+        }
+        if (allDelegationIds.length > 0) {
+          existing.allDelegationIds = allDelegationIds;
+        }
+        if (delg) {
+          existing.selfDelegation.delegationId = delg.delegationId;
+          const pendingStakeRec = this.host.getPendingSelfDelegationTx(poolId);
+          if (
+            pendingStakeRec &&
+            pendingStakeRec.delegationId === delg.delegationId &&
+            effectiveDelgAtoms >= pendingStakeRec.baselineBalanceAtoms + pendingStakeRec.targetAtoms
+          ) {
+            existing.selfDelegation.stakedMl = atomsToMlNumberFloor(effectiveDelgAtoms, 6);
+            existing.pendingSelfDelegationTargetMl = null;
+            this.host.deletePendingSelfDelegationTx(poolId);
+          }
+
+          const baseStakeAtoms =
+            existing.selfDelegation.stakedMl > 0
+              ? mlToAtomsFloor(existing.selfDelegation.stakedMl)
+              : effectiveDelgAtoms;
+          existing.selfDelegation.stakedMl = atomsToMlNumberFloor(baseStakeAtoms, 6);
+          const rawPendingAtoms =
+            effectiveDelgAtoms > baseStakeAtoms ? effectiveDelgAtoms - baseStakeAtoms : 0n;
+          const rawPending = atomsToMlNumberFloor(rawPendingAtoms, 6);
+          const lastHarvestMs = existing.selfDelegation.lastHarvestAt
+            ? Date.parse(existing.selfDelegation.lastHarvestAt)
+            : 0;
+          const harvestElapsedMs =
+            Number.isFinite(lastHarvestMs) && lastHarvestMs > 0
+              ? syncNowMs - lastHarvestMs
+              : Infinity;
+
+          if (existing.selfDelegation.pendingHarvestTxId) {
+            const preBalAtoms =
+              existing.selfDelegation.preHarvestBalanceMl !== null &&
+              existing.selfDelegation.preHarvestBalanceMl !== undefined
+                ? mlToAtomsFloor(existing.selfDelegation.preHarvestBalanceMl)
+                : null;
+            const pendingAmtAtoms = mlToAtomsFloor(
+              existing.selfDelegation.pendingHarvestAmountMl ?? 0
+            );
+            const minDropAtoms =
+              pendingAmtAtoms / 2n > 10_000_000n ? pendingAmtAtoms / 2n : 10_000_000n;
+            const balanceConfirmedDropped =
+              (preBalAtoms !== null &&
+                preBalAtoms > minDropAtoms &&
+                effectiveDelgAtoms <= preBalAtoms - minDropAtoms) ||
+              rawPendingAtoms < minDropAtoms;
+
+            if (balanceConfirmedDropped) {
+              existing.selfDelegation.pendingHarvestTxId = null;
+              existing.selfDelegation.preHarvestBalanceMl = null;
+              existing.selfDelegation.pendingHarvestAmountMl = null;
+              existing.selfDelegation.pendingRewardsMl = rawPending;
+            } else if (harvestElapsedMs > 1_800_000) {
+              // NEVER blindly clear pendingHarvestTxId after 30 minutes: verify tx status via daemon/indexer first
+              const pendingTxId = existing.selfDelegation.pendingHarvestTxId;
+              const txStatus = await this.host.checkPendingTxStatus(pendingTxId);
+              if (isEpochStale()) {
+                return {
+                  ok: false,
+                  error: 'Aborted Live Mainnet sync due to operating mode change.',
+                };
+              }
+              if (txStatus === 'not_found' || txStatus === 'confirmed') {
+                existing.selfDelegation.pendingHarvestTxId = null;
+                existing.selfDelegation.preHarvestBalanceMl = null;
+                existing.selfDelegation.pendingHarvestAmountMl = null;
+                existing.selfDelegation.pendingRewardsMl = rawPending;
+                this.host.appendLog(
+                  'harvest',
+                  `Cleared pending harvest tx on ${existing.label} after verified ${txStatus} status`,
+                  `Verified transaction ${pendingTxId} status = ${txStatus} before re-enabling reward harvesting.`,
+                  'info',
+                  undefined,
+                  existing.id
+                );
+              } else {
+                // Still in mempool or status unverifiable: keep pendingHarvestTxId set and pendingRewardsMl = 0
+                existing.selfDelegation.pendingRewardsMl = 0;
+              }
+            } else {
+              // Still confirming in mempool — keep pendingRewardsMl = 0 to prevent duplicate harvest
+              existing.selfDelegation.pendingRewardsMl = 0;
+            }
+          } else if (harvestElapsedMs < 300_000) {
+            existing.selfDelegation.pendingRewardsMl = 0;
+          } else {
+            existing.selfDelegation.pendingRewardsMl = rawPending;
+          }
+          existing.selfDelegation.enabled = effectiveDelgAtoms > 0n;
+        }
+        if (confirmedTotalStakeAtoms !== null) {
+          const trackedSelfAtoms =
+            mlToAtomsFloor(existing.selfDelegation.stakedMl) +
+            mlToAtomsFloor(existing.selfDelegation.pendingRewardsMl);
+          let totalOwnedSelfAtoms =
+            effectiveDelgAtoms > combinedOwnedDelgAtoms
+              ? effectiveDelgAtoms
+              : combinedOwnedDelgAtoms;
+          if (trackedSelfAtoms > totalOwnedSelfAtoms) {
+            totalOwnedSelfAtoms = trackedSelfAtoms;
+          }
+          const operatorOwnedAtoms = effectivePledgeAtoms + totalOwnedSelfAtoms;
+          const externalAtoms =
+            confirmedTotalStakeAtoms > operatorOwnedAtoms
+              ? confirmedTotalStakeAtoms - operatorOwnedAtoms
+              : 0n;
+          existing.externalDelegatedMl = atomsToMlNumberFloor(externalAtoms, 2);
+          existing.lastSaturationConfirmedAtMs = syncNowMs;
+        }
+        if (createdBlocksList.length > 0 && rawPools.length === 1) {
+          existing.blocksSigned = createdBlocksList.length;
+        }
+        if (effectiveDecommissioned === true) {
+          const tipH = this.host.hasConfirmedMainnetTipHeight()
+            ? this.host.getActiveBlockHeight()
+            : 0;
+          const preservedStartH =
+            typeof existing.unbondingStartHeight === 'number' &&
+            Number.isFinite(existing.unbondingStartHeight) &&
+            existing.unbondingStartHeight > 0
+              ? existing.unbondingStartHeight
+              : null;
+          if (existing.state !== 'UNBONDING_LOCK' && existing.state !== 'SWEPT_COMPLETE') {
+            existing.state = 'UNBONDING_LOCK';
+            existing.unbondingStartHeight = preservedStartH ?? (tipH > 0 ? tipH : null);
+            existing.unbondingTotalBlocks = UNBONDING_BLOCKS;
+            existing.unbondingBlocksRemaining =
+              tipH > 0 && existing.unbondingStartHeight !== null
+                ? Math.max(0, UNBONDING_BLOCKS - Math.max(0, tipH - existing.unbondingStartHeight))
+                : UNBONDING_BLOCKS;
+            existing.holdRemainingSeconds = null;
+            existing.oversaturationDeadlineMs = null;
+            existing.externalDelegatedMl = 0;
+            this.host.clearPendingColdRequest(poolId);
+            if (this.host.hasDeferredColdSweep(poolId)) {
+              await this.host.executeDeferredSelfDelegationSweepForPool(
+                existing,
+                'Post-decommission'
+              );
+              if (isEpochStale()) {
+                return {
+                  ok: false,
+                  error: 'Aborted Live Mainnet sync due to operating mode change.',
+                };
+              }
+            }
+          } else if (existing.state === 'UNBONDING_LOCK' && preservedStartH !== null) {
+            // Preserve persisted unbondingStartHeight strictly across syncs — never reset it
+            existing.unbondingStartHeight = preservedStartH;
+          }
+        } else if (promotedFromCreating) {
+          const startedNow = stakingEnabled || (await this.host.ensureMainnetStakingStarted());
+          if (isEpochStale()) {
+            return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+          }
+          existing.state = startedNow ? 'STAKING_ACTIVE' : 'PAUSED_MAINTENANCE';
+          this.host.appendLog(
+            'lifecycle',
+            `${existing.label} confirmed on Mainnet (${poolId})`,
+            `Bound on-chain pool ID from wallet-rpc-daemon. Block signing: ${startedNow ? 'ACTIVE' : 'PAUSED'}.`,
+            'success',
+            'staking_list_pools',
+            existing.id
+          );
+        } else if (
+          existing.state !== 'DECOMMISSIONING' &&
+          existing.state !== 'UNBONDING_LOCK' &&
+          existing.state !== 'OVERSATURATED_HOLD'
+        ) {
+          existing.state = stakingEnabled ? 'STAKING_ACTIVE' : 'PAUSED_MAINTENANCE';
+        }
+        this.host.recalcPoolMetrics(existing);
+      } else {
+        const nextNum = this.host.getNextPoolNumber();
+        const cfg = state.globalConfig;
+        const ownedSelfAtoms =
+          effectiveDelgAtoms > combinedOwnedDelgAtoms
+            ? effectiveDelgAtoms
+            : combinedOwnedDelgAtoms;
+        const extDelegated =
+          confirmedTotalStakeAtoms !== null
+            ? atomsToMlNumberFloor(
+                confirmedTotalStakeAtoms > effectivePledgeAtoms + ownedSelfAtoms
+                  ? confirmedTotalStakeAtoms - effectivePledgeAtoms - ownedSelfAtoms
+                  : 0n,
+                2
+              )
+            : 0;
+        const created = this.host.createMainnetPoolObject({
+          index: nextNum,
+          poolAddress: poolId,
+          pledgeMl: effectivePledgeMl,
+          selfDelegationMl: effectiveDelgBalMl,
+          externalDelegatedMl: extDelegated,
+          costPerBlockMl: effectiveCostPerBlockMl ?? cfg.defaultCostPerBlockMl,
+          marginRatioPct: effectiveMarginRatioPct ?? cfg.defaultMarginRatioPct,
+          oversaturationThresholdPct: cfg.defaultOversaturationThresholdPct,
+          holdPolicy: cfg.defaultHoldPolicy,
+          coldDecommissionAddress:
+            effectiveDecommissionDest || this.host.getEffectiveColdAddressForPool(),
+          delegationId: delg?.delegationId ?? null,
+          state:
+            effectiveDecommissioned === true
+              ? 'UNBONDING_LOCK'
+              : stakingEnabled
+                ? 'STAKING_ACTIVE'
+                : 'PAUSED_MAINTENANCE',
+        });
+        created.allDelegationIds = allDelegationIds;
+        created.blocksSigned = rawPools.length === 1 ? createdBlocksList.length : 0;
+        if (effectiveDecommissioned === true) {
+          const tipH = this.host.hasConfirmedMainnetTipHeight()
+            ? this.host.getActiveBlockHeight()
+            : 0;
+          created.unbondingStartHeight = tipH > 0 ? tipH : null;
+          created.unbondingBlocksRemaining = UNBONDING_BLOCKS;
+          created.unbondingTotalBlocks = UNBONDING_BLOCKS;
+        }
+        if (confirmedTotalStakeMl !== null) {
+          created.lastSaturationConfirmedAtMs = syncNowMs;
+        }
+        this.host.recalcPoolMetrics(created);
+        state.pools.push(created);
+      }
+      syncedPools += 1;
+    }
+
+    if (isEpochStale()) {
+      return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+    }
+
+    // Complete any pending Mainnet self-delegation setup (delegation_create -> delegation_stake)
+    // once its pool has confirmed on-chain and wallet-rpc-daemon is unlocked (staggered per tick, serialized).
+    const poolsNeedingSelfDelg = state.pools.filter(
+      (p) => (p.pendingSelfDelegationTargetMl ?? 0) > 0 && !p.poolAddress.startsWith('pending-tx:')
+    );
+    if (poolsNeedingSelfDelg.length > 0) {
+      await this.host.withMainnetTxLock(async () => {
+        let selfDelgAdvancesThisTick = 0;
+        for (const pool of poolsNeedingSelfDelg) {
+          if (isEpochStale()) return;
+          if (selfDelgAdvancesThisTick >= SELF_DELEGATION_MAX_ADVANCES_PER_TICK) break;
+          if ((pool.pendingSelfDelegationTargetMl ?? 0) <= 0) continue;
+          if (selfDelgAdvancesThisTick > 0) {
+            await new Promise<void>((resolve) => setTimeout(resolve, SELF_DELEGATION_PACING_MS));
+            if (isEpochStale()) return;
+          }
+          await this.host.advancePendingMainnetSelfDelegation(pool);
+          selfDelgAdvancesThisTick += 1;
+        }
+      });
+    }
+
+    if (isEpochStale()) {
+      return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+    }
+
+    // Reconcile DECOMMISSIONING pools broadcast directly to Mainnet (e.g. from Mintlayer AIO offline-PC mode)
+    // and advance real-block 7,200-block UNBONDING_LOCK countdowns ONLY when confirmed Mainnet height is known.
+    const liveTipHeight = this.host.hasConfirmedMainnetTipHeight()
+      ? this.host.getActiveBlockHeight()
+      : 0;
+    for (const pool of state.pools) {
+      if (isEpochStale()) {
+        return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+      }
+      if (pool.state === 'DECOMMISSIONING' && poolsRpc.ok && !onChainPoolIds.has(pool.poolAddress)) {
+        const preservedStartH =
+          typeof pool.unbondingStartHeight === 'number' &&
+          Number.isFinite(pool.unbondingStartHeight) &&
+          pool.unbondingStartHeight > 0
+            ? pool.unbondingStartHeight
+            : null;
+        pool.state = 'UNBONDING_LOCK';
+        pool.unbondingStartHeight = preservedStartH ?? (liveTipHeight > 0 ? liveTipHeight : null);
+        pool.unbondingTotalBlocks = UNBONDING_BLOCKS;
+        pool.unbondingBlocksRemaining =
+          liveTipHeight > 0 && pool.unbondingStartHeight !== null
+            ? Math.max(0, UNBONDING_BLOCKS - Math.max(0, liveTipHeight - pool.unbondingStartHeight))
+            : UNBONDING_BLOCKS;
+        pool.holdRemainingSeconds = null;
+        pool.oversaturationDeadlineMs = null;
+        pool.externalDelegatedMl = 0;
+        this.host.recalcPoolMetrics(pool);
+        this.host.clearPendingColdRequest(pool.poolAddress);
+        // Run deferred self-delegation sweep once the pool exit is confirmed on-chain
+        if (
+          this.host.hasDeferredColdSweep(pool.poolAddress) ||
+          (pool.selfDelegation.enabled &&
+            pool.selfDelegation.delegationId &&
+            (pool.selfDelegation.stakedMl > 0 || pool.selfDelegation.pendingRewardsMl > 0))
+        ) {
+          await this.host.executeDeferredSelfDelegationSweepForPool(pool, 'Post-decommission');
+          if (isEpochStale()) {
+            return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+          }
+        }
+        const decommTotalMl = atomsToMlNumberFloor(
+          mlToAtomsFloor(pool.pledgeMl) + mlToAtomsFloor(pool.compoundedPledgeRewardsMl),
+          6
+        );
+        this.host.recordTaxEvent(
+          'pool_decommission',
+          pool.label,
+          decommTotalMl,
+          0,
+          pool.coldDecommissionAddress,
+          'Confirmed on-chain pool decommission (signed externally via Cold Vault) — entered 7,200-block unbonding lock.',
+          ''
+        );
+        this.host.appendLog(
+          'lifecycle',
+          `${pool.label} decommission confirmed on Mainnet — 7,200-block unbonding started`,
+          `Detected ${pool.poolAddress} consumed on-chain. Pledge + compounded rewards locked for 7,200 blocks -> ${pool.coldDecommissionAddress}.`,
+          'success',
+          'staking_list_pools',
+          pool.id
+        );
+      } else if (
+        pool.state === 'UNBONDING_LOCK' &&
+        this.host.hasConfirmedMainnetTipHeight() &&
+        liveTipHeight > 0
+      ) {
+        const preservedStartH =
+          typeof pool.unbondingStartHeight === 'number' &&
+          Number.isFinite(pool.unbondingStartHeight) &&
+          pool.unbondingStartHeight > 0
+            ? pool.unbondingStartHeight
+            : null;
+        const startH = preservedStartH ?? liveTipHeight;
+        pool.unbondingStartHeight = startH;
+        const elapsed = Math.max(0, liveTipHeight - startH);
+        pool.unbondingBlocksRemaining = Math.max(0, UNBONDING_BLOCKS - elapsed);
+        if (pool.unbondingBlocksRemaining === 0) {
+          pool.state = 'SWEPT_COMPLETE';
+          const unlockedTotal = atomsToMlNumberFloor(
+            mlToAtomsFloor(pool.pledgeMl) + mlToAtomsFloor(pool.compoundedPledgeRewardsMl),
+            6
+          );
+          this.host.recordTaxEvent(
+            'unbonding_maturity_sweep',
+            pool.label,
+            unlockedTotal,
+            0,
+            pool.coldDecommissionAddress,
+            'Live Mainnet 7,200-block unbonding matured — unlocked pledge + compounded rewards spendable in Cold Decommission Vault',
+            ''
+          );
+          this.host.appendLog(
+            'lifecycle',
+            `${pool.label} finished 7,200-block unbonding on Mainnet — ${unlockedTotal.toLocaleString()} ML unlocked in Cold Vault`,
+            `Matured at block #${liveTipHeight.toLocaleString()} -> ${pool.coldDecommissionAddress}.`,
+            'success',
+            undefined,
+            pool.id
+          );
+        }
+      }
+    }
+
+    if (isEpochStale()) {
+      return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+    }
+    const activeMainnetPools = state.pools.filter((p) => p.state !== 'SWEPT_COMPLETE');
+    const activePoolCount = activeMainnetPools.length;
+    state.globalConfig.targetPoolCount = activePoolCount;
+    this.host.persistMainnetPoolsSafe(epoch);
+
+    this.host.recomputeDerivedState();
+    const message = `Synced ${syncedPools} on-chain pool(s), ${rawDelgs.length} delegation(s), and ${state.liveDaemonWallet.confirmedSpendableMl.toLocaleString()} ML spendable from wallet-rpc-daemon (staking: ${stakingEnabled ? 'ACTIVE' : 'PAUSED'}).`;
+    if (!quiet) {
+      this.host.appendLog(
+        'rpc',
+        'Live Mainnet on-chain sync complete',
+        message,
+        'success',
+        'staking_list_pools'
+      );
+    }
+    return {
+      ok: true,
+      stakingEnabled,
+      syncedPools,
+      syncedDelegations: rawDelgs.length,
+      message,
+      state: this.host.getPublicState(),
+    };
+  }
+}

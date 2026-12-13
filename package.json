@@ -10,8 +10,8 @@
         "start": "tsx server.ts",
         "build": "vite build",
         "build:icons": "node scripts/build-win-icons.mjs",
-        "build:server": "esbuild server.ts --bundle --platform=node --target=node22 --format=esm --outfile=dist-server/server.mjs --external:vite --external:@vitejs/devtools/config --banner:js=\"import { createRequire } from 'module'; const require = createRequire(import.meta.url);\"",
-        "build:electron": "esbuild electron/main.ts electron/preload.ts --bundle --platform=node --target=node22 --format=cjs --outdir=dist-electron --out-extension:.js=.cjs --external:electron",
+        "build:server": "esbuild server.ts --bundle --minify --platform=node --target=node22 --format=esm --outfile=dist-server/server.mjs --external:vite --external:@vitejs/devtools/config --banner:js=\"import { createRequire } from 'module'; const require = createRequire(import.meta.url);\"",
+        "build:electron": "esbuild electron/main.ts electron/preload.ts --bundle --minify --platform=node --target=node22 --format=cjs --outdir=dist-electron --out-extension:.js=.cjs --external:electron",
         "build:desktop": "npm run build:icons && npm run build && npm run build:server && npm run build:electron",
         "electron:dev": "npm run build:electron && electron .",
         "predist:win": "npm run build:icons && npm run build:server && npm run build:electron",
@@ -20,7 +20,7 @@
         "preview": "vite preview",
         "clean": "node scripts/clean.mjs",
         "lint": "tsc --noEmit",
-        "test": "tsc --noEmit && npm run build:electron && tsx scripts/verify-core-v150-compat.ts && tsx scripts/verify-wave1-companion-security.ts && tsx scripts/verify-wave1-orchestrator.ts && tsx scripts/verify-wave2-electron-hardening.ts && tsx scripts/verify-wave3-hardening.ts && tsx scripts/verify-wave3-ui-electron.ts && tsx scripts/verify-security-audit.ts && tsx scripts/verify-bug-audit.ts && tsx scripts/verify-pc-vpn-protection.ts"
+        "test": "tsc --noEmit && npm run build:electron && tsx scripts/verify-core-v150-compat.ts && tsx scripts/verify-wave1-companion-security.ts && tsx scripts/verify-wave1-orchestrator.ts && tsx scripts/verify-wave2-electron-hardening.ts && tsx scripts/verify-wave3-hardening.ts && tsx scripts/verify-wave3-ui-electron.ts && tsx scripts/verify-security-audit.ts && tsx scripts/verify-bug-audit.ts && tsx scripts/verify-streamlined-features.ts && tsx scripts/verify-daemon-manager.ts"
     },
     "dependencies": {
         "dotenv": "^17.2.3",
@@ -29,8 +29,7 @@
         "lucide-react": "^0.546.0",
         "qrcode": "^1.5.4",
         "react": "^19.0.1",
-        "react-dom": "^19.0.1",
-        "three": "^0.187.0"
+        "react-dom": "^19.0.1"
     },
     "devDependencies": {
         "@electron/fuses": "^1.8.0",
@@ -40,7 +39,6 @@
         "@types/qrcode": "^1.5.6",
         "@types/react": "^19.3.0",
         "@types/react-dom": "^19.3.0",
-        "@types/three": "^0.187.0",
         "@vitejs/plugin-react": "^6.1.1",
         "electron": "^45.4.1",
         "electron-builder": "^26.18.0",

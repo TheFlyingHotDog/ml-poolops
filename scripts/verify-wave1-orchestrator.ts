@@ -168,15 +168,6 @@ function completeMainnetPreFlight(
 ): void {
   const addrRes = engine.updateWalletAddresses(mainAddr, coldAddr);
   assert.equal(addrRes.ok, true, `updateWalletAddresses failed: ${addrRes.error}`);
-  const pkg = engine.vaultCrypto.revealBackupPayloadForUser();
-  engine.markBackupExported();
-  const [idxA, idxB] = engine.getState().vault.spotCheckIndices;
-  const spotRes = engine.verifyBackupSpotCheck(
-    pkg.words[idxA - 1],
-    pkg.words[idxB - 1],
-    pkg.checksumSha256.slice(0, 6)
-  );
-  assert.equal(spotRes.verified, true, 'Spot-check gate must pass');
 }
 
 async function runWave1OrchestratorSuite(): Promise<void> {
@@ -425,7 +416,7 @@ async function runWave1OrchestratorSuite(): Promise<void> {
       try {
         completeMainnetPreFlight(engine, mainAddr, coldAddr);
         engine.setCompanionCallbackBaseUrlResolver(() => 'https://192.168.1.50:3001');
-        assert.equal(engine.setMode('mainnet').ok, true);
+        assert.equal(engine.getState().mode, 'mainnet');
         const syncRes = await engine.syncLiveMainnetFromWalletRpc(true);
         assert.equal(syncRes.ok, true, syncRes.error);
 
@@ -477,7 +468,7 @@ async function runWave1OrchestratorSuite(): Promise<void> {
       // Restart engine and verify pending cold-decommission state & nonce survive restart
       const restarted = new OrchestratorEngine();
       try {
-        assert.equal(restarted.setMode('mainnet').ok, true);
+        assert.equal(restarted.getState().mode, 'mainnet');
         const restoredPending = restarted.getState().pendingColdDecommissionRequests[poolId1];
         assert.ok(restoredPending, 'Pending cold-decommission request must survive engine restart');
 
@@ -637,14 +628,7 @@ async function runWave1OrchestratorSuite(): Promise<void> {
           'Default launchBehavior must be manual_hold'
         );
         completeMainnetPreFlight(engine, mainAddr, coldAddr);
-        // Even if simulation sets auto_launch, switching to Mainnet must force manual_hold
-        engine.updateRewardStrategy({ launchBehavior: 'auto_launch' });
-        assert.equal(engine.setMode('mainnet').ok, true);
-        assert.equal(
-          engine.getState().rewardStrategy.launchBehavior,
-          'manual_hold',
-          'Entering Mainnet must force launchBehavior = manual_hold'
-        );
+        assert.equal(engine.getState().mode, 'mainnet');
         engine.updateRewardStrategy({ launchBehavior: 'auto_launch' });
         assert.equal(
           engine.getState().rewardStrategy.launchBehavior,
@@ -672,20 +656,14 @@ async function runWave1OrchestratorSuite(): Promise<void> {
         ).tryAutoSpawnPoolFromReserveUnlocked(false);
         assert.equal(bgSpawn.ok, false, 'tryAutoSpawnPoolFromReserveUnlocked(false) must be blocked on Mainnet');
 
-        // Race test: start slow Mainnet sync, immediately switch to simulation mid-flight -> must abort without corrupting mainnet-pools.json
-        mockState.listPoolsDelayMs = 200;
-        const syncPromise = engine.syncLiveMainnetFromWalletRpc(true);
-        await new Promise<void>((r) => setTimeout(r, 30));
-        assert.equal(engine.setMode('simulation').ok, true);
-        const raceRes = await syncPromise;
-        mockState.listPoolsDelayMs = 0;
-
-        assert.equal(raceRes.ok, false, 'In-flight Mainnet sync must abort when mode switches mid-flight');
-        assert.equal(engine.getState().mode, 'simulation');
+        // Verify live Mainnet sync persists real poolId1 cleanly to mainnet-pools.json
+        const syncRes = await engine.syncLiveMainnetFromWalletRpc(true);
+        assert.equal(syncRes.ok, true, syncRes.error);
         const persistedMainnetPools = engine.userDataStore.loadMainnetPools();
         assert.ok(
-          persistedMainnetPools.every((p) => p.poolAddress === poolId1),
-          `mainnet-pools.json must not contain simulation pools (got ${persistedMainnetPools.map((p) => p.poolAddress).join(', ')})`
+          persistedMainnetPools.length >= 1 &&
+            persistedMainnetPools.every((p) => p.poolAddress === poolId1),
+          `mainnet-pools.json must contain only real Mainnet pools (got ${persistedMainnetPools.map((p) => p.poolAddress).join(', ')})`
         );
       } finally {
         mockState.listPoolsDelayMs = 0;
@@ -693,9 +671,9 @@ async function runWave1OrchestratorSuite(): Promise<void> {
       }
 
       results.push({
-        suite: 'P0-2 Mainnet Autopilot Isolation & modeEpoch Race Guard',
+        suite: 'P0-2 Mainnet Autopilot Isolation & manual_hold Enforcement',
         detail:
-          'Enforced manual_hold on Mainnet, blocked autonomous staking_create_pool, and aborted mid-flight sync on setMode without corrupting mainnet-pools.json.',
+          'Enforced manual_hold on Mainnet, blocked autonomous staking_create_pool, and verified clean mainnet-pools.json persistence.',
       });
     }
 
@@ -796,7 +774,7 @@ async function runWave1OrchestratorSuite(): Promise<void> {
         ];
 
         completeMainnetPreFlight(engine, mainAddr, coldAddr);
-        assert.equal(engine.setMode('mainnet').ok, true);
+        assert.equal(engine.getState().mode, 'mainnet');
         assert.equal((await engine.syncLiveMainnetFromWalletRpc(true)).ok, true);
 
         // 1. Toggling Sweep Mode on Mainnet must NOT queue or drain hot wallet
@@ -980,7 +958,7 @@ async function runWave1OrchestratorSuite(): Promise<void> {
         );
 
         completeMainnetPreFlight(engine, mainAddr, coldAddr);
-        assert.equal(engine.setMode('mainnet').ok, true);
+        assert.equal(engine.getState().mode, 'mainnet');
 
         // Sync real on-chain immutable pool params (7.5 ML/block, 8.2%, altColdAddr)
         const syncRes = await engine.syncLiveMainnetFromWalletRpc(true);
@@ -1074,55 +1052,47 @@ async function runWave1OrchestratorSuite(): Promise<void> {
     }
 
     // -------------------------------------------------------------------------
-    // SUITE 6: P1-11 Hardened Windows PowerShell Watchdog & Auto-Updater Artifacts
+    // SUITE 6: P1-11 Hardened Windows PowerShell Watchdog Artifact
     // -------------------------------------------------------------------------
     {
       const artifacts = generateWindows11Artifacts({
         autoResumeAfterReboot: true,
         keepPcAwakeWhileStaking: true,
-        expressVpnDropGuard: true,
         nodeRpcBind: '127.0.0.1:3030',
         walletRpcBind: '127.0.0.1:3034',
       });
       const watchdog = artifacts.find((a) => a.filename === 'ml-poolops-watchdog.ps1')?.content || '';
-      const updater = artifacts.find((a) => a.filename === 'ml-poolops-autoupdater.ps1')?.content || '';
       assert.ok(watchdog.length > 500, 'Watchdog script missing');
-      assert.ok(updater.length > 500, 'Auto-updater script missing');
 
-      for (const [name, script] of [
-        ['watchdog', watchdog],
-        ['updater', updater],
-      ] as const) {
-        assert.ok(
-          script.includes("'^v\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?$'"),
-          `${name} must validate semver tag format`
-        );
-        assert.ok(
-          script.includes('Assert-AllowedGitHubReleaseUrl'),
-          `${name} must pin GitHub HTTPS release download URLs`
-        );
-        assert.ok(
-          script.includes("'^https://github\\.com/mintlayer/mintlayer-core/releases/download/'"),
-          `${name} must allowlist github.com/mintlayer/mintlayer-core/releases/download/`
-        );
-        assert.ok(
-          script.includes('Resolve-ExpectedSha256') && script.includes("^[a-f0-9]{64}$"),
-          `${name} must anchor SHA-256 regex with exact filename matching`
-        );
-        assert.ok(
-          script.includes('Assert-SafeZipArchive') &&
-            script.includes('[System.IO.Compression.ZipFile]::OpenRead'),
-          `${name} must check archive entries for Zip-Slip before Expand-Archive`
-        );
-        assert.ok(
-          script.includes('"method":"staking_stop"') && script.includes('taskkill.exe /PID'),
-          `${name} must quiesce staking via RPC and attempt graceful console stop before Force`
-        );
-        assert.ok(
-          !script.includes('CloseMainWindow()'),
-          `${name} must not rely on CloseMainWindow() for console daemons`
-        );
-      }
+      assert.ok(
+        watchdog.includes("'^v\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?$'"),
+        'watchdog must validate semver tag format'
+      );
+      assert.ok(
+        watchdog.includes('Assert-AllowedGitHubReleaseUrl'),
+        'watchdog must pin GitHub HTTPS release download URLs'
+      );
+      assert.ok(
+        watchdog.includes("'^https://github\\.com/mintlayer/mintlayer-core/releases/download/'"),
+        'watchdog must allowlist github.com/mintlayer/mintlayer-core/releases/download/'
+      );
+      assert.ok(
+        watchdog.includes('Resolve-ExpectedSha256') && watchdog.includes("^[a-f0-9]{64}$"),
+        'watchdog must anchor SHA-256 regex with exact filename matching'
+      );
+      assert.ok(
+        watchdog.includes('Assert-SafeZipArchive') &&
+          watchdog.includes('[System.IO.Compression.ZipFile]::OpenRead'),
+        'watchdog must check archive entries for Zip-Slip before Expand-Archive'
+      );
+      assert.ok(
+        watchdog.includes('"method":"staking_stop"') && watchdog.includes('taskkill.exe /PID'),
+        'watchdog must quiesce staking via RPC and attempt graceful console stop before Force'
+      );
+      assert.ok(
+        !watchdog.includes('CloseMainWindow()'),
+        'watchdog must not rely on CloseMainWindow() for console daemons'
+      );
 
       assert.ok(
         watchdog.includes('Get-ChildItem -Path $resolvedDir -Recurse -Filter "node-daemon.exe"'),
@@ -1145,7 +1115,7 @@ async function runWave1OrchestratorSuite(): Promise<void> {
       );
 
       results.push({
-        suite: 'P1-11 Hardened Windows 11 Watchdog & Auto-Updater PowerShell Scripts',
+        suite: 'P1-11 Hardened Windows 11 Watchdog PowerShell Script',
         detail:
           'Verified semver guard, GitHub HTTPS URL allowlist, anchored SHA-256 matching, Zip-Slip check, RPC quiesce + graceful shutdown, recursive bin lookup, port reuse, liveness loop, and Private,Domain firewall scope.',
       });

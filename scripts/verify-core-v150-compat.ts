@@ -6,10 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { generateDeterministicMintlayerAddress } from '../src/shared/bech32.ts';
-import { HOVER_HELP_CATALOG } from '../src/lib/hoverHelpData.ts';
-import { NOVICE_GLOSSARY } from '../src/components/NoviceTerm.tsx';
 import { PoolOpsCompanionService } from '../src/server/companionInterop.ts';
-import { ComponentUpdateRegistry } from '../src/server/componentUpdateRegistry.ts';
 import {
   classifyReleaseNotes,
   ConfigUpdateEngine,
@@ -250,50 +247,42 @@ async function runCoreV150CompatAudit(): Promise<void> {
     }
 
     // -------------------------------------------------------------------------
-    // SUITE 2: IBD-Safe Shutdown, Update Deferral & Windows PowerShell AST Check
+    // SUITE 2: IBD-Safe Shutdown & Windows PowerShell AST Check
     // -------------------------------------------------------------------------
     {
       const artifacts = generateWindows11Artifacts({
         autoResumeAfterReboot: true,
         keepPcAwakeWhileStaking: true,
-        expressVpnDropGuard: true,
         nodeRpcBind: '127.0.0.1:3030',
         walletRpcBind: '127.0.0.1:3034',
       });
       const watchdog = artifacts.find((a) => a.filename === 'ml-poolops-watchdog.ps1')?.content || '';
-      const updater =
-        artifacts.find((a) => a.filename === 'ml-poolops-autoupdater.ps1')?.content || '';
-      assert.ok(watchdog.length > 1000 && updater.length > 1000);
+      assert.ok(watchdog.length > 1000);
 
-      for (const [label, script] of [
-        ['watchdog', watchdog],
-        ['autoupdater', updater],
-      ] as const) {
-        assert.ok(
-          script.includes('Test-NodeIsInInitialBlockDownload'),
-          `${label} must probe node IBD status before shutdown`
-        );
-        assert.ok(
-          script.includes('REFUSING Stop-Process -Force') && script.includes('$nodeWaitSec = if ($inIbd -eq $true) { 180 } else { 30 }'),
-          `${label} must extend wait to 180s and refuse Stop-Process -Force on node-daemon during IBD`
-        );
-        assert.ok(
-          script.includes('Resolve-ExpectedSha256FromText') &&
-            script.includes('$release.body') &&
-            script.includes('Resolve-GitHubAssetSha256Digest') &&
-            script.includes('$zipAsset.digest'),
-          `${label} must parse SHA-256 digests from GitHub release body and cross-check/fallback to assets[].digest`
-        );
-        assert.ok(
-          script.includes('Invoke-MintlayerJsonRpc') && script.includes('$statusCode -eq 429'),
-          `${label} must implement HTTP 429 retry/backoff for local RPC calls`
-        );
-        assert.equal(
-          /node-gui\.exe/i.test(script),
-          false,
-          `${label} must NEVER require or check for removed node-gui.exe`
-        );
-      }
+      assert.ok(
+        watchdog.includes('Test-NodeIsInInitialBlockDownload'),
+        'watchdog must probe node IBD status before shutdown'
+      );
+      assert.ok(
+        watchdog.includes('REFUSING Stop-Process -Force') && watchdog.includes('$nodeWaitSec = if ($inIbd -eq $true) { 180 } else { 30 }'),
+        'watchdog must extend wait to 180s and refuse Stop-Process -Force on node-daemon during IBD'
+      );
+      assert.ok(
+        watchdog.includes('Resolve-ExpectedSha256FromText') &&
+          watchdog.includes('$release.body') &&
+          watchdog.includes('Resolve-GitHubAssetSha256Digest') &&
+          watchdog.includes('$zipAsset.digest'),
+        'watchdog must parse SHA-256 digests from GitHub release body and cross-check/fallback to assets[].digest'
+      );
+      assert.ok(
+        watchdog.includes('Invoke-MintlayerJsonRpc') && watchdog.includes('$statusCode -eq 429'),
+        'watchdog must implement HTTP 429 retry/backoff for local RPC calls'
+      );
+      assert.equal(
+        /node-gui\.exe/i.test(watchdog),
+        false,
+        'watchdog must NEVER require or check for removed node-gui.exe'
+      );
 
       assert.ok(
         watchdog.includes('Test-NodeDaemonSupportsSafeIbdFlag') &&
@@ -304,14 +293,9 @@ async function runCoreV150CompatAudit(): Promise<void> {
         watchdog.includes('Assert-MatchedCoreDaemonVersions'),
         'watchdog must verify node-daemon and wallet-rpc-daemon do not straddle <1.5.0 / >=1.5.0'
       );
-      assert.ok(
-        updater.includes('Deferring Mintlayer Core update') &&
-          updater.includes('Coupled Upgrade Verification'),
-        'autoupdater must defer swaps during IBD and verify both daemons before stopping running processes'
-      );
 
-      // On Windows, verify both generated PowerShell scripts parse with 0 AST syntax errors
-      // AND run Resolve-ExpectedSha256FromText directly against the real v1.5.0 GitHub release body!
+      // On Windows, verify generated PowerShell watchdog parses with 0 AST syntax errors
+      // AND run Resolve-ExpectedSha256FromText directly against the real v1.5.0/v1.5.1 GitHub release bodies!
       if (process.platform === 'win32') {
         const psExe = path.win32.join(
           process.env.SystemRoot || 'C:\\Windows',
@@ -321,30 +305,26 @@ async function runCoreV150CompatAudit(): Promise<void> {
           'powershell.exe'
         );
         const watchdogPath = path.join(tempRoot, 'ml-poolops-watchdog.ps1');
-        const updaterPath = path.join(tempRoot, 'ml-poolops-autoupdater.ps1');
         const bodyPath = path.join(tempRoot, 'v150-release-body.txt');
         fs.writeFileSync(watchdogPath, watchdog, 'utf8');
-        fs.writeFileSync(updaterPath, updater, 'utf8');
         fs.writeFileSync(bodyPath, REAL_V150_RELEASE_BODY, 'utf8');
 
-        for (const scriptPath of [watchdogPath, updaterPath]) {
-          const parseOut = execFileSync(
-            psExe,
-            [
-              '-NoProfile',
-              '-NonInteractive',
-              '-Command',
-              `$tokens=$null; $errs=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('${scriptPath.replace(/'/g, "''")}', [ref]$tokens, [ref]$errs); if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 } else { Write-Output 'PS_AST_OK' }`,
-            ],
-            { encoding: 'utf8', timeout: 30_000, windowsHide: true }
-          ).trim();
-          assert.equal(parseOut, 'PS_AST_OK', `PowerShell AST parse failed for ${scriptPath}`);
-        }
+        const parseOut = execFileSync(
+          psExe,
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            `$tokens=$null; $errs=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('${watchdogPath.replace(/'/g, "''")}', [ref]$tokens, [ref]$errs); if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 } else { Write-Output 'PS_AST_OK' }`,
+          ],
+          { encoding: 'utf8', timeout: 30_000, windowsHide: true }
+        ).trim();
+        assert.equal(parseOut, 'PS_AST_OK', `PowerShell AST parse failed for ${watchdogPath}`);
 
-        const fnMatch = updater.match(/function Resolve-ExpectedSha256FromText[\s\S]*?\n\}/);
-        assert.ok(fnMatch, 'Resolve-ExpectedSha256FromText function missing from updater');
-        const digestFnMatch = updater.match(/function Resolve-GitHubAssetSha256Digest[\s\S]*?\n\}/);
-        assert.ok(digestFnMatch, 'Resolve-GitHubAssetSha256Digest function missing from updater');
+        const fnMatch = watchdog.match(/function Resolve-ExpectedSha256FromText[\s\S]*?\n\}/);
+        assert.ok(fnMatch, 'Resolve-ExpectedSha256FromText function missing from watchdog');
+        const digestFnMatch = watchdog.match(/function Resolve-GitHubAssetSha256Digest[\s\S]*?\n\}/);
+        assert.ok(digestFnMatch, 'Resolve-GitHubAssetSha256Digest function missing from watchdog');
         const bodyV151Path = path.join(tempRoot, 'v151-release-body.txt');
         fs.writeFileSync(bodyV151Path, REAL_V151_BOILERPLATE_RELEASE_BODY, 'utf8');
         const psHarnessPath = path.join(tempRoot, 'test-sha256-parser.ps1');
@@ -365,16 +345,10 @@ async function runCoreV150CompatAudit(): Promise<void> {
         );
       }
 
-      const reg = new ComponentUpdateRegistry('v1.4.5', 'v1.5.0');
-      const ibdDecision = reg.evaluateSafeWindow(0, true);
-      assert.equal(ibdDecision.safeToProceed, false);
-      assert.equal(ibdDecision.reason, 'node_ibd_active');
-      assert.equal(reg.evaluateSafeWindow(0, false).safeToProceed, true);
-
       results.push({
-        suite: 'V150-2 IBD-Safe Shutdown, Update Deferral & PowerShell AST Verification',
+        suite: 'V150-2 IBD-Safe Shutdown & PowerShell AST Verification',
         detail:
-          'Verified 0 PowerShell AST errors, 180s IBD wait with no Stop-Process -Force during IBD, IBD update deferral, and live PS SHA-256 extraction.',
+          'Verified 0 PowerShell AST errors, 180s IBD wait with no Stop-Process -Force during IBD, and live PS SHA-256 extraction.',
       });
     }
 
@@ -580,15 +554,14 @@ async function runCoreV150CompatAudit(): Promise<void> {
       try {
         engine.configUpdateEngine.setDetectedDaemonVersions('v1.4.5', 'v1.5.0');
         const stSkew = engine.getState();
-        const binCheck = stSkew.preFlightChecks.find((c) => c.id === 'bin-sha256');
-        assert.equal(binCheck?.status, 'fail', 'Cross-v1.5.0 daemon skew must fail bin-sha256 pre-flight');
+        const compatCheck = stSkew.preFlightChecks.find((c) => c.id === 'core-compat');
+        assert.equal(compatCheck?.status, 'fail', 'Cross-v1.5.0 daemon skew must fail core-compat pre-flight');
         assert.ok(
           stSkew.dashboardTelemetry.anomalies.some(
             (a) => a.id === 'daemon-version-skew' && a.severity === 'critical'
           ),
           'Cross-v1.5.0 daemon skew must emit critical dashboard anomaly'
         );
-        assert.equal(stSkew.fullStackUpdater.hudBadgeState, 'action_needed_hard_fork');
 
         // Verify companion /api/poolops/v1/health exposes core_upgrade & is_initial_block_download cleanly
         const companion = new PoolOpsCompanionService(engine, 39991);
@@ -1036,30 +1009,6 @@ async function runCoreV150CompatAudit(): Promise<void> {
         'BABBAGE_TESTNET_DATADIR_NOTE must document v1.5.1 Babbage genesis refresh'
       );
 
-      const userGuideSrc = fs.readFileSync(
-        path.join(repoRoot, 'src', 'components', 'UserGuide.tsx'),
-        'utf8'
-      );
-      assert.ok(
-        userGuideSrc.includes('Babbage') && userGuideSrc.includes('v1.5.1'),
-        'UserGuide must note v1.5.1 Babbage testnet fresh datadir'
-      );
-
-      // Recovery CLI sheet must use positional `wallet-cli mainnet` (never `--network mainnet`)
-      const vaultCryptoSrc = fs.readFileSync(
-        path.join(repoRoot, 'src', 'server', 'vaultCrypto.ts'),
-        'utf8'
-      );
-      assert.equal(
-        /wallet-cli\s+--network\s+mainnet/i.test(vaultCryptoSrc),
-        false,
-        'vaultCrypto.ts must not use invalid wallet-cli --network mainnet flag'
-      );
-      assert.ok(
-        vaultCryptoSrc.includes('wallet-cli mainnet --wallet-file recovered.dat'),
-        'vaultCrypto.ts must use valid positional wallet-cli mainnet --wallet-file recovered.dat syntax'
-      );
-
       results.push({
         suite: 'V150-6 config.toml [logging] Guard, RFC 3339 Timestamps & Babbage Testnet',
         detail:
@@ -1144,16 +1093,12 @@ async function runCoreV150CompatAudit(): Promise<void> {
           st160.configSync.coreUpdater.expectedSha256FromRelease,
           REAL_V150_SHA256
         );
-        assert.equal(st160.fullStackUpdater.coreBinaryUpdate.phase, 'unsupported_newer_core');
-        assert.equal(st160.fullStackUpdater.coreBinaryUpdate.hardForkPausedAutoSwap, true);
-        assert.equal(st160.fullStackUpdater.hudBadgeState, 'action_needed_hard_fork');
-        assert.ok(st160.fullStackUpdater.hudBadgeLabel.includes('Update ML-PoolOps First'));
 
-        const binPreFlight160 = st160.preFlightChecks.find((c) => c.id === 'bin-sha256');
+        const compatPreFlight160 = st160.preFlightChecks.find((c) => c.id === 'core-compat');
         assert.equal(
-          binPreFlight160?.status,
+          compatPreFlight160?.status,
           'fail',
-          'v1.6.0 unsupported_newer_core must fail bin-sha256 pre-flight check'
+          'v1.6.0 unsupported_newer_core must fail core-compat pre-flight check'
         );
         assert.ok(
           st160.dashboardTelemetry.anomalies.some((a) => a.id === 'core-compatibility-blocked'),
@@ -1196,9 +1141,9 @@ async function runCoreV150CompatAudit(): Promise<void> {
         assert.equal(stRc.configSync.coreUpdater.status, 'unsupported_newer_core');
         assert.equal(stRc.configSync.coreUpdater.coreCompatibility.status, 'prerelease_blocked');
         assert.equal(
-          stRc.preFlightChecks.find((c) => c.id === 'bin-sha256')?.status,
+          stRc.preFlightChecks.find((c) => c.id === 'core-compat')?.status,
           'fail',
-          'v1.5.1-rc1 prerelease_blocked must fail bin-sha256 pre-flight check'
+          'v1.5.1-rc1 prerelease_blocked must fail core-compat pre-flight check'
         );
         assert.ok(
           stRc.dashboardTelemetry.anomalies.some((a) => a.id === 'core-compatibility-blocked'),
@@ -1284,113 +1229,6 @@ async function runCoreV150CompatAudit(): Promise<void> {
       );
       assert.equal(buildPowerShellGetFileHashCommand('bad;calc.exe'), null);
 
-      // Mocked live GitHub release + 302 redirect to objects.githubusercontent.com SHA256SUMS.txt
-      const MOCK_APP_SHA256 = 'a'.repeat(64);
-      const mockFetchCalls: string[] = [];
-      let redirectToAttacker = false;
-      const mockFetch: typeof fetch = async (input) => {
-        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-        mockFetchCalls.push(url);
-        if (url === 'https://api.github.com/repos/TheFlyingHotDog/ml-poolops/releases/latest') {
-          return new Response(
-            JSON.stringify({
-              tag_name: 'v1.5.4',
-              name: 'ML-PoolOps v1.5.4',
-              body: 'Adds support for Mintlayer Core v1.6.x and improved compatibility checks.',
-              html_url: 'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.5.4',
-              published_at: '2026-12-12T00:00:00Z',
-              draft: false,
-              prerelease: false,
-              assets: [
-                {
-                  name: 'ML-PoolOps-Setup-1.5.4-x64.exe',
-                  browser_download_url:
-                    'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.5.4/ML-PoolOps-Setup-1.5.4-x64.exe',
-                },
-                {
-                  name: 'SHA256SUMS.txt',
-                  browser_download_url:
-                    'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.5.4/SHA256SUMS.txt',
-                },
-              ],
-            }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } }
-          );
-        }
-        if (url === 'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.5.4/SHA256SUMS.txt') {
-          return new Response(null, {
-            status: 302,
-            headers: {
-              Location: redirectToAttacker
-                ? 'https://attacker.example.com/SHA256SUMS.txt'
-                : 'https://objects.githubusercontent.com/ml-poolops/v1.5.4/SHA256SUMS.txt',
-            },
-          });
-        }
-        if (url === 'https://objects.githubusercontent.com/ml-poolops/v1.5.4/SHA256SUMS.txt') {
-          return new Response(`${MOCK_APP_SHA256}  ML-PoolOps-Setup-1.5.4-x64.exe\n`, {
-            status: 200,
-            headers: { 'Content-Type': 'text/plain' },
-          });
-        }
-        return new Response('Not Found', { status: 404 });
-      };
-
-      process.env.ML_POOLOPS_DATA_ROOT = path.join(tempRoot, 'orch-app-rel-root');
-      process.env.ML_POOLOPS_USER_DATA_DIR = path.join(tempRoot, 'orch-app-rel-root', 'user-data');
-      const origFetchS8 = globalThis.fetch;
-      globalThis.fetch = (async (input: RequestInfo | URL): Promise<Response> => {
-        const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-        throw new TypeError(`Offline guard in verify-core-v150-compat Suite 8 blocked external fetch: ${rawUrl}`);
-      }) as typeof fetch;
-      let appRelEngine: OrchestratorEngine | null = null;
-      try {
-        appRelEngine = new OrchestratorEngine();
-        await appRelEngine.fullStackUpdateEngine.checkAppGitHubReleases(true, {
-          fetchImpl: mockFetch,
-        });
-        const appSt = appRelEngine.fullStackUpdateEngine.getState();
-        assert.equal(appSt.appSelfUpdate.currentAppVersion, 'v1.5.3');
-        assert.equal(appSt.appSelfUpdate.latestAppVersion, 'v1.5.4');
-        assert.equal(appSt.appSelfUpdate.updateAvailable, true);
-        assert.equal(appSt.appSelfUpdate.status, 'update_available');
-        assert.equal(appSt.appSelfUpdate.releaseApiSource, 'github_live');
-        assert.equal(appSt.appSelfUpdate.deliveryMode, 'manual_github_verified');
-        assert.equal(appSt.appSelfUpdate.signatureVerified, false);
-        assert.equal(appSt.appSelfUpdate.sha256Verified, false);
-        assert.equal(appSt.appSelfUpdate.installerAssetName, 'ML-PoolOps-Setup-1.5.4-x64.exe');
-        assert.equal(appSt.appSelfUpdate.checksumAssetName, 'SHA256SUMS.txt');
-        assert.equal(appSt.appSelfUpdate.expectedInstallerSha256, MOCK_APP_SHA256);
-        assert.equal(appSt.appSelfUpdate.packageSha256, MOCK_APP_SHA256);
-        assert.equal(
-          appSt.appSelfUpdate.verifyHashCommand,
-          'Get-FileHash .\\ML-PoolOps-Setup-1.5.4-x64.exe -Algorithm SHA256'
-        );
-        assert.equal(
-          appSt.appSelfUpdate.releasePageUrl,
-          'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.5.4'
-        );
-        assert.equal(appSt.hudBadgeState, 'app_update_available');
-        assert.ok(
-          !mockFetchCalls.some((u) => u.endsWith('.exe')),
-          'App release checker must NEVER download unsigned .exe binaries'
-        );
-
-        // Verify unapproved redirect target on SHA256SUMS.txt is blocked
-        redirectToAttacker = true;
-        await appRelEngine.fullStackUpdateEngine.checkAppGitHubReleases(true, {
-          fetchImpl: mockFetch,
-        });
-        assert.equal(
-          appRelEngine.fullStackUpdateEngine.getState().appSelfUpdate.expectedInstallerSha256,
-          null,
-          'Redirect to non-allowlisted host for SHA256SUMS.txt must be blocked'
-        );
-      } finally {
-        appRelEngine?.dispose();
-        globalThis.fetch = origFetchS8;
-      }
-
       // Verify ZERO references to placeholder releases.mintlayer-poolops.org anywhere in src/, server.ts, or electron/
       const checkedFiles = [
         ...walkSourceFiles(path.join(repoRoot, 'src')),
@@ -1407,14 +1245,14 @@ async function runCoreV150CompatAudit(): Promise<void> {
       }
 
       results.push({
-        suite: 'V150-8 Live TheFlyingHotDog/ml-poolops GitHub Checker, SHA256SUMS & Zero Placeholder URLs',
+        suite: 'V150-8 App Release URLs, SHA256SUMS Helpers & Zero Placeholder URLs',
         detail:
-          'Verified v1.5.3 package version, allowlisted GitHub release + SHA256SUMS redirect fetch, Get-FileHash command, signatureVerified=false, hostile-redirect block, and zero releases.mintlayer-poolops.org references.',
+          'Verified v1.5.3 package version, allowlisted GitHub release/asset URLs, Get-FileHash command, and zero releases.mintlayer-poolops.org references.',
       });
     }
 
     // -------------------------------------------------------------------------
-    // SUITE 9: Mainnet Zero Fabricated SHA-256 / Authenticode & Live Drill Guards
+    // SUITE 9: Mainnet Zero Fabricated SHA-256 / Binary Status
     // -------------------------------------------------------------------------
     {
       const mainnetRoot = path.join(tempRoot, 'orch-mainnet-honest');
@@ -1425,105 +1263,42 @@ async function runCoreV150CompatAudit(): Promise<void> {
         const mainAddr = generateDeterministicMintlayerAddress('mtc', 'v145-honest-main');
         const coldAddr = generateDeterministicMintlayerAddress('mtc', 'v145-honest-cold');
         assert.equal(liveEngine.updateWalletAddresses(mainAddr, coldAddr).ok, true);
-        const pkg = liveEngine.vaultCrypto.revealBackupPayloadForUser();
-        liveEngine.markBackupExported();
-        const [idxA, idxB] = liveEngine.getState().vault.spotCheckIndices;
-        assert.equal(
-          liveEngine.verifyBackupSpotCheck(
-            pkg.words[idxA - 1],
-            pkg.words[idxB - 1],
-            pkg.checksumSha256.slice(0, 6)
-          ).verified,
-          true
-        );
-        assert.equal(liveEngine.setMode('mainnet').ok, true);
+        assert.equal(liveEngine.getState().mode, 'mainnet');
 
         const st = liveEngine.getState();
         assert.equal(
-          st.fullStackUpdater.appSelfUpdate.signatureVerified,
-          false,
-          'Mainnet unsigned build must never claim signatureVerified=true'
-        );
-        assert.equal(
-          st.fullStackUpdater.appSelfUpdate.sha256Verified,
-          false,
-          'Mainnet appSelfUpdate must never fabricate sha256Verified=true'
-        );
-        assert.equal(
-          st.fullStackUpdater.appSelfUpdate.packageSha256,
-          null,
-          'Mainnet appSelfUpdate must not fabricate a synthetic packageSha256'
-        );
-        assert.equal(
-          /Authenticode OK/i.test(st.fullStackUpdater.appSelfUpdate.statusMessage),
-          false,
-          'Mainnet appSelfUpdate statusMessage must never claim Authenticode OK'
-        );
-        assert.equal(
-          st.fullStackUpdater.coreBinaryUpdate.installedVersionVerifiedFromDisk,
+          st.configSync.coreUpdater.installedVersionVerifiedFromDisk,
           false,
           'Mainnet with empty bin dir must report installedVersionVerifiedFromDisk=false'
         );
         assert.equal(
-          st.fullStackUpdater.coreBinaryUpdate.sha256Verified,
+          st.configSync.coreUpdater.sha256Verified,
           false,
-          'Mainnet without disk SHA-256 verification must report coreBinaryUpdate.sha256Verified=false'
-        );
-        assert.equal(
-          st.fullStackUpdater.coreBinaryUpdate.stagedArchiveSha256,
-          null,
-          'Mainnet must not fabricate stagedArchiveSha256'
+          'Mainnet without disk SHA-256 verification must report coreUpdater.sha256Verified=false'
         );
         assert.equal(
           st.sharedNodeDaemon.binarySha256,
           '',
           'Mainnet sharedNodeDaemon.binarySha256 must never copy a synthetic StartupController hash'
         );
-
-        // Internal live-mode drill guards (even if called directly without server.ts middleware)
-        liveEngine.startupController.simulateHashMismatchAbort();
-        assert.notEqual(
-          liveEngine.startupController.getState().phase,
-          'aborted_hash_mismatch',
-          'StartupController.simulateHashMismatchAbort must be blocked in Live Mainnet'
-        );
-        liveEngine.fullStackUpdateEngine.triggerDrill('hard_fork_pause');
-        assert.notEqual(
-          liveEngine.fullStackUpdateEngine.getState().coreBinaryUpdate.phase,
-          'paused_hard_fork',
-          'FullStackUpdateEngine.triggerDrill(hard_fork_pause) must be blocked in Live Mainnet'
-        );
-        liveEngine.fullStackUpdateEngine.triggerDrill('staged_sha_mismatch');
-        assert.notEqual(
-          liveEngine.fullStackUpdateEngine.getState().coreBinaryUpdate.phase,
-          'rejected_sha256_mismatch',
-          'FullStackUpdateEngine.triggerDrill(staged_sha_mismatch) must be blocked in Live Mainnet'
-        );
-        liveEngine.configUpdateEngine.applyPendingCoreUpdate();
-        assert.notEqual(
-          liveEngine.configUpdateEngine.getState().coreUpdater.status,
-          'downloading_verifying',
-          'ConfigUpdateEngine.applyPendingCoreUpdate must be blocked in Live Mainnet'
-        );
       } finally {
         liveEngine.dispose();
       }
 
       results.push({
-        suite: 'V150-9 Mainnet Zero Fabricated SHA-256 / Authenticode & Internal Drill Guards',
+        suite: 'V150-9 Mainnet Zero Fabricated SHA-256 / Unverified Disk Version',
         detail:
-          'Confirmed Mainnet never fabricates synthetic SHA-256 hashes or Authenticode OK, and blocks direct drill methods in StartupController, FullStackUpdateEngine, and ConfigUpdateEngine.',
+          'Confirmed Mainnet never fabricates synthetic SHA-256 hashes or disk-verified binary flags.',
       });
     }
 
     // -------------------------------------------------------------------------
-    // SUITE 10: PowerShell Range Gate Execution, Offline Boot, swap.lock, UTF-8 Task XML & Honest Copy
+    // SUITE 10: PowerShell Range Gate Execution, Offline Boot, UTF-8 Task XML & Honest Copy
     // -------------------------------------------------------------------------
     {
       const artifacts = generateWindows11Artifacts({
         autoResumeAfterReboot: true,
         keepPcAwakeWhileStaking: true,
-        expressVpnDropGuard: true,
         nodeRpcBind: '127.0.0.1:3030',
         walletRpcBind: '127.0.0.1:3034',
         minSupportedCoreVersion: 'v1.5.0',
@@ -1531,7 +1306,6 @@ async function runCoreV150CompatAudit(): Promise<void> {
         supportedCoreRangeLabel: SUPPORTED_CORE_RANGE_LABEL,
       });
       const watchdog = artifacts.find((a) => a.filename === 'ml-poolops-watchdog.ps1')?.content || '';
-      const updater = artifacts.find((a) => a.filename === 'ml-poolops-autoupdater.ps1')?.content || '';
       const taskXml = artifacts.find((a) => a.filename === 'ml-poolops-task.xml')?.content || '';
 
       // Offline local-first watchdog boot check (Resolve-InstalledCoreBinaries before Install-VerifiedMintlayerBinaries)
@@ -1545,34 +1319,13 @@ async function runCoreV150CompatAudit(): Promise<void> {
         'Watchdog Resolve-MintlayerBinaries must boot local verified binaries BEFORE calling Install-VerifiedMintlayerBinaries'
       );
 
-      // Autoupdater auto-detects version (no hardcoded "v1.5.0"), gates range before download, coordinates swap.lock
-      assert.equal(
-        /\[string\]\$CurrentVersion\s*=\s*"v1\.5\.0"/i.test(updater),
-        false,
-        'ml-poolops-autoupdater.ps1 must NOT hardcode [string]$CurrentVersion = "v1.5.0"'
+      assert.ok(
+        watchdog.includes('updates\\swap.lock'),
+        'Watchdog must respect updates\\swap.lock'
       );
       assert.ok(
-        updater.includes('[string]$CurrentVersion = ""') &&
-          updater.includes('Resolve-InstalledCoreBinaries'),
-        'ml-poolops-autoupdater.ps1 must auto-detect installed Core version'
-      );
-      const rangeGateIdx = updater.indexOf('Test-CoreVersionSupportedRange $nextVer');
-      const downloadIdx = updater.indexOf('Invoke-WebRequest -Uri $zipAsset.browser_download_url');
-      assert.ok(
-        rangeGateIdx > 0 && downloadIdx > rangeGateIdx,
-        'ml-poolops-autoupdater.ps1 must enforce Test-CoreVersionSupportedRange BEFORE downloading'
-      );
-      assert.ok(
-        watchdog.includes('updates\\swap.lock') && updater.includes('updates\\swap.lock'),
-        'Both watchdog and autoupdater must coordinate via updates\\swap.lock'
-      );
-      assert.ok(
-        updater.includes('maintenance-window.json') && updater.includes('Test-WithinMaintenanceWindow'),
-        'ml-poolops-autoupdater.ps1 must honor maintenance-window.json'
-      );
-      assert.ok(
-        watchdog.includes('Sync-ActiveCoreBinaries') && updater.includes('Sync-ActiveCoreBinaries'),
-        'Both scripts must activate bin\\node-daemon.exe + bin\\wallet-rpc-daemon.exe matching installer.nsh firewall rule'
+        watchdog.includes('Sync-ActiveCoreBinaries'),
+        'Watchdog must activate bin\\node-daemon.exe + bin\\wallet-rpc-daemon.exe matching installer.nsh firewall rule'
       );
 
       // ml-poolops-task.xml must be valid UTF-8 XML with LogonTrigger + StartWhenAvailable
@@ -1598,47 +1351,42 @@ async function runCoreV150CompatAudit(): Promise<void> {
           'v1.0',
           'powershell.exe'
         );
-        for (const [label, script] of [
-          ['watchdog', watchdog],
-          ['autoupdater', updater],
-        ] as const) {
-          const rangeFnMatch = script.match(/function Test-CoreVersionSupportedRange[\s\S]*?\n\}/);
-          assert.ok(rangeFnMatch, `Test-CoreVersionSupportedRange missing in ${label}`);
-          const harnessPath = path.join(tempRoot, `test-range-${label}.ps1`);
-          fs.writeFileSync(
-            harnessPath,
-            `${rangeFnMatch[0]}
+        const rangeFnMatch = watchdog.match(/function Test-CoreVersionSupportedRange[\s\S]*?\n\}/);
+        assert.ok(rangeFnMatch, 'Test-CoreVersionSupportedRange missing in watchdog');
+        const harnessPath = path.join(tempRoot, 'test-range-watchdog.ps1');
+        fs.writeFileSync(
+          harnessPath,
+          `${rangeFnMatch[0]}
 $cases = @("v1.5.0", "v1.5.1", "v1.5.99", "v1.4.5", "v1.6.0", "v2.0.0", "v1.5.1-rc1", "1.5.1-beta.1")
 foreach ($c in $cases) {
   $res = Test-CoreVersionSupportedRange $c
   Write-Output "$c=$res"
 }
 `,
-            'utf8'
-          );
-          const outLines = execFileSync(
-            psExe,
-            ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', harnessPath],
-            { encoding: 'utf8', timeout: 30_000, windowsHide: true }
-          )
-            .trim()
-            .split(/\r?\n/)
-            .map((l) => l.trim());
-          assert.deepEqual(
-            outLines,
-            [
-              'v1.5.0=True',
-              'v1.5.1=True',
-              'v1.5.99=True',
-              'v1.4.5=False',
-              'v1.6.0=False',
-              'v2.0.0=False',
-              'v1.5.1-rc1=False',
-              '1.5.1-beta.1=False',
-            ],
-            `PowerShell Test-CoreVersionSupportedRange failed in ${label}`
-          );
-        }
+          'utf8'
+        );
+        const outLines = execFileSync(
+          psExe,
+          ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', harnessPath],
+          { encoding: 'utf8', timeout: 30_000, windowsHide: true }
+        )
+          .trim()
+          .split(/\r?\n/)
+          .map((l) => l.trim());
+        assert.deepEqual(
+          outLines,
+          [
+            'v1.5.0=True',
+            'v1.5.1=True',
+            'v1.5.99=True',
+            'v1.4.5=False',
+            'v1.6.0=False',
+            'v2.0.0=False',
+            'v1.5.1-rc1=False',
+            '1.5.1-beta.1=False',
+          ],
+          'PowerShell Test-CoreVersionSupportedRange failed in watchdog'
+        );
 
         const xmlPath = path.join(tempRoot, 'ml-poolops-task.xml');
         fs.writeFileSync(xmlPath, taskXml, 'utf8');
@@ -1654,21 +1402,6 @@ foreach ($c in $cases) {
         ).trim();
         assert.equal(xmlCheck, 'XML_OK', 'ml-poolops-task.xml failed strict UTF-8 XML parse');
       }
-
-      // Honest UI copy, Electron tray label, package.json & README.md assertions
-      const hoverHelpSrc = fs.readFileSync(
-        path.join(repoRoot, 'src', 'lib', 'hoverHelpData.ts'),
-        'utf8'
-      );
-      assert.equal(
-        /hard-fork updates apply immediately/i.test(hoverHelpSrc),
-        false,
-        'hoverHelpData.ts must NOT claim hard-fork updates apply immediately'
-      );
-      assert.ok(
-        hoverHelpSrc.includes('TheFlyingHotDog/ml-poolops'),
-        'hoverHelpData.ts must reference TheFlyingHotDog/ml-poolops releases'
-      );
 
       const readmeSrc = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
       assert.ok(readmeSrc.includes('ML-PoolOps-Setup-1.5.3-x64.exe'), 'README.md must reference v1.5.3 installer');
@@ -1698,27 +1431,23 @@ foreach ($c in $cases) {
       };
       assert.equal(pkgJson.version, '1.5.3', 'package.json version must be 1.5.3');
 
-      // Verify every data-help="..." and <NoviceTerm termKey="..."> across src/ resolves cleanly
-      const helpKeys = new Set(Object.keys(HOVER_HELP_CATALOG));
-      const glossaryKeys = new Set(Object.keys(NOVICE_GLOSSARY));
+      // Verify redundant parallel help attributes/components are removed and no HTTP 409 jargon appears in UI
       const uiSrcFiles = [
         path.join(repoRoot, 'src', 'App.tsx'),
         ...walkSourceFiles(path.join(repoRoot, 'src', 'components')),
       ];
       for (const file of uiSrcFiles) {
         const text = fs.readFileSync(file, 'utf8');
-        for (const m of text.matchAll(/data-help="([a-z0-9_]+)"/g)) {
-          assert.ok(
-            helpKeys.has(m[1]),
-            `Missing HOVER_HELP_CATALOG key "${m[1]}" referenced in ${path.relative(repoRoot, file)}`
-          );
-        }
-        for (const m of text.matchAll(/<NoviceTerm\b[^>]*\btermKey="([a-z0-9_]+)"/g)) {
-          assert.ok(
-            glossaryKeys.has(m[1]),
-            `Missing NOVICE_GLOSSARY key "${m[1]}" referenced in ${path.relative(repoRoot, file)}`
-          );
-        }
+        assert.equal(
+          /data-help="/.test(text),
+          false,
+          `Removed parallel HoverHelp attribute data-help="..." must not remain in ${path.relative(repoRoot, file)}`
+        );
+        assert.equal(
+          /<NoviceTerm\b/.test(text),
+          false,
+          `Removed parallel NoviceTerm component must not remain in ${path.relative(repoRoot, file)}`
+        );
         assert.equal(
           /HTTP 409/i.test(text),
           false,
@@ -1726,60 +1455,19 @@ foreach ($c in $cases) {
         );
       }
 
-      const userGuideCheckSrc = fs.readFileSync(
-        path.join(repoRoot, 'src', 'components', 'UserGuide.tsx'),
-        'utf8'
-      );
-      for (const stale of ['Full-Stack Update Engine', 'Check & Apply Updates Now', 'Re-Detect Local Daemons']) {
-        assert.equal(
-          userGuideCheckSrc.includes(stale),
-          false,
-          `UserGuide.tsx must not contain stale pre-1.4.5 label "${stale}"`
-        );
-      }
-
       results.push({
-        suite: 'V150-10 PowerShell Range Execution, Offline Boot, swap.lock, UTF-8 Task XML & Honest Copy',
+        suite: 'V150-10 PowerShell Range Execution, Offline Boot, UTF-8 Task XML & Honest Copy',
         detail:
-          'Verified live PowerShell Test-CoreVersionSupportedRange (8 cases), local-first watchdog boot, autoupdater auto-detection & swap.lock, valid UTF-8 LogonTrigger XML, 100% valid data-help/NoviceTerm keys, and honest v1.5.3 UI/README copy.',
+          'Verified live PowerShell Test-CoreVersionSupportedRange (8 cases), local-first watchdog boot, valid UTF-8 LogonTrigger XML, removed parallel help attributes, and honest v1.5.3 UI/README copy.',
       });
     }
 
     // -------------------------------------------------------------------------
-    // SUITE 11: Final-Audit (#24) Regressions — Banner Precedence, Mainnet Startup Honesty,
-    //           Stale Hard-Fork Clear, PS PID/Finally/Flat-Bin Safety & App Version Forwarding
+    // SUITE 11: Final-Audit (#24) Regressions — Offline Mainnet Startup Honesty,
+    //           Release Evaluation, & App Version Forwarding
     // -------------------------------------------------------------------------
     {
-      // 11a. #24 item #1: App.tsx banner precedence & FullStackUpdateCard.tsx no duplicate Hard-Fork box
-      const appSrc = fs.readFileSync(path.join(repoRoot, 'src', 'App.tsx'), 'utf8');
-      const unsupIdx = appSrc.indexOf('const showUnsupportedCoreBanner');
-      const hfIdx = appSrc.indexOf('const showHardForkBanner');
-      assert.ok(
-        unsupIdx > 0 && hfIdx > unsupIdx,
-        'App.tsx must evaluate showUnsupportedCoreBanner BEFORE showHardForkBanner'
-      );
-      assert.ok(
-        /const showHardForkBanner\s*=\s*!showUnsupportedCoreBanner\s*&&/.test(appSrc),
-        'App.tsx must gate showHardForkBanner with !showUnsupportedCoreBanner'
-      );
-
-      const fullCardSrc = fs.readFileSync(
-        path.join(repoRoot, 'src', 'components', 'FullStackUpdateCard.tsx'),
-        'utf8'
-      );
-      assert.ok(
-        /\{!isUnsupportedCore\s*&&\s*core\.hardForkPausedAutoSwap/.test(fullCardSrc),
-        'FullStackUpdateCard.tsx must gate Hard-Fork notice block with !isUnsupportedCore'
-      );
-
-      // 11b. #24 item #5: Fresh Simulation launch never shows red Rejected or green idle pipeline
-      assert.ok(
-        fullCardSrc.includes("core.phase === 'rejected_sha256_mismatch'") &&
-          fullCardSrc.includes("core.phase !== 'idle_up_to_date' || core.lastSwapAt !== null"),
-        'FullStackUpdateCard.tsx must gate red Rejected to rejected_sha256_mismatch and idle green pipeline to lastSwapAt !== null'
-      );
-
-      // 11c. #24 item #2: Live Mainnet StartupController offline daemons must NOT show Staking
+      // 11a. Live Mainnet StartupController offline daemons must NOT show Staking
       const startupOfflineRoot = path.join(tempRoot, 'orch-mainnet-startup-offline');
       process.env.ML_POOLOPS_DATA_ROOT = startupOfflineRoot;
       process.env.ML_POOLOPS_USER_DATA_DIR = path.join(startupOfflineRoot, 'user-data');
@@ -1788,18 +1476,7 @@ foreach ($c in $cases) {
         const mAddr = generateDeterministicMintlayerAddress('mtc', 'v145-offline-main');
         const cAddr = generateDeterministicMintlayerAddress('mtc', 'v145-offline-cold');
         assert.equal(offlineEngine.updateWalletAddresses(mAddr, cAddr).ok, true);
-        const pkg = offlineEngine.vaultCrypto.revealBackupPayloadForUser();
-        offlineEngine.markBackupExported();
-        const [iA, iB] = offlineEngine.getState().vault.spotCheckIndices;
-        assert.equal(
-          offlineEngine.verifyBackupSpotCheck(
-            pkg.words[iA - 1],
-            pkg.words[iB - 1],
-            pkg.checksumSha256.slice(0, 6)
-          ).verified,
-          true
-        );
-        assert.equal(offlineEngine.setMode('mainnet').ok, true);
+        assert.equal(offlineEngine.getState().mode, 'mainnet');
         const stOff = offlineEngine.getState().startupController;
         assert.equal(
           stOff.nodePhase.running,
@@ -1824,32 +1501,13 @@ foreach ($c in $cases) {
       } finally {
         offlineEngine.dispose();
       }
-      const startupCardSrc = fs.readFileSync(
-        path.join(repoRoot, 'src', 'components', 'StartupControllerCard.tsx'),
-        'utf8'
-      );
-      assert.ok(
-        startupCardSrc.includes('Daemons Offline'),
-        'StartupControllerCard.tsx must render truthful Daemons Offline status on Mainnet'
-      );
 
-      // 11d. #24 item #3: Stale hardForkPausedAutoSwap & hardForkInstructions clear when returning to up_to_date / routine_available
+      // 11b. Core release SHA-256 verification & boilerplate filtering in ConfigUpdateEngine
       const clearRoot = path.join(tempRoot, 'orch-hf-clear');
       process.env.ML_POOLOPS_DATA_ROOT = clearRoot;
       process.env.ML_POOLOPS_USER_DATA_DIR = path.join(clearRoot, 'user-data');
       const clearEngine = new OrchestratorEngine();
       try {
-        clearEngine.configUpdateEngine.applyEvaluatedCoreRelease({
-          tag_name: 'v1.6.0',
-          name: 'Mintlayer Core v1.6.0',
-          body: 'Breaking minor release',
-          html_url: 'https://github.com/mintlayer/mintlayer-core/releases/tag/v1.6.0',
-          assets: [{ name: 'Mintlayer_Node_win_1.6.0.zip' }],
-        });
-        assert.equal(clearEngine.getState().fullStackUpdater.coreBinaryUpdate.hardForkPausedAutoSwap, true);
-        assert.ok(clearEngine.getState().fullStackUpdater.coreBinaryUpdate.hardForkInstructions.length > 0);
-
-        // Return to up_to_date (v1.5.1 default baseline) with real GitHub boilerplate body + matching digest
         clearEngine.configUpdateEngine.applyEvaluatedCoreRelease({
           tag_name: 'v1.5.1',
           name: 'Release v1.5.1',
@@ -1862,11 +1520,6 @@ foreach ($c in $cases) {
             },
           ],
         });
-        const clearedUpToDate = clearEngine.getState().fullStackUpdater;
-        assert.equal(clearedUpToDate.coreBinaryUpdate.phase, 'idle_up_to_date');
-        assert.equal(clearedUpToDate.coreBinaryUpdate.hardForkPausedAutoSwap, false);
-        assert.equal(clearedUpToDate.coreBinaryUpdate.hardForkInstructions.length, 0);
-        assert.equal(clearedUpToDate.hudBadgeState, 'up_to_date');
         assert.equal(
           clearEngine.getState().configSync.coreUpdater.expectedSha256FromRelease,
           REAL_V151_SHA256
@@ -1892,15 +1545,6 @@ foreach ($c in $cases) {
         );
         assert.equal(clearEngine.getState().configSync.coreUpdater.sha256Verified, false);
 
-        // Trigger v1.6.0 again, then return to routine_available (v1.5.2) with digest-only fallback
-        clearEngine.configUpdateEngine.applyEvaluatedCoreRelease({
-          tag_name: 'v1.6.0',
-          name: 'Mintlayer Core v1.6.0',
-          body: 'Breaking minor release',
-          html_url: 'https://github.com/mintlayer/mintlayer-core/releases/tag/v1.6.0',
-          assets: [{ name: 'Mintlayer_Node_win_1.6.0.zip' }],
-        });
-        assert.equal(clearEngine.getState().fullStackUpdater.coreBinaryUpdate.hardForkPausedAutoSwap, true);
         clearEngine.configUpdateEngine.applyEvaluatedCoreRelease({
           tag_name: 'v1.5.2',
           name: 'Mintlayer Core v1.5.2',
@@ -1908,18 +1552,13 @@ foreach ($c in $cases) {
           html_url: 'https://github.com/mintlayer/mintlayer-core/releases/tag/v1.5.2',
           assets: [{ name: 'Mintlayer_Node_win_1.5.2.zip', digest: `sha256:${'a'.repeat(64)}` }],
         });
-        const clearedRoutine = clearEngine.getState().fullStackUpdater;
         assert.equal(clearEngine.getState().configSync.coreUpdater.status, 'routine_available');
         assert.equal(
           clearEngine.getState().configSync.coreUpdater.expectedSha256FromRelease,
           'a'.repeat(64),
           'assets[].digest must act as SHA-256 fallback when release body lacks File Hashes'
         );
-        assert.equal(clearedRoutine.coreBinaryUpdate.phase, 'idle_up_to_date');
-        assert.equal(clearedRoutine.coreBinaryUpdate.hardForkPausedAutoSwap, false);
-        assert.equal(clearedRoutine.coreBinaryUpdate.hardForkInstructions.length, 0);
 
-        // Verify v1.5.0 installed -> v1.5.1 available resolves as routine_available with non-boilerplate summary
         clearEngine.configUpdateEngine.setDetectedDaemonVersions('v1.5.0', 'v1.5.0');
         clearEngine.configUpdateEngine.applyEvaluatedCoreRelease({
           tag_name: 'v1.5.1',
@@ -1940,40 +1579,7 @@ foreach ($c in $cases) {
         clearEngine.dispose();
       }
 
-      // 11e. #24 item #4: PowerShell autoupdater PID CommandLine verify, finally respawn, and flat-bin backup
-      const psArtifacts = generateWindows11Artifacts({
-        autoResumeAfterReboot: true,
-        keepPcAwakeWhileStaking: true,
-        expressVpnDropGuard: true,
-        nodeRpcBind: '127.0.0.1:3030',
-        walletRpcBind: '127.0.0.1:3034',
-      });
-      const psUpdater =
-        psArtifacts.find((a) => a.filename === 'ml-poolops-autoupdater.ps1')?.content || '';
-      assert.ok(
-        psUpdater.includes('$wdPid -gt 0 -and $wdPid -ne $PID') &&
-          psUpdater.includes("'^(powershell|pwsh)$'") &&
-          psUpdater.includes('Win32_Process') &&
-          psUpdater.includes("'*ml-poolops-watchdog.ps1*'"),
-        'autoupdater must verify watchdog PID != $PID, grouped ^(powershell|pwsh)$, and Win32_Process CommandLine'
-      );
-      const finallyIdx = psUpdater.indexOf('} finally {');
-      assert.ok(finallyIdx > 0, 'autoupdater swap try/finally block missing');
-      const finallyBlock = psUpdater.slice(finallyIdx);
-      const unlockIdx = finallyBlock.indexOf('Remove-Item -Force $SwapLockPath');
-      const respawnIdx = finallyBlock.indexOf('if ($hadResidentWatchdog');
-      assert.ok(
-        unlockIdx > 0 && respawnIdx > unlockIdx,
-        'autoupdater must respawn killed resident watchdog inside finally AFTER removing $SwapLockPath'
-      );
-      const flatBackupIdx = psUpdater.indexOf("$prevBinDir.TrimEnd('\\') -ieq $BinRoot.TrimEnd('\\')");
-      const syncActiveIdx = psUpdater.indexOf('Sync-ActiveCoreBinaries -Version $nextVer');
-      assert.ok(
-        flatBackupIdx > 0 && syncActiveIdx > flatBackupIdx,
-        'autoupdater must back up flat bin\\*.exe into bin\\$activeCurrentVer\\ BEFORE Sync-ActiveCoreBinaries'
-      );
-
-      // 11f. #24 item #6: ML_POOLOPS_APP_VERSION forwarding & PcVpnProtection.tsx logon trigger wording
+      // 11c. ML_POOLOPS_APP_VERSION forwarding & SystemSettings sign-in wording
       const prevAppVerEnv = process.env.ML_POOLOPS_APP_VERSION;
       try {
         process.env.ML_POOLOPS_APP_VERSION = '1.9.9';
@@ -1991,24 +1597,24 @@ foreach ($c in $cases) {
         mainTsSrc.includes('ML_POOLOPS_APP_VERSION: app.getVersion()'),
         'electron/main.ts must forward ML_POOLOPS_APP_VERSION: app.getVersion() into embedded server env'
       );
-      const pcVpnSrc = fs.readFileSync(
-        path.join(repoRoot, 'src', 'components', 'PcVpnProtection.tsx'),
+      const sysSettingsSrc = fs.readFileSync(
+        path.join(repoRoot, 'src', 'components', 'SystemSettings.tsx'),
         'utf8'
       );
       assert.equal(
-        /Task Scheduler boot trigger/i.test(pcVpnSrc),
+        /Task Scheduler boot trigger/i.test(sysSettingsSrc),
         false,
-        'PcVpnProtection.tsx must not say Task Scheduler boot trigger (uses LogonTrigger)'
+        'SystemSettings.tsx must not say Task Scheduler boot trigger (uses LogonTrigger)'
       );
       assert.ok(
-        /logon trigger/i.test(pcVpnSrc) && /sign-in/i.test(pcVpnSrc),
-        'PcVpnProtection.tsx must describe Windows 11 sign-in / logon trigger accurately'
+        /Windows Sign-In/i.test(sysSettingsSrc),
+        'SystemSettings.tsx must describe Windows Sign-In / logon trigger accurately'
       );
 
       results.push({
-        suite: 'V150-11 Final-Audit (#24) Regressions (Banner Precedence, Offline Mainnet Honesty, HF Clear, PS Safety & App Version)',
+        suite: 'V150-11 Final-Audit Regressions (Offline Mainnet Honesty, Release Evaluation & App Version)',
         detail:
-          'Verified banner precedence, Mainnet offline StartupController honesty, stale hard-fork flag clearing, PS PID/finally/flat-bin backup safety, neutral Simulation SHA-256 idle state, and ML_POOLOPS_APP_VERSION forwarding.',
+          'Verified Mainnet offline StartupController honesty, SHA-256 digest mismatch fail-closed + boilerplate filtering, and ML_POOLOPS_APP_VERSION forwarding.',
       });
     }
 

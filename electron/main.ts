@@ -29,8 +29,6 @@ import type {
   DesktopPowerEventPayload,
   DesktopPowerEventType,
   HostPowerSource,
-  HudSecurityConfig,
-  HudSecurityRuntimeStatus,
   SafeShutdownResult,
   ShutdownMode,
 } from '../src/shared/types';
@@ -47,7 +45,7 @@ import { fileURLToPath } from 'url';
  *
  * Responsibilities:
  *  - Single-instance lock so Start menu / Desktop / tray launches focus the active orchestrator window
- *  - Isolates all personal wallet data, DPAPI/AES-256-GCM .mlvault storage, Pool & Wallet Registry,
+ *  - Isolates all personal wallet data, Pool & Wallet Registry,
  *    RPC cookies, and logs strictly inside %LOCALAPPDATA%\ML-PoolOps\user-data\ (never in app dir)
  *  - Launches embedded Express + Mintlayer RPC orchestration server strictly on 127.0.0.1
  *  - Hardened BrowserWindow (contextIsolation, sandbox, no nodeIntegration, strict URL allowlist)
@@ -95,7 +93,9 @@ export const DEFAULT_CLIPBOARD_TTL_MS = 30_000;
 export const MAX_CLIPBOARD_TEXT_LEN = 262_144;
 export const MAX_NOTIFY_TITLE_LEN = 120;
 export const MAX_NOTIFY_BODY_LEN = 500;
-export const AUTO_UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000; // 1 hour so a 3h maintenance window (02:00-05:00) is never skipped
+export const AUTO_UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
+export const ELECTRON_STOP_DAEMONS_HTTP_TIMEOUT_MS = 195_000; // 180s IBD LMDB flush + 15s wallet stop
+export const ELECTRON_HUD_ONLY_HTTP_TIMEOUT_MS = 3_500;
 export const EXPECTED_AUTHENTICODE_PUBLISHER_PATTERNS = ['Mintlayer', 'ML-PoolOps'] as const;
 
 const WINDOWS_SYSTEM_ROOT_REGEX = /^[A-Za-z]:\\(?:[A-Za-z0-9._ -]+\\?)*$/;
@@ -171,83 +171,6 @@ export function applyStrictCspToResponseHeaders(
   return next;
 }
 
-export interface MaintenanceWindowConfig {
-  enabled: boolean;
-  startHour: number;
-  endHour: number;
-  allowUrgentOverride: boolean;
-}
-
-export function readMaintenanceWindowConfig(
-  userDataDir: string = resolveIsolatedUserDataDir()
-): MaintenanceWindowConfig {
-  const defaults: MaintenanceWindowConfig = {
-    enabled: false,
-    startHour: 2,
-    endHour: 5,
-    allowUrgentOverride: true,
-  };
-  try {
-    const filePath = path.join(userDataDir, 'maintenance-window.json');
-    if (!fs.existsSync(filePath)) return defaults;
-    const saved = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
-    const enabled = typeof saved?.enabled === 'boolean' ? saved.enabled : defaults.enabled;
-    const startHour =
-      typeof saved?.startHour === 'number' &&
-      Number.isInteger(saved.startHour) &&
-      saved.startHour >= 0 &&
-      saved.startHour <= 23
-        ? saved.startHour
-        : defaults.startHour;
-    const endHour =
-      typeof saved?.endHour === 'number' &&
-      Number.isInteger(saved.endHour) &&
-      saved.endHour >= 0 &&
-      saved.endHour <= 23
-        ? saved.endHour
-        : defaults.endHour;
-    const allowUrgentOverride =
-      typeof saved?.allowUrgentOverride === 'boolean'
-        ? saved.allowUrgentOverride
-        : defaults.allowUrgentOverride;
-    return { enabled, startHour, endHour, allowUrgentOverride };
-  } catch {
-    return defaults;
-  }
-}
-
-export function isWithinMaintenanceWindowConfig(
-  win: MaintenanceWindowConfig,
-  now: Date = new Date()
-): boolean {
-  if (!win.enabled) return true;
-  const h = now.getHours();
-  const { startHour, endHour } = win;
-  if (startHour === endHour) return true;
-  if (startHour < endHour) return h >= startHour && h < endHour;
-  return h >= startHour || h < endHour;
-}
-
-export function shouldRunAutoUpdateCheck(
-  win: MaintenanceWindowConfig,
-  now: Date = new Date(),
-  opts?: { urgent?: boolean }
-): { allowed: boolean; reason: string } {
-  if (!win.enabled || isWithinMaintenanceWindowConfig(win, now)) {
-    return { allowed: true, reason: 'Maintenance window open for auto-update check.' };
-  }
-  if (opts?.urgent && win.allowUrgentOverride) {
-    return {
-      allowed: true,
-      reason: 'Urgent security/hard-fork override permitted outside scheduled maintenance window.',
-    };
-  }
-  return {
-    allowed: false,
-    reason: `Deferred background update check outside scheduled maintenance window (${win.startHour}:00-${win.endHour}:00 local time).`,
-  };
-}
-
 export function evaluateShouldBlockSleep(
   keepPcAwakeWhileStaking: boolean,
   stakingActive: boolean
@@ -255,34 +178,15 @@ export function evaluateShouldBlockSleep(
   return Boolean(keepPcAwakeWhileStaking) && Boolean(stakingActive);
 }
 
-export function sanitizeIdleLockMinutes(raw: unknown): number {
-  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 15;
-  const floored = Math.floor(raw);
-  if (floored <= 0) return 0;
-  return Math.min(floored, 240);
-}
-
-export function shouldTriggerIdleHudLock(
-  idleSeconds: number,
-  idleLockMinutes: number,
-  alreadyTriggered: boolean
-): boolean {
-  if (alreadyTriggered) return false;
-  if (!Number.isFinite(idleSeconds) || !Number.isFinite(idleLockMinutes) || idleLockMinutes <= 0) {
-    return false;
-  }
-  return idleSeconds >= idleLockMinutes * 60;
-}
-
 export function buildTrayStatusHeaderLabel(opts: {
   appVersion: string;
-  mode: 'simulation' | 'mainnet';
+  mode?: 'mainnet';
   backendOnline: boolean;
   stakingActive: boolean;
   powerBlockerActive: boolean;
   onBattery: boolean;
 }): string {
-  const modeLabel = opts.mode === 'mainnet' ? 'Mainnet' : 'Simulation';
+  const modeLabel = 'Mainnet';
   if (!opts.backendOnline) {
     return `ML-PoolOps v${opts.appVersion} — Backend Offline`;
   }
@@ -296,22 +200,6 @@ export function buildTrayStatusHeaderLabel(opts: {
     parts.push('On Battery');
   }
   return `ML-PoolOps v${opts.appVersion} — ${parts.join(' · ')}`;
-}
-
-export function buildTrayRestartMenuConfig(mode: 'simulation' | 'mainnet'): {
-  label: string;
-  enabled: boolean;
-} {
-  if (mode === 'mainnet') {
-    return {
-      label: 'Graceful Daemon Restart (Disabled in Live Mainnet)',
-      enabled: false,
-    };
-  }
-  return {
-    label: 'Graceful Daemon Restart (Wallet -> Node)',
-    enabled: true,
-  };
 }
 
 export function validateIpcSenderIdentity(opts: {
@@ -721,16 +609,14 @@ let shownTrayBalloon = false;
 let serverRestartAttempts = 0;
 let serverRestartWindowStart = 0;
 let serverRestartInProgress = false;
-let currentOperatingMode: 'simulation' | 'mainnet' = 'simulation';
-let stakingActiveForPowerGuard = true;
+const currentOperatingMode: 'mainnet' = 'mainnet';
+let stakingActiveForPowerGuard = false;
 let stakingActiveExplicitlySynced = false;
 let lastLoginItemError: string | null = null;
 let webRtcHardened = false;
 let cspInterceptorAttached = false;
 let powerMonitorHooksAttached = false;
 let trayModeSyncInterval: ReturnType<typeof setInterval> | null = null;
-let hudIdleCheckInterval: ReturnType<typeof setInterval> | null = null;
-let idleLockTriggeredForCurrentIdle = false;
 const MAX_SERVER_RESTARTS = 3;
 const SERVER_RESTART_WINDOW_MS = 5 * 60 * 1000;
 
@@ -738,14 +624,6 @@ const desktopPrefs = {
   minimizeToTrayOnClose: true,
   keepPcAwakeWhileStaking: true,
   autoResumeAfterReboot: true,
-};
-
-const hudSecurityState = {
-  contentProtectionEnabled: true,
-  contentProtectionSupported: process.platform === 'win32' || process.platform === 'darwin',
-  idleLockMinutes: 15,
-  lockOnWindowsLockScreen: true,
-  hudLocked: false,
 };
 
 function resolveIsolatedDataRoot(): string {
@@ -1157,14 +1035,6 @@ async function waitForServerReady(
         },
       });
       if (res.ok) {
-        try {
-          const data = (await res.json()) as { mode?: unknown };
-          if (data?.mode === 'mainnet' || data?.mode === 'simulation') {
-            currentOperatingMode = data.mode;
-          }
-        } catch {
-          // Non-fatal if body cannot be parsed
-        }
         return true;
       }
     } catch {
@@ -1423,75 +1293,6 @@ function resolveHostPowerSource(): HostPowerSource {
   return 'unknown';
 }
 
-function applyWindowContentProtection(enabled: boolean): {
-  ok: boolean;
-  enabled: boolean;
-  supported: boolean;
-} {
-  hudSecurityState.contentProtectionEnabled = Boolean(enabled);
-  const platformSupported = process.platform === 'win32' || process.platform === 'darwin';
-  hudSecurityState.contentProtectionSupported = platformSupported;
-
-  if (
-    mainWindow &&
-    !mainWindow.isDestroyed() &&
-    typeof mainWindow.setContentProtection === 'function'
-  ) {
-    try {
-      mainWindow.setContentProtection(hudSecurityState.contentProtectionEnabled);
-      return {
-        ok: true,
-        enabled: hudSecurityState.contentProtectionEnabled,
-        supported: platformSupported,
-      };
-    } catch (err) {
-      console.warn('[ML-PoolOps] Failed to update window content protection:', err);
-      return {
-        ok: false,
-        enabled: hudSecurityState.contentProtectionEnabled,
-        supported: platformSupported,
-      };
-    }
-  }
-
-  return {
-    ok: true,
-    enabled: hudSecurityState.contentProtectionEnabled,
-    supported: platformSupported,
-  };
-}
-
-function getHudSecuritySnapshot(): HudSecurityRuntimeStatus {
-  return {
-    contentProtectionEnabled: hudSecurityState.contentProtectionEnabled,
-    contentProtectionSupported: hudSecurityState.contentProtectionSupported,
-    idleLockMinutes: hudSecurityState.idleLockMinutes,
-    lockOnWindowsLockScreen: hudSecurityState.lockOnWindowsLockScreen,
-    closeToTrayOnClose: desktopPrefs.minimizeToTrayOnClose,
-    hudLocked: hudSecurityState.hudLocked,
-    systemIdleSeconds: readSystemIdleSeconds(),
-    webRtcPolicyApplied: webRtcHardened,
-  };
-}
-
-function pushHudLockRequested(
-  reason: 'idle_timeout' | 'windows_lock_screen' | 'manual',
-  idleSeconds?: number
-): void {
-  hudSecurityState.hudLocked = true;
-  void wipeSensitiveClipboardNow(true);
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    try {
-      mainWindow.webContents.send('ml-desktop:hud-lock-requested', {
-        reason,
-        ...(typeof idleSeconds === 'number' ? { idleSeconds } : {}),
-      });
-    } catch {
-      // Non-fatal if renderer is not ready
-    }
-  }
-}
-
 function applyWebRtcHardening(contents: WebContents): boolean {
   try {
     if (typeof contents.setWebRTCIPHandlingPolicy === 'function') {
@@ -1569,11 +1370,7 @@ function initializePowerMonitorHooks(): void {
   });
 
   powerMonitor.on('lock-screen', () => {
-    if (hudSecurityState.lockOnWindowsLockScreen) {
-      pushHudLockRequested('windows_lock_screen', readSystemIdleSeconds());
-    } else {
-      void wipeSensitiveClipboardNow(false);
-    }
+    void wipeSensitiveClipboardNow(false);
     void emitDesktopPowerEvent('lock-screen', 2_500);
   });
 
@@ -1604,26 +1401,7 @@ function initializePowerMonitorHooks(): void {
   );
 }
 
-function startHudIdleGuard(): void {
-  if (hudIdleCheckInterval !== null) return;
-  hudIdleCheckInterval = setInterval(() => {
-    const minutes = hudSecurityState.idleLockMinutes;
-    if (minutes <= 0) {
-      idleLockTriggeredForCurrentIdle = false;
-      return;
-    }
-    const idleSeconds = readSystemIdleSeconds();
-    if (shouldTriggerIdleHudLock(idleSeconds, minutes, idleLockTriggeredForCurrentIdle)) {
-      idleLockTriggeredForCurrentIdle = true;
-      pushHudLockRequested('idle_timeout', idleSeconds);
-    } else if (idleSeconds < Math.min(30, minutes * 60)) {
-      idleLockTriggeredForCurrentIdle = false;
-    }
-  }, 15_000);
-  hudIdleCheckInterval.unref();
-}
-
-async function syncOperatingModeFromBackend(timeoutMs = 1_500): Promise<'simulation' | 'mainnet'> {
+async function syncOperatingModeFromBackend(timeoutMs = 1_500): Promise<'mainnet'> {
   if (!activeServerOrigin) return currentOperatingMode;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -1638,24 +1416,11 @@ async function syncOperatingModeFromBackend(timeoutMs = 1_500): Promise<'simulat
     });
     if (res.ok) {
       const data = (await res.json()) as {
-        mode?: unknown;
         liveDaemonWallet?: { stakingStatus?: unknown };
-        pools?: Array<{ state?: unknown }>;
       };
       let needsTrayRebuild = false;
-      if (data?.mode === 'mainnet' || data?.mode === 'simulation') {
-        if (currentOperatingMode !== data.mode) {
-          currentOperatingMode = data.mode;
-          needsTrayRebuild = true;
-        }
-      }
       if (!stakingActiveExplicitlySynced) {
-        const derivedStaking =
-          currentOperatingMode === 'mainnet'
-            ? data?.liveDaemonWallet?.stakingStatus === 'staking'
-            : Array.isArray(data?.pools)
-              ? data.pools.some((p) => p?.state === 'STAKING_ACTIVE')
-              : stakingActiveForPowerGuard;
+        const derivedStaking = data?.liveDaemonWallet?.stakingStatus === 'staking';
         if (derivedStaking !== stakingActiveForPowerGuard) {
           stakingActiveForPowerGuard = derivedStaking;
           applyNativePowerGuard(
@@ -1673,7 +1438,7 @@ async function syncOperatingModeFromBackend(timeoutMs = 1_500): Promise<'simulat
       }
     }
   } catch {
-    // Keep last known operating mode
+    // Keep last known staking state
   } finally {
     clearTimeout(timer);
   }
@@ -1756,12 +1521,6 @@ function hydrateDesktopPrefsFromUserProfile(): void {
         keepPcAwakeWhileStaking?: unknown;
         autoResumeAfterReboot?: unknown;
       };
-      hudSecurity?: {
-        contentProtectionEnabled?: unknown;
-        idleLockMinutes?: unknown;
-        lockOnWindowsLockScreen?: unknown;
-        closeToTrayOnClose?: unknown;
-      };
     };
     const wc = raw?.watchdogConfig;
     if (wc && typeof wc === 'object') {
@@ -1773,21 +1532,6 @@ function hydrateDesktopPrefsFromUserProfile(): void {
       }
       if (typeof wc.autoResumeAfterReboot === 'boolean') {
         desktopPrefs.autoResumeAfterReboot = wc.autoResumeAfterReboot;
-      }
-    }
-    const hs = raw?.hudSecurity;
-    if (hs && typeof hs === 'object') {
-      if (typeof hs.contentProtectionEnabled === 'boolean') {
-        hudSecurityState.contentProtectionEnabled = hs.contentProtectionEnabled;
-      }
-      if (typeof hs.idleLockMinutes === 'number') {
-        hudSecurityState.idleLockMinutes = sanitizeIdleLockMinutes(hs.idleLockMinutes);
-      }
-      if (typeof hs.lockOnWindowsLockScreen === 'boolean') {
-        hudSecurityState.lockOnWindowsLockScreen = hs.lockOnWindowsLockScreen;
-      }
-      if (typeof hs.closeToTrayOnClose === 'boolean') {
-        desktopPrefs.minimizeToTrayOnClose = hs.closeToTrayOnClose;
       }
     }
   } catch {
@@ -1851,7 +1595,6 @@ function getDesktopStatusSnapshot() {
     webRtcHardened,
     powerSource: resolveHostPowerSource(),
     onBattery,
-    hudSecurity: getHudSecuritySnapshot(),
   };
 }
 
@@ -1926,31 +1669,10 @@ function rebuildTrayMenu(): void {
     {
       label: 'Check Official Releases Now',
       click: () => {
-        void postLocalApi('/api/updates/check-and-apply');
+        void postLocalApi('/api/config-sync/redetect');
         showMainWindow();
       },
     },
-    (() => {
-      const restartMeta = buildTrayRestartMenuConfig(currentOperatingMode);
-      return {
-        label: restartMeta.label,
-        enabled: restartMeta.enabled,
-        click: () => {
-          void (async () => {
-            const liveMode = await syncOperatingModeFromBackend();
-            if (liveMode === 'mainnet') {
-              showFriendlyWindowsNotice(
-                'Graceful Restart Disabled in Live Mainnet',
-                'Simulated graceful restart is disabled while Live Mainnet mode is active. Use Safe Shutdown or manage live Mintlayer daemons directly.'
-              );
-              return;
-            }
-            await postLocalApi('/api/startup/graceful-restart');
-            showMainWindow();
-          })();
-        },
-      };
-    })(),
     {
       label: 'Open Isolated User Data Folder (%LOCALAPPDATA%)',
       click: () => {
@@ -2401,7 +2123,7 @@ function createMainWindow(serverUrl: string | null): void {
     height: 920,
     minWidth: 1120,
     minHeight: 720,
-    title: 'ML-PoolOps — Mintlayer Autonomous Pool & Delegator Orchestrator',
+    title: 'ML-PoolOps — Mintlayer Pool Orchestrator',
     backgroundColor: '#090d16',
     icon: windowIconOpt,
     autoHideMenuBar: true,
@@ -2425,9 +2147,6 @@ function createMainWindow(serverUrl: string | null): void {
   }
 
   mainWindow.setMenuBarVisibility(false);
-
-  // Anti-screen-capture protection (default ON; toggleable via HUD Security IPC)
-  applyWindowContentProtection(hudSecurityState.contentProtectionEnabled);
 
   // WebRTC IP leak hardening: disable non-proxied UDP candidates
   applyWebRtcHardening(mainWindow.webContents);
@@ -2649,6 +2368,7 @@ async function runGracefulTeardown(mode: ShutdownMode = 'hud_only'): Promise<Saf
   }
 
   teardownPromise = (async (): Promise<SafeShutdownResult> => {
+    let abortedForIbdFlush = false;
     let shutdownResult: SafeShutdownResult = buildFallbackShutdownResult(
       mode,
       mode === 'stop_staking_and_daemons'
@@ -2657,17 +2377,12 @@ async function runGracefulTeardown(mode: ShutdownMode = 'hud_only'): Promise<Saf
     );
     try {
       await wipeSensitiveClipboardNow(false);
-      // Clear pending boot-guard flag on intentional clean quit so quick restarts don't trigger false crash-loop notices
-      const bootState = readBootGuardState();
-      writeBootGuardState({
-        ...bootState,
-        consecutiveFailedBoots: 0,
-        pendingHealthCheck: false,
-        lastUpdatedAt: new Date().toISOString(),
-      });
       // Ask embedded backend to execute explicit shutdown mode ('hud_only' vs 'stop_staking_and_daemons'),
       // await in-flight transactions, flush state, close HTTP server, and return truthful SafeShutdownResult.
-      const httpTimeoutMs = mode === 'stop_staking_and_daemons' ? 12_000 : 3_500;
+      const httpTimeoutMs =
+        mode === 'stop_staking_and_daemons'
+          ? ELECTRON_STOP_DAEMONS_HTTP_TIMEOUT_MS
+          : ELECTRON_HUD_ONLY_HTTP_TIMEOUT_MS;
       const resp = await postLocalApiJson<Partial<SafeShutdownResult>>(
         '/api/desktop/graceful-shutdown',
         { mode },
@@ -2681,6 +2396,7 @@ async function runGracefulTeardown(mode: ShutdownMode = 'hud_only'): Promise<Saf
           daemonsActuallyStopped: Boolean(d.daemonsActuallyStopped),
           stakingStoppedViaRpc: Boolean(d.stakingStoppedViaRpc),
           nodeShutdownViaRpc: Boolean(d.nodeShutdownViaRpc),
+          ibdFlushStillInProgress: Boolean(d.ibdFlushStillInProgress),
           walletStoppedFirstAt:
             typeof d.walletStoppedFirstAt === 'string' ? d.walletStoppedFirstAt : null,
           nodeStoppedSecondAt:
@@ -2697,6 +2413,24 @@ async function runGracefulTeardown(mode: ShutdownMode = 'hud_only'): Promise<Saf
           ...(Array.isArray(d.warnings) ? { warnings: d.warnings } : {}),
         };
       }
+      if (shutdownResult.ibdFlushStillInProgress) {
+        abortedForIbdFlush = true;
+        showFriendlyWindowsNotice(
+          'Mintlayer Node Still Flushing Chainstate',
+          'node-daemon.exe is still flushing LMDB blockchain data during Initial Block Download. Quit was cancelled to prevent database corruption — keep Windows powered on until flushing finishes.'
+        );
+        return shutdownResult;
+      }
+
+      // Clear pending boot-guard flag ONLY after confirming quit is not aborted for IBD LMDB flushing
+      const bootState = readBootGuardState();
+      writeBootGuardState({
+        ...bootState,
+        consecutiveFailedBoots: 0,
+        pendingHealthCheck: false,
+        lastUpdatedAt: new Date().toISOString(),
+      });
+
       applyNativePowerGuard(false);
       await stopEmbeddedServerProcess(2_500, true);
 
@@ -2704,17 +2438,15 @@ async function runGracefulTeardown(mode: ShutdownMode = 'hud_only'): Promise<Saf
         clearInterval(trayModeSyncInterval);
         trayModeSyncInterval = null;
       }
-      if (hudIdleCheckInterval !== null) {
-        clearInterval(hudIdleCheckInterval);
-        hudIdleCheckInterval = null;
-      }
       if (tray && !tray.isDestroyed()) {
         tray.destroy();
       }
       tray = null;
     } finally {
       lastShutdownResult = shutdownResult;
-      teardownCompleted = true;
+      if (!abortedForIbdFlush) {
+        teardownCompleted = true;
+      }
       teardownPromise = null;
     }
     return shutdownResult;
@@ -2726,6 +2458,11 @@ async function runGracefulTeardown(mode: ShutdownMode = 'hud_only'): Promise<Saf
 async function performSafeQuit(mode: ShutdownMode = 'hud_only'): Promise<SafeShutdownResult> {
   isQuitting = true;
   const result = await runGracefulTeardown(mode);
+  if (result.ibdFlushStillInProgress) {
+    isQuitting = false;
+    showMainWindow();
+    return result;
+  }
   setTimeout(() => {
     app.quit();
   }, 80);
@@ -2838,7 +2575,7 @@ function armBootCrashLoopGuard(): void {
   if (failedCount >= 2) {
     showFriendlyWindowsNotice(
       'ML-PoolOps Noticed Startup Trouble',
-      `Version ${currentVer} restarted unexpectedly ${failedCount} times. Your wallet data is safe — check Updates & Rollback in the app if you want to revert to a previous version.`
+      `Version ${currentVer} restarted unexpectedly ${failedCount} times. Your wallet data is safe — check System & Settings in the app for diagnostics.`
     );
   }
 
@@ -2885,8 +2622,18 @@ function initializeAutoUpdater(): void {
       return;
     }
 
-    const req = typeof require === 'function' ? require : null;
-    const updaterPkg = req ? req('electron-updater') : null;
+    let updaterPkg: { autoUpdater?: {
+      autoDownload: boolean;
+      autoInstallOnAppQuit: boolean;
+      checkForUpdates: () => Promise<unknown>;
+      on: (event: string, listener: (...args: unknown[]) => void) => void;
+    } } | null = null;
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      updaterPkg = require('electron-updater');
+    } catch {
+      updaterPkg = null;
+    }
     const autoUpdater = updaterPkg?.autoUpdater;
     if (!autoUpdater || typeof autoUpdater.checkForUpdates !== 'function') {
       autoUpdaterGuardStatus = {
@@ -2928,28 +2675,15 @@ function initializeAutoUpdater(): void {
 
     autoUpdater.on(
       'update-downloaded',
-      (info: { version?: string; releaseName?: string; releaseNotes?: unknown }) => {
+      (rawInfo: unknown) => {
+        const info = (rawInfo && typeof rawInfo === 'object' ? rawInfo : {}) as {
+          version?: string;
+        };
         const verLabel = info?.version
           ? `v${String(info.version).replace(/^v/i, '')}`
           : 'a newer version';
-        const releaseText = [
-          typeof info?.releaseName === 'string' ? info.releaseName : '',
-          typeof info?.releaseNotes === 'string' ? info.releaseNotes : '',
-        ].join(' ');
-        const isUrgentRelease = /\b(urgent|security|critical|hard[\s-]?fork|mandatory)\b/i.test(
-          releaseText
-        );
-        const maintWin = readMaintenanceWindowConfig();
-        const winOpen = isWithinMaintenanceWindowConfig(maintWin);
-        if (!winOpen && !(isUrgentRelease && maintWin.allowUrgentOverride)) {
-          console.info(
-            `[ML-PoolOps] Signed update ${verLabel} downloaded during quiet hours; suppressing toast notification until maintenance window (${maintWin.startHour}:00-${maintWin.endHour}:00).`
-          );
-          return;
-        }
-        const urgentPrefix = !winOpen && isUrgentRelease ? '[Urgent Override] ' : '';
         showFriendlyWindowsNotice(
-          `${urgentPrefix}ML-PoolOps Update Ready`,
+          'ML-PoolOps Update Ready',
           `Official signed update ${verLabel} is downloaded and ready. It will apply safely when you restart or close ML-PoolOps — your wallet keys, staking pools, and settings stay untouched.`
         );
       }
@@ -2960,21 +2694,15 @@ function initializeAutoUpdater(): void {
       console.warn('[ML-PoolOps] Background update check skipped:', err instanceof Error ? err.message : String(err));
     });
 
-    const runScheduledUpdateCheck = (urgent = false) => {
-      const maintWin = readMaintenanceWindowConfig();
-      const gate = shouldRunAutoUpdateCheck(maintWin, new Date(), { urgent });
-      if (!gate.allowed) {
-        console.info(`[ML-PoolOps] ${gate.reason}`);
-        return;
-      }
+    const runScheduledUpdateCheck = () => {
       void autoUpdater.checkForUpdates().catch(() => {
         // Non-fatal in offline or dev shells
       });
     };
 
-    setTimeout(() => runScheduledUpdateCheck(false), 12_000).unref();
+    setTimeout(() => runScheduledUpdateCheck(), 12_000).unref();
 
-    setInterval(() => runScheduledUpdateCheck(false), AUTO_UPDATE_CHECK_INTERVAL_MS).unref();
+    setInterval(() => runScheduledUpdateCheck(), AUTO_UPDATE_CHECK_INTERVAL_MS).unref();
   } catch {
     autoUpdaterGuardStatus = {
       enabled: false,
@@ -3023,9 +2751,6 @@ function registerIpcHandlers(): void {
         keepPcAwakeWhileStaking?: boolean;
         autoResumeAfterReboot?: boolean;
         stakingActive?: boolean;
-        contentProtectionEnabled?: boolean;
-        idleLockMinutes?: number;
-        lockOnWindowsLockScreen?: boolean;
       }
     ) => {
       assertAuthorized(event);
@@ -3053,16 +2778,6 @@ function registerIpcHandlers(): void {
       if (typeof prefs?.autoResumeAfterReboot === 'boolean') {
         desktopPrefs.autoResumeAfterReboot = prefs.autoResumeAfterReboot;
         applyWindowsLoginItem(prefs.autoResumeAfterReboot);
-      }
-      if (typeof prefs?.contentProtectionEnabled === 'boolean') {
-        applyWindowContentProtection(prefs.contentProtectionEnabled);
-      }
-      if (typeof prefs?.idleLockMinutes === 'number') {
-        hudSecurityState.idleLockMinutes = sanitizeIdleLockMinutes(prefs.idleLockMinutes);
-        idleLockTriggeredForCurrentIdle = false;
-      }
-      if (typeof prefs?.lockOnWindowsLockScreen === 'boolean') {
-        hudSecurityState.lockOnWindowsLockScreen = prefs.lockOnWindowsLockScreen;
       }
       rebuildTrayMenu();
       const snapshot = getDesktopStatusSnapshot();
@@ -3096,56 +2811,6 @@ function registerIpcHandlers(): void {
           ? payload.body
           : 'Windows 11 native notifications are active.';
       return showFriendlyWindowsNotice(title, body);
-    }
-  );
-
-  ipcMain.handle(
-    'ml-desktop:set-content-protection',
-    (event, payload: { enabled?: boolean } | boolean) => {
-      assertAuthorized(event);
-      const enabled =
-        typeof payload === 'boolean'
-          ? payload
-          : Boolean((payload as { enabled?: unknown } | null)?.enabled);
-      return applyWindowContentProtection(enabled);
-    }
-  );
-
-  ipcMain.handle('ml-desktop:get-hud-security', (event) => {
-    assertAuthorized(event);
-    return getHudSecuritySnapshot();
-  });
-
-  ipcMain.handle(
-    'ml-desktop:sync-hud-security',
-    (event, config: Partial<HudSecurityConfig> | null | undefined) => {
-      assertAuthorized(event);
-      if (config && typeof config === 'object') {
-        if (typeof config.contentProtectionEnabled === 'boolean') {
-          applyWindowContentProtection(config.contentProtectionEnabled);
-        }
-        if (typeof config.idleLockMinutes === 'number') {
-          hudSecurityState.idleLockMinutes = sanitizeIdleLockMinutes(config.idleLockMinutes);
-          idleLockTriggeredForCurrentIdle = false;
-        }
-        if (typeof config.lockOnWindowsLockScreen === 'boolean') {
-          hudSecurityState.lockOnWindowsLockScreen = config.lockOnWindowsLockScreen;
-        }
-        if (typeof config.closeToTrayOnClose === 'boolean') {
-          desktopPrefs.minimizeToTrayOnClose = config.closeToTrayOnClose;
-          rebuildTrayMenu();
-        }
-        if (typeof config.hudLocked === 'boolean') {
-          if (config.hudLocked) {
-            hudSecurityState.hudLocked = true;
-            void wipeSensitiveClipboardNow(true);
-          } else {
-            hudSecurityState.hudLocked = false;
-            idleLockTriggeredForCurrentIdle = false;
-          }
-        }
-      }
-      return getHudSecuritySnapshot();
     }
   );
 
@@ -3223,7 +2888,6 @@ if (!gotSingleInstanceLock) {
     armBootCrashLoopGuard();
     initializeAutoUpdater();
     initializePowerMonitorHooks();
-    startHudIdleGuard();
     applyNativePowerGuard(
       evaluateShouldBlockSleep(desktopPrefs.keepPcAwakeWhileStaking, stakingActiveForPowerGuard)
     );

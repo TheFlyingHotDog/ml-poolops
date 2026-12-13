@@ -7,6 +7,9 @@ directories:
   output: release
 
 asar: true
+compression: maximum
+electronLanguages:
+  - "en-US"
 asarUnpack:
   - "dist-server/**/*"
   - "build/icon.ico"
@@ -22,6 +25,7 @@ files:
   - "build/icon.png"
   - "build/tray-icon.png"
   - "package.json"
+  - "!node_modules/**/*"
   - "!node_modules/electron/**/*"
   - "!node_modules/electron-builder/**/*"
   - "!node_modules/sharp/**/*"

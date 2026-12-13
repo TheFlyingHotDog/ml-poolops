@@ -2,19 +2,11 @@ import { ArrowRight, CheckCircle2, ShieldCheck, Wallet, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import { readClipboardSafe } from '../lib/clipboard';
-import { formatAddressPreviewEnds } from '../shared/clipboardSecurity';
 import { validateMintlayerAddress } from '../shared/bech32';
-import type { OrchestratorState } from '../shared/types';
+import { formatAddressPreviewEnds } from '../shared/clipboardSecurity';
+import type { HudTabId, OrchestratorState } from '../shared/types';
 
-export type HudTabId =
-  | 'command'
-  | 'topology'
-  | 'optimizer'
-  | 'oversaturation'
-  | 'vault'
-  | 'protection'
-  | 'audit'
-  | 'guide';
+export type { HudTabId };
 
 interface OnboardingModalProps {
   open: boolean;
@@ -35,48 +27,39 @@ const STEPS: Array<{
 }> = [
   {
     num: 1,
-    title: 'Welcome — Start Safely in Simulation Mode (Zero Personal Data)',
-    subtitle: 'Fresh installs ship completely blank so every user starts clean on their own PC',
-    body: 'ML-PoolOps launches in Simulation Mode by default using virtual simML and clearly labeled fictional demo placeholders. All personal wallet addresses, encrypted .mlvault keys, and RPC cookies stay isolated inside %LOCALAPPDATA%\\ML-PoolOps\\user-data\\—never inside the app folder.',
-    checklistKey: 'simulatedTestRunDone',
-    targetTab: 'topology',
-    actionLabel: 'Explore 3D Fleet Simulation',
+    title: 'Install & Start Mintlayer Core (1-Click)',
+    subtitle: 'ML-PoolOps manages your local Mainnet node & wallet automatically on 127.0.0.1',
+    body: 'Click Install & Start Mintlayer Core from Overview or System & Settings to automatically download, SHA-256 verify, and run the official Mintlayer node-daemon and wallet-rpc-daemon locally — or connect to daemons you already run on 127.0.0.1.',
+    checklistKey: 'daemonConnectedDone',
+    targetTab: 'system',
+    actionLabel: 'Open System & Settings',
   },
   {
     num: 2,
-    title: 'Back Up Simulation Vault & Create Your Live PC Hot Wallet',
-    subtitle: 'Practice .mlvault backup drills here, then create your real wallet-rpc-daemon hot wallet for Mainnet',
-    body: 'In Simulation Mode, export an encrypted .mlvault backup and pass the 2-Word Spot-Check Gate. When ready for Mainnet, create or recover your real PC Hot Staking Wallet inside local wallet-rpc-daemon (with anytime password-gated Reveal Recovery Seed access, SHA-256 verified Copy, and Offline .txt Export).',
-    checklistKey: 'keyBackupAndSpotCheckDone',
-    targetTab: 'vault',
-    actionLabel: 'Open Wallets & Hot Wallet Manager',
+    title: 'PC Hot Wallet & Main / Cold mtc1… Addresses',
+    subtitle: 'Strict Hot / Main / Cold custody separation — ships blank on fresh install',
+    body: 'Create or unlock your local wallet-rpc-daemon PC Hot Wallet (signs blocks and self-delegations), then configure two separate Mintlayer AIO addresses below: your Main Wallet (for harvested rewards) and your Cold Decommission Vault (the only key that can decommission pools).',
+    checklistKey: 'walletsConfiguredDone',
+    targetTab: 'wallets',
+    actionLabel: 'Open Wallets & Vault',
   },
   {
     num: 3,
-    title: 'Bind Your Mintlayer AIO Main Wallet & Cold Decommission Vault',
-    subtitle: 'Streamlined 2-tier mobile custody — ships blank on fresh install',
-    body: 'Paste your Mintlayer AIO Main Wallet mtc1... address (harvested rewards arrive directly with zero extra sweep fees) and your isolated Cold Decommission Vault mtc1... address (protects 40,000+ ML pool pledges and signs decommission QR requests directly in Mintlayer AIO).',
-    checklistKey: 'walletsConfiguredDone',
-    targetTab: 'vault',
-    actionLabel: 'Open Wallets & Keys Vault',
+    title: 'Windows 11 Uptime & Silent PoS Health Checks',
+    subtitle: 'Prevent missed blocks from PC sleep, clock drift, or low disk space',
+    body: 'Keep Auto-Start at Sign-In, Keep PC Awake While Staking, and Minimize to System Tray enabled in System & Settings. Silent background checks continuously watch clock drift (<1.5s), P2P peers (>=4), SSD free space, and strict 127.0.0.1 loopback RPC.',
+    checklistKey: 'pcWatchdogDone',
+    targetTab: 'system',
+    actionLabel: 'Review Uptime & Health',
   },
   {
     num: 4,
-    title: 'Complete Windows 11 Watchdog & 1-Minute VPN Checkup',
-    subtitle: 'Prevent missed blocks from overnight Windows updates or VPN reconnects (works with any VPN)',
-    body: 'Enable Auto-Resume After Windows Update / Reboot, Keep PC Awake While Staking, and VPN Drop Guard (strict 127.0.0.1 loopback binding for any VPN client), then complete the 3-step VPN Checkup Card. ML-PoolOps also monitors Mintlayer Core and ML-PoolOps GitHub Releases — community app updates and breaking Core minor, major, or hard-fork upgrades always require your review and a verified download from github.com/TheFlyingHotDog/ml-poolops/releases.',
-    checklistKey: 'pcAndVpnCheckupDone',
-    targetTab: 'protection',
-    actionLabel: 'Open PC & VPN Protection',
-  },
-  {
-    num: 5,
-    title: 'Optional: Pair Mintlayer AIO on Your Phone (QR or 6-Digit Code)',
-    subtitle: 'Monitor your node, pools, and instant alerts from Android with zero router port-forwarding',
-    body: 'Open Wallets & Keys Vault and click Enable Mobile Companion (starts instantly with zero restart while keeping your desktop HUD & vault strictly on 127.0.0.1). Scan the live QR code with Mintlayer AIO (Stake tab → Pair PoolOps Node → Scan QR), OR use Home Wi-Fi Auto-Discovery with the single-use 6-digit code. For away-from-home monitoring over cellular, pick your Tailscale address chip before scanning.',
-    checklistKey: null,
-    targetTab: 'vault',
-    actionLabel: 'Open Mobile Companion Pairing',
+    title: 'Optional: Pair Mintlayer AIO Mobile Companion',
+    subtitle: 'Monitor your node and sign Cold Decommission requests from your phone',
+    body: 'Open the Mobile Companion tab and enable the local Companion listener (desktop HUD and hot keys remain strictly on 127.0.0.1). Scan the QR code or enter the 6-digit Wi-Fi pairing code inside Mintlayer AIO.',
+    checklistKey: 'companionPairedDone',
+    targetTab: 'companion',
+    actionLabel: 'Open Mobile Companion',
   },
 ];
 
@@ -102,11 +85,11 @@ export function OnboardingModal({
   if (!open) return null;
 
   const step = STEPS[stepIndex];
-  const isDone = step.checklistKey ? state.onboardingChecklist[step.checklistKey] : false;
+  const isDone = step.checklistKey ? Boolean(state.onboardingChecklist[step.checklistKey]) : false;
   const mainTrimmed = mainAddr.trim();
   const coldTrimmed = coldAddr.trim();
-  const mainValid = validateMintlayerAddress(mainAddr, (state.mode === 'mainnet' ? ['mtc'] : ['mtc', 'tmt']));
-  const coldValid = validateMintlayerAddress(coldAddr, (state.mode === 'mainnet' ? ['mtc'] : ['mtc', 'tmt']));
+  const mainValid = validateMintlayerAddress(mainAddr, ['mtc']);
+  const coldValid = validateMintlayerAddress(coldAddr, ['mtc']);
   const daemonHotAddressSet = new Set(
     [
       ...(state.liveDaemonWallet.accountAddresses || []),
@@ -180,7 +163,7 @@ export function OnboardingModal({
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-800 px-6 py-4">
           <div className="text-xs font-medium text-slate-400">
-            First-Time User Setup Wizard · Step {step.num} of {STEPS.length}
+            Quick Setup Guide · Step {step.num} of {STEPS.length}
           </div>
           <button
             type="button"
@@ -193,7 +176,7 @@ export function OnboardingModal({
         </div>
 
         {/* Stepper dots */}
-        <div className="grid grid-cols-5 gap-2 px-6 pt-4">
+        <div className="grid grid-cols-4 gap-2 px-6 pt-4">
           {STEPS.map((s, idx) => (
             <button
               key={s.num}
@@ -225,36 +208,31 @@ export function OnboardingModal({
           <p className="text-xs font-medium text-sky-300">{step.subtitle}</p>
           <p className="text-sm leading-relaxed text-slate-300">{step.body}</p>
 
-          {/* Local Vault Storage Summary inside Step 2 */}
-          {step.num === 2 && (
-            <div className="space-y-2 rounded-lg border border-slate-800 bg-[#0b1120] p-3.5 text-xs">
+          {/* Local Storage Summary inside Step 1 */}
+          {step.num === 1 && (
+            <div className="space-y-1.5 rounded-lg border border-slate-800 bg-[#0b1120] p-3.5 text-xs">
               <div className="flex items-center gap-2 text-slate-200">
                 <ShieldCheck className="h-4 w-4 text-emerald-400" />
                 <span>
-                  Local Vault Checksum:{' '}
-                  <strong className="font-mono text-emerald-300">
-                    {state.vault.vaultChecksumSha256.slice(0, 12).toUpperCase()}…
-                  </strong>
+                  Local data isolated in{' '}
+                  <span className="font-mono text-sky-300">
+                    {state.storageIsolation.windowsDisplayPath}
+                  </span>
                 </span>
               </div>
-              <div className="text-[11px] text-slate-400">
-                Stored privately in{' '}
-                <span className="font-mono text-slate-300">
-                  {state.storageIsolation.windowsDisplayPath}
-                </span>
-                — never inside the application directory.
-              </div>
+              <p className="text-[11px] text-slate-400">
+                Node Daemon: {state.dashboardTelemetry.nodeHealth.nodeDaemonReachable ? 'Online' : 'Offline'} · Wallet Daemon:{' '}
+                {state.liveDaemonWallet.daemonReachable ? 'Online' : 'Offline'}
+              </p>
             </div>
           )}
 
-          {/* Interactive Wallet Address Setup inside Step 3 */}
-          {step.num === 3 && (
+          {/* Interactive Main/Cold Address Setup inside Step 2 */}
+          {step.num === 2 && (
             <div className="space-y-3 rounded-lg border border-slate-800 bg-[#0b1120] p-4 text-xs">
               <div className="flex items-center gap-2 text-slate-200">
                 <Wallet className="h-4 w-4 text-sky-400" />
-                <span className="font-semibold">
-                  Configure Your Personal Addresses (Optional in Simulation Mode)
-                </span>
+                <span className="font-semibold">Configure Your Main &amp; Cold Addresses</span>
               </div>
 
               <div>
@@ -265,19 +243,15 @@ export function OnboardingModal({
                       !mainTrimmed
                         ? 'text-amber-400'
                         : mainValid.valid
-                          ? mainValid.hrp === 'tmt'
-                            ? 'text-amber-300'
-                            : 'text-emerald-400'
+                          ? 'text-emerald-400'
                           : 'text-rose-400'
                     }`}
                   >
                     {!mainTrimmed
-                      ? 'Blank (Simulation Demo Only)'
+                      ? 'Blank'
                       : mainValid.valid
-                        ? mainValid.hrp === 'tmt'
-                          ? 'Valid Testnet (tmt1) — Mainnet requires mtc1…'
-                          : 'Valid Mainnet (mtc1)'
-                        : 'Invalid Checksum'}
+                        ? 'Valid Mainnet (mtc1)'
+                        : 'Invalid Mainnet Address (mtc1…)'}
                   </span>
                 </label>
                 <div className="flex items-center gap-2">
@@ -285,7 +259,7 @@ export function OnboardingModal({
                     type="text"
                     value={mainAddr}
                     onChange={(e) => setMainAddr(e.target.value)}
-                    placeholder="Paste your own Mintlayer Mainnet address (mtc1...)"
+                    placeholder="Paste your Mintlayer Mainnet address (mtc1...)"
                     className="w-full rounded-lg border border-slate-700 bg-[#111827] px-3 py-2 font-mono text-xs text-white focus:border-sky-500 focus:outline-none"
                   />
                   <button
@@ -318,21 +292,17 @@ export function OnboardingModal({
                         : custodySeparationError
                           ? 'text-rose-400'
                           : coldValid.valid
-                            ? coldValid.hrp === 'tmt'
-                              ? 'text-amber-300'
-                              : 'text-emerald-400'
+                            ? 'text-emerald-400'
                             : 'text-rose-400'
                     }`}
                   >
                     {!coldTrimmed
-                      ? 'Blank (Simulation Demo Only)'
+                      ? 'Blank'
                       : custodySeparationError
                         ? 'Custody Conflict'
                         : coldValid.valid
-                          ? coldValid.hrp === 'tmt'
-                            ? 'Valid Testnet (tmt1) — Mainnet requires mtc1…'
-                            : 'Valid Mainnet (mtc1)'
-                          : 'Invalid Checksum'}
+                          ? 'Valid Mainnet (mtc1)'
+                          : 'Invalid Mainnet Address (mtc1…)'}
                   </span>
                 </label>
                 <div className="flex items-center gap-2">
@@ -340,7 +310,7 @@ export function OnboardingModal({
                     type="text"
                     value={coldAddr}
                     onChange={(e) => setColdAddr(e.target.value)}
-                    placeholder="Paste your hardware / cold wallet address (mtc1...)"
+                    placeholder="Paste your cold / hardware vault address (mtc1...)"
                     className="w-full rounded-lg border border-slate-700 bg-[#111827] px-3 py-2 font-mono text-xs text-amber-200 focus:border-amber-500 focus:outline-none"
                   />
                   <button
@@ -381,10 +351,7 @@ export function OnboardingModal({
                 </div>
               )}
 
-              <div className="flex items-center justify-between gap-2 pt-1">
-                <span className="text-[11px] text-slate-400">
-                  Leave blank to stay in safe Simulation Demo Mode.
-                </span>
+              <div className="flex items-center justify-end pt-1">
                 <button
                   type="button"
                   disabled={!mainValid.valid || !coldValid.valid || Boolean(custodySeparationError) || savingAddrs}
@@ -400,29 +367,17 @@ export function OnboardingModal({
 
         {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800 px-6 py-4">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                onNavigateTab(step.targetTab);
-                onClose();
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3.5 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/20"
-            >
-              <span>{step.actionLabel}</span>
-              <ArrowRight className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                onNavigateTab('guide');
-                onClose();
-              }}
-              className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
-            >
-              Open Full User Guide
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => {
+              onNavigateTab(step.targetTab);
+              onClose();
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3.5 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/20"
+          >
+            <span>{step.actionLabel}</span>
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
 
           <div className="flex items-center gap-2">
             <button

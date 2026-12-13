@@ -5,7 +5,6 @@ import path from 'path';
 import type {
   AuditLogEntry,
   ClockMeasurementMethod,
-  DefenderExclusionStatus,
   ExposedRpcSocket,
   FirewallRuleStatus,
   FirewallVerificationMethod,
@@ -18,16 +17,15 @@ import type {
   W32TimeServiceStatus,
 } from '../shared/types.ts';
 import { resolveSystem32Binary } from './userDataStore.ts';
-import { resolveWindowsPowerShellPath } from './vaultCrypto.ts';
+import { resolveWindowsPowerShellPath } from './dpapi.ts';
 
 /**
  * 24/7 Production Safeguards Module for Windows 11 Mintlayer Staking
  *
- * 1. Honest UTXO Consolidation (Simulation-sandbox-only; Mainnet explicitly wallet-rpc-daemon managed)
- * 2. 1-Click Tax & Accounting CSV Generator (RFC-4180 + spreadsheet formula-safe escaping)
- * 3. Live Peer Refresh (<4 warning) & Async Locale-Safe Windows Firewall Check (`Get-NetFirewallRule`)
- * 4. Real RFC 4330 SNTP Millisecond Clock-Drift Guard (startup + 20m poll, amber >500ms / critical >1,500ms, fail-closed unknown)
- * 5. Honest Local Host Exposure Audit (non-loopback RPC sockets, active Windows network profile, real Defender exclusion check)
+ * 1. 1-Click Tax & Accounting CSV Generator (RFC-4180 + spreadsheet formula-safe escaping)
+ * 2. Live Peer Refresh (<4 warning) & Async Locale-Safe Windows Firewall Check (`Get-NetFirewallRule`)
+ * 3. Real RFC 4330 SNTP Millisecond Clock-Drift Guard (startup + 20m poll, amber >500ms / critical >1,500ms, fail-closed unknown)
+ * 4. Honest Local Host Exposure Audit (non-loopback RPC sockets & active Windows network profile)
  */
 
 export const CLOCK_CHECK_INTERVAL_MS = 20 * 60 * 1000; // 20 minutes
@@ -69,16 +67,9 @@ type ContextProvider = () => {
   unitLabel: string;
   blockHeight: number;
   effectiveMlUsdPrice: number;
-  mode: 'simulation' | 'mainnet';
+  mode: 'mainnet';
   liveWalletRpcConnected?: boolean;
 };
-
-type ConsolidationEventCallback = (payload: {
-  mergedCount: number;
-  feeMl: number;
-  txHash: string;
-  stagingBalanceMl: number;
-}) => void;
 
 export type LivePeerProbeCallback = () => Promise<{
   ok: boolean;
@@ -130,11 +121,6 @@ function normalizeJsonArray<T>(raw: unknown): T[] {
   if (Array.isArray(raw)) return raw as T[];
   if (typeof raw === 'object') return [raw as T];
   return [];
-}
-
-export function clampFragmentThresholdCount(raw: number): number {
-  if (!Number.isFinite(raw)) return 12;
-  return Math.min(50, Math.max(4, Math.round(raw)));
 }
 
 export function computeMedianNumber(values: number[]): number | null {
@@ -327,56 +313,6 @@ export function parseExposedRpcSockets(
     }
   }
   return exposed;
-}
-
-function normalizeWindowsPathForPrefixMatch(rawPath: string): string {
-  const normalized = String(rawPath || '')
-    .trim()
-    .replace(/\//g, '\\')
-    .replace(/\\+$/, '')
-    .toLowerCase();
-  return normalized;
-}
-
-/**
- * Pure helper evaluating Windows Defender ExclusionPath coverage against `chainDataDir`.
- * NEVER fabricates `'verified'` when exclusion list could not be read.
- */
-export function evaluateDefenderExclusionPaths(
-  exclusionPaths: string[] | null,
-  chainDataDir: string,
-  accessDenied = false
-): { status: DefenderExclusionStatus; detail: string } {
-  const cleanTarget = normalizeWindowsPathForPrefixMatch(chainDataDir);
-  if (!cleanTarget) {
-    return {
-      status: 'unverified',
-      detail: 'Chain data directory path is empty — Windows Defender exclusion status cannot be verified.',
-    };
-  }
-  if (accessDenied || exclusionPaths === null) {
-    return {
-      status: 'unverified',
-      detail:
-        'Windows Defender exclusion list could not be read without elevated privileges — status is Unverified (run elevated PowerShell Get-MpPreference to verify).',
-    };
-  }
-
-  for (const rawExcl of exclusionPaths) {
-    const excl = normalizeWindowsPathForPrefixMatch(rawExcl);
-    if (!excl) continue;
-    if (cleanTarget === excl || cleanTarget.startsWith(`${excl}\\`)) {
-      return {
-        status: 'verified',
-        detail: `Windows Defender exclusion verified covering chain data directory (${rawExcl}).`,
-      };
-    }
-  }
-
-  return {
-    status: 'not_excluded',
-    detail: `Chain data directory (${chainDataDir}) is NOT listed in Windows Defender ExclusionPath.`,
-  };
 }
 
 function parseFirewallProfiles(rawProfile: string | number | undefined): string[] {
@@ -620,13 +556,6 @@ export function detectWindowsFirewallRuleConfigured(): boolean {
   }
 }
 
-export function generateRealisticTxHash(seed: string): string {
-  return crypto
-    .createHash('sha256')
-    .update(`${seed}:${Date.now()}:${crypto.randomBytes(8).toString('hex')}`)
-    .digest('hex');
-}
-
 /**
  * RFC-4180 CSV cell escaping with spreadsheet formula-injection neutralization.
  * Prefixes values starting with =, +, -, @, |, tab, CR/LF (or whitespace before formula operators)
@@ -810,28 +739,14 @@ export class StakingSafeguardsManager {
   private state: StakingSafeguardsState;
   private readonly log: LogCallback;
   private readonly getContext: ContextProvider;
-  private readonly onConsolidationRecorded: ConsolidationEventCallback;
   private peerProbeCallback: LivePeerProbeCallback | null = null;
   private clockTimer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
-  private simulatedClockDriftMs: number | null = null;
-  private simulatedLowPeerCount: number | null = null;
   private lastRealClockMeasurement: ClockProbeMeasurement | null = null;
-
-  // Keep simulation UTXO counters isolated from Mainnet display so Mainnet never leaks fake sim stats
-  private simUtxoCounters = {
-    spendableSmallUtxoCount: 4,
-    spendableConsolidatedUtxoCount: 1,
-    totalConsolidationsRun: 1,
-    totalUtxosMerged: 14,
-    lastConsolidatedAt: new Date(Date.now() - 3_600_000 * 6).toISOString() as string | null,
-    lastConsolidationTxHash: generateRealisticTxHash('initial-utxo-consolidation') as string | null,
-  };
 
   constructor(
     log: LogCallback,
     getContext: ContextProvider,
-    onConsolidationRecorded: ConsolidationEventCallback,
     opts?: {
       peerProbeCallback?: LivePeerProbeCallback;
       disableAutoStartupProbes?: boolean;
@@ -839,34 +754,12 @@ export class StakingSafeguardsManager {
   ) {
     this.log = log;
     this.getContext = getContext;
-    this.onConsolidationRecorded = onConsolidationRecorded;
     this.peerProbeCallback = opts?.peerProbeCallback ?? null;
 
     const nowIso = new Date().toISOString();
     const nextCheckIso = new Date(Date.now() + CLOCK_CHECK_INTERVAL_MS).toISOString();
 
     this.state = {
-      utxoConsolidation: {
-        autoConsolidateEnabled: true,
-        spendableSmallUtxoCount: this.simUtxoCounters.spendableSmallUtxoCount,
-        spendableConsolidatedUtxoCount: this.simUtxoCounters.spendableConsolidatedUtxoCount,
-        lockedUnbondingUtxoCount: 0,
-        fragmentThresholdCount: 12,
-        idleLowFeeWindowActive: true,
-        estimatedFeeRateMlPerTx: 0.01,
-        status: 'optimal',
-        statusSummary:
-          'Staging Vault UTXOs are clean (4 small + 1 consolidated · Simulation sandbox). Auto-consolidates during idle low-fee windows at >= 12 small UTXOs while skipping 7,200-block unbonding locks.',
-        totalConsolidationsRun: this.simUtxoCounters.totalConsolidationsRun,
-        totalUtxosMerged: this.simUtxoCounters.totalUtxosMerged,
-        lastConsolidatedAt: this.simUtxoCounters.lastConsolidatedAt,
-        lastConsolidationTxHash: this.simUtxoCounters.lastConsolidationTxHash,
-        managedByWalletDaemon: false,
-        poolCount: 0,
-        utxoCount: 5,
-        lockedUnbondingPoolCount: 0,
-        simulationOnly: true,
-      },
       peerFirewall: {
         activePeerCount: 0,
         minHealthyPeers: MIN_HEALTHY_PEERS,
@@ -915,9 +808,6 @@ export class StakingSafeguardsManager {
         exposedRpcSockets: [],
         activeNetworkProfile: 'Unknown',
         activeNetworkAdapterName: null,
-        defenderExclusionStatus: 'unverified',
-        defenderExclusionDetail: 'Host exposure audit has not been run yet.',
-        defenderCheckedPath: null,
         lastCheckedAt: null,
         probeError: null,
       },
@@ -962,31 +852,19 @@ export class StakingSafeguardsManager {
 
   public exportPersistedConfig(): PersistedSafeguardsPreferences {
     return {
-      autoConsolidateEnabled: this.state.utxoConsolidation.autoConsolidateEnabled,
-      fragmentThresholdCount: clampFragmentThresholdCount(
-        this.state.utxoConsolidation.fragmentThresholdCount
-      ),
       clockAutoSyncEnabled: this.state.clockDrift.autoSyncEnabled,
     };
   }
 
   public hydratePersistedConfig(prefs?: PersistedSafeguardsPreferences | null): void {
     if (!prefs || typeof prefs !== 'object') return;
-    if (typeof prefs.autoConsolidateEnabled === 'boolean') {
-      this.state.utxoConsolidation.autoConsolidateEnabled = prefs.autoConsolidateEnabled;
-    }
-    if (typeof prefs.fragmentThresholdCount === 'number' && Number.isFinite(prefs.fragmentThresholdCount)) {
-      this.state.utxoConsolidation.fragmentThresholdCount = clampFragmentThresholdCount(
-        prefs.fragmentThresholdCount
-      );
-    }
     if (typeof prefs.clockAutoSyncEnabled === 'boolean') {
       this.state.clockDrift.autoSyncEnabled = prefs.clockAutoSyncEnabled;
     }
   }
 
   public getEffectivePeerCount(basePeerCount: number): number {
-    return this.simulatedLowPeerCount !== null ? this.simulatedLowPeerCount : basePeerCount;
+    return basePeerCount;
   }
 
   public syncDerived(taxLedger: TaxLedgerEvent[]): void {
@@ -1006,7 +884,7 @@ export class StakingSafeguardsManager {
       pf.peerHealth = 'disconnected';
       pf.peerWarningActive = true;
       pf.warningMessage =
-        '0 Mintlayer peers connected — check Windows Firewall rule for node-daemon.exe (TCP 3031) or your VPN tunnel / split-tunnel settings.';
+        '0 Mintlayer peers connected — check Windows Firewall rule for node-daemon.exe (TCP 3031) or router port forwarding.';
     } else if (effectivePeers < pf.minHealthyPeers) {
       pf.peerHealth = 'low_peers_warning';
       pf.peerWarningActive = true;
@@ -1017,59 +895,8 @@ export class StakingSafeguardsManager {
       pf.warningMessage = null;
     }
 
-    // 2. Update UTXO Consolidation status honestly (distinct poolCount vs utxoCount; never leak sim stats into Mainnet)
-    const uc = this.state.utxoConsolidation;
-    uc.poolCount = ctx.lockedUnbondingPoolCount;
-    uc.lockedUnbondingPoolCount = ctx.lockedUnbondingPoolCount;
-    uc.idleLowFeeWindowActive = ctx.isNodeSynced && uc.estimatedFeeRateMlPerTx <= 0.02;
-
-    if (ctx.mode === 'mainnet') {
-      uc.managedByWalletDaemon = true;
-      uc.simulationOnly = false;
-      uc.status = 'managed_by_wallet_daemon';
-      uc.utxoCount = null;
-      uc.spendableSmallUtxoCount = 0;
-      uc.spendableConsolidatedUtxoCount = 0;
-      uc.lockedUnbondingUtxoCount = 0;
-      uc.totalConsolidationsRun = 0;
-      uc.totalUtxosMerged = 0;
-      uc.lastConsolidatedAt = null;
-      uc.lastConsolidationTxHash = null;
-      const daemonTag = ctx.liveWalletRpcConnected ? 'wallet-rpc-daemon' : 'Live Mainnet';
-      uc.statusSummary = `[${daemonTag}] Coin selection and UTXO consolidation are managed directly by local wallet-rpc-daemon (${ctx.lockedUnbondingPoolCount} unbonding pool(s) tracked; ML-PoolOps does not broadcast synthetic consolidations on Mainnet).`;
-    } else {
-      uc.managedByWalletDaemon = false;
-      uc.simulationOnly = true;
-      uc.spendableSmallUtxoCount = this.simUtxoCounters.spendableSmallUtxoCount;
-      uc.spendableConsolidatedUtxoCount = this.simUtxoCounters.spendableConsolidatedUtxoCount;
-      uc.totalConsolidationsRun = this.simUtxoCounters.totalConsolidationsRun;
-      uc.totalUtxosMerged = this.simUtxoCounters.totalUtxosMerged;
-      uc.lastConsolidatedAt = this.simUtxoCounters.lastConsolidatedAt;
-      uc.lastConsolidationTxHash = this.simUtxoCounters.lastConsolidationTxHash;
-      uc.lockedUnbondingUtxoCount = ctx.lockedUnbondingPoolCount;
-      uc.utxoCount = uc.spendableSmallUtxoCount + uc.spendableConsolidatedUtxoCount;
-
-      if (
-        uc.autoConsolidateEnabled &&
-        uc.spendableSmallUtxoCount >= uc.fragmentThresholdCount &&
-        uc.idleLowFeeWindowActive &&
-        ctx.stagingVaultBalanceMl > 0
-      ) {
-        this.runUtxoConsolidationInternal('Automatic idle low-fee background consolidation');
-      } else if (uc.spendableSmallUtxoCount >= uc.fragmentThresholdCount) {
-        uc.status = uc.idleLowFeeWindowActive ? 'fragmented_waiting_idle' : 'skipped_busy';
-        uc.statusSummary = uc.autoConsolidateEnabled
-          ? `[Simulation] ${uc.spendableSmallUtxoCount} small UTXOs queued — waiting for idle low-fee window (${ctx.lockedUnbondingPoolCount} unbonding pool(s) untouched).`
-          : `[Simulation] ${uc.spendableSmallUtxoCount} fragmented small UTXOs detected — enable Auto-Consolidate or click Consolidate Now in Simulation sandbox.`;
-      } else {
-        uc.status = 'optimal';
-        uc.statusSummary = `[Simulation] Staging Vault UTXOs healthy (${uc.spendableSmallUtxoCount} small · ${uc.spendableConsolidatedUtxoCount} consolidated · ${ctx.lockedUnbondingPoolCount} unbonding pool(s) untouched).`;
-      }
-    }
-
-    // 3. Recompute Tax Ledger Summary strictly isolated by operating mode (ML vs simML)
-    const expectedUnit = ctx.mode === 'mainnet' ? 'ML' : 'simML';
-    const modeScopedLedger = taxLedger.filter((ev) => ev.unit === expectedUnit);
+    // 2. Recompute Mainnet Tax Ledger Summary (ML only)
+    const modeScopedLedger = taxLedger.filter((ev) => ev.unit === 'ML');
     let harvestCount = 0;
     let sweepCount = 0;
     let poolCreationCount = 0;
@@ -1106,160 +933,16 @@ export class StakingSafeguardsManager {
     };
   }
 
-  public recordIncomingStagingUtxo(count = 1): void {
-    const delta = Math.max(1, Math.round(count));
-    this.simUtxoCounters.spendableSmallUtxoCount += delta;
-    if (this.getContext().mode !== 'mainnet') {
-      this.state.utxoConsolidation.spendableSmallUtxoCount =
-        this.simUtxoCounters.spendableSmallUtxoCount;
-    }
-  }
-
-  public resetStagingUtxosAfterPoolLaunch(): void {
-    this.simUtxoCounters.spendableSmallUtxoCount = Math.min(
-      2,
-      this.simUtxoCounters.spendableSmallUtxoCount
-    );
-    this.simUtxoCounters.spendableConsolidatedUtxoCount = 1;
-    if (this.getContext().mode !== 'mainnet') {
-      this.state.utxoConsolidation.spendableSmallUtxoCount =
-        this.simUtxoCounters.spendableSmallUtxoCount;
-      this.state.utxoConsolidation.spendableConsolidatedUtxoCount = 1;
-    }
-  }
-
   public updateConfig(partial: PersistedSafeguardsPreferences): void {
-    if (typeof partial.autoConsolidateEnabled === 'boolean') {
-      this.state.utxoConsolidation.autoConsolidateEnabled = partial.autoConsolidateEnabled;
-    }
-    if (
-      typeof partial.fragmentThresholdCount === 'number' &&
-      Number.isFinite(partial.fragmentThresholdCount)
-    ) {
-      this.state.utxoConsolidation.fragmentThresholdCount = clampFragmentThresholdCount(
-        partial.fragmentThresholdCount
-      );
-    }
     if (typeof partial.clockAutoSyncEnabled === 'boolean') {
       this.state.clockDrift.autoSyncEnabled = partial.clockAutoSyncEnabled;
     }
     this.log(
       'watchdog',
       'Updated 24/7 Production Safeguard settings',
-      `Auto-UTXO Consolidation: ${this.state.utxoConsolidation.autoConsolidateEnabled ? 'ON' : 'OFF'} (threshold ${this.state.utxoConsolidation.fragmentThresholdCount} UTXOs) · Auto Clock Sync: ${this.state.clockDrift.autoSyncEnabled ? 'ON' : 'OFF'}.`,
+      `Auto Clock Sync: ${this.state.clockDrift.autoSyncEnabled ? 'ON' : 'OFF'}.`,
       'info'
     );
-  }
-
-  public consolidateNow(): {
-    ok: boolean;
-    managedByWalletDaemon?: boolean;
-    message: string;
-  } {
-    return this.triggerManualUtxoConsolidation();
-  }
-
-  public triggerManualUtxoConsolidation(): {
-    ok: boolean;
-    managedByWalletDaemon?: boolean;
-    message: string;
-  } {
-    const ctx = this.getContext();
-    if (ctx.mode === 'mainnet') {
-      return {
-        ok: false,
-        managedByWalletDaemon: true,
-        message:
-          'Live Mainnet UTXO coin selection and consolidation are managed automatically by local wallet-rpc-daemon. ML-PoolOps does not broadcast manual UTXO consolidation transactions on Mainnet.',
-      };
-    }
-    const uc = this.state.utxoConsolidation;
-    if (this.simUtxoCounters.spendableSmallUtxoCount < 2) {
-      return {
-        ok: true,
-        managedByWalletDaemon: false,
-        message: 'Staging Vault UTXOs are already consolidated (fewer than 2 small UTXOs).',
-      };
-    }
-    const merged = this.runUtxoConsolidationInternal('Manual operator UTXO consolidation');
-    return {
-      ok: true,
-      managedByWalletDaemon: false,
-      message: `[Simulation] Consolidated ${merged} small spendable UTXOs locally into 1 clean input (sandbox only — no live Mainnet RPC broadcast; 7,200-block unbonding pools untouched).`,
-    };
-  }
-
-  private runUtxoConsolidationInternal(reason: string): number {
-    const ctx = this.getContext();
-    if (ctx.mode !== 'simulation') {
-      return 0;
-    }
-    const uc = this.state.utxoConsolidation;
-    const mergedCount = this.simUtxoCounters.spendableSmallUtxoCount;
-    const txHash = generateRealisticTxHash(`sim-utxo-consolidate-${mergedCount}`);
-    const nowIso = new Date().toISOString();
-
-    this.simUtxoCounters.spendableSmallUtxoCount = 0;
-    this.simUtxoCounters.spendableConsolidatedUtxoCount = Math.max(
-      1,
-      this.simUtxoCounters.spendableConsolidatedUtxoCount
-    );
-    this.simUtxoCounters.totalConsolidationsRun += 1;
-    this.simUtxoCounters.totalUtxosMerged += mergedCount;
-    this.simUtxoCounters.lastConsolidatedAt = nowIso;
-    this.simUtxoCounters.lastConsolidationTxHash = txHash;
-
-    uc.spendableSmallUtxoCount = 0;
-    uc.spendableConsolidatedUtxoCount = this.simUtxoCounters.spendableConsolidatedUtxoCount;
-    uc.utxoCount = uc.spendableConsolidatedUtxoCount;
-    uc.totalConsolidationsRun = this.simUtxoCounters.totalConsolidationsRun;
-    uc.totalUtxosMerged = this.simUtxoCounters.totalUtxosMerged;
-    uc.lastConsolidatedAt = nowIso;
-    uc.lastConsolidationTxHash = txHash;
-    uc.status = 'optimal';
-    uc.statusSummary = `[Simulation] Consolidated ${mergedCount} small UTXOs locally into 1 clean Staging Vault input (sandbox only — no Mainnet RPC broadcast; skipped ${ctx.lockedUnbondingPoolCount} unbonding pool(s)).`;
-
-    this.onConsolidationRecorded({
-      mergedCount,
-      feeMl: uc.estimatedFeeRateMlPerTx,
-      txHash,
-      stagingBalanceMl: ctx.stagingVaultBalanceMl,
-    });
-
-    this.log(
-      'lifecycle',
-      `[Simulation] UTXO Consolidation merged ${mergedCount} small inputs locally (${uc.estimatedFeeRateMlPerTx} ${ctx.unitLabel} est. fee)`,
-      `${reason} · Local preview ref ${txHash.slice(0, 16)}… (simulated/local tracking only — not a Mainnet wallet-rpc-daemon broadcast). Respecting ${ctx.lockedUnbondingPoolCount} active 7,200-block unbonding pool(s).`,
-      'info'
-    );
-
-    return mergedCount;
-  }
-
-  public simulateFragmentedUtxos(): void {
-    this.simUtxoCounters.spendableSmallUtxoCount += 14;
-    this.state.utxoConsolidation.spendableSmallUtxoCount =
-      this.simUtxoCounters.spendableSmallUtxoCount;
-    this.log(
-      'lifecycle',
-      `Drill: Simulated +14 fragmented small UTXOs in Staging Vault (${this.simUtxoCounters.spendableSmallUtxoCount} total)`,
-      'Triggers background low-fee UTXO consolidation automatically when Auto-Consolidate is ON in Simulation Mode.',
-      'warning'
-    );
-  }
-
-  public clearSimulationDrills(): void {
-    this.simulatedLowPeerCount = null;
-    if (this.simulatedClockDriftMs !== null) {
-      this.simulatedClockDriftMs = null;
-      const nowIso = new Date().toISOString();
-      const nextIso = new Date(Date.now() + CLOCK_CHECK_INTERVAL_MS).toISOString();
-      if (this.lastRealClockMeasurement) {
-        this.applyClockDriftMeasurement(this.lastRealClockMeasurement, nowIso, nextIso);
-      } else {
-        this.applyUnknownClockState(nowIso, nextIso, 'Clock drift drill cleared — awaiting live SNTP probe.');
-      }
-    }
   }
 
   /**
@@ -1454,7 +1137,6 @@ export class StakingSafeguardsManager {
   public async refreshPeerStatus(
     livePeerProbe?: LivePeerProbeCallback
   ): Promise<PeerFirewallState> {
-    this.simulatedLowPeerCount = null;
     const pf = this.state.peerFirewall;
     const nowIso = new Date().toISOString();
     pf.lastPeerReconnectAttemptAt = nowIso;
@@ -1495,7 +1177,7 @@ export class StakingSafeguardsManager {
       pf.peerHealth = 'disconnected';
       pf.peerWarningActive = true;
       pf.warningMessage =
-        '0 Mintlayer peers connected — check Windows Firewall rule for node-daemon.exe (TCP 3031) or your VPN tunnel.';
+        '0 Mintlayer peers connected — check Windows Firewall rule for node-daemon.exe (TCP 3031) or router port forwarding.';
     } else if (pf.activePeerCount < pf.minHealthyPeers) {
       pf.peerHealth = 'low_peers_warning';
       pf.peerWarningActive = true;
@@ -1516,7 +1198,6 @@ export class StakingSafeguardsManager {
   public verifyPeerAndFirewallReadiness(
     livePeerProbe?: LivePeerProbeCallback
   ): Promise<PeerFirewallState> {
-    this.simulatedLowPeerCount = null;
     const pf = this.state.peerFirewall;
     const ctx = this.getContext();
     pf.activePeerCount = ctx.peerCount;
@@ -1557,24 +1238,18 @@ export class StakingSafeguardsManager {
   }
 
   /**
-   * Honest local host exposure audit (Tier 1 #7):
+   * Honest local host exposure audit:
    * 1. Checks `Get-NetTCPConnection -State Listen` for non-loopback `node-daemon` / `wallet-rpc-daemon` RPC sockets.
    * 2. Checks `Get-NetConnectionProfile` for Public / Private / DomainAuthenticated network profile.
-   * 3. Checks Windows Defender `(Get-MpPreference).ExclusionPath` honestly ('verified' | 'not_excluded' | 'unverified').
    */
-  public async runHostExposureAudit(chainDataDir: string): Promise<HostExposureAudit> {
+  public async runHostExposureAudit(_chainDataDir?: string): Promise<HostExposureAudit> {
     const nowIso = new Date().toISOString();
-    const resolvedChainDir = chainDataDir ? path.resolve(chainDataDir) : '';
 
     if (process.platform !== 'win32') {
       const audit: HostExposureAudit = {
         exposedRpcSockets: [],
         activeNetworkProfile: 'Unknown',
         activeNetworkAdapterName: null,
-        defenderExclusionStatus: 'unverified',
-        defenderExclusionDetail:
-          'Windows Defender & NetConnectionProfile exposure audit requires Windows PowerShell.',
-        defenderCheckedPath: resolvedChainDir || null,
         lastCheckedAt: nowIso,
         probeError: 'Non-Windows host',
       };
@@ -1582,7 +1257,6 @@ export class StakingSafeguardsManager {
       return audit;
     }
 
-    // Zero command injection: chainDataDir is NOT interpolated into PowerShell; comparison occurs in TypeScript!
     const psScript = [
       '$ErrorActionPreference = "SilentlyContinue"',
       '$procMap = @{}',
@@ -1596,17 +1270,7 @@ export class StakingSafeguardsManager {
       '$prof = Get-NetConnectionProfile -ErrorAction SilentlyContinue | Select-Object -First 1',
       '$activeCat = if ($prof) { [string]$prof.NetworkCategory } else { "Unknown" }',
       '$activeAlias = if ($prof) { [string]$prof.InterfaceAlias } else { $null }',
-      '$defDenied = $false',
-      '$defPaths = $null',
-      'try {',
-      '  $mp = Get-MpPreference -ErrorAction Stop',
-      '  if ($null -ne $mp) {',
-      '    $defPaths = @($mp.ExclusionPath | Where-Object { $_ })',
-      '  } else { $defDenied = $true }',
-      '} catch {',
-      '  $defDenied = $true',
-      '}',
-      '[PSCustomObject]@{ sockets = $listenSockets; activeProfile = $activeCat; activeAdapter = $activeAlias; defenderDenied = $defDenied; defenderPaths = $defPaths } | ConvertTo-Json -Depth 4 -Compress',
+      '[PSCustomObject]@{ sockets = $listenSockets; activeProfile = $activeCat; activeAdapter = $activeAlias } | ConvertTo-Json -Depth 4 -Compress',
     ].join('\n');
 
     const probe = await new Promise<{ ok: boolean; stdout: string; error: string | null }>((resolve) => {
@@ -1642,10 +1306,6 @@ export class StakingSafeguardsManager {
         exposedRpcSockets: [],
         activeNetworkProfile: 'Unknown',
         activeNetworkAdapterName: null,
-        defenderExclusionStatus: 'unverified',
-        defenderExclusionDetail:
-          'Unable to inspect Windows Defender exclusion list or host sockets (probe error).',
-        defenderCheckedPath: resolvedChainDir || null,
         lastCheckedAt: nowIso,
         probeError: probe.error,
       };
@@ -1658,8 +1318,6 @@ export class StakingSafeguardsManager {
         sockets?: unknown;
         activeProfile?: unknown;
         activeAdapter?: unknown;
-        defenderDenied?: unknown;
-        defenderPaths?: unknown;
       };
       const exposedRpcSockets = parseExposedRpcSockets(
         normalizeJsonArray<RawListeningSocketRecord>(parsed.sockets)
@@ -1669,28 +1327,11 @@ export class StakingSafeguardsManager {
         typeof parsed.activeAdapter === 'string' && parsed.activeAdapter.trim()
           ? parsed.activeAdapter.trim()
           : null;
-      const defenderDenied = parsed.defenderDenied === true;
-      const defenderPaths: string[] | null = defenderDenied
-        ? null
-        : Array.isArray(parsed.defenderPaths)
-          ? parsed.defenderPaths.map((p) => String(p))
-          : typeof parsed.defenderPaths === 'string'
-            ? [parsed.defenderPaths]
-            : [];
-
-      const defEval = evaluateDefenderExclusionPaths(
-        defenderPaths,
-        resolvedChainDir,
-        defenderDenied
-      );
 
       const audit: HostExposureAudit = {
         exposedRpcSockets,
         activeNetworkProfile,
         activeNetworkAdapterName,
-        defenderExclusionStatus: defEval.status,
-        defenderExclusionDetail: defEval.detail,
-        defenderCheckedPath: resolvedChainDir || null,
         lastCheckedAt: nowIso,
         probeError: null,
       };
@@ -1719,32 +1360,12 @@ export class StakingSafeguardsManager {
         exposedRpcSockets: [],
         activeNetworkProfile: 'Unknown',
         activeNetworkAdapterName: null,
-        defenderExclusionStatus: 'unverified',
-        defenderExclusionDetail: 'Host exposure audit returned unparseable JSON output.',
-        defenderCheckedPath: resolvedChainDir || null,
         lastCheckedAt: nowIso,
         probeError: 'Malformed host exposure audit JSON',
       };
       this.state.hostExposure = audit;
       return audit;
     }
-  }
-
-  public simulateLowPeers(): void {
-    this.simulatedLowPeerCount = 2;
-    this.state.peerFirewall.activePeerCount = 2;
-    this.state.peerFirewall.peerHealth = 'low_peers_warning';
-    this.state.peerFirewall.peerWarningActive = true;
-    this.state.peerFirewall.warningMessage =
-      'Only 2 peers connected (< 4 recommended). Check Windows Firewall rule for node-daemon.exe (TCP 3031) or your VPN tunnel / split-tunnel settings.';
-    this.state.peerFirewall.lastCheckedAt = new Date().toISOString();
-
-    this.log(
-      'watchdog',
-      'Drill: Peer count dropped to 2 (< 4 minimum threshold)',
-      'System Health Pill switched to Low Peers Warning. Click "Verify Firewall & Reconnect Peers" to restore healthy peer connectivity.',
-      'warning'
-    );
   }
 
   private async measureHttpsDateFallback(): Promise<ClockProbeMeasurement | null> {
@@ -1804,16 +1425,6 @@ export class StakingSafeguardsManager {
   public async checkClockDrift(userInitiated = true): Promise<void> {
     if (this.disposed) return;
     const cd = this.state.clockDrift;
-
-    // Preserve active simulation drill on background ticks
-    if (this.simulatedClockDriftMs !== null && !userInitiated) {
-      return;
-    }
-
-    const wasDrillActive = this.simulatedClockDriftMs !== null;
-    if (wasDrillActive && userInitiated) {
-      this.simulatedClockDriftMs = null;
-    }
 
     const [probe, w32TimeStatus] = await Promise.all([
       this.measureNetworkClockDrift(),
@@ -1916,28 +1527,6 @@ export class StakingSafeguardsManager {
     }
   }
 
-  public simulateClockDriftExceeded(): void {
-    this.simulatedClockDriftMs = 3_840; // +3.84 seconds (> 1.5s critical threshold)
-    const nowIso = new Date().toISOString();
-    const nextIso = new Date(Date.now() + CLOCK_CHECK_INTERVAL_MS).toISOString();
-    this.applyClockDriftMeasurement(
-      {
-        driftMs: this.simulatedClockDriftMs,
-        sourceLabel: 'Simulated Clock Drift Drill (+3.84s)',
-        measurementMethod: 'sntp',
-        measuredSampleCount: 3,
-      },
-      nowIso,
-      nextIso
-    );
-    this.log(
-      'watchdog',
-      'Drill: System Clock Drift exceeded 1.5s (+3.84s detected)',
-      'Proof-of-Stake block slots require tight clock accuracy. Live Mainnet pre-flight gate paused until Windows Time sync completes.',
-      'critical'
-    );
-  }
-
   public async triggerWindowsTimeSync(): Promise<{
     ok: boolean;
     message: string;
@@ -1946,7 +1535,6 @@ export class StakingSafeguardsManager {
   }> {
     const cd = this.state.clockDrift;
     cd.status = 'syncing';
-    this.simulatedClockDriftMs = null;
 
     let windowsResyncFailed = false;
     let requiresElevation = false;
@@ -2069,40 +1657,5 @@ export class StakingSafeguardsManager {
       requiresElevation,
       remediationCommand,
     };
-  }
-
-  public resetSimulationDrills(): void {
-    const hadClockDrill = this.simulatedClockDriftMs !== null;
-    this.simulatedClockDriftMs = null;
-    this.simulatedLowPeerCount = null;
-    const nowIso = new Date().toISOString();
-    const nextIso = new Date(Date.now() + CLOCK_CHECK_INTERVAL_MS).toISOString();
-
-    if (hadClockDrill) {
-      if (this.lastRealClockMeasurement) {
-        this.applyClockDriftMeasurement(this.lastRealClockMeasurement, nowIso, nextIso);
-      } else {
-        this.applyUnknownClockState(
-          nowIso,
-          nextIso,
-          'Simulation clock drill cleared — awaiting next live SNTP verification.'
-        );
-      }
-    }
-
-    this.state.peerFirewall.peerHealth = 'healthy';
-    this.state.peerFirewall.peerWarningActive = false;
-    this.state.peerFirewall.warningMessage = null;
-    this.state.peerFirewall.peerCountStale = false;
-    this.state.peerFirewall.peerCountError = null;
-    this.state.peerFirewall.lastCheckedAt = nowIso;
-
-    this.simUtxoCounters.spendableSmallUtxoCount = 4;
-    this.simUtxoCounters.spendableConsolidatedUtxoCount = 1;
-    if (this.getContext().mode === 'simulation') {
-      this.state.utxoConsolidation.spendableSmallUtxoCount = 4;
-      this.state.utxoConsolidation.spendableConsolidatedUtxoCount = 1;
-      this.state.utxoConsolidation.status = 'optimal';
-    }
   }
 }

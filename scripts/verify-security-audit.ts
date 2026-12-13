@@ -11,12 +11,15 @@ import {
   sanitizePastedValue,
 } from '../src/shared/clipboardSecurity.ts';
 import { sanitizeCompanionBaseUrl } from '../src/server/companionInterop.ts';
-import { ComponentUpdateRegistry } from '../src/server/componentUpdateRegistry.ts';
+import {
+  DPAPI_V2_ENTROPY_LABEL,
+  dpapiProtectUtf8,
+  dpapiUnprotectUtf8WithMeta,
+  tryWindowsDpapiUnprotectWithMeta,
+} from '../src/server/dpapi.ts';
 import { OrchestratorEngine } from '../src/server/orchestratorEngine.ts';
-import { runShareabilityScan } from '../src/server/shareabilityScanner.ts';
 import { buildTaxLedgerCsv, escapeSafeCsvCell } from '../src/server/stakingSafeguards.ts';
 import { LocalUserDataStore } from '../src/server/userDataStore.ts';
-import { VaultCryptoManager } from '../src/server/vaultCrypto.ts';
 
 function findFreePort(startPort = 39100): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -100,88 +103,30 @@ async function runAuditSuite(): Promise<void> {
     process.env.ML_POOLOPS_DATA_ROOT = tempRoot;
     process.env.ML_POOLOPS_USER_DATA_DIR = tempUserData;
 
-    // 1. VaultCryptoManager: AES-256-GCM AAD v2, DPAPI Anti-Downgrade, .mlvault Tamper Rejection & Key Zeroing
+    // 1. Windows DPAPI v2 Entropy Sealing & Fail-Closed Tamper Defense (src/server/dpapi.ts)
     {
-      const vaultMgr = new VaultCryptoManager(tempUserData, null);
-      const exportedVaultFile = vaultMgr.exportPersistedVaultFile(false, false);
-      assert.equal(exportedVaultFile.encryptedAtRestEnvelope.aadVersion, 2);
-
-      const vaultDiskPath = path.join(tempUserData, 'vault.mlvault');
-      fs.mkdirSync(tempUserData, { recursive: true });
-      fs.writeFileSync(vaultDiskPath, JSON.stringify(exportedVaultFile, null, 2), 'utf8');
-
-      const integrity = vaultMgr.verifyLocalVaultIntegrity(vaultDiskPath, true, tempUserData);
-      assert.equal(integrity.verified, true, 'Local vault integrity check must pass');
-
-      // Hydrating unmodified vault succeeds and preserves checksum
-      const rehydrated = new VaultCryptoManager(tempUserData, exportedVaultFile);
-      assert.equal(rehydrated.getVaultChecksum(), vaultMgr.getVaultChecksum());
-      rehydrated.dispose();
-
-      // Tampering outer hotStakingPublicAddress must fail AAD v2 authentication (creating a brand-new vault instead of accepting tampered state)
-      const tamperedAddressVault = {
-        ...exportedVaultFile,
-        hotStakingPublicAddress: generateDeterministicMintlayerAddress('mtc', 'attacker-hot-addr'),
-      };
-      const afterTamper = new VaultCryptoManager(tempUserData, tamperedAddressVault);
-      assert.notEqual(
-        afterTamper.getVaultChecksum(),
-        vaultMgr.getVaultChecksum(),
-        'AAD v2 must reject outer public-address tampering'
-      );
-      afterTamper.dispose();
-
-      // DPAPI anti-downgrade: stripping dpapiProtectedKeyBase64 from a DPAPI-marked envelope must fail closed
-      const downgradedVault = {
-        ...exportedVaultFile,
-        encryptedAtRestEnvelope: {
-          ...exportedVaultFile.encryptedAtRestEnvelope,
-          keyProtection: 'Windows DPAPI (CurrentUser) + AES-256-GCM' as const,
-          dpapiProtectedKeyBase64: undefined,
-        },
-      };
-      const afterDowngrade = new VaultCryptoManager(tempUserData, downgradedVault);
-      assert.notEqual(
-        afterDowngrade.getVaultChecksum(),
-        vaultMgr.getVaultChecksum(),
-        'DPAPI-marked envelope with stripped DPAPI key must never downgrade to predictable OS fallback'
-      );
-      afterDowngrade.dispose();
-
-      // .mlvault backup export + outer publicMetadata tamper rejection
-      const coldAddr = generateDeterministicMintlayerAddress('mtc', 'audit-cold-dest');
-      const mainAddr = generateDeterministicMintlayerAddress('mtc', 'audit-main-dest');
-      const strongPass = 'Audit-Passphrase-2026!#99';
-      const bundle = vaultMgr.createEncryptedBundle(strongPass, coldAddr, mainAddr, false);
-      const validVerify = vaultMgr.verifyEncryptedBundle(bundle.bundleJson, strongPass);
-      assert.equal(validVerify.verified, true);
-      assert.equal(validVerify.matchesActiveVault, true);
-
-      const parsedBundle = JSON.parse(bundle.bundleJson) as {
-        publicMetadata: { coldDecommissionAddress: string };
-      };
-      parsedBundle.publicMetadata.coldDecommissionAddress = generateDeterministicMintlayerAddress(
-        'mtc',
-        'attacker-cold-swap'
-      );
-      const tamperedVerify = vaultMgr.verifyEncryptedBundle(
-        JSON.stringify(parsedBundle),
-        strongPass
-      );
-      assert.equal(
-        tamperedVerify.verified,
-        false,
-        '.mlvault verification must reject tampered publicMetadata.coldDecommissionAddress'
-      );
-
-      vaultMgr.dispose();
+      if (process.platform === 'win32') {
+        const secret = `audit-dpapi-secret-${crypto.randomBytes(12).toString('hex')}`;
+        const sealed = dpapiProtectUtf8(secret);
+        assert.ok(sealed && sealed.length > 16, 'dpapiProtectUtf8 must produce non-empty DPAPI blob');
+        const unsealed = dpapiUnprotectUtf8WithMeta(sealed);
+        assert.ok(unsealed, 'DPAPI v2 blob must unseal cleanly');
+        assert.equal(unsealed.value, secret);
+        assert.equal(unsealed.usedLegacyNullEntropy, false);
+        assert.equal(
+          tryWindowsDpapiUnprotectWithMeta('not-valid-base64-or-dpapi-blob!!!'),
+          null,
+          'Tampered DPAPI blob must fail closed with null'
+        );
+      }
+      assert.equal(DPAPI_V2_ENTROPY_LABEL, 'ML-PoolOps:DPAPI:v2:entropy');
       results.push({
-        name: 'VaultCrypto DPAPI Anti-Downgrade, AAD v2 & .mlvault Tamper Defense',
-        detail: 'Verified AES-256-GCM AAD v2, DPAPI fail-closed anti-downgrade, .mlvault metadata authentication, and key zeroing.',
+        name: 'Windows DPAPI v2 Entropy Sealing & Fail-Closed Tamper Defense',
+        detail: 'Verified DPAPI v2 application-bound entropy protection and fail-closed rejection of tampered blobs.',
       });
     }
 
-    // 2. Companion Base URL Anti-Poisoning & Component Staging Path Traversal Defense
+    // 2. Companion Base URL Anti-Poisoning Defense
     {
       const fallback = 'http://127.0.0.1:3001';
       assert.equal(sanitizeCompanionBaseUrl('http://192.168.1.25:3001/', fallback), 'http://192.168.1.25:3001');
@@ -192,37 +137,25 @@ async function runAuditSuite(): Promise<void> {
       assert.equal(sanitizeCompanionBaseUrl('http://user:secret@192.168.1.25:3001', fallback), fallback);
       assert.equal(sanitizeCompanionBaseUrl('http://8.8.8.8:3001', fallback), fallback);
 
-      const reg = new ComponentUpdateRegistry('v1.3.2', 'v1.4.5');
-      const badId = reg.stageAndVerifyArtifact({
-        componentId: '../escape',
-        version: 'v1.4.6',
-        artifactContent: 'test',
-        expectedSha256: '0'.repeat(64),
-      });
-      assert.equal(badId.ok, false);
-
-      const badVer = reg.stageAndVerifyArtifact({
-        componentId: 'mintlayer_core_binaries',
-        version: '..',
-        artifactContent: 'test',
-        expectedSha256: '0'.repeat(64),
-      });
-      assert.equal(badVer.ok, false);
-
       results.push({
-        name: 'Companion Deep-Link Anti-Poisoning & Staging Path Confinement',
-        detail: 'Blocked external/credentialed base_url QR poisoning and component staging ../ traversal.',
+        name: 'Companion Deep-Link Anti-Poisoning Defense',
+        detail: 'Blocked external, non-HTTPS/non-private, and credentialed base_url QR poisoning.',
       });
     }
 
-    // 3. Strict Mainnet Bech32m Gating (Testnet tmt1... Rejected for Mainnet Pre-Flight) & CSV Formula Neutralization
+    // 3. Strict Mainnet Bech32m Gating (Testnet tmt1... Rejected Outright & Autopilot Blocked) & CSV Formula Neutralization
     {
       const engine = new OrchestratorEngine();
       try {
+        assert.equal(engine.getState().mode, 'mainnet');
         const testnetMain = generateDeterministicMintlayerAddress('tmt', 'audit-testnet-main');
         const testnetCold = generateDeterministicMintlayerAddress('tmt', 'audit-testnet-cold');
-        const saveSimRes = engine.updateWalletAddresses(testnetMain, testnetCold);
-        assert.equal(saveSimRes.ok, true, 'Simulation sandbox may accept tmt1... practice addresses');
+        const saveTestnetRes = engine.updateWalletAddresses(testnetMain, testnetCold);
+        assert.equal(
+          saveTestnetRes.ok,
+          false,
+          'Mainnet-only updateWalletAddresses must immediately reject tmt1... testnet addresses'
+        );
 
         const stateAfterTestnet = engine.getState();
         const addrPreFlight = stateAfterTestnet.preFlightChecks.find(
@@ -231,13 +164,13 @@ async function runAuditSuite(): Promise<void> {
         assert.equal(
           addrPreFlight?.status,
           'fail',
-          'Mainnet pre-flight check must reject tmt1... testnet addresses'
+          'Mainnet pre-flight check must fail when valid mtc1... addresses are not configured'
         );
-        const modeSwitch = engine.setMode('mainnet');
+        const autopilotRes = engine.setAutopilot(true);
         assert.equal(
-          modeSwitch.ok,
+          autopilotRes.ok,
           false,
-          'setMode("mainnet") must strictly block tmt1... testnet addresses'
+          'setAutopilot(true) in Mainnet must strictly block without valid mtc1... addresses'
         );
       } finally {
         engine.dispose();
@@ -341,14 +274,14 @@ async function runAuditSuite(): Promise<void> {
         const dnsRebindRes = await rawHttpRequest({
           port,
           method: 'POST',
-          path: '/api/vault/reveal-for-backup',
+          path: '/api/vault/addresses',
           headers: {
             Host: `evil-rebind.attacker.com:${port}`,
             Origin: `http://evil-rebind.attacker.com:${port}`,
             'X-PoolOps-Desktop-Token': desktopToken,
             'X-PoolOps-HUD': '1',
           },
-          body: JSON.stringify({ confirmReveal: true }),
+          body: JSON.stringify({ mainWalletDepositAddress: '', coldDecommissionAddress: '' }),
         });
         assert.equal(dnsRebindRes.status, 403, 'DNS-rebinding Host header must be rejected with 403');
 
@@ -356,11 +289,11 @@ async function runAuditSuite(): Promise<void> {
         const unauthRes = await rawHttpRequest({
           port,
           method: 'POST',
-          path: '/api/vault/reveal-for-backup',
+          path: '/api/vault/addresses',
           headers: {
             'X-PoolOps-HUD': '1',
           },
-          body: JSON.stringify({ confirmReveal: true }),
+          body: JSON.stringify({ mainWalletDepositAddress: '', coldDecommissionAddress: '' }),
         });
         assert.equal(unauthRes.status, 401, 'Missing desktop session token must be rejected with 401');
 
@@ -368,13 +301,13 @@ async function runAuditSuite(): Promise<void> {
         const crossOriginRes = await rawHttpRequest({
           port,
           method: 'POST',
-          path: '/api/vault/reveal-for-backup',
+          path: '/api/vault/addresses',
           headers: {
             Origin: 'http://evil.example.com',
             'X-PoolOps-Desktop-Token': desktopToken,
             'X-PoolOps-HUD': '1',
           },
-          body: JSON.stringify({ confirmReveal: true }),
+          body: JSON.stringify({ mainWalletDepositAddress: '', coldDecommissionAddress: '' }),
         });
         assert.equal(crossOriginRes.status, 403, 'Cross-origin Origin header must be rejected with 403');
 
@@ -462,25 +395,25 @@ async function runAuditSuite(): Promise<void> {
         });
         assert.equal(mobileHealthBad.status, 401);
 
-        // 4f. Vault Spot-Check Brute-Force Rate Limit -> 429 after 12 attempts
+        // 4f. Brute-Force Rate Limit on /api/mainnet/wallet/unlock -> 429 after 12 attempts
         let saw429 = false;
         for (let attempt = 0; attempt < 15; attempt += 1) {
-          const spotRes = await rawHttpRequest({
+          const unlockRes = await rawHttpRequest({
             port,
             method: 'POST',
-            path: '/api/vault/spot-check',
+            path: '/api/mainnet/wallet/unlock',
             headers: {
               'X-PoolOps-Desktop-Token': desktopToken,
               'X-PoolOps-HUD': '1',
             },
-            body: JSON.stringify({ wordA: 'wrong', wordB: 'wrong', checksumPrefix: '000000' }),
+            body: JSON.stringify({ password: 'wrong-password' }),
           });
-          if (spotRes.status === 429) {
+          if (unlockRes.status === 429) {
             saw429 = true;
             break;
           }
         }
-        assert.equal(saw429, true, 'Vault spot-check endpoint must rate-limit brute-force attempts with HTTP 429');
+        assert.equal(saw429, true, 'Wallet unlock endpoint must rate-limit brute-force attempts with HTTP 429');
 
         results.push({
           name: 'Live Server Penetration Suite (DNS Rebinding, Session Token, CSRF, CSP, Rate Limit & AIO Interop)',
@@ -491,7 +424,7 @@ async function runAuditSuite(): Promise<void> {
       }
     }
 
-    // 5. Repository Shareability & Zero-Personal-Data Scan
+    // 5. UserDataStore Isolation & Zero-Personal-Data Repo Hygiene
     {
       if (prevUserDataEnv === undefined) {
         delete process.env.ML_POOLOPS_USER_DATA_DIR;
@@ -499,16 +432,21 @@ async function runAuditSuite(): Promise<void> {
         process.env.ML_POOLOPS_USER_DATA_DIR = prevUserDataEnv;
       }
       const realStore = new LocalUserDataStore(process.cwd());
-      const scanReport = runShareabilityScan(realStore);
-      const failedChecks = scanReport.checks.filter((c) => !c.passed);
       assert.equal(
-        scanReport.clean,
-        true,
-        `Shareability scan failed: ${failedChecks.map((f) => `${f.label} (${f.offendingPaths.join(', ')})`).join('; ')}`
+        realStore.userDataDir.startsWith(process.cwd()),
+        false,
+        'UserDataStore must never resolve inside the repository working tree'
       );
+      for (const secretArtifact of ['.env', 'vault.mlvault', 'companion-tls.json', 'companion-interop.json', 'node-rpc-cookie', 'wallet-rpc-cookie']) {
+        assert.equal(
+          fs.existsSync(path.join(process.cwd(), secretArtifact)),
+          false,
+          `Repository root must not contain personal/runtime artifact ${secretArtifact}`
+        );
+      }
       results.push({
-        name: 'Zero-Personal-Data & Packaging Exclusion Scan',
-        detail: `Scanned ${scanReport.scannedFileCount} project files — 0 leaked .mlvault, .env, cookies, keys, or personal Bech32m addresses.`,
+        name: 'UserDataStore Isolation & Zero-Personal-Data Repo Hygiene',
+        detail: 'Verified userDataDir resolves outside repo root with 0 leaked .env, .mlvault, TLS, or RPC cookie artifacts.',
       });
     }
 

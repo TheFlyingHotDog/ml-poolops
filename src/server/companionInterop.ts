@@ -38,7 +38,7 @@ import {
   dpapiUnprotectUtf8WithMeta,
   resolveWindowsPowerShellPath,
   sha256Hex,
-} from './vaultCrypto.ts';
+} from './dpapi.ts';
 
 /**
  * Mintlayer AIO <-> ML-PoolOps Interoperability Server (`v1`)
@@ -53,8 +53,8 @@ import {
  *  - `POST /api/poolops/v1/cold-decommission/broadcast`
  *
  * Features zero-restart live Mobile Companion Listener on a dedicated port (serving ONLY
- * `/api/poolops/v1/*` — never exposing the desktop HUD or vault over LAN/Tailscale),
- * UDP Wi-Fi Auto-Discovery (port 41235), QR code rendering, and Tailscale MagicDNS detection.
+ * `/api/poolops/v1/*` — never exposing the desktop HUD or vault over LAN/mesh),
+ * UDP Wi-Fi Auto-Discovery (port 41235), and QR code rendering.
  */
 
 export const LAN_DISCOVERY_UDP_PORT = 41235;
@@ -271,231 +271,6 @@ export async function renderQrDataUrlSafe(text: string): Promise<string | null> 
   } catch {
     return null;
   }
-}
-
-interface CachedTailscaleState {
-  checkedAtMs: number;
-  dnsName: string | null;
-  tailscaleIps: string[];
-  serveActive: boolean;
-  running: boolean;
-}
-
-let cachedTailscaleMagicDns: CachedTailscaleState = {
-  checkedAtMs: 0,
-  dnsName: null,
-  tailscaleIps: [],
-  serveActive: false,
-  running: false,
-};
-
-let tailscaleProbeInFlight: Promise<CachedTailscaleState> | null = null;
-
-/**
- * Resolves the Tailscale CLI executable via strict absolute install paths (never bare untrusted PATH).
- */
-export function resolveTailscaleExecutablePath(): string | null {
-  const candidates: string[] = [];
-  if (process.platform === 'win32') {
-    const progFiles = process.env.ProgramFiles || 'C:\\Program Files';
-    const progFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-    const localAppData = process.env.LOCALAPPDATA || '';
-    candidates.push(path.join(progFiles, 'Tailscale', 'tailscale.exe'));
-    candidates.push(path.join(progFilesX86, 'Tailscale', 'tailscale.exe'));
-    if (localAppData) {
-      candidates.push(path.join(localAppData, 'Tailscale', 'tailscale.exe'));
-    }
-  } else if (process.platform === 'darwin') {
-    candidates.push(
-      '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
-      '/usr/local/bin/tailscale',
-      '/opt/homebrew/bin/tailscale'
-    );
-  } else {
-    candidates.push('/usr/bin/tailscale', '/usr/local/bin/tailscale', '/snap/bin/tailscale');
-  }
-
-  for (const candidate of candidates) {
-    try {
-      if (candidate && path.isAbsolute(candidate) && fs.existsSync(candidate)) {
-        return candidate;
-      }
-    } catch {
-      // try next candidate
-    }
-  }
-  return null;
-}
-
-/**
- * Pure parser for `tailscale status --json`.
- * Strictly requires `BackendState === 'Running'` AND `Self.Online === true` (exact boolean).
- */
-export function parseTailscaleStatusJson(stdout: string): {
-  dnsName: string | null;
-  tailscaleIps: string[];
-  running: boolean;
-} {
-  try {
-    const parsed = JSON.parse(stdout || '{}') as {
-      BackendState?: unknown;
-      TailscaleIPs?: unknown;
-      Self?: {
-        DNSName?: unknown;
-        Online?: unknown;
-        TailscaleIPs?: unknown;
-      };
-    };
-    const isRunning = parsed?.BackendState === 'Running' && parsed?.Self?.Online === true;
-    if (!isRunning) {
-      return { dnsName: null, tailscaleIps: [], running: false };
-    }
-    const rawDns =
-      typeof parsed?.Self?.DNSName === 'string'
-        ? parsed.Self.DNSName.trim().toLowerCase().replace(/\.+$/, '')
-        : '';
-    const validDns = rawDns && TAILSCALE_DNS_RE.test(rawDns) ? rawDns : null;
-
-    const rawIps = Array.isArray(parsed?.Self?.TailscaleIPs)
-      ? parsed.Self.TailscaleIPs
-      : Array.isArray(parsed?.TailscaleIPs)
-        ? parsed.TailscaleIPs
-        : [];
-    const tailscaleIps = rawIps
-      .map((ip) => String(ip || '').trim())
-      .filter((ip) => net.isIP(ip) !== 0);
-
-    return {
-      dnsName: validDns,
-      tailscaleIps,
-      running: true,
-    };
-  } catch {
-    return { dnsName: null, tailscaleIps: [], running: false };
-  }
-}
-
-/**
- * Pure parser for `tailscale serve status --json`.
- * Returns true ONLY when an active HTTPS (:443) web handler is explicitly configured.
- */
-export function parseTailscaleServeStatusJson(stdout: string): boolean {
-  const trimmed = String(stdout || '').trim();
-  if (!trimmed || trimmed === '{}') return false;
-  try {
-    const parsed = JSON.parse(trimmed) as {
-      TCP?: Record<string, { HTTPS?: boolean }>;
-      Web?: Record<string, { Handlers?: Record<string, unknown> }>;
-    };
-    if (parsed?.TCP && parsed.TCP['443']?.HTTPS === true) {
-      return true;
-    }
-    if (parsed?.Web && typeof parsed.Web === 'object') {
-      for (const [hostPort, cfg] of Object.entries(parsed.Web)) {
-        const lower = hostPort.toLowerCase();
-        if (
-          (lower.endsWith(':443') || TAILSCALE_DNS_RE.test(lower)) &&
-          cfg?.Handlers &&
-          Object.keys(cfg.Handlers).length > 0
-        ) {
-          return true;
-        }
-      }
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-function probeTailscaleStatus(forceRefresh = false): Promise<CachedTailscaleState> {
-  const now = Date.now();
-  if (!forceRefresh && now - cachedTailscaleMagicDns.checkedAtMs < 60_000) {
-    return Promise.resolve(cachedTailscaleMagicDns);
-  }
-  if (tailscaleProbeInFlight) {
-    return tailscaleProbeInFlight;
-  }
-
-  tailscaleProbeInFlight = new Promise<CachedTailscaleState>((resolve) => {
-    const tsExe = resolveTailscaleExecutablePath();
-    if (!tsExe) {
-      cachedTailscaleMagicDns = {
-        checkedAtMs: Date.now(),
-        dnsName: null,
-        tailscaleIps: [],
-        serveActive: false,
-        running: false,
-      };
-      resolve(cachedTailscaleMagicDns);
-      return;
-    }
-
-    try {
-      execFile(tsExe, ['status', '--json'], { timeout: 2000, windowsHide: true }, (err, stdout) => {
-        if (err || !stdout) {
-          cachedTailscaleMagicDns = {
-            checkedAtMs: Date.now(),
-            dnsName: null,
-            tailscaleIps: [],
-            serveActive: false,
-            running: false,
-          };
-          resolve(cachedTailscaleMagicDns);
-          return;
-        }
-
-        const parsed = parseTailscaleStatusJson(stdout);
-        if (!parsed.running || !parsed.dnsName) {
-          cachedTailscaleMagicDns = {
-            checkedAtMs: Date.now(),
-            dnsName: parsed.dnsName,
-            tailscaleIps: parsed.tailscaleIps,
-            serveActive: false,
-            running: parsed.running,
-          };
-          resolve(cachedTailscaleMagicDns);
-          return;
-        }
-
-        // Verify whether `tailscale serve` is actually configured on :443 before advertising :443
-        execFile(
-          tsExe,
-          ['serve', 'status', '--json'],
-          { timeout: 1500, windowsHide: true },
-          (serveErr, serveOut) => {
-            const serveActive = !serveErr && Boolean(serveOut) && parseTailscaleServeStatusJson(serveOut);
-            cachedTailscaleMagicDns = {
-              checkedAtMs: Date.now(),
-              dnsName: parsed.dnsName,
-              tailscaleIps: parsed.tailscaleIps,
-              serveActive,
-              running: true,
-            };
-            resolve(cachedTailscaleMagicDns);
-          }
-        );
-      });
-    } catch {
-      cachedTailscaleMagicDns = {
-        checkedAtMs: Date.now(),
-        dnsName: null,
-        tailscaleIps: [],
-        serveActive: false,
-        running: false,
-      };
-      resolve(cachedTailscaleMagicDns);
-    }
-  }).finally(() => {
-    tailscaleProbeInFlight = null;
-  });
-
-  return tailscaleProbeInFlight;
-}
-
-async function probeTailscaleMagicDns(forceRefresh = false): Promise<string | null> {
-  const st = await probeTailscaleStatus(forceRefresh);
-  return st.dnsName;
 }
 
 async function detectActiveWindowsNetworkProfile(): Promise<HostNetworkProfile> {
@@ -822,10 +597,6 @@ export function isExcludedCompanionAdapter(ifaceName: string): boolean {
   return EXCLUDED_COMPANION_ADAPTER_PATTERNS.some((rx) => rx.test(clean));
 }
 
-export function isTailscaleAdapterName(ifaceName: string): boolean {
-  return /\btailscale\b/i.test(String(ifaceName || '').trim());
-}
-
 function ipv4ToUint32(ip: string): number | null {
   const clean = ip.replace(/^::ffff:/i, '').trim();
   const parts = clean.split('.');
@@ -853,7 +624,7 @@ export function collectPhysicalLanSubnets(
   const subnets: LocalPhysicalLanSubnet[] = [];
   for (const [ifaceName, addrs] of Object.entries(interfaces || {})) {
     if (!addrs) continue;
-    if (isExcludedCompanionAdapter(ifaceName) || isTailscaleAdapterName(ifaceName)) continue;
+    if (isExcludedCompanionAdapter(ifaceName)) continue;
     for (const info of addrs) {
       if (info.family !== 'IPv4' || info.internal) continue;
       const addrInt = ipv4ToUint32(info.address);
@@ -933,44 +704,21 @@ export function sanitizeCompanionErrorMessage(raw: unknown, fallback: string): s
 
 export function detectCompanionBaseUrls(
   companionPort: number,
-  tailscaleMagicDns: string | null = null,
+  optionalMeshDns: string | null = null,
   useHttpsForLocalhost = false,
   opts?: {
-    tailscaleServeActive?: boolean;
-    tailscaleIpv4s?: string[];
     interfaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
   }
 ): DetectedCompanionUrl[] {
   const results: DetectedCompanionUrl[] = [];
   const seen = new Set<string>();
 
-  const serveActive =
-    opts?.tailscaleServeActive !== undefined
-      ? opts.tailscaleServeActive
-      : Boolean(
-          tailscaleMagicDns &&
-            cachedTailscaleMagicDns.dnsName === tailscaleMagicDns &&
-            cachedTailscaleMagicDns.serveActive
-        );
-  const confirmedTsIps = new Set<string>(
-    opts?.tailscaleIpv4s ?? cachedTailscaleMagicDns.tailscaleIps ?? []
-  );
-
-  if (tailscaleMagicDns) {
-    if (serveActive) {
-      const serveHttpsUrl = `https://${tailscaleMagicDns}`;
-      seen.add(serveHttpsUrl);
-      results.push({
-        label: `Tailscale Serve HTTPS (${tailscaleMagicDns})`,
-        url: serveHttpsUrl,
-        kind: 'tailscale',
-      });
-    }
-    const directPortUrl = `https://${tailscaleMagicDns}:${companionPort}`;
+  if (optionalMeshDns) {
+    const directPortUrl = `https://${optionalMeshDns}:${companionPort}`;
     if (!seen.has(directPortUrl)) {
       seen.add(directPortUrl);
       results.push({
-        label: `Tailscale TLS (${tailscaleMagicDns}:${companionPort})`,
+        label: `Mesh TLS (${optionalMeshDns}:${companionPort})`,
         url: directPortUrl,
         kind: 'tailscale',
       });
@@ -980,9 +728,7 @@ export function detectCompanionBaseUrls(
   const nets = opts?.interfaces ?? os.networkInterfaces();
   for (const [ifaceName, addrs] of Object.entries(nets || {})) {
     if (!addrs) continue;
-    // Exclude Hyper-V/WSL/Docker/VMware/VirtualBox and third-party VPN tunnel adapters from LAN URLs
-    if (isExcludedCompanionAdapter(ifaceName)) continue;
-    const ifaceIsTailscale = isTailscaleAdapterName(ifaceName);
+    const isExcludedVirtual = isExcludedCompanionAdapter(ifaceName);
 
     for (const info of addrs) {
       if (info.family !== 'IPv4' || info.internal) continue;
@@ -992,12 +738,10 @@ export function detectCompanionBaseUrls(
       const [a, b] = parts;
       let kind: 'tailscale' | 'lan' | null = null;
       if (a === 100 && b >= 64 && b <= 127) {
-        // Only classify 100.64.0.0/10 as Tailscale if adapter name matches Tailscale or Tailscale CLI confirmed this IP
-        if (ifaceIsTailscale || confirmedTsIps.has(ip)) {
-          kind = 'tailscale';
-        }
+        // Discover CGNAT 100.64.0.0/10 mesh IPs directly from os.networkInterfaces() (no VPN CLI probing)
+        kind = 'tailscale';
       } else if (
-        !ifaceIsTailscale &&
+        !isExcludedVirtual &&
         (a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31))
       ) {
         kind = 'lan';
@@ -1009,7 +753,7 @@ export function detectCompanionBaseUrls(
       results.push({
         label:
           kind === 'tailscale'
-            ? `Tailscale TLS (${ip}:${companionPort})`
+            ? `Mesh / CGNAT HTTPS (${ip}:${companionPort})`
             : `Home Wi-Fi HTTPS / ${ifaceName} (${ip})`,
         url,
         kind,
@@ -1020,11 +764,8 @@ export function detectCompanionBaseUrls(
   results.sort((x, y) => {
     const rank = (u: DetectedCompanionUrl) => {
       if (u.kind === 'tailscale') {
-        const hasExplicitPort = /:\d+$/.test(u.url);
         const isNumericIp = /^https:\/\/\d+\./.test(u.url);
-        if (!hasExplicitPort && !isNumericIp) return 0; // Verified active tailscale serve (:443)
-        if (!isNumericIp) return 1; // Direct Tailscale MagicDNS (:companionPort, pinned TLS)
-        return 2; // Confirmed Tailscale CGNAT IP (:companionPort, pinned TLS)
+        return isNumericIp ? 2 : 1;
       }
       if (u.kind === 'lan') return 3;
       return 4;
@@ -1252,22 +993,13 @@ export class PoolOpsCompanionService {
       blocksSigned: number;
     }
   >();
-  private prevStakingActive = true;
-  private prevMode: OperatingMode = 'simulation';
+  private prevStakingActive = false;
   private prevOperationalFlags = {
-    vpnDropped: false,
     clockDrift: false,
     lowDiskBrake: false,
     walletLocked: false,
     powerOnBattery: false,
-    windowsRebootPending: false,
     exposedRpcSocket: false,
-    thermalSeverity: 'none' as 'none' | 'warn' | 'critical',
-    unexpectedWalletSpend: false,
-    ransomwareCanaryTripped: false,
-    ssdSmartSeverity: 'none' as 'none' | 'warn' | 'critical',
-    binaryIntegrityMismatch: false,
-    backupExposureWarning: false,
   };
   private lastBlockProducedHeight = 0;
   private lastBlockProducedAtMs = 0;
@@ -1292,9 +1024,6 @@ export class PoolOpsCompanionService {
     this.config = this.loadOrInitConfig();
     this.seedBaselineFromState(engine.getState());
     this.startWatchers();
-
-    // Refresh Tailscale MagicDNS on startup so TLS SANs include *.ts.net when available
-    void probeTailscaleStatus(true);
 
     if (this.config.allowMobileLanAccess) {
       void this.autoStartDedicatedCompanionListenerAtBoot();
@@ -1349,25 +1078,12 @@ export class PoolOpsCompanionService {
     this.sseClients.clear();
   }
 
-  private certIncludesTailscaleSan(certPem: string, tailscaleMagicDns: string | null): boolean {
-    const cleanTs = (tailscaleMagicDns || '').trim().toLowerCase().replace(/\.+$/, '');
-    if (!cleanTs || !TAILSCALE_DNS_RE.test(cleanTs)) return true;
-    try {
-      const x509 = new crypto.X509Certificate(certPem);
-      return Boolean(x509.subjectAltName && x509.subjectAltName.toLowerCase().includes(`dns:${cleanTs}`));
-    } catch {
-      return false;
-    }
-  }
-
-  private ensureCompanionTlsIdentity(tailscaleMagicDns: string | null = null): CompanionTlsIdentity {
+  private ensureCompanionTlsIdentity(): CompanionTlsIdentity {
     const now = Date.now();
     const minRemainingMs = 30 * 24 * 60 * 60 * 1000;
-    const effectiveTsDns = tailscaleMagicDns ?? cachedTailscaleMagicDns.dnsName;
     if (
       this.companionTlsIdentity &&
-      this.companionTlsIdentity.notAfterMs - now > minRemainingMs &&
-      this.certIncludesTailscaleSan(this.companionTlsIdentity.certPem, effectiveTsDns)
+      this.companionTlsIdentity.notAfterMs - now > minRemainingMs
     ) {
       return this.companionTlsIdentity;
     }
@@ -1403,8 +1119,7 @@ export class PoolOpsCompanionService {
             const notAfterMs = Date.parse(x509.validTo);
             if (
               Number.isFinite(notAfterMs) &&
-              notAfterMs - now > minRemainingMs &&
-              this.certIncludesTailscaleSan(parsed.certPem, effectiveTsDns)
+              notAfterMs - now > minRemainingMs
             ) {
               const fingerprintSha256 = computeCertLeafFingerprintSha256(parsed.certPem);
               this.companionTlsIdentity = {
@@ -1440,10 +1155,7 @@ export class PoolOpsCompanionService {
       // Regenerate fresh self-signed TLS identity below
     }
 
-    const generated = generateSelfSignedCompanionTlsIdentity(
-      this.config.nodeId,
-      effectiveTsDns
-    );
+    const generated = generateSelfSignedCompanionTlsIdentity(this.config.nodeId);
     this.companionTlsIdentity = generated;
 
     // Seal private key with Windows DPAPI on win32; refuse writing plaintext private key to disk on win32
@@ -1476,8 +1188,12 @@ export class PoolOpsCompanionService {
     return generated;
   }
 
+  public getPairedDeviceCount(): number {
+    return this.config.hashedTokens.length;
+  }
+
   public getCertFingerprintSha256(): string {
-    return this.ensureCompanionTlsIdentity(cachedTailscaleMagicDns.dnsName).fingerprintSha256;
+    return this.ensureCompanionTlsIdentity().fingerprintSha256;
   }
 
   private createCompanionOnlyApp(): Express {
@@ -1542,11 +1258,9 @@ export class PoolOpsCompanionService {
     this.listenerStartPromise = (async () => {
       try {
         this.companionListenerError = null;
-        // Refresh Tailscale MagicDNS BEFORE TLS cert generation so *.ts.net is included in SANs
-        const tsState = await probeTailscaleStatus(false);
         const preferredPort = this.mainListenPort === 3000 ? 3001 : this.mainListenPort + 1;
         const targetPort = await findFreeCompanionPort(preferredPort);
-        const tlsIdentity = this.ensureCompanionTlsIdentity(tsState.dnsName);
+        const tlsIdentity = this.ensureCompanionTlsIdentity();
         const app = this.createCompanionOnlyApp();
 
         return await new Promise<{ ok: boolean; port: number | null; error?: string }>((resolve) => {
@@ -1725,19 +1439,11 @@ export class PoolOpsCompanionService {
   }
 
   public getPreferredExternalBaseUrl(): string | null {
-    // Trigger on-demand Tailscale cache refresh if stale so MagicDNS stays current
-    if (Date.now() - cachedTailscaleMagicDns.checkedAtMs >= 60_000) {
-      void probeTailscaleStatus(false);
-    }
-    if (!this.config.allowMobileLanAccess && !cachedTailscaleMagicDns.dnsName) return null;
+    if (!this.config.allowMobileLanAccess) return null;
     const candidates = detectCompanionBaseUrls(
       this.getEffectiveCompanionPort(),
-      cachedTailscaleMagicDns.dnsName,
-      this.isDedicatedListenerRunning(),
-      {
-        tailscaleServeActive: cachedTailscaleMagicDns.serveActive,
-        tailscaleIpv4s: cachedTailscaleMagicDns.tailscaleIps,
-      }
+      null,
+      this.isDedicatedListenerRunning()
     );
     const nonLoopback = candidates.find(
       (c) => (c.kind === 'tailscale' || c.kind === 'lan') && c.url.startsWith('https://')
@@ -1746,21 +1452,7 @@ export class PoolOpsCompanionService {
   }
 
   public async getPreferredExternalBaseUrlAsync(): Promise<string | null> {
-    const ts = await probeTailscaleStatus(false);
-    if (!this.config.allowMobileLanAccess && !ts.dnsName) return null;
-    const candidates = detectCompanionBaseUrls(
-      this.getEffectiveCompanionPort(),
-      ts.dnsName,
-      this.isDedicatedListenerRunning(),
-      {
-        tailscaleServeActive: ts.serveActive,
-        tailscaleIpv4s: ts.tailscaleIps,
-      }
-    );
-    const nonLoopback = candidates.find(
-      (c) => (c.kind === 'tailscale' || c.kind === 'lan') && c.url.startsWith('https://')
-    );
-    return nonLoopback?.url || null;
+    return this.getPreferredExternalBaseUrl();
   }
 
   public generateOneTimePairCode(): ActivePairCode {
@@ -1947,14 +1639,9 @@ export class PoolOpsCompanionService {
     legacyPairingUri: string | null;
     pairingQrDataUrl: string | null;
   }> {
-    const tsState = await probeTailscaleStatus(false);
-    const tailscaleDns = tsState.dnsName;
     const effectivePort = this.getEffectiveCompanionPort();
     const dedicatedRunning = this.isDedicatedListenerRunning();
-    const detectedBaseUrls = detectCompanionBaseUrls(effectivePort, tailscaleDns, dedicatedRunning, {
-      tailscaleServeActive: tsState.serveActive,
-      tailscaleIpv4s: tsState.tailscaleIps,
-    });
+    const detectedBaseUrls = detectCompanionBaseUrls(effectivePort, null, dedicatedRunning);
     const preferredUrl =
       detectedBaseUrls[0]?.url || `${dedicatedRunning ? 'https' : 'http'}://127.0.0.1:${effectivePort}`;
     const cleanBase = sanitizeCompanionBaseUrl(baseUrlOverride, preferredUrl, {
@@ -2387,15 +2074,6 @@ export class PoolOpsCompanionService {
 
     targetApp.post('/api/poolops/v1/cold-decommission/broadcast', async (req, res) => {
       try {
-        if (this.engine.getState().mode !== 'mainnet') {
-          res.status(409).json({
-            schema_version: 1,
-            ok: false,
-            error:
-              'Cold-decommission broadcast is blocked while ML-PoolOps is in Simulation Mode. Switch to Live Mainnet first.',
-          });
-          return;
-        }
         const body = (req.body ?? {}) as {
           signed_tx_hex?: unknown;
           signedTxHex?: unknown;
@@ -2473,41 +2151,28 @@ export class PoolOpsCompanionService {
   public buildHealthPayload(): Record<string, unknown> {
     const st: OrchestratorState = this.engine.getState();
     const nowMs = Date.now();
-    const isMainnet = st.mode === 'mainnet';
     const dt = st.dashboardTelemetry;
     const rg = st.resourceGuard;
 
-    const nodeDaemonReachable = isMainnet
-      ? Boolean(dt.nodeHealth.nodeDaemonReachable)
-      : Boolean(st.startupController.nodePhase.running);
-    const walletDaemonReachable = isMainnet
-      ? Boolean(dt.nodeHealth.walletDaemonReachable || st.liveDaemonWallet.daemonReachable)
-      : Boolean(st.startupController.walletPhase.running);
-    const nodeRunning = isMainnet
-      ? nodeDaemonReachable || walletDaemonReachable
-      : Boolean(st.startupController.nodePhase.running);
+    const nodeDaemonReachable = Boolean(dt.nodeHealth.nodeDaemonReachable);
+    const walletDaemonReachable = Boolean(
+      dt.nodeHealth.walletDaemonReachable || st.liveDaemonWallet.daemonReachable
+    );
+    const nodeRunning = nodeDaemonReachable || walletDaemonReachable;
 
     const rawSyncPct = st.sharedNodeDaemon.syncProgressPct;
-    const syncPct = isMainnet ? (nodeDaemonReachable ? rawSyncPct : 0) : rawSyncPct;
-    const isIbd = isMainnet
-      ? dt.nodeHealth.isInitialBlockDownload !== null
+    const syncPct = nodeDaemonReachable ? rawSyncPct : 0;
+    const isIbd =
+      dt.nodeHealth.isInitialBlockDownload !== null
         ? dt.nodeHealth.isInitialBlockDownload
-        : !nodeDaemonReachable
-      : dt.nodeHealth.isInitialBlockDownload !== null
-        ? dt.nodeHealth.isInitialBlockDownload
-        : syncPct < 90;
-    const isSynced = isMainnet
-      ? nodeDaemonReachable && isIbd === false && syncPct >= 99.5
-      : syncPct >= 99.5 && st.startupController.nodePhase.syncedToTip;
+        : !nodeDaemonReachable;
+    const isSynced = nodeDaemonReachable && isIbd === false && syncPct >= 99.5;
 
-    const peerCount = isMainnet
-      ? nodeDaemonReachable
-        ? (st.watchdogStatus.peerCount ?? st.safeguards.peerFirewall.activePeerCount ?? 0)
-        : 0
-      : (st.watchdogStatus.peerCount ?? st.safeguards.peerFirewall.activePeerCount ?? 0);
-    const bestHeight = isMainnet
-      ? (dt.networkPulse.currentHeight || st.benchmark.liveChainHeight || st.sharedNodeDaemon.chainHeight || 0)
-      : (st.benchmark.liveChainHeight ?? st.sharedNodeDaemon.chainHeight ?? st.simBlockHeight);
+    const peerCount = nodeDaemonReachable
+      ? (st.watchdogStatus.peerCount ?? st.safeguards.peerFirewall.activePeerCount ?? 0)
+      : 0;
+    const bestHeight =
+      dt.networkPulse.currentHeight || st.benchmark.liveChainHeight || st.sharedNodeDaemon.chainHeight || 0;
     const activePoolsOperated = st.pools.filter(
       (p) => p.state === 'STAKING_ACTIVE' || p.state === 'OVERSATURATED_HOLD'
     ).length;
@@ -2518,13 +2183,12 @@ export class PoolOpsCompanionService {
         p.state !== 'UNBONDING_LOCK' &&
         p.state !== 'DECOMMISSIONING'
     ).length;
-    const walletLocked = isMainnet ? Boolean(st.liveDaemonWallet.walletLocked) : false;
-    const stakingEnabled = isMainnet
-      ? walletDaemonReachable &&
-        st.liveDaemonWallet.stakingStatus === 'staking' &&
-        !walletLocked &&
-        activePoolsOperated > 0
-      : st.startupController.stakingPhase.stakingStatusResult === 'Staking' && activePoolsOperated > 0;
+    const walletLocked = Boolean(st.liveDaemonWallet.walletLocked);
+    const stakingEnabled =
+      walletDaemonReachable &&
+      st.liveDaemonWallet.stakingStatus === 'staking' &&
+      !walletLocked &&
+      activePoolsOperated > 0;
     const totalStakeMl = st.pools.reduce((acc, p) => acc + (p.effectiveBalanceMl || 0), 0);
     const networkStakeMl = st.benchmark.liveNetworkStakeMl || NETWORK_STAKE_FALLBACK_ML;
     const expectedBlocks7d =
@@ -2547,9 +2211,7 @@ export class PoolOpsCompanionService {
       status = 'DEGRADED';
     }
 
-    const walletLiquidMl = isMainnet
-      ? st.liveDaemonWallet.confirmedSpendableMl || 0
-      : st.vault.stagingVaultBalanceMl || 0;
+    const walletLiquidMl = st.liveDaemonWallet.confirmedSpendableMl || 0;
     const walletPendingRewardsMl = st.pools.reduce(
       (acc, p) => acc + (p.selfDelegation?.pendingRewardsMl || 0),
       0
@@ -2574,11 +2236,9 @@ export class PoolOpsCompanionService {
       schema_version: 1,
       timestamp_ms: nowMs,
       node_id: this.config.nodeId,
-      network: st.mode === 'mainnet' ? 'mainnet' : 'simulation',
+      network: 'mainnet',
       node_version: nodeVersion,
-      poolops_version:
-        st.fullStackUpdater.appSelfUpdate.currentAppVersion ||
-        `v${readPoolOpsPackageVersion()}`,
+      poolops_version: `v${readPoolOpsPackageVersion()}`,
       sync: {
         is_synced: isSynced,
         sync_progress_pct: Number(syncPct.toFixed(2)),
@@ -2733,38 +2393,24 @@ export class PoolOpsCompanionService {
   public buildPoolsPayload(): Record<string, unknown> {
     const st = this.engine.getState();
     const nowMs = Date.now();
-    const isMainnet = st.mode === 'mainnet';
     const dt = st.dashboardTelemetry;
-    const nodeDaemonReachable = isMainnet
-      ? Boolean(dt.nodeHealth.nodeDaemonReachable)
-      : Boolean(st.startupController.nodePhase.running);
+    const nodeDaemonReachable = Boolean(dt.nodeHealth.nodeDaemonReachable);
     const rawSyncPct = st.sharedNodeDaemon.syncProgressPct;
-    const syncPct = isMainnet ? (nodeDaemonReachable ? rawSyncPct : 0) : rawSyncPct;
-    const isIbd = isMainnet
-      ? dt.nodeHealth.isInitialBlockDownload !== null
+    const syncPct = nodeDaemonReachable ? rawSyncPct : 0;
+    const isIbd =
+      dt.nodeHealth.isInitialBlockDownload !== null
         ? dt.nodeHealth.isInitialBlockDownload
-        : !nodeDaemonReachable
-      : dt.nodeHealth.isInitialBlockDownload !== null
-        ? dt.nodeHealth.isInitialBlockDownload
-        : syncPct < 90;
-    const isSynced = isMainnet
-      ? nodeDaemonReachable && isIbd === false && syncPct >= 99.5
-      : syncPct >= 99.5 && st.startupController.nodePhase.syncedToTip;
-    const peerCount = isMainnet
-      ? nodeDaemonReachable
-        ? (st.watchdogStatus.peerCount ?? st.safeguards.peerFirewall.activePeerCount ?? 0)
-        : 0
-      : (st.watchdogStatus.peerCount ?? st.safeguards.peerFirewall.activePeerCount ?? 0);
+        : !nodeDaemonReachable;
+    const isSynced = nodeDaemonReachable && isIbd === false && syncPct >= 99.5;
+    const peerCount = nodeDaemonReachable
+      ? (st.watchdogStatus.peerCount ?? st.safeguards.peerFirewall.activePeerCount ?? 0)
+      : 0;
     const lowPeers = peerCount < st.safeguards.peerFirewall.minHealthyPeers;
-    const activeHeight = isMainnet
-      ? st.sharedNodeDaemon.chainHeight || st.benchmark.liveChainHeight || 0
-      : st.simBlockHeight || 0;
+    const activeHeight = st.sharedNodeDaemon.chainHeight || st.benchmark.liveChainHeight || 0;
     const blockSubsidyMl = getBlockRewardMl(activeHeight);
     // Report the actual staking operator address (hot staking key), NEVER mainWalletDepositAddress (harvest payout destination)
     const harvestDestLower = (st.vault.mainWalletDepositAddress || '').trim().toLowerCase();
-    const rawOperatorAddress = isMainnet
-      ? st.liveDaemonWallet.primaryDepositAddress || ''
-      : st.vault.keys.find((k) => k.role === 'hot_staking')?.publicAddress || '';
+    const rawOperatorAddress = st.liveDaemonWallet.primaryDepositAddress || '';
     const operatorAddress =
       rawOperatorAddress && rawOperatorAddress.trim().toLowerCase() !== harvestDestLower
         ? rawOperatorAddress.trim()
@@ -2916,7 +2562,7 @@ export class PoolOpsCompanionService {
       schema_version: 1,
       exported_at_ms: Date.now(),
       source: 'ml-poolops',
-      network: st.mode === 'mainnet' ? 'mainnet' : 'simulation',
+      network: 'mainnet',
       entries,
       watchdog_thresholds: {
         margin_delta_percent: 0.25,
@@ -3045,9 +2691,6 @@ export class PoolOpsCompanionService {
     );
 
     switch (partial.event_type) {
-      case 'vpn_dropped':
-        this.prevOperationalFlags.vpnDropped = true;
-        break;
       case 'clock_drift':
         this.prevOperationalFlags.clockDrift = true;
         break;
@@ -3060,37 +2703,8 @@ export class PoolOpsCompanionService {
       case 'power_on_battery':
         this.prevOperationalFlags.powerOnBattery = true;
         break;
-      case 'windows_reboot_pending':
-        this.prevOperationalFlags.windowsRebootPending = true;
-        break;
       case 'exposed_rpc_socket':
         this.prevOperationalFlags.exposedRpcSocket = true;
-        break;
-      case 'thermal_throttling':
-        if (partial.severity === 'CRITICAL') {
-          this.prevOperationalFlags.thermalSeverity = 'critical';
-        } else if (this.prevOperationalFlags.thermalSeverity === 'none') {
-          this.prevOperationalFlags.thermalSeverity = 'warn';
-        }
-        break;
-      case 'unexpected_wallet_spend':
-        this.prevOperationalFlags.unexpectedWalletSpend = true;
-        break;
-      case 'ransomware_canary_tripped':
-        this.prevOperationalFlags.ransomwareCanaryTripped = true;
-        break;
-      case 'ssd_smart_warning':
-        if (partial.severity === 'CRITICAL') {
-          this.prevOperationalFlags.ssdSmartSeverity = 'critical';
-        } else if (this.prevOperationalFlags.ssdSmartSeverity === 'none') {
-          this.prevOperationalFlags.ssdSmartSeverity = 'warn';
-        }
-        break;
-      case 'binary_integrity_alert':
-        this.prevOperationalFlags.binaryIntegrityMismatch = true;
-        break;
-      case 'backup_exposure_warning':
-        this.prevOperationalFlags.backupExposureWarning = true;
         break;
       default:
         break;
@@ -3105,7 +2719,7 @@ export class PoolOpsCompanionService {
 
   private emitEvent(partial: Omit<PoolOpsSseEventV1, 'schema_version' | 'event_id' | 'timestamp_ms'>): void {
     const st = this.engine.getState();
-    const height = st.benchmark.liveChainHeight ?? st.sharedNodeDaemon.chainHeight ?? st.simBlockHeight;
+    const height = st.benchmark.liveChainHeight ?? st.sharedNodeDaemon.chainHeight ?? 0;
     this.eventSeq += 1;
     const ev: PoolOpsSseEventV1 = {
       schema_version: 1,
@@ -3133,7 +2747,6 @@ export class PoolOpsCompanionService {
   }
 
   private seedBaselineFromState(st: OrchestratorState): void {
-    this.prevMode = st.mode;
     this.prevPoolSnapshot.clear();
     this.seenAuditLogIds.clear();
     for (const log of st.auditLogs) {
@@ -3149,42 +2762,13 @@ export class PoolOpsCompanionService {
       });
     }
     this.prevStakingActive =
-      st.mode === 'mainnet'
-        ? st.liveDaemonWallet.stakingStatus === 'staking' && !st.liveDaemonWallet.walletLocked
-        : st.startupController.stakingPhase.stakingStatusResult === 'Staking';
-    const seedThermalStatus = st.thermalGuard?.status;
-    const seedCanaryStatus = st.walletSpendCanary?.ransomwareCanary?.status;
-    const seedSsdSmartStatus = st.ssdSmartForecast?.status;
+      st.liveDaemonWallet.stakingStatus === 'staking' && !st.liveDaemonWallet.walletLocked;
     this.prevOperationalFlags = {
-      vpnDropped:
-        st.vpnGuardStatus?.vpnLinkState === 'not_detected' ||
-        st.vpnGuardStatus?.vpnLinkState === 'split_tunnel_leak',
       clockDrift: Boolean(st.safeguards?.clockDrift?.alertActive),
       lowDiskBrake: Boolean(st.resourceGuard?.lowDiskBrake?.emergencyBrakeActive),
       walletLocked: Boolean(st.liveDaemonWallet?.walletLocked),
       powerOnBattery: st.upsPower?.powerSource === 'battery' || st.upsPower?.powerSource === 'ups',
-      windowsRebootPending: Boolean(st.windowsUpdateGuard?.pendingReboot),
       exposedRpcSocket: Boolean((st.hostExposureAudit?.exposedRpcSockets?.length ?? 0) > 0),
-      thermalSeverity:
-        seedThermalStatus === 'critical'
-          ? 'critical'
-          : seedThermalStatus === 'warn'
-            ? 'warn'
-            : 'none',
-      unexpectedWalletSpend:
-        st.walletSpendCanary?.spendGuard?.status === 'alert_unexpected_spend',
-      ransomwareCanaryTripped:
-        seedCanaryStatus === 'tampered' ||
-        seedCanaryStatus === 'missing' ||
-        seedCanaryStatus === 'suspicious_extension',
-      ssdSmartSeverity:
-        seedSsdSmartStatus === 'critical'
-          ? 'critical'
-          : seedSsdSmartStatus === 'warn'
-            ? 'warn'
-            : 'none',
-      binaryIntegrityMismatch: st.binaryIntegrity?.status === 'mismatch',
-      backupExposureWarning: Boolean((st.backupGuard?.exposedBackupFiles?.length ?? 0) > 0),
     };
   }
 
@@ -3226,21 +2810,6 @@ export class PoolOpsCompanionService {
 
   private diffOrchestratorState(): void {
     const st = this.engine.getState();
-
-    // Reset diff baseline cleanly on Simulation <-> Mainnet mode switches so synthetic events never bleed into Mainnet SSE
-    if (st.mode !== this.prevMode) {
-      if (st.mode === 'mainnet') {
-        this.eventRing.length = 0;
-      }
-      this.seedBaselineFromState(st);
-      return;
-    }
-
-    // Suppress synthetic Simulation Mode alerts from being pushed to paired Mainnet mobile companions
-    if (st.mode !== 'mainnet') {
-      this.seedBaselineFromState(st);
-      return;
-    }
 
     const stakingNow =
       st.liveDaemonWallet.daemonReachable &&
@@ -3408,32 +2977,7 @@ export class PoolOpsCompanionService {
       this.seenAuditLogIds = new Set(st.auditLogs.map((l) => l.id));
     }
 
-    // Emit edge-triggered PC / VPN / Security operational SSE events (Tier 1 #5)
-    const vpnDroppedNow =
-      Boolean(st.vpnGuardConfig?.requireVpnForStaking) &&
-      (st.vpnGuardStatus?.vpnLinkState === 'not_detected' ||
-        st.vpnGuardStatus?.vpnLinkState === 'split_tunnel_leak');
-    if (vpnDroppedNow && !this.prevOperationalFlags.vpnDropped) {
-      this.emitEvent({
-        event_type: 'vpn_dropped',
-        severity: 'CRITICAL',
-        pool_id: '',
-        wallet_address: '',
-        delegation_id: '',
-        tx_hash: '',
-        direction: '',
-        amount_ml: 0,
-        previous_value: 1,
-        new_value: 0,
-        title:
-          st.vpnGuardStatus?.vpnLinkState === 'split_tunnel_leak'
-            ? 'VPN Split-Tunnel Leak Detected'
-            : 'VPN Tunnel Dropped',
-        message: st.vpnGuardStatus?.summary || 'VPN tunnel lost or leaking non-VPN node-daemon sockets.',
-      });
-    }
-    this.prevOperationalFlags.vpnDropped = vpnDroppedNow;
-
+    // Emit edge-triggered PC / PoS operational SSE events
     const clockDriftNow = Boolean(st.safeguards?.clockDrift?.alertActive);
     if (clockDriftNow && !this.prevOperationalFlags.clockDrift) {
       this.emitEvent({
@@ -3515,27 +3059,6 @@ export class PoolOpsCompanionService {
     }
     this.prevOperationalFlags.powerOnBattery = powerOnBatteryNow;
 
-    const rebootPendingNow = Boolean(st.windowsUpdateGuard?.pendingReboot);
-    if (rebootPendingNow && !this.prevOperationalFlags.windowsRebootPending) {
-      this.emitEvent({
-        event_type: 'windows_reboot_pending',
-        severity: 'HIGH',
-        pool_id: '',
-        wallet_address: '',
-        delegation_id: '',
-        tx_hash: '',
-        direction: '',
-        amount_ml: 0,
-        previous_value: 0,
-        new_value: 1,
-        title: 'Windows Update Reboot Pending',
-        message:
-          st.windowsUpdateGuard?.summary ||
-          'Windows Update has flagged a pending host reboot; Mainnet hot wallet will require manual unlock afterward.',
-      });
-    }
-    this.prevOperationalFlags.windowsRebootPending = rebootPendingNow;
-
     const exposedRpcNow = Boolean((st.hostExposureAudit?.exposedRpcSockets?.length ?? 0) > 0);
     if (exposedRpcNow && !this.prevOperationalFlags.exposedRpcSocket) {
       this.emitEvent({
@@ -3554,186 +3077,6 @@ export class PoolOpsCompanionService {
       });
     }
     this.prevOperationalFlags.exposedRpcSocket = exposedRpcNow;
-
-    // Emit edge-triggered Tier 3 operational & security SSE events (#14 Thermal, #16 Spend & Ransomware Canary)
-    const thermalStatus = st.thermalGuard?.status;
-    const thermalSeverityNow: 'none' | 'warn' | 'critical' =
-      thermalStatus === 'critical'
-        ? 'critical'
-        : thermalStatus === 'warn'
-          ? 'warn'
-          : 'none';
-    const thermalEscalated =
-      (thermalSeverityNow === 'warn' && this.prevOperationalFlags.thermalSeverity === 'none') ||
-      (thermalSeverityNow === 'critical' &&
-        this.prevOperationalFlags.thermalSeverity !== 'critical');
-    if (thermalEscalated) {
-      const measuredTemp =
-        st.thermalGuard?.maxTempC ??
-        st.thermalGuard?.cpuTempC ??
-        st.thermalGuard?.nvmeTempC ??
-        null;
-      this.emitEvent({
-        event_type: 'thermal_throttling',
-        severity: thermalSeverityNow === 'critical' ? 'CRITICAL' : 'HIGH',
-        pool_id: '',
-        wallet_address: '',
-        delegation_id: '',
-        tx_hash: '',
-        direction: '',
-        amount_ml: 0,
-        previous_value:
-          thermalSeverityNow === 'critical'
-            ? (st.thermalGuard?.config?.criticalTempC ?? null)
-            : (st.thermalGuard?.config?.warnTempC ?? null),
-        new_value: measuredTemp,
-        title:
-          thermalSeverityNow === 'critical'
-            ? 'Critical Host Thermal Threshold Exceeded'
-            : 'Host Thermal Warning — Throttling Active',
-        message: sanitizeCompanionErrorMessage(
-          st.thermalGuard?.summary,
-          `Host temperature reached ${thermalSeverityNow} threshold${st.thermalGuard?.ecoModeAutoEngaged ? ' (Eco Mode auto-engaged)' : ''}.`
-        ),
-      });
-    }
-    this.prevOperationalFlags.thermalSeverity = thermalSeverityNow;
-
-    const unexpectedSpendNow =
-      st.walletSpendCanary?.spendGuard?.status === 'alert_unexpected_spend';
-    if (unexpectedSpendNow && !this.prevOperationalFlags.unexpectedWalletSpend) {
-      const spendGuard = st.walletSpendCanary?.spendGuard;
-      this.emitEvent({
-        event_type: 'unexpected_wallet_spend',
-        severity: 'CRITICAL',
-        pool_id: '',
-        wallet_address: st.liveDaemonWallet?.primaryDepositAddress || '',
-        delegation_id: '',
-        tx_hash: '',
-        direction: 'OUTBOUND',
-        amount_ml: spendGuard?.lastUnexpectedDropMlt ?? 0,
-        previous_value: spendGuard?.baselineSpendableMlt ?? null,
-        new_value: spendGuard?.lastObservedSpendableMlt ?? null,
-        title: 'Unauthorized Out-of-Band Wallet Spend Detected',
-        message: sanitizeCompanionErrorMessage(
-          spendGuard?.summary,
-          'Spendable hot wallet balance dropped unexpectedly without a matching PoolOps transaction.'
-        ),
-      });
-    }
-    this.prevOperationalFlags.unexpectedWalletSpend = unexpectedSpendNow;
-
-    const canaryStatus = st.walletSpendCanary?.ransomwareCanary?.status;
-    const ransomwareCanaryNow =
-      canaryStatus === 'tampered' ||
-      canaryStatus === 'missing' ||
-      canaryStatus === 'suspicious_extension';
-    if (ransomwareCanaryNow && !this.prevOperationalFlags.ransomwareCanaryTripped) {
-      const canary = st.walletSpendCanary?.ransomwareCanary;
-      this.emitEvent({
-        event_type: 'ransomware_canary_tripped',
-        severity: 'CRITICAL',
-        pool_id: '',
-        wallet_address: '',
-        delegation_id: '',
-        tx_hash: '',
-        direction: '',
-        amount_ml: 0,
-        previous_value: 0,
-        new_value: Math.max(1, canary?.suspiciousFiles?.length ?? 1),
-        title: 'Ransomware Canary Sentinel Tripped',
-        message: sanitizeCompanionErrorMessage(
-          canary?.detail,
-          `Isolated user-data ransomware canary tripped (${canaryStatus || 'tampered'}).`
-        ),
-      });
-    }
-    this.prevOperationalFlags.ransomwareCanaryTripped = ransomwareCanaryNow;
-
-    // Emit edge-triggered Tier 2 operational & security SSE events (#11 SSD SMART, #12 Binary Integrity, #13 Backup Exposure)
-    const ssdSmartStatus = st.ssdSmartForecast?.status;
-    const ssdSmartSeverityNow: 'none' | 'warn' | 'critical' =
-      ssdSmartStatus === 'critical'
-        ? 'critical'
-        : ssdSmartStatus === 'warn'
-          ? 'warn'
-          : 'none';
-    const ssdSmartEscalated =
-      (ssdSmartSeverityNow === 'warn' && this.prevOperationalFlags.ssdSmartSeverity === 'none') ||
-      (ssdSmartSeverityNow === 'critical' &&
-        this.prevOperationalFlags.ssdSmartSeverity !== 'critical');
-    if (ssdSmartEscalated) {
-      const ssd = st.ssdSmartForecast;
-      this.emitEvent({
-        event_type: 'ssd_smart_warning',
-        severity: ssdSmartSeverityNow === 'critical' ? 'CRITICAL' : 'HIGH',
-        pool_id: '',
-        wallet_address: '',
-        delegation_id: '',
-        tx_hash: '',
-        direction: '',
-        amount_ml: 0,
-        previous_value: ssd?.config?.wearWarnPct ?? null,
-        new_value: ssd?.maxWearPct ?? ssd?.daysUntil5GbBrake ?? null,
-        title:
-          ssdSmartSeverityNow === 'critical'
-            ? 'Critical SSD / NVMe SMART or Disk Exhaustion Alert'
-            : 'SSD / NVMe SMART Health or Chain Growth Warning',
-        message: sanitizeCompanionErrorMessage(
-          ssd?.summary,
-          `SSD SMART health / storage forecast entered ${ssdSmartSeverityNow} state.`
-        ),
-      });
-    }
-    this.prevOperationalFlags.ssdSmartSeverity = ssdSmartSeverityNow;
-
-    const binaryMismatchNow = st.binaryIntegrity?.status === 'mismatch';
-    if (binaryMismatchNow && !this.prevOperationalFlags.binaryIntegrityMismatch) {
-      const bi = st.binaryIntegrity;
-      const mismatchCount = Math.max(1, bi?.mismatchedFiles?.length ?? 0);
-      this.emitEvent({
-        event_type: 'binary_integrity_alert',
-        severity: 'CRITICAL',
-        pool_id: '',
-        wallet_address: '',
-        delegation_id: '',
-        tx_hash: '',
-        direction: '',
-        amount_ml: 0,
-        previous_value: 0,
-        new_value: mismatchCount,
-        title: 'Runtime Binary Integrity Mismatch Detected',
-        message: sanitizeCompanionErrorMessage(
-          bi?.summary,
-          `One or more managed Mintlayer binaries failed SHA-256 baseline integrity verification (${mismatchCount} file(s)).`
-        ),
-      });
-    }
-    this.prevOperationalFlags.binaryIntegrityMismatch = binaryMismatchNow;
-
-    const exposedBackupCount = st.backupGuard?.exposedBackupFiles?.length ?? 0;
-    const backupExposureNow = exposedBackupCount > 0;
-    if (backupExposureNow && !this.prevOperationalFlags.backupExposureWarning) {
-      const bg = st.backupGuard;
-      this.emitEvent({
-        event_type: 'backup_exposure_warning',
-        severity: 'HIGH',
-        pool_id: '',
-        wallet_address: '',
-        delegation_id: '',
-        tx_hash: '',
-        direction: '',
-        amount_ml: 0,
-        previous_value: 0,
-        new_value: exposedBackupCount,
-        title: 'Vault Backup Exposed in Cloud-Sync or Downloads Folder',
-        message: sanitizeCompanionErrorMessage(
-          bg?.summary,
-          `Detected ${exposedBackupCount} vault backup or sensitive key file(s) in an exposed Downloads or cloud-synced folder.`
-        ),
-      });
-    }
-    this.prevOperationalFlags.backupExposureWarning = backupExposureNow;
   }
 
   private emitNodeLagFromAudit(log: AuditLogEntry): void {

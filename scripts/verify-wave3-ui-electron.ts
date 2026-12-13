@@ -30,24 +30,14 @@ interface CompiledElectronMainWave3Exports {
     frameUrl: string;
     isAllowedUrl: (url: string) => boolean;
   }) => boolean;
-  buildTrayRestartMenuConfig: (mode: 'simulation' | 'mainnet') => {
-    label: string;
-    enabled: boolean;
-  };
-  readMaintenanceWindowConfig: (userDataDir?: string) => {
-    enabled: boolean;
-    startHour: number;
-    endHour: number;
-    allowUrgentOverride: boolean;
-  };
-  isWithinMaintenanceWindowConfig: (
-    win: { enabled: boolean; startHour: number; endHour: number; allowUrgentOverride: boolean },
-    now?: Date
-  ) => boolean;
-  shouldRunAutoUpdateCheck: (
-    win: { enabled: boolean; startHour: number; endHour: number; allowUrgentOverride: boolean },
-    now?: Date
-  ) => { allowed: boolean; reason: string };
+  buildTrayStatusHeaderLabel: (opts: {
+    appVersion: string;
+    mode?: 'mainnet';
+    backendOnline: boolean;
+    stakingActive: boolean;
+    powerBlockerActive: boolean;
+    onBattery: boolean;
+  }) => string;
 }
 
 function loadCompiledElectronMainWithMock(repoRoot: string): CompiledElectronMainWave3Exports {
@@ -171,20 +161,8 @@ async function runWave3UiElectronSuite(): Promise<void> {
       path.join(repoRoot, 'src', 'components', 'CommandCenter.tsx'),
       'utf8'
     );
-    const topologyTsx = fs.readFileSync(
-      path.join(repoRoot, 'src', 'components', 'FleetTopology3D.tsx'),
-      'utf8'
-    );
-    const safeguardsTsx = fs.readFileSync(
-      path.join(repoRoot, 'src', 'components', 'StakingSafeguardsCard.tsx'),
-      'utf8'
-    );
     const walletsVaultTsx = fs.readFileSync(
       path.join(repoRoot, 'src', 'components', 'WalletsVault.tsx'),
-      'utf8'
-    );
-    const startupCardTsx = fs.readFileSync(
-      path.join(repoRoot, 'src', 'components', 'StartupControllerCard.tsx'),
       'utf8'
     );
     const builderYml = fs.readFileSync(path.join(repoRoot, 'electron-builder.yml'), 'utf8');
@@ -338,57 +316,37 @@ async function runWave3UiElectronSuite(): Promise<void> {
     //          Anti-Clipper Copy, In-Flight Locks & Graceful Restart Guard
     // -------------------------------------------------------------------------
     {
-      // CommandCenter anti-clipper + confirmation modals
-      assert.ok(
-        !commandCenterTsx.includes('navigator.clipboard'),
-        'CommandCenter.tsx must not use raw navigator.clipboard (use writeClipboardTextSafe)'
+      // Anti-clipper clipboard routing across UI components (zero raw navigator.clipboard)
+      for (const relComp of [
+        'src/components/CommandCenter.tsx',
+        'src/components/WalletsVault.tsx',
+        'src/components/MobileCompanion.tsx',
+        'src/components/SystemSettings.tsx',
+      ]) {
+        const compSrc = fs.readFileSync(path.join(repoRoot, relComp), 'utf8');
+        assert.ok(
+          !compSrc.includes('navigator.clipboard'),
+          `${relComp} must not use raw navigator.clipboard (use writeClipboardTextSafe)`
+        );
+      }
+      const mobileCompTsx = fs.readFileSync(
+        path.join(repoRoot, 'src', 'components', 'MobileCompanion.tsx'),
+        'utf8'
+      );
+      const sysSettingsTsx = fs.readFileSync(
+        path.join(repoRoot, 'src', 'components', 'SystemSettings.tsx'),
+        'utf8'
       );
       assert.ok(
-        commandCenterTsx.includes('writeClipboardTextSafe'),
-        'CommandCenter.tsx must route clipboard copy through writeClipboardTextSafe'
+        walletsVaultTsx.includes('writeClipboardTextSafe') &&
+          mobileCompTsx.includes('writeClipboardTextSafe') &&
+          sysSettingsTsx.includes('writeClipboardTextSafe'),
+        'WalletsVault, MobileCompanion, and SystemSettings must route clipboard copy through writeClipboardTextSafe'
       );
       assert.ok(
         commandCenterTsx.includes('confirmLivePoolAction') &&
-          commandCenterTsx.includes('Confirm Live Mainnet Harvest') &&
-          commandCenterTsx.includes('Confirm Live Mainnet Pause Fleet'),
-        'CommandCenter.tsx must require confirmation modals for live Mainnet Harvest & Pause Fleet'
-      );
-
-      // FleetTopology3D passes all reviewed pool params & confirms live mutations
-      assert.ok(
-        topologyTsx.includes('pledgeMl: reviewed.pledgeMl') &&
-          topologyTsx.includes('selfDelegationMl: reviewed.selfDelegationMl') &&
-          topologyTsx.includes('costPerBlockMl: reviewed.costPerBlockMl') &&
-          topologyTsx.includes('marginRatioPct: reviewed.marginRatioPct') &&
-          topologyTsx.includes('coldDecommissionAddress: reviewed.coldDecommissionAddress') &&
-          topologyTsx.includes('label: reviewed.label'),
-        'FleetTopology3D.tsx must pass all reviewed pool params into POST /api/mainnet/create-pool'
-      );
-      assert.ok(
-        topologyTsx.includes('confirmLivePoolAction') &&
-          topologyTsx.includes('Confirm Live Mainnet Harvest') &&
-          topologyTsx.includes('Confirm Live Mainnet Pause Fleet'),
-        'FleetTopology3D.tsx must require confirmation modals before live Mainnet RPC mutations'
-      );
-
-      // StakingSafeguardsCard live Mainnet confirmation modal
-      assert.ok(
-        safeguardsTsx.includes('confirmMainnetAction') &&
-          safeguardsTsx.includes('Confirm Live Mainnet UTXO Consolidation'),
-        'StakingSafeguardsCard.tsx must require explicit confirmation before live Mainnet UTXO consolidation'
-      );
-
-      // StartupControllerCard removes simulated Graceful Restart & fault-injection drill buttons in v1.4.6
-      assert.equal(
-        startupCardTsx.includes('Graceful Restart'),
-        false,
-        'StartupControllerCard.tsx must not render any simulated Graceful Restart button'
-      );
-      assert.equal(
-        startupCardTsx.includes('Simulate Node Crash') ||
-          startupCardTsx.includes('Simulate SHA-256 Hash Abort'),
-        false,
-        'StartupControllerCard.tsx must not render simulation fault-injection drill buttons'
+          commandCenterTsx.includes('Confirm Live Mainnet Launch'),
+        'CommandCenter.tsx must require confirmation modals for live Mainnet pool actions & launches'
       );
 
       // WalletsVault in-flight action locks
@@ -457,7 +415,7 @@ async function runWave3UiElectronSuite(): Promise<void> {
       results.push({
         suite: 'P2-5 & P2-9 Live RPC Confirmation Modals, WYSIWYS, Locks & Anti-Clipper',
         detail:
-          'Verified live Mainnet confirmation modals across CommandCenter/FleetTopology3D/StakingSafeguardsCard, writeClipboardTextSafe routing, reviewed pool deploy payload, Cold Decommission SCALE WYSIWYS decoder, vault locks, and removal of simulated StartupControllerCard drill buttons.',
+          'Verified live Mainnet confirmation modals in CommandCenter, writeClipboardTextSafe routing, Cold Decommission SCALE WYSIWYS decoder, and vault in-flight locks.',
       });
     }
 
@@ -555,45 +513,39 @@ async function runWave3UiElectronSuite(): Promise<void> {
       assert.equal(mainMod.isAllowedExternalUrl('http://github.com/mintlayer'), false);
       assert.equal(mainMod.isAllowedExternalUrl('https://evil.example.com/'), false);
 
-      // P2-9: Tray Graceful Restart disabled on Mainnet
-      assert.equal(mainMod.buildTrayRestartMenuConfig('mainnet').enabled, false);
-      assert.equal(mainMod.buildTrayRestartMenuConfig('simulation').enabled, true);
-
-      // P3-3: Auto-updater honors maintenance-window.json
-      const maintDir = path.join(tempRoot, 'maint-test');
-      fs.mkdirSync(maintDir, { recursive: true });
-      fs.writeFileSync(
-        path.join(maintDir, 'maintenance-window.json'),
-        JSON.stringify({ enabled: true, startHour: 2, endHour: 5, allowUrgentOverride: true }),
-        'utf8'
-      );
-      const parsedMaint = mainMod.readMaintenanceWindowConfig(maintDir);
-      assert.equal(parsedMaint.enabled, true);
-      assert.equal(parsedMaint.startHour, 2);
-      assert.equal(parsedMaint.endHour, 5);
+      // Tray status header label & removal of simulated Graceful Restart menu item
       assert.equal(
-        mainMod.shouldRunAutoUpdateCheck(parsedMaint, new Date(2026, 0, 1, 3, 30)).allowed,
-        true
+        mainMod.buildTrayStatusHeaderLabel({
+          appVersion: '1.5.3',
+          mode: 'mainnet',
+          backendOnline: true,
+          stakingActive: true,
+          powerBlockerActive: true,
+          onBattery: false,
+        }),
+        'ML-PoolOps v1.5.3 — Mainnet · Staking · Awake Guard ON'
       );
       assert.equal(
-        mainMod.shouldRunAutoUpdateCheck(parsedMaint, new Date(2026, 0, 1, 14, 0)).allowed,
-        false
+        mainMod.buildTrayStatusHeaderLabel({
+          appVersion: '1.5.3',
+          mode: 'mainnet',
+          backendOnline: true,
+          stakingActive: false,
+          powerBlockerActive: false,
+          onBattery: true,
+        }),
+        'ML-PoolOps v1.5.3 — Mainnet · Staking Paused · On Battery'
       );
-      // Overnight wrap-around window (23:00 -> 03:00)
-      const overnightWin = { enabled: true, startHour: 23, endHour: 3, allowUrgentOverride: true };
       assert.equal(
-        mainMod.isWithinMaintenanceWindowConfig(overnightWin, new Date(2026, 0, 1, 0, 30)),
-        true
-      );
-      assert.equal(
-        mainMod.isWithinMaintenanceWindowConfig(overnightWin, new Date(2026, 0, 1, 12, 0)),
-        false
+        mainTs.includes('Graceful Restart'),
+        false,
+        'electron/main.ts tray menu must not include simulated Graceful Restart action'
       );
 
       results.push({
-        suite: 'P2-1, P2-9, P3-3, P3-5 Electron Main & Preload Hardening',
+        suite: 'P2-1, P2-9, P3-5 Electron Main & Preload Hardening',
         detail:
-          'Verified absolute System32 paths, Entra ID SID regex, finite/bounded ttlMs, bounded notify strings, dead IPC removal, mainFrame check, credentialed URL rejection, Mainnet tray guard, and maintenance-window.json updater gating.',
+          'Verified absolute System32 paths, Entra ID SID regex, finite/bounded ttlMs, bounded notify strings, dead IPC removal, mainFrame check, credentialed URL rejection, and tray status header label.',
       });
     }
 
@@ -638,7 +590,6 @@ async function runWave3UiElectronSuite(): Promise<void> {
         '@tailwindcss/vite',
         '@vitejs/plugin-react',
         '@types/qrcode',
-        '@types/three',
       ];
       for (const pkg of buildOnlyPkgs) {
         assert.equal(
@@ -690,16 +641,12 @@ async function runWave3UiElectronSuite(): Promise<void> {
         'tsconfig.json must enable "strict": true'
       );
 
-      // Verify frontend code-splitting keeps initial entry bundle lean (<500 KB) by lazy-loading FleetTopology3D
+      // Verify frontend code-splitting keeps initial entry bundle lean (<500 KB) by lazy-loading heavy tabs
       const appTsx = fs.readFileSync(path.join(repoRoot, 'src', 'App.tsx'), 'utf8');
-      assert.equal(
-        /^\s*import\s+\{\s*FleetTopology3D\s*\}\s+from\s+['"]\.\/components\/FleetTopology3D['"]/m.test(appTsx),
-        false,
-        'App.tsx must not eagerly import FleetTopology3D (Three.js must be lazy-loaded)'
-      );
       assert.ok(
-        /lazy\(\s*\(\)\s*=>\s*import\(\s*['"]\.\/components\/FleetTopology3D['"]\s*\)/.test(appTsx),
-        'App.tsx must lazy-load FleetTopology3D via React.lazy'
+        /lazy\(\s*\(\)\s*=>\s*import\(\s*['"]\.\/components\/WalletsVault['"]\s*\)/.test(appTsx) &&
+          /lazy\(\s*\(\)\s*=>\s*import\(\s*['"]\.\/components\/SystemSettings['"]\s*\)/.test(appTsx),
+        'App.tsx must lazy-load secondary tabs via React.lazy'
       );
       assert.ok(appTsx.includes('<Suspense'), 'App.tsx must wrap lazy tabs in <Suspense>');
 
@@ -713,12 +660,11 @@ async function runWave3UiElectronSuite(): Promise<void> {
           entrySizeBytes < 500 * 1024,
           `Initial entry bundle ${entryJs} must stay under 500 KB after code-splitting (got ${(entrySizeBytes / 1024).toFixed(1)} KB)`
         );
-        const hasThreeOrTopologySplit = jsFiles.some(
-          (f) => f !== entryJs && /FleetTopology3D|three/i.test(f)
-        );
-        assert.ok(
+        const hasThreeOrTopologySplit = jsFiles.some((f) => /FleetTopology3D|three/i.test(f));
+        assert.equal(
           hasThreeOrTopologySplit,
-          `dist/assets must emit a separate async chunk for FleetTopology3D/three (found: ${jsFiles.join(', ')})`
+          false,
+          `dist/assets must NOT emit any FleetTopology3D/three chunk (found: ${jsFiles.join(', ')})`
         );
       }
 
@@ -733,21 +679,18 @@ async function runWave3UiElectronSuite(): Promise<void> {
         'scripts/release-prep.mjs must exist'
       );
 
-      // Verify LF line endings & UTF-8 without BOM on all Wave 3 UI/Electron files
+      // Verify LF line endings & UTF-8 without BOM on retained Wave 3 UI/Electron files
       const ownedFiles = [
         'index.html',
         'src/index.css',
         'electron/main.ts',
         'electron/preload.ts',
         'src/App.tsx',
-        'src/components/FleetTopology3D.tsx',
         'src/components/CommandCenter.tsx',
-        'src/components/StakingSafeguardsCard.tsx',
-        'src/components/StartupControllerCard.tsx',
+        'src/components/MobileCompanion.tsx',
+        'src/components/SystemSettings.tsx',
         'src/components/WalletsVault.tsx',
-        'src/components/ProfitOptimizer.tsx',
         'src/components/AuditLogs.tsx',
-        'src/components/MaintenanceWindowPanel.tsx',
         'package.json',
         'electron-builder.yml',
         'tsconfig.json',

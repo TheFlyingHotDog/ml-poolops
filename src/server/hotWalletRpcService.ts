@@ -1,0 +1,1120 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import type {
+  AuditLogEntry,
+  LiveDaemonWalletState,
+  OrchestratorState,
+} from '../shared/types.ts';
+import {
+  buildMintlayerRpcPayload,
+  fetchWithRetry429,
+  type MintlayerRpcMethod,
+  parseApiV2Confirmations,
+  parseOptionalDecimal,
+  probeMainnetTransactionIndexer,
+} from './mintlayerRpc.ts';
+import {
+  atomsToMlNumberFloor,
+  extractRpcTransactionFeeMl,
+  isStrictLoopbackRpcEnvUrl,
+  mlToAtomsFloor,
+  validateLocalLoopbackBindAddress,
+} from './orchestratorMath.ts';
+
+export interface LocalRpcTelemetrySnapshot {
+  walletRpcLastLatencyMs: number | null;
+  walletRpcAvgLatencyMs: number | null;
+  walletRpcTotalCalls: number;
+  walletRpcErrorCount: number;
+  walletRpcLastError: string | null;
+  walletRpcLastSuccessAt: string | null;
+  nodeRpcLastLatencyMs: number | null;
+}
+
+export interface HotWalletRpcHost {
+  getState: () => OrchestratorState;
+  getPublicState: () => OrchestratorState;
+  getUserDataDir: () => string;
+  getRpcDataDir: () => string;
+  getModeEpoch: () => number;
+  getWalletLockState: () => 'unlocked' | 'locked' | 'unknown';
+  setWalletLockState: (next: 'unlocked' | 'locked' | 'unknown') => void;
+  setNodeDaemonReachable: (reachable: boolean) => void;
+  setLiveWalletRpcConnected: (connected: boolean) => void;
+  setConfirmedSpendableAtoms: (atoms: bigint) => void;
+  isOperatorPausedMainnetStaking: () => boolean;
+  ensureMainnetStakingStarted: () => Promise<boolean>;
+  recomputeDerivedState: () => void;
+  withMainnetTxLock: <T>(fn: () => Promise<T>) => Promise<T>;
+  appendLog: (
+    category: AuditLogEntry['category'],
+    summary: string,
+    detail: string,
+    severity?: AuditLogEntry['severity'],
+    rpcMethod?: string,
+    poolId?: string
+  ) => void;
+}
+
+export class HotWalletRpcService {
+  private readonly host: HotWalletRpcHost;
+  private readonly lastWorkingRpcAuthHeader: Partial<
+    Record<'node' | 'wallet', { port: number; header: string }>
+  > = {};
+  private readonly walletRpcLatenciesMs: number[] = [];
+  private walletRpcLastLatencyMs: number | null = null;
+  private walletRpcTotalCalls = 0;
+  private walletRpcErrorCount = 0;
+  private walletRpcLastError: string | null = null;
+  private walletRpcLastSuccessAt: string | null = null;
+  private nodeRpcLastLatencyMs: number | null = null;
+
+  constructor(host: HotWalletRpcHost) {
+    this.host = host;
+  }
+
+  public getRpcTelemetry(): LocalRpcTelemetrySnapshot {
+    const walletRpcAvgLatencyMs =
+      this.walletRpcLatenciesMs.length > 0
+        ? Math.round(
+            this.walletRpcLatenciesMs.reduce((a, b) => a + b, 0) /
+              this.walletRpcLatenciesMs.length
+          )
+        : null;
+    return {
+      walletRpcLastLatencyMs: this.walletRpcLastLatencyMs,
+      walletRpcAvgLatencyMs,
+      walletRpcTotalCalls: this.walletRpcTotalCalls,
+      walletRpcErrorCount: this.walletRpcErrorCount,
+      walletRpcLastError: this.walletRpcLastError,
+      walletRpcLastSuccessAt: this.walletRpcLastSuccessAt,
+      nodeRpcLastLatencyMs: this.nodeRpcLastLatencyMs,
+    };
+  }
+
+  public readLocalRpcAuthCandidates(target: 'wallet' | 'node'): string[] {
+    const cookieNames =
+      target === 'wallet'
+        ? ['wallet-rpc-cookie', 'wallet.cookie', '.wallet-cookie']
+        : ['.cookie', 'node-rpc-cookie'];
+    const candidateDirs: string[] = [
+      path.resolve(path.dirname(this.host.getUserDataDir()), 'mainnet-ssd'),
+    ];
+    const cfgDataDir = this.host.getState()?.configSync?.dataDirPath?.trim() || '';
+    if (cfgDataDir && !cfgDataDir.includes('%')) {
+      candidateDirs.push(path.resolve(cfgDataDir));
+    }
+    if (process.platform === 'win32') {
+      if (process.env.APPDATA) {
+        candidateDirs.push(path.resolve(process.env.APPDATA, 'Mintlayer', 'mainnet'));
+      }
+      const localAppData =
+        process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+      candidateDirs.push(path.resolve(localAppData, 'Mintlayer', 'mainnet'));
+    }
+    candidateDirs.push(path.resolve(os.homedir(), '.mintlayer', 'mainnet'));
+    // Mirrored rpcDataDir checked LAST so fresh rotated daemon cookies always take precedence
+    candidateDirs.push(this.host.getRpcDataDir());
+
+    const seenHeaders = new Set<string>();
+    const headersOut: string[] = [];
+    const seenDirs = new Set<string>();
+    for (const dir of candidateDirs) {
+      const dirKey = process.platform === 'win32' ? dir.toLowerCase() : dir;
+      if (seenDirs.has(dirKey)) continue;
+      seenDirs.add(dirKey);
+      for (const cookieName of cookieNames) {
+        const cookiePath = path.resolve(dir, cookieName);
+        try {
+          if (fs.existsSync(cookiePath) && fs.statSync(cookiePath).isFile()) {
+            const cookieContent = fs.readFileSync(cookiePath, 'utf8').trim();
+            if (cookieContent.length > 0) {
+              const hdr = `Basic ${Buffer.from(cookieContent, 'utf8').toString('base64')}`;
+              if (!seenHeaders.has(hdr)) {
+                seenHeaders.add(hdr);
+                headersOut.push(hdr);
+              }
+            }
+          }
+        } catch {
+          // Try next candidate cookie path
+        }
+      }
+    }
+
+    const user =
+      target === 'wallet'
+        ? process.env.MINTLAYER_WALLET_RPC_USER
+        : process.env.MINTLAYER_NODE_RPC_USER;
+    const pass =
+      target === 'wallet'
+        ? process.env.MINTLAYER_WALLET_RPC_PASS
+        : process.env.MINTLAYER_NODE_RPC_PASS;
+    if (user && pass) {
+      const hdr = `Basic ${Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')}`;
+      if (!seenHeaders.has(hdr)) {
+        seenHeaders.add(hdr);
+        headersOut.push(hdr);
+      }
+    }
+    return headersOut;
+  }
+
+  /**
+   * Dedicated loopback-only (127.0.0.1) JSON-RPC helper for Live Mainnet actions against
+   * local wallet-rpc-daemon / node-daemon using isolated cookie/auth credentials.
+   */
+  public async callLocalMintlayerRpc(
+    target: 'wallet' | 'node',
+    method: MintlayerRpcMethod,
+    params: Record<string, unknown> | unknown[],
+    timeoutOverrideMs?: number
+  ): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+    const state = this.host.getState();
+    const bindRaw =
+      target === 'wallet'
+        ? state.sharedNodeDaemon.walletRpcBindAddress
+        : state.sharedNodeDaemon.rpcBindAddress;
+    const daemonName = target === 'wallet' ? 'wallet-rpc-daemon' : 'node-daemon';
+    const rawEnvUrl =
+      target === 'wallet'
+        ? process.env.MINTLAYER_WALLET_RPC_URL
+        : process.env.MINTLAYER_NODE_RPC_URL;
+    if (rawEnvUrl && !isStrictLoopbackRpcEnvUrl(rawEnvUrl)) {
+      return {
+        ok: false,
+        error: `Refused Live Mainnet RPC (${method}): ${daemonName} environment RPC URL must be strictly local loopback (127.0.0.1 / localhost).`,
+      };
+    }
+
+    // Strict 127.0.0.1 loopback-only validation — fail closed (NEVER silently fall back to defaultPort)
+    const bindCheck = validateLocalLoopbackBindAddress(bindRaw);
+    if (!bindCheck.ok) {
+      return {
+        ok: false,
+        error: `Refused Live Mainnet RPC (${method}): ${daemonName} ${bindCheck.error}`,
+      };
+    }
+    const port = bindCheck.port;
+
+    const endpoint = `http://127.0.0.1:${port}`;
+    const payload = buildMintlayerRpcPayload(method, params);
+    const rawAuthCandidates = this.readLocalRpcAuthCandidates(target);
+    // Core v1.5.0 raised Argon2id auth memory cost 40x (200 KiB -> 8192 KiB).
+    // Prioritize the last known working cookie header for (target, port) first so we never burn extra Argon2id verifications.
+    const cachedAuth = this.lastWorkingRpcAuthHeader[target];
+    const authCandidates =
+      cachedAuth && cachedAuth.port === port && rawAuthCandidates.includes(cachedAuth.header)
+        ? [cachedAuth.header, ...rawAuthCandidates.filter((h) => h !== cachedAuth.header)]
+        : rawAuthCandidates;
+    const authAttempts: Array<string | null> =
+      authCandidates.length > 0 ? authCandidates : [null];
+
+    const isLongScanMethod =
+      method === 'wallet_recover' ||
+      method === 'wallet_open' ||
+      method === 'wallet_create' ||
+      method === 'wallet_sync';
+    const isReadOnlyMethod =
+      method === 'staking_status' ||
+      method === 'staking_list_pools' ||
+      method === 'staking_pool_balance' ||
+      method === 'staking_list_created_block_ids' ||
+      method === 'delegation_list_ids' ||
+      method === 'wallet_info' ||
+      method === 'address_show' ||
+      method === 'account_balance' ||
+      method === 'chainstate_info' ||
+      method === 'p2p_get_peer_count';
+    const timeoutMs =
+      typeof timeoutOverrideMs === 'number' && Number.isFinite(timeoutOverrideMs) && timeoutOverrideMs > 0
+        ? Math.round(timeoutOverrideMs)
+        : isLongScanMethod
+          ? 120_000
+          : isReadOnlyMethod
+            ? 5_000
+            : 25_000;
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    const callStartedMs = Date.now();
+    const recordRpcLatency = (ok: boolean, errorMsg?: string) => {
+      const elapsedMs = Math.max(0, Date.now() - callStartedMs);
+      if (target === 'wallet') {
+        this.walletRpcTotalCalls += 1;
+        this.walletRpcLastLatencyMs = elapsedMs;
+        this.walletRpcLatenciesMs.push(elapsedMs);
+        if (this.walletRpcLatenciesMs.length > 20) {
+          this.walletRpcLatenciesMs.shift();
+        }
+        if (ok) {
+          this.walletRpcLastSuccessAt = new Date().toISOString();
+          this.walletRpcLastError = null;
+        } else {
+          this.walletRpcErrorCount += 1;
+          this.walletRpcLastError = errorMsg || 'Local wallet-rpc-daemon error';
+        }
+      } else {
+        this.nodeRpcLastLatencyMs = elapsedMs;
+        this.host.setNodeDaemonReachable(ok);
+      }
+    };
+    try {
+      let res: Response | null = null;
+      let winningAuthHeader: string | null = null;
+      for (let idx = 0; idx < authAttempts.length; idx++) {
+        const authHeader = authAttempts[idx];
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        };
+        if (authHeader) {
+          headers.Authorization = authHeader;
+        }
+        const outcome = await fetchWithRetry429(
+          endpoint,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(payload),
+            signal: controller.signal,
+          },
+          {
+            maxRetries: 3,
+            baseDelayMs: 150,
+            maxDelayMs: Math.min(2_500, Math.max(500, Math.floor(timeoutMs / 4))),
+          }
+        );
+        res = outcome.response;
+        if ((res.status === 401 || res.status === 403) && idx < authAttempts.length - 1) {
+          continue;
+        }
+        if (res.ok && authHeader) {
+          winningAuthHeader = authHeader;
+        }
+        break;
+      }
+
+      if (!res || !res.ok) {
+        const status = res ? res.status : 0;
+        if (target === 'wallet' && status !== 429) {
+          this.host.setLiveWalletRpcConnected(false);
+        }
+        if ((status === 401 || status === 403) && this.lastWorkingRpcAuthHeader[target]?.port === port) {
+          delete this.lastWorkingRpcAuthHeader[target];
+        }
+        const authHint =
+          status === 401 || status === 403
+            ? ' RPC authentication failed — verify your wallet-rpc-cookie in %LOCALAPPDATA%\\ML-PoolOps\\mainnet-ssd\\ or check RPC credentials.'
+            : status === 429
+              ? ' Local daemon RPC rate limit reached (Core v1.5.x default: 512 burst / 128 req/s; v1.5.1 adds opt-in --rpc-local-scanner-catch-up true for 1024 / 512 req/s) — automatic retry backoff exhausted.'
+              : '';
+        const errMsg = `Local ${daemonName} at ${endpoint} returned HTTP ${status} for ${method}.${authHint}`;
+        recordRpcLatency(false, errMsg);
+        return {
+          ok: false,
+          error: errMsg,
+        };
+      }
+      if (winningAuthHeader) {
+        this.lastWorkingRpcAuthHeader[target] = { port, header: winningAuthHeader };
+      }
+
+      const json = (await res.json()) as {
+        result?: unknown;
+        error?: { code?: number; message?: string };
+      };
+      if (json?.error) {
+        if (target === 'wallet') this.host.setLiveWalletRpcConnected(true);
+        const rawErr = json.error.message || 'Unknown RPC error';
+        const isLockedErr = /locked|decrypt|passphrase/i.test(rawErr);
+        if (target === 'wallet' && isLockedErr) {
+          this.host.setWalletLockState('locked');
+          state.liveDaemonWallet.encryptionEnabled = true;
+        }
+        const lowerErr = rawErr.toLowerCase();
+        const plainHint = isLockedErr
+          ? ' Your Mintlayer wallet appears locked — unlock it in wallet-rpc-daemon before retrying.'
+          : lowerErr.includes('no wallet') || lowerErr.includes('not loaded')
+            ? ' No wallet file is currently loaded in wallet-rpc-daemon.'
+            : '';
+        const errMsg = `Local ${daemonName} rejected ${method}: ${rawErr}.${plainHint}`;
+        recordRpcLatency(false, errMsg);
+        return {
+          ok: false,
+          error: errMsg,
+        };
+      }
+
+      if (target === 'wallet') this.host.setLiveWalletRpcConnected(true);
+      recordRpcLatency(true);
+      return { ok: true, result: json?.result };
+    } catch (err) {
+      if (target === 'wallet') this.host.setLiveWalletRpcConnected(false);
+      const errObj = err as { name?: string; code?: string; cause?: { code?: string }; message?: string };
+      const errCode = errObj?.cause?.code || errObj?.code || '';
+      const isTimeout = errObj?.name === 'AbortError';
+      const detail = isTimeout
+        ? `Timed out after ${timeoutMs / 1000}s waiting for local ${daemonName} at ${endpoint} (${method}). The daemon may be busy syncing or selecting UTXOs.`
+        : errCode === 'ECONNREFUSED'
+          ? `Local ${daemonName} is not listening on ${endpoint} (connection refused). Start node-daemon and wallet-rpc-daemon first.`
+          : authCandidates.length === 0
+            ? `Cannot reach local ${daemonName} at ${endpoint} and no RPC cookie was detected in %LOCALAPPDATA%\\ML-PoolOps\\mainnet-ssd\\ or user-data\\rpc\\.`
+            : `Cannot reach local Mintlayer ${daemonName} at ${endpoint} for ${method}. Verify node-daemon and wallet-rpc-daemon are running.`;
+      recordRpcLatency(false, detail);
+      return {
+        ok: false,
+        error: detail,
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  public getKnownDaemonHotAddresses(): Set<string> {
+    const out = new Set<string>();
+    const lw = this.host.getState().liveDaemonWallet;
+    for (const addr of lw.accountAddresses || []) {
+      const clean = (addr || '').trim().toLowerCase();
+      if (clean) out.add(clean);
+    }
+    if (lw.primaryDepositAddress?.trim()) {
+      out.add(lw.primaryDepositAddress.trim().toLowerCase());
+    }
+    if (lw.delegationOwnerAddress?.trim()) {
+      out.add(lw.delegationOwnerAddress.trim().toLowerCase());
+    }
+    return out;
+  }
+
+  public async fetchLiveDaemonHotAddresses(): Promise<Set<string>> {
+    const out = this.getKnownDaemonHotAddresses();
+    const showRpc = await this.callLocalMintlayerRpc('wallet', 'address_show', {
+      account: 0,
+      include_change_addresses: true,
+    });
+    if (showRpc.ok) {
+      const liveAddrs = this.extractAddressList(showRpc.result);
+      for (const a of liveAddrs) {
+        const clean = a.trim().toLowerCase();
+        if (clean) out.add(clean);
+      }
+      if (liveAddrs.length > 0) {
+        const lw = this.host.getState().liveDaemonWallet;
+        const merged = new Set(lw.accountAddresses || []);
+        for (const a of liveAddrs) merged.add(a);
+        lw.accountAddresses = Array.from(merged);
+      }
+    }
+    return out;
+  }
+
+  public async resolveActualMainnetTxFeeMl(
+    rpcResult: unknown,
+    txId?: string | null
+  ): Promise<number> {
+    const directFee = extractRpcTransactionFeeMl(rpcResult);
+    if (directFee !== null) {
+      return directFee;
+    }
+    const cleanTx = (txId || '').trim();
+    if (/^[0-9a-f]{64}$/i.test(cleanTx)) {
+      const txRpc = await this.callLocalMintlayerRpc('wallet', 'transaction_get', {
+        account: 0,
+        transaction_id: cleanTx,
+      });
+      if (txRpc.ok) {
+        const receiptFee = extractRpcTransactionFeeMl(txRpc.result);
+        if (receiptFee !== null) {
+          return receiptFee;
+        }
+      }
+    }
+    // Never fabricate a hardcoded fee constant on Mainnet when daemon/receipt did not report a fee
+    return 0;
+  }
+
+  public async checkPendingTxStatus(
+    txId: string
+  ): Promise<'confirmed' | 'mempool' | 'not_found' | 'unknown'> {
+    const cleanTx = (txId || '').trim();
+    if (!cleanTx || cleanTx.startsWith('pending-harvest-')) {
+      return 'unknown';
+    }
+    const txRpc = await this.callLocalMintlayerRpc('wallet', 'transaction_get', {
+      account: 0,
+      transaction_id: cleanTx,
+    });
+    if (txRpc.ok && txRpc.result && typeof txRpc.result === 'object') {
+      const rec = txRpc.result as Record<string, unknown>;
+      const stateStr = String(rec.state ?? rec.status ?? '').toLowerCase();
+      const confirmations = parseApiV2Confirmations(rec.confirmations) ?? 0;
+      const blockHeight = Number(rec.block_height ?? rec.blockHeight ?? 0);
+      if (
+        stateStr.includes('confirmed') ||
+        (Number.isFinite(confirmations) && confirmations > 0) ||
+        (Number.isFinite(blockHeight) && blockHeight > 0)
+      ) {
+        return 'confirmed';
+      }
+      if (
+        stateStr.includes('mempool') ||
+        stateStr.includes('unconfirmed') ||
+        stateStr.includes('in_mempool') ||
+        stateStr.includes('pending')
+      ) {
+        return 'mempool';
+      }
+      if (
+        stateStr.includes('abandoned') ||
+        stateStr.includes('conflicted') ||
+        stateStr.includes('inactive') ||
+        stateStr.includes('evicted')
+      ) {
+        return 'not_found';
+      }
+      return 'mempool';
+    }
+
+    const errLower = (txRpc.error || '').toLowerCase();
+    const daemonExplicitlyNotFound =
+      !txRpc.ok &&
+      (errLower.includes('not found') ||
+        errLower.includes('does not exist') ||
+        errLower.includes('unknown transaction') ||
+        errLower.includes('no such transaction')) &&
+      !errLower.includes('method not found');
+
+    // Cross-check Mainnet indexer before concluding a transaction was evicted
+    const idxRes = await probeMainnetTransactionIndexer(cleanTx);
+    if (idxRes.status === 'confirmed') return 'confirmed';
+    if (idxRes.status === 'mempool') return 'mempool';
+    if (idxRes.status === 'not_found') {
+      return 'not_found';
+    }
+    // If daemon explicitly confirmed transaction is absent from wallet/mempool AND indexer is offline,
+    // fail closed ('unknown') unless daemon explicitly returned abandoned/not-found for a real tx.
+    return daemonExplicitlyNotFound ? 'not_found' : 'unknown';
+  }
+
+  public extractAddressList(raw: unknown): string[] {
+    if (!Array.isArray(raw)) return [];
+    const out: string[] = [];
+    for (const item of raw) {
+      if (typeof item === 'string' && item.trim()) {
+        out.push(item.trim());
+      } else if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        const addr = String(rec.address || '').trim();
+        if (addr) out.push(addr);
+      }
+    }
+    return out;
+  }
+
+  public extractPoolIdSet(raw: unknown): Set<string> {
+    const out = new Set<string>();
+    if (!Array.isArray(raw)) return out;
+    for (const item of raw) {
+      if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        const id = String(rec.pool_id || rec.poolId || '').trim();
+        if (id) out.add(id);
+      }
+    }
+    return out;
+  }
+
+  public async resolveNewPoolIdAfterCreate(
+    createResult: unknown,
+    existingPoolIds: Set<string>
+  ): Promise<string | null> {
+    const resObj = (createResult ?? {}) as Record<string, unknown>;
+    const direct = String(resObj.pool_id || resObj.poolId || '').trim();
+    if (direct) return direct;
+
+    // Official wallet-rpc-daemon staking_create_pool returns RpcNewTransaction (tx_id, tx, fees, broadcasted)
+    // without pool_id directly — sync and diff staking_list_pools to resolve the newly created mpool1... ID.
+    await this.callLocalMintlayerRpc('wallet', 'wallet_sync', []);
+    const afterRpc = await this.callLocalMintlayerRpc('wallet', 'staking_list_pools', { account: 0 });
+    if (afterRpc.ok && Array.isArray(afterRpc.result)) {
+      for (const item of afterRpc.result) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const id = String(rec.pool_id || rec.poolId || '').trim();
+        if (id && !existingPoolIds.has(id)) {
+          return id;
+        }
+      }
+    }
+    return null;
+  }
+
+  public async ensureDaemonDelegationOwnerAddress(): Promise<{
+    ok: boolean;
+    address?: string;
+    error?: string;
+  }> {
+    const lw = this.host.getState().liveDaemonWallet;
+    const showRpc = await this.callLocalMintlayerRpc('wallet', 'address_show', {
+      account: 0,
+      include_change_addresses: false,
+    });
+    if (showRpc.ok) {
+      const existing = this.extractAddressList(showRpc.result);
+      if (existing.length > 0) {
+        lw.delegationOwnerAddress = existing[0];
+        if (!lw.primaryDepositAddress) {
+          lw.primaryDepositAddress = existing[0];
+        }
+        return { ok: true, address: existing[0] };
+      }
+    }
+    const newRpc = await this.callLocalMintlayerRpc('wallet', 'address_new', { account: 0 });
+    if (!newRpc.ok) {
+      return { ok: false, error: newRpc.error || 'Failed to generate account 0 address in wallet-rpc-daemon.' };
+    }
+    const rec = (newRpc.result ?? {}) as Record<string, unknown>;
+    const addr = String(rec.address || '').trim();
+    if (!addr) {
+      return { ok: false, error: 'wallet-rpc-daemon address_new returned an empty address.' };
+    }
+    lw.delegationOwnerAddress = addr;
+    if (!lw.primaryDepositAddress) {
+      lw.primaryDepositAddress = addr;
+    }
+    return { ok: true, address: addr };
+  }
+
+  public async probeLiveDaemonWallet(): Promise<{
+    ok: boolean;
+    liveDaemonWallet: LiveDaemonWalletState;
+    error?: string;
+    state: OrchestratorState;
+  }> {
+    const state = this.host.getState();
+    const probeEpoch = this.host.getModeEpoch();
+    const now = new Date().toISOString();
+    const lw = state.liveDaemonWallet;
+    const infoRpc = await this.callLocalMintlayerRpc('wallet', 'wallet_info', []);
+
+    if (!infoRpc.ok) {
+      const errText = infoRpc.error || 'Local wallet-rpc-daemon unreachable.';
+      const lower = errText.toLowerCase();
+      const daemonReachable =
+        lower.includes('no wallet') ||
+        lower.includes('not loaded') ||
+        lower.includes('rejected wallet_info');
+      lw.daemonReachable = daemonReachable;
+      lw.walletOpen = false;
+      this.host.setWalletLockState('unknown');
+      this.host.setConfirmedSpendableAtoms(0n);
+      lw.walletId = null;
+      lw.accountAddresses = [];
+      lw.stakingStatus = 'unknown';
+      lw.lastSyncedAt = now;
+      lw.lastError = errText;
+      this.host.recomputeDerivedState();
+      return { ok: daemonReachable, liveDaemonWallet: lw, error: errText, state: this.host.getPublicState() };
+    }
+
+    const infoObj = (infoRpc.result ?? {}) as Record<string, unknown>;
+    lw.daemonReachable = true;
+    lw.walletOpen = true;
+    lw.walletId = String(infoObj.wallet_id || infoObj.walletId || 'loaded').trim() || 'loaded';
+    lw.lastError = null;
+    if (infoObj.locked === true || infoObj.is_locked === true) {
+      this.host.setWalletLockState('locked');
+      lw.encryptionEnabled = true;
+    }
+
+    const [addrRpc, balRpc, statusRpc] = await Promise.all([
+      this.callLocalMintlayerRpc('wallet', 'address_show', {
+        account: 0,
+        include_change_addresses: false,
+      }),
+      this.callLocalMintlayerRpc('wallet', 'account_balance', {
+        account: 0,
+        utxo_states: ['Confirmed'],
+        with_locked: null,
+      }),
+      this.callLocalMintlayerRpc('wallet', 'staking_status', { account: 0 }),
+    ]);
+
+    let addrs = this.extractAddressList(addrRpc.ok ? addrRpc.result : []);
+    if (addrs.length === 0) {
+      const createdAddr = await this.callLocalMintlayerRpc('wallet', 'address_new', { account: 0 });
+      if (createdAddr.ok && createdAddr.result && typeof createdAddr.result === 'object') {
+        const a = String((createdAddr.result as Record<string, unknown>).address || '').trim();
+        if (a) addrs = [a];
+      }
+    }
+    lw.accountAddresses = addrs;
+    if (addrs.length > 0) {
+      lw.primaryDepositAddress = addrs[0];
+      lw.delegationOwnerAddress = addrs[0];
+    }
+
+    if (balRpc.ok && balRpc.result && typeof balRpc.result === 'object') {
+      const bRec = balRpc.result as { coins?: { decimal?: string }; decimal?: string };
+      const rawBal = bRec.coins?.decimal ?? bRec.decimal;
+      const parsedBal = parseOptionalDecimal(rawBal);
+      if (parsedBal !== null) {
+        const spendableAtoms = mlToAtomsFloor(
+          typeof rawBal === 'string' ? rawBal : parsedBal
+        );
+        this.host.setConfirmedSpendableAtoms(spendableAtoms);
+        lw.confirmedSpendableMl = atomsToMlNumberFloor(spendableAtoms, 6);
+        if (this.host.getModeEpoch() === probeEpoch) {
+          state.vault.stagingVaultBalanceMl = Number(lw.confirmedSpendableMl.toFixed(2));
+        }
+      }
+    }
+
+    if (statusRpc.ok) {
+      const isStaking =
+        typeof statusRpc.result === 'boolean'
+          ? statusRpc.result
+          : String(statusRpc.result || '').toLowerCase() === 'staking';
+      lw.stakingStatus = isStaking ? 'staking' : 'paused';
+      // staking_status is read-only and returns "NotStaking" even when keys are locked;
+      // only mark walletLockState = 'unlocked' when active staking is confirmed (unlocking is required to stake).
+      // Otherwise preserve 'locked', 'unlocked' (from explicit session unlock), or 'unknown'.
+      if (isStaking) {
+        this.host.setWalletLockState('unlocked');
+      }
+    } else if (statusRpc.error) {
+      const lowerStatusErr = statusRpc.error.toLowerCase();
+      if (lowerStatusErr.includes('locked') || lowerStatusErr.includes('decrypt')) {
+        this.host.setWalletLockState('locked');
+        lw.encryptionEnabled = true;
+      }
+      lw.stakingStatus = 'unknown';
+    }
+
+    lw.lastSyncedAt = now;
+    this.host.recomputeDerivedState();
+    return { ok: true, liveDaemonWallet: lw, state: this.host.getPublicState() };
+  }
+
+  public async createOrRecoverDaemonHotWallet(opts: {
+    action: 'create' | 'recover';
+    mnemonic?: string;
+    encryptionPassword?: string;
+  }): Promise<{
+    ok: boolean;
+    generatedMnemonic?: string;
+    words?: string[];
+    checksumSha256?: string;
+    primaryDepositAddress?: string | null;
+    error?: string;
+    state: OrchestratorState;
+  }> {
+    const state = this.host.getState();
+    const targetPath = state.liveDaemonWallet.managedWalletPath;
+    // Never .trim() passwords — preserve exact characters and require >= 8 chars whenever storing seed phrase on disk
+    const encPass = typeof opts.encryptionPassword === 'string' ? opts.encryptionPassword : '';
+    if (encPass.length < 8) {
+      return {
+        ok: false,
+        error:
+          'A wallet encryption password of at least 8 characters is mandatory when creating or recovering a Mainnet hot wallet with stored seed phrase.',
+        state: this.host.getPublicState(),
+      };
+    }
+
+    let rpcRes: { ok: boolean; result?: unknown; error?: string };
+
+    if (opts.action === 'recover') {
+      const cleanMnemonic = (opts.mnemonic || '').trim().replace(/\s+/g, ' ');
+      const wordCount = cleanMnemonic.split(' ').filter(Boolean).length;
+      if (wordCount !== 12 && wordCount !== 15 && wordCount !== 18 && wordCount !== 21 && wordCount !== 24) {
+        return {
+          ok: false,
+          error: 'Recovery phrase must be 12, 15, 18, 21, or 24 valid BIP-39 words.',
+          state: this.host.getPublicState(),
+        };
+      }
+      rpcRes = await this.callLocalMintlayerRpc('wallet', 'wallet_recover', {
+        path: targetPath,
+        store_seed_phrase: true,
+        mnemonic: cleanMnemonic,
+        passphrase: null,
+        hardware_wallet: null,
+      });
+    } else {
+      rpcRes = await this.callLocalMintlayerRpc('wallet', 'wallet_create', {
+        path: targetPath,
+        store_seed_phrase: true,
+        mnemonic: null,
+        passphrase: null,
+        hardware_wallet: null,
+      });
+    }
+
+    if (!rpcRes.ok) {
+      this.host.appendLog(
+        'rpc',
+        `wallet-rpc-daemon ${opts.action === 'create' ? 'wallet_create' : 'wallet_recover'} failed`,
+        rpcRes.error || 'RPC error',
+        'warning',
+        opts.action === 'create' ? 'wallet_create' : 'wallet_recover'
+      );
+      return { ok: false, error: rpcRes.error, state: this.host.getPublicState() };
+    }
+
+    state.liveDaemonWallet.seedStoredInDaemon = true;
+
+    let generatedMnemonic: string | undefined;
+    if (opts.action === 'create' && rpcRes.result && typeof rpcRes.result === 'object') {
+      const resObj = rpcRes.result as {
+        mnemonic?: { content?: { mnemonic?: string }; mnemonic?: string } | string;
+      };
+      if (typeof resObj.mnemonic === 'string') {
+        generatedMnemonic = resObj.mnemonic.trim();
+      } else if (resObj.mnemonic && typeof resObj.mnemonic === 'object') {
+        const inner = resObj.mnemonic.content?.mnemonic || resObj.mnemonic.mnemonic;
+        if (typeof inner === 'string' && inner.trim()) {
+          generatedMnemonic = inner.trim();
+        }
+      }
+    }
+
+    const words = generatedMnemonic ? generatedMnemonic.split(/\s+/).filter(Boolean) : undefined;
+    const checksumSha256 = generatedMnemonic
+      ? crypto.createHash('sha256').update(generatedMnemonic, 'utf8').digest('hex')
+      : undefined;
+
+    const encRpc = await this.callLocalMintlayerRpc('wallet', 'wallet_encrypt_private_keys', {
+      password: encPass,
+    });
+    if (!encRpc.ok) {
+      state.liveDaemonWallet.encryptionEnabled = false;
+      this.host.setWalletLockState('unknown');
+      // Immediately attempt to purge plaintext seed from SQLite if encryption failed
+      const purgeRpc = await this.callLocalMintlayerRpc('wallet', 'wallet_purge_seed_phrase', []);
+      if (purgeRpc.ok) {
+        state.liveDaemonWallet.seedStoredInDaemon = false;
+      }
+      await this.probeLiveDaemonWallet();
+      this.host.appendLog(
+        'security',
+        'CRITICAL: wallet_encrypt_private_keys failed — hot wallet is UNENCRYPTED on disk',
+        `${encRpc.error || 'Local wallet-rpc-daemon rejected encryption request.'} ${purgeRpc.ok ? 'Stored seed phrase was automatically purged from SQLite.' : 'WARNING: failed to purge stored seed phrase.'}`,
+        'critical',
+        'wallet_encrypt_private_keys'
+      );
+      return {
+        ok: false,
+        generatedMnemonic,
+        words,
+        checksumSha256,
+        primaryDepositAddress: state.liveDaemonWallet.primaryDepositAddress,
+        error: `Wallet file was created, but wallet_encrypt_private_keys failed: ${encRpc.error || 'unknown RPC error'}. Your hot wallet DB on disk is currently UNENCRYPTED — encrypt or remove it before funding.`,
+        state: this.host.getPublicState(),
+      };
+    }
+    state.liveDaemonWallet.encryptionEnabled = true;
+    const unlockRpc = await this.callLocalMintlayerRpc('wallet', 'wallet_unlock_private_keys', {
+      password: encPass,
+    });
+    this.host.setWalletLockState(unlockRpc.ok ? 'unlocked' : 'locked');
+
+    await this.probeLiveDaemonWallet();
+    this.host.appendLog(
+      'security',
+      opts.action === 'create'
+        ? 'Created live Mainnet hot wallet inside local wallet-rpc-daemon'
+        : 'Recovered live Mainnet hot wallet inside local wallet-rpc-daemon',
+      `Stored in ${targetPath}. Primary deposit address: ${state.liveDaemonWallet.primaryDepositAddress || 'pending'}. Recovery seed is stored encrypted inside the local daemon SQLite DB and NEVER written to ML-PoolOps logs or JSON.`,
+      'success',
+      opts.action === 'create' ? 'wallet_create' : 'wallet_recover'
+    );
+
+    return {
+      ok: true,
+      generatedMnemonic,
+      words,
+      checksumSha256,
+      primaryDepositAddress: state.liveDaemonWallet.primaryDepositAddress,
+      state: this.host.getPublicState(),
+    };
+  }
+
+  public async openDaemonHotWallet(opts: {
+    password?: string;
+  }): Promise<{ ok: boolean; error?: string; state: OrchestratorState }> {
+    const state = this.host.getState();
+    const targetPath = state.liveDaemonWallet.managedWalletPath;
+    const pass = typeof opts.password === 'string' && opts.password.length > 0 ? opts.password : null;
+    const openRpc = await this.callLocalMintlayerRpc('wallet', 'wallet_open', {
+      path: targetPath,
+      password: pass,
+      force_migrate_wallet_type: null,
+      hardware_wallet: null,
+    });
+    if (!openRpc.ok) {
+      return { ok: false, error: openRpc.error, state: this.host.getPublicState() };
+    }
+    if (pass) {
+      state.liveDaemonWallet.encryptionEnabled = true;
+      const unlockRpc = await this.callLocalMintlayerRpc('wallet', 'wallet_unlock_private_keys', {
+        password: pass,
+      });
+      this.host.setWalletLockState(unlockRpc.ok ? 'unlocked' : 'locked');
+    } else {
+      // Wallet opened without password: lock status remains 'unknown' until staking_status confirms active staking or user unlocks
+      this.host.setWalletLockState('unknown');
+    }
+    await this.probeLiveDaemonWallet();
+    this.host.appendLog(
+      'security',
+      'Opened local wallet-rpc-daemon hot staking wallet',
+      `Wallet path: ${targetPath}`,
+      'success',
+      'wallet_open'
+    );
+    return { ok: true, state: this.host.getPublicState() };
+  }
+
+  public async unlockDaemonHotWallet(
+    password: string
+  ): Promise<{ ok: boolean; error?: string; state: OrchestratorState }> {
+    const rawPass = typeof password === 'string' ? password : '';
+    if (!rawPass) {
+      return { ok: false, error: 'Wallet password is required to unlock private keys.', state: this.host.getPublicState() };
+    }
+    const rpc = await this.callLocalMintlayerRpc('wallet', 'wallet_unlock_private_keys', {
+      password: rawPass,
+    });
+    if (!rpc.ok) {
+      return { ok: false, error: rpc.error, state: this.host.getPublicState() };
+    }
+    this.host.setWalletLockState('unlocked');
+    this.host.getState().liveDaemonWallet.encryptionEnabled = true;
+    await this.probeLiveDaemonWallet();
+    this.host.appendLog('security', 'Unlocked wallet-rpc-daemon private keys for live staking', 'Hot staking and self-delegation harvesting are now authorized.', 'success', 'wallet_unlock_private_keys');
+    return { ok: true, state: this.host.getPublicState() };
+  }
+
+  public async lockDaemonHotWallet(): Promise<{ ok: boolean; error?: string; state: OrchestratorState }> {
+    const rpc = await this.callLocalMintlayerRpc('wallet', 'wallet_lock_private_keys', []);
+    if (!rpc.ok) {
+      return { ok: false, error: rpc.error, state: this.host.getPublicState() };
+    }
+    this.host.setWalletLockState('locked');
+    this.host.getState().liveDaemonWallet.encryptionEnabled = true;
+    await this.probeLiveDaemonWallet();
+    this.host.appendLog('security', 'Locked wallet-rpc-daemon private keys', 'Spending and block signing paused until unlocked.', 'warning', 'wallet_lock_private_keys');
+    return { ok: true, state: this.host.getPublicState() };
+  }
+
+  public async newDaemonDepositAddress(): Promise<{
+    ok: boolean;
+    address?: string;
+    error?: string;
+    state: OrchestratorState;
+  }> {
+    const rpc = await this.callLocalMintlayerRpc('wallet', 'address_new', { account: 0 });
+    if (!rpc.ok) {
+      return { ok: false, error: rpc.error, state: this.host.getPublicState() };
+    }
+    const addr = String((rpc.result as Record<string, unknown> | undefined)?.address || '').trim();
+    if (!addr) {
+      return { ok: false, error: 'wallet-rpc-daemon address_new returned an empty address.', state: this.host.getPublicState() };
+    }
+    const lw = this.host.getState().liveDaemonWallet;
+    lw.primaryDepositAddress = addr;
+    if (!lw.delegationOwnerAddress) {
+      lw.delegationOwnerAddress = addr;
+    }
+    const existingAddrs = lw.accountAddresses || [];
+    if (!existingAddrs.includes(addr)) {
+      lw.accountAddresses = [...existingAddrs, addr];
+    }
+    this.host.recomputeDerivedState();
+    return { ok: true, address: addr, state: this.host.getPublicState() };
+  }
+
+  public async revealDaemonHotWalletSeed(opts: {
+    confirmReveal: boolean;
+    password?: string;
+  }): Promise<{
+    ok: boolean;
+    mnemonic?: string;
+    words?: string[];
+    checksumSha256?: string;
+    shortChecksum?: string;
+    error?: string;
+    state: OrchestratorState;
+  }> {
+    if (!opts.confirmReveal) {
+      return {
+        ok: false,
+        error: 'Explicit reveal confirmation is required before displaying the hot wallet recovery seed.',
+        state: this.host.getPublicState(),
+      };
+    }
+
+    const pass = typeof opts.password === 'string' ? opts.password : '';
+    if (pass.length === 0) {
+      return {
+        ok: false,
+        error:
+          'Wallet encryption password is required to re-verify your identity before revealing the hot wallet recovery seed.',
+        state: this.host.getPublicState(),
+      };
+    }
+
+    return this.host.withMainnetTxLock(async () => {
+      const state = this.host.getState();
+      const wasLocked =
+        this.host.getWalletLockState() === 'locked' || state.liveDaemonWallet.walletLocked;
+      const wasStaking = state.liveDaemonWallet.stakingStatus === 'staking';
+      let unlockedForReveal = false;
+
+      try {
+        // Always re-verify the password against wallet-rpc-daemon even if the hot wallet is currently unlocked:
+        // locking first forces wallet_unlock_private_keys to validate the user's password cryptographically.
+        if (!wasLocked) {
+          const preLockRpc = await this.callLocalMintlayerRpc('wallet', 'wallet_lock_private_keys', []);
+          if (!preLockRpc.ok) {
+            const lockErr = preLockRpc.error || 'Failed to verify hot wallet encryption state.';
+            return {
+              ok: false,
+              error: `Password re-verification failed (${lockErr}). Ensure your hot wallet is encrypted before revealing the seed.`,
+              state: this.host.getPublicState(),
+            };
+          }
+          this.host.setWalletLockState('locked');
+          state.liveDaemonWallet.encryptionEnabled = true;
+        }
+
+        const unlockRpc = await this.callLocalMintlayerRpc('wallet', 'wallet_unlock_private_keys', {
+          password: pass,
+        });
+        if (!unlockRpc.ok) {
+          this.host.setWalletLockState('locked');
+          state.liveDaemonWallet.encryptionEnabled = true;
+          this.host.recomputeDerivedState();
+          return {
+            ok: false,
+            error: unlockRpc.error || 'Wallet password rejected by local wallet-rpc-daemon.',
+            state: this.host.getPublicState(),
+          };
+        }
+        unlockedForReveal = true;
+        this.host.setWalletLockState('unlocked');
+        state.liveDaemonWallet.encryptionEnabled = true;
+
+        const rpc = await this.callLocalMintlayerRpc('wallet', 'wallet_show_seed_phrase', []);
+        if (!rpc.ok) {
+          const errMsg = rpc.error || 'Failed to read recovery seed from local wallet-rpc-daemon.';
+          const lower = errMsg.toLowerCase();
+          if (lower.includes('locked') || lower.includes('decrypt')) {
+            this.host.setWalletLockState('locked');
+            state.liveDaemonWallet.encryptionEnabled = true;
+            return {
+              ok: false,
+              error: 'Hot wallet is locked. Enter your wallet encryption password and click Reveal Seed again.',
+              state: this.host.getPublicState(),
+            };
+          }
+          return { ok: false, error: errMsg, state: this.host.getPublicState() };
+        }
+
+        if (rpc.result === null || rpc.result === undefined) {
+          state.liveDaemonWallet.seedStoredInDaemon = false;
+          this.host.recomputeDerivedState();
+          return {
+            ok: false,
+            error:
+              'No recovery seed phrase is stored inside this wallet-rpc-daemon SQLite database. It was either created with seed storage disabled or previously purged.',
+            state: this.host.getPublicState(),
+          };
+        }
+
+        let words: string[] = [];
+        if (typeof rpc.result === 'string') {
+          words = rpc.result.trim().split(/\s+/).filter(Boolean);
+        } else if (Array.isArray(rpc.result)) {
+          words = rpc.result.map((w) => String(w || '').trim()).filter(Boolean);
+        } else if (typeof rpc.result === 'object') {
+          const rec = rpc.result as { seed_phrase?: string[] | string; mnemonic?: string[] | string };
+          const rawSeed = rec.seed_phrase ?? rec.mnemonic;
+          if (Array.isArray(rawSeed)) {
+            words = rawSeed.map((w) => String(w || '').trim()).filter(Boolean);
+          } else if (typeof rawSeed === 'string') {
+            words = rawSeed.trim().split(/\s+/).filter(Boolean);
+          }
+        }
+
+        if (words.length < 12) {
+          return {
+            ok: false,
+            error: 'wallet-rpc-daemon returned an unexpected seed phrase payload.',
+            state: this.host.getPublicState(),
+          };
+        }
+
+        const mnemonic = words.join(' ');
+        const checksumSha256 = crypto.createHash('sha256').update(mnemonic, 'utf8').digest('hex');
+        const shortChecksum = checksumSha256.slice(0, 16).toUpperCase();
+        state.liveDaemonWallet.seedStoredInDaemon = true;
+        this.host.appendLog(
+          'security',
+          'Hot wallet recovery seed revealed on local 127.0.0.1 HUD (password re-verified)',
+          `Verified SHA-256 fingerprint: ${shortChecksum}… (auto-hides in 60s; mnemonic is never written to logs).`,
+          'warning',
+          'wallet_show_seed_phrase'
+        );
+
+        return {
+          ok: true,
+          mnemonic,
+          words,
+          checksumSha256,
+          shortChecksum,
+          state: this.host.getPublicState(),
+        };
+      } finally {
+        if (wasLocked && unlockedForReveal) {
+          // Restore locked state immediately so revealing the seed never leaves a previously-locked wallet unlocked
+          await this.callLocalMintlayerRpc('wallet', 'wallet_lock_private_keys', []);
+          this.host.setWalletLockState('locked');
+          this.host.recomputeDerivedState();
+        } else if (!wasLocked && unlockedForReveal && wasStaking && !this.host.isOperatorPausedMainnetStaking()) {
+          await this.host.ensureMainnetStakingStarted();
+          this.host.recomputeDerivedState();
+        }
+      }
+    });
+  }
+
+  public async purgeDaemonHotWalletSeed(): Promise<{
+    ok: boolean;
+    error?: string;
+    state: OrchestratorState;
+  }> {
+    const rpc = await this.callLocalMintlayerRpc('wallet', 'wallet_purge_seed_phrase', []);
+    if (!rpc.ok) {
+      return {
+        ok: false,
+        error: rpc.error || 'Failed to purge stored recovery seed from local wallet-rpc-daemon.',
+        state: this.host.getPublicState(),
+      };
+    }
+    this.host.getState().liveDaemonWallet.seedStoredInDaemon = false;
+    this.host.recomputeDerivedState();
+    this.host.appendLog(
+      'security',
+      'Purged stored recovery seed phrase from local wallet-rpc-daemon SQLite DB',
+      'Staking keys remain active in mainnet-hot-wallet.sqlite; the stored mnemonic copy has been permanently removed from the PC DB.',
+      'warning',
+      'wallet_purge_seed_phrase'
+    );
+    return { ok: true, state: this.host.getPublicState() };
+  }
+}

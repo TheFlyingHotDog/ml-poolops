@@ -66,5 +66,8 @@ jobs:
       - name: Run functional & protocol bug-audit suite
         run: npx tsx scripts/verify-bug-audit.ts
 
-      - name: Run PC & VPN protection overhaul suite
-        run: npx tsx scripts/verify-pc-vpn-protection.ts
+      - name: Run streamlined features & R1-R4 acceptance suite
+        run: npx tsx scripts/verify-streamlined-features.ts
+
+      - name: Run in-app DaemonManager & simulation removal suite
+        run: npx tsx scripts/verify-daemon-manager.ts

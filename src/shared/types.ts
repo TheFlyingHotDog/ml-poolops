@@ -1,6 +1,4 @@
-export type OperatingMode = 'simulation' | 'mainnet';
-
-export type SimSpeed = 1 | 100 | 1000;
+export type OperatingMode = 'mainnet';
 
 export type RewardStrategyMode = 'sweep_to_wallet' | 'hold_and_accumulate';
 
@@ -35,7 +33,6 @@ export interface RewardStrategyState {
   launchBehavior: PoolLaunchBehavior; // 'auto_launch' hands-off vs 'manual_hold' green Launch button
   autoAdjustWithPrice: boolean; // auto-recalculates USD-anchored presets when ML USD price changes
   baseMlUsdPrice: number; // live fetched or cached/manual ML price in USD
-  simPriceMultiplier: number; // 1x..100x price stress multiplier in Simulation Mode (always 1x on Mainnet)
   effectiveMlUsdPrice: number; // active price used for all USD calculations
   priceFeedStatus: PriceFeedStatus;
   priceFeedSourceLabel: string;
@@ -113,7 +110,6 @@ export interface StakingPool {
   selfDelegation: SelfDelegationSlot;
   oversaturationThresholdPct: number; // default 100% (or 105%, 115%, 125%)
   holdPolicy: HoldDurationOption; // 1 Day to Indefinite
-  oversaturatedSinceSimSeconds: number | null;
   oversaturatedSinceWallMs?: number | null;
   oversaturationDeadlineMs?: number | null;
   lastSaturationConfirmedAtMs?: number | null;
@@ -129,239 +125,15 @@ export interface StakingPool {
   lastUpdatedAt: string;
 }
 
+export type HudTabId = 'overview' | 'wallets' | 'companion' | 'activity' | 'system';
+
 export interface WatchdogConfig {
   autoResumeAfterReboot: boolean; // ON by default
   keepPcAwakeWhileStaking: boolean; // ON by default (SetThreadExecutionState)
-  expressVpnDropGuard: boolean; // Legacy persisted key kept in sync with vpnDropGuard (ON by default, works with any VPN)
-  vpnDropGuard?: boolean; // Vendor-neutral alias (ON by default — 127.0.0.1 loopback + peer reconnect for any VPN)
   minimizeToTrayOnClose: boolean; // ON by default
-  vpnCheckupCompleted: {
-    launchAndConnectOnStartup: boolean;
-    pinnedSingleNearbyCity: boolean;
-    matchedSplitTunneling: boolean;
-  };
 }
 
 export type PcWatchdogState = 'protected' | 'partial' | 'recovering' | 'unverified' | 'disabled';
-
-export type VpnLinkState =
-  | 'detected'
-  | 'not_detected'
-  | 'split_tunnel_leak'
-  | 'unknown'
-  | 'reconnecting'
-  | 'disabled'
-  | 'stable';
-
-/**
- * Detected Windows/OS VPN tunnel adapter summary (explicitly excludes Hyper-V, WSL, Docker, VMware).
- */
-export interface VpnAdapterInfo {
-  name: string;
-  description: string;
-  interfaceIndex: number;
-  status: 'Up' | 'Down' | 'Disconnected' | 'Unknown' | string;
-  vendorHint: string | null;
-  ipv4Addresses: string[];
-  ipv6Addresses: string[];
-  isDefaultRoute: boolean;
-  tunnelType?:
-    | 'wireguard'
-    | 'openvpn'
-    | 'wintun'
-    | 'tap'
-    | 'ras_vpn'
-    | 'tailscale'
-    | 'packet_filter'
-    | 'router_vpn'
-    | 'unknown';
-}
-
-/**
- * Opt-in VPN enforcement & leak monitoring preferences persisted under user-data.
- */
-export interface VpnNetworkGuardConfig {
-  /** Require an active VPN tunnel before starting/continuing staking (opt-in, default false). */
-  requireVpnForStaking: boolean;
-  /** Invoke staking_stop via local wallet-rpc-daemon if VPN tunnel drops past hysteresis (opt-in, default false). */
-  autoPauseStakingOnVpnDrop: boolean;
-  /** Emit alert / audit event when baseline egress IP changes unexpectedly. */
-  egressIpAlertEnabled: boolean;
-  /** Opt-in external egress IP probe against allowlisted endpoint (default false for zero-external-probe privacy). */
-  egressIpProbeEnabled?: boolean;
-  /** Whether the elevated OS-level Windows Firewall/WFP kill-switch policy for node-daemon.exe is installed. */
-  killSwitchPolicyInstalled?: boolean;
-  /** Require explicit operator action to resume staking after an automatic VPN-drop pause. */
-  manualResumeRequired?: boolean;
-  /** Optional pinned VPN adapter name for split-tunnel & OS kill-switch verification. */
-  pinnedAdapterName?: string | null;
-  /** Consecutive drop probes before auto-pausing staking (default 3). */
-  dropHysteresisSamples?: number;
-  /** Opt-in Router-Level VPN mode (GL.iNet / pfSense / Aircove) verified strictly against expectedRouterVpnEgressIp (default false). */
-  routerVpnMode?: boolean;
-  /** Expected static/dedicated egress IP for Router-Level VPN verification (never auto-fakes without exact live match). */
-  expectedRouterVpnEgressIp?: string | null;
-}
-
-/**
- * On-demand IPv6, DNS/DoH, and WebRTC leak posture diagnostics.
- */
-export interface VpnLeakDiagnostics {
-  ipv6GlobalNonVpnAddresses: string[];
-  ipv6LeakRisk: boolean;
-  dnsServers: string[];
-  dohEnabled: boolean;
-  dnsLeakRisk: boolean;
-  /** True when dnsLeakRisk is flagged on the physical NIC while a full-tunnel kernel packet-filter VPN (e.g. ExpressVPN Lightway with Network Lock ON & Split Tunnel OFF) intercepts DNS in-kernel. */
-  kernelVpnDnsIntercepted?: boolean;
-  webRtcHardened: boolean;
-  lastLeakCheckAt: string | null;
-  summary?: string;
-  probeError?: string | null;
-}
-
-/**
- * Opt-in outbound proxy routing mode for non-consensus HTTP metadata requests
- * (indexer polling and Core/App release checks). Never affects local loopback RPCs.
- */
-export type OutboundProxyMode = 'direct' | 'socks5h';
-
-/**
- * Opt-in local Tor/SOCKS5h proxy configuration (loopback-only host).
- */
-export interface OutboundProxyConfig {
-  enabled: boolean;
-  mode: OutboundProxyMode;
-  host: '127.0.0.1' | '::1';
-  port: number;
-  applyToIndexer: boolean;
-  applyToReleaseChecks: boolean;
-  failClosedWhenProxyDown: boolean;
-}
-
-/**
- * Live reachability and latency status for the opt-in outbound Tor/SOCKS5h proxy.
- */
-export interface OutboundProxyStatus {
-  config: OutboundProxyConfig;
-  configuredEndpoint: string | null;
-  lastReachable: boolean | null;
-  lastLatencyMs: number | null;
-  lastCheckedAt: string | null;
-  lastError: string | null;
-  summary: string;
-}
-
-/**
- * Per-peer WireGuard handshake freshness and transfer telemetry (public key truncated to prefix).
- */
-export interface WireGuardPeerTelemetry {
-  publicKeyPrefix: string;
-  endpoint: string | null;
-  latestHandshakeEpochSec: number | null;
-  latestHandshakeAgeSec: number | null;
-  stale: boolean;
-  rxBytes: number;
-  txBytes: number;
-}
-
-/**
- * Native WireGuard tunnel telemetry probed via `wg show` when available.
- */
-export interface WireGuardTelemetryStatus {
-  status: 'active' | 'stale_handshake' | 'no_tunnels' | 'unavailable' | 'requires_elevation';
-  interfaceName: string | null;
-  latestHandshakeAgeSec: number | null;
-  staleHandshakeWarning: boolean;
-  totalRxBytes: number;
-  totalTxBytes: number;
-  peers: WireGuardPeerTelemetry[];
-  lastCheckedAt: string | null;
-  detail: string;
-}
-
-/**
- * Native Tailscale exit-node telemetry probed via `tailscale status --json` when available.
- */
-export interface TailscaleExitNodeStatus {
-  active: boolean;
-  exitNodeId: string | null;
-  exitNodeHostName: string | null;
-  online: boolean | null;
-  tailscaleIps: string[];
-  lastCheckedAt: string | null;
-  detail: string;
-}
-
-/**
- * Native ExpressVPN CLI (`expressvpnctl.exe status`) telemetry for Lightway packet-filter /
- * WFP callout and Dedicated IP connections where Wintun/OpenVPN adapters remain Disconnected.
- * Never exposes raw Dedicated IP addresses or private `dip-*` subscription identifiers.
- */
-export interface ExpressVpnTelemetryStatus {
-  connected: boolean;
-  state: 'connected' | 'connecting' | 'disconnected' | 'unavailable';
-  dedicatedIp: boolean;
-  protocol: string | null;
-  networkLockActive: boolean | null;
-  splitTunnelEnabled: boolean | null;
-  lastCheckedAt: string | null;
-  detail: string;
-}
-
-/**
- * Native Cloudflare WARP CLI (`warp-cli.exe status`) telemetry (strictly Program Files, read-only).
- */
-export interface CloudflareWarpTelemetryStatus {
-  connected: boolean;
-  state: 'connected' | 'connecting' | 'disconnected' | 'unavailable';
-  proxyOnlyMode: boolean;
-  lastCheckedAt: string | null;
-  detail: string;
-}
-
-/**
- * Native Mullvad CLI (`mullvad.exe status`) telemetry (strictly Program Files, read-only).
- */
-export interface MullvadTelemetryStatus {
-  connected: boolean;
-  state: 'connected' | 'connecting' | 'disconnected' | 'blocked' | 'unavailable';
-  protocol: string | null;
-  lastCheckedAt: string | null;
-  detail: string;
-}
-
-/**
- * Live read-only VPN tunnel, route, node-daemon socket coherence, and egress IP status.
- */
-export interface VpnNetworkGuardStatus {
-  vpnDetected: boolean;
-  vpnLinkState: VpnLinkState;
-  adapterName: string | null;
-  adapterDescription: string | null;
-  vendorHint: string | null;
-  activeAdapters?: VpnAdapterInfo[];
-  defaultRouteUsesVpn: boolean | null;
-  nodeDaemonSocketsOnVpn: boolean | null;
-  splitTunnelCoherent: boolean | null;
-  baselineEgressIp: string | null;
-  currentEgressIp: string | null;
-  egressIpChanged: boolean;
-  stakingPausedByVpnGuard?: boolean;
-  manualResumeRequired?: boolean;
-  consecutiveDropSamples?: number;
-  killSwitchPolicyInstalled?: boolean;
-  killSwitchPolicyDetail?: string | null;
-  lastCheckedAt: string | null;
-  probeError: string | null;
-  leakDiagnostics?: VpnLeakDiagnostics;
-  wireGuardTelemetry?: WireGuardTelemetryStatus;
-  tailscaleExitNode?: TailscaleExitNodeStatus;
-  expressVpnTelemetry?: ExpressVpnTelemetryStatus;
-  cloudflareWarpTelemetry?: CloudflareWarpTelemetryStatus;
-  mullvadTelemetry?: MullvadTelemetryStatus;
-  summary?: string;
-}
 
 export interface ExposedRpcSocket {
   processName: string;
@@ -372,19 +144,13 @@ export interface ExposedRpcSocket {
 
 export type HostNetworkProfile = 'Private' | 'DomainAuthenticated' | 'Public' | 'Unknown';
 
-export type DefenderExclusionStatus = 'verified' | 'not_excluded' | 'unverified';
-
 /**
- * Read-only local host exposure audit: non-loopback RPC listeners, Windows network profile,
- * and honest Windows Defender chain-folder exclusion status.
+ * Read-only local host exposure audit: non-loopback RPC listeners and Windows network profile.
  */
 export interface HostExposureAudit {
   exposedRpcSockets: ExposedRpcSocket[];
   activeNetworkProfile: HostNetworkProfile;
   activeNetworkAdapterName?: string | null;
-  defenderExclusionStatus: DefenderExclusionStatus;
-  defenderExclusionDetail: string;
-  defenderCheckedPath?: string | null;
   lastCheckedAt: string | null;
   probeError?: string | null;
 }
@@ -392,14 +158,10 @@ export interface HostExposureAudit {
 export interface WatchdogStatus {
   pcWatchdogState: PcWatchdogState;
   pcWatchdogTip: string;
-  vpnLinkState: VpnLinkState;
-  vpnLinkTip: string;
   loopbackBound: string; // 127.0.0.1
   peerCount: number;
   indexerBackoffSeconds: number;
   lastRebootRecoveryAt: string | null;
-  lastVpnRecoveryAt: string | null;
-  vpnGuard?: VpnNetworkGuardStatus;
   desktopPowerBlockerActive?: boolean | null;
   desktopOpenAtLogin?: boolean | null;
   desktopTrayActive?: boolean | null;
@@ -413,7 +175,7 @@ export interface PreFlightCheckItem {
   detail: string;
 }
 
-export type VaultKeyOrigin = 'local_simulation_vault' | 'wallet_rpc_daemon_mainnet';
+export type VaultKeyOrigin = 'wallet_rpc_daemon_mainnet';
 
 export interface KeyRoleRecord {
   id: string;
@@ -429,40 +191,6 @@ export interface KeyRoleRecord {
   verifiedAt: string | null;
 }
 
-export interface VaultIntegrityCheckItem {
-  id: string;
-  label: string;
-  passed: boolean;
-  detail: string;
-}
-
-export interface VaultIntegrityReport {
-  verified: boolean;
-  checkedAt: string;
-  keyOrigin: VaultKeyOrigin;
-  vaultChecksumShort: string;
-  encryptionScheme: string;
-  dpapiActive: boolean;
-  storagePathDisplay: string;
-  rawKeysMasked: boolean;
-  summary: string;
-  checks: VaultIntegrityCheckItem[];
-}
-
-export interface VaultBundleVerificationResult {
-  verified: boolean;
-  matchesActiveVault: boolean;
-  keyOrigin: VaultKeyOrigin | null;
-  bundleSchema: string;
-  cipher: string;
-  kdfUsed: string | null;
-  vaultChecksumShort: string | null;
-  exportedAt: string | null;
-  hotStakingPublicAddress: string | null;
-  coldDecommissionAddress: string | null;
-  message: string;
-}
-
 export interface WalletRegistryEntry {
   id: string;
   role: 'hot_staking' | 'delegation_withdrawal' | 'main_harvest' | 'cold_decommission';
@@ -471,7 +199,7 @@ export interface WalletRegistryEntry {
   maskedKeyRef: string;
   storageLocation: string;
   encryptionStatus: string;
-  operationSource: 'simulated' | 'live_wallet_rpc';
+  operationSource: 'live_wallet_rpc';
 }
 
 export interface PoolRegistryEntry {
@@ -486,12 +214,12 @@ export interface PoolRegistryEntry {
   coldDecommissionAddress: string;
   delegationId: string | null;
   maskedSigningKeyRef: string;
-  operationSource: 'simulated' | 'live_wallet_rpc';
+  operationSource: 'live_wallet_rpc';
   lastUpdatedAt: string;
 }
 
 export interface PoolWalletRegistryState {
-  executionMode: 'simulated' | 'live_wallet_rpc';
+  executionMode: 'live_wallet_rpc';
   executionBadgeLabel: string;
   executionExplanation: string;
   storageDisplayPath: string;
@@ -508,24 +236,11 @@ export interface VaultState {
   mainWalletDepositAddress: string;
   coldDecommissionAddress: string;
   isFreshInstallUnconfigured: boolean;
-  simulationDemoAddresses: {
-    mainWallet: string;
-    coldDecommission: string;
-  };
   stagingVaultBalanceMl: number;
   requiredFundingMl: number;
   feeBufferPerPoolMl: number;
-  backupExported: boolean;
-  spotCheckVerified: boolean;
-  spotCheckIndices: [number, number];
-  vaultChecksumSha256: string;
   keyOrigin: VaultKeyOrigin;
   keyOriginLabel: string;
-  encryptionBackendLabel: string;
-  dpapiActive: boolean;
-  encryptedAtRestPathDisplay: string;
-  vaultRecoveryError?: string | null;
-  lastIntegrityReport: VaultIntegrityReport | null;
   keys: KeyRoleRecord[];
 }
 
@@ -544,29 +259,10 @@ export interface StorageIsolationInfo {
   isolatedArtifacts: IsolatedStorageArtifact[];
 }
 
-export interface ShareabilityCheckItem {
-  id: string;
-  label: string;
-  passed: boolean;
-  severity: 'pass' | 'warn' | 'fail';
-  detail: string;
-  offendingPaths: string[];
-}
-
-export interface ShareabilityScanReport {
-  clean: boolean;
-  scannedAt: string;
-  scannedFileCount: number;
-  appDirectoryDisplay: string;
-  userDataDirectoryDisplay: string;
-  summaryBanner: string;
-  checks: ShareabilityCheckItem[];
-}
-
 export interface AuditLogEntry {
   id: string;
   timestamp: string;
-  simBlockHeight: number;
+  blockHeight: number;
   category: 'rpc' | 'lifecycle' | 'harvest' | 'oversaturation' | 'security' | 'watchdog';
   rpcMethod?: string;
   poolId?: string;
@@ -580,8 +276,7 @@ export type TaxEventType =
   | 'reward_sweep'
   | 'pool_creation'
   | 'pool_decommission'
-  | 'unbonding_maturity_sweep'
-  | 'utxo_consolidation';
+  | 'unbonding_maturity_sweep';
 
 export interface TaxLedgerEvent {
   id: string;
@@ -589,7 +284,7 @@ export interface TaxLedgerEvent {
   eventType: TaxEventType;
   poolLabel: string;
   mlAmount: number;
-  unit: 'ML' | 'simML';
+  unit: 'ML';
   usdPriceAtEvent: number;
   usdValueAtEvent: number;
   feeMl: number;
@@ -597,39 +292,6 @@ export interface TaxLedgerEvent {
   txHash: string;
   blockHeight: number;
   notes: string;
-}
-
-export type UtxoConsolidationStatus =
-  | 'optimal'
-  | 'fragmented_waiting_idle'
-  | 'consolidating'
-  | 'skipped_busy'
-  | 'managed_by_wallet_daemon';
-
-export interface UtxoConsolidationState {
-  autoConsolidateEnabled: boolean;
-  spendableSmallUtxoCount: number;
-  spendableConsolidatedUtxoCount: number;
-  lockedUnbondingUtxoCount: number; // Strictly protected 7,200-block unbonding locks (never touched)
-  fragmentThresholdCount: number; // Auto-consolidate when >= 12 small UTXOs (Simulation Mode)
-  idleLowFeeWindowActive: boolean;
-  estimatedFeeRateMlPerTx: number;
-  status: UtxoConsolidationStatus;
-  statusSummary: string;
-  totalConsolidationsRun: number;
-  totalUtxosMerged: number;
-  lastConsolidatedAt: string | null;
-  lastConsolidationTxHash: string | null;
-  /** True on Live Mainnet where wallet-rpc-daemon owns coin selection & change management. */
-  managedByWalletDaemon?: boolean;
-  /** Explicit count of staking pools in 7,200-block unbonding lock (distinct from UTXO count). */
-  poolCount?: number;
-  /** Real spendable UTXO count when directly measurable, or null when daemon does not expose UTXOs. */
-  utxoCount?: number | null;
-  /** Alias clarifying locked unbonding pool count rather than UTXO count. */
-  lockedUnbondingPoolCount?: number;
-  /** Indicates consolidation controls are Simulation-sandbox-only in current mode. */
-  simulationOnly?: boolean;
 }
 
 export type FirewallRuleStatus =
@@ -704,7 +366,6 @@ export interface ClockDriftGuardState {
 export type ClockDriftState = ClockDriftGuardState;
 
 export interface StakingSafeguardsState {
-  utxoConsolidation: UtxoConsolidationState;
   peerFirewall: PeerFirewallState;
   clockDrift: ClockDriftGuardState;
   hostExposure?: HostExposureAudit;
@@ -748,10 +409,10 @@ export interface NetworkBenchmark {
 }
 
 export interface OnboardingChecklistState {
-  simulatedTestRunDone: boolean;
-  keyBackupAndSpotCheckDone: boolean;
+  daemonConnectedDone: boolean;
   walletsConfiguredDone: boolean;
-  pcAndVpnCheckupDone: boolean;
+  pcWatchdogDone: boolean;
+  companionPairedDone?: boolean;
 }
 
 export type ConfigSyncEndpointStatus =
@@ -951,101 +612,6 @@ export interface StartupControllerState {
   };
 }
 
-export type CoreSwapPhase =
-  | 'idle_up_to_date'
-  | 'checking_releases'
-  | 'staging_download'
-  | 'verifying_sha256'
-  | 'waiting_tx_quiesce'
-  | 'stopping_wallet_first'
-  | 'stopping_node_second'
-  | 'swapping_versioned_bin'
-  | 'relaunching_sync_order'
-  | 'health_timeout_rollback'
-  | 'paused_hard_fork'
-  | 'unsupported_newer_core'
-  | 'rejected_sha256_mismatch';
-
-export type AppSelfUpdateStatus =
-  | 'up_to_date'
-  | 'checking'
-  | 'update_available'
-  | 'downloading_verifying'
-  | 'applying_preserving_state'
-  | 're_syncing_endpoints'
-  | 'rolled_back';
-
-export interface PreservedStateItem {
-  id: string;
-  label: string;
-  detail: string;
-  verifiedIntact: boolean;
-}
-
-export interface FullStackUpdateState {
-  autoInstallEnabled: boolean; // Scripted compatible Core patch update preference (ml-poolops-autoupdater.ps1)
-  autoRollbackOnFailure: boolean; // "Auto-Rollback on Failure" safety lock for scripted patch swaps
-  hudBadgeState:
-    | 'up_to_date'
-    | 'staged_applying'
-    | 'action_needed_hard_fork'
-    | 'app_update_available'
-    | 'rolled_back';
-  hudBadgeLabel: string;
-  coreBinaryUpdate: {
-    installedVersion: string;
-    installedVersionVerifiedFromDisk: boolean;
-    previousVersion: string | null;
-    latestVersion: string;
-    stagedVersion: string | null;
-    stagingDir: string;
-    activeBinDir: string;
-    previousBinDir: string | null;
-    phase: CoreSwapPhase;
-    phaseSummary: string;
-    inFlightTxCount: number;
-    sha256Verified: boolean;
-    expectedSha256FromRelease: string | null;
-    stagedArchiveSha256: string | null;
-    supportedCoreRangeLabel: string;
-    coreCompatibility: CoreCompatibilityInfo;
-    healthCheckTimeoutSeconds: number;
-    lastSwapAt: string | null;
-    lastSwapResult: string;
-    lastRollbackAt: string | null;
-    lastRollbackReason: string | null;
-    hardForkPausedAutoSwap: boolean;
-    hardForkInstructions: string[];
-    ibdSafeDeferralActive?: boolean;
-    daemonVersionSkewWarning?: string | null;
-  };
-  appSelfUpdate: {
-    currentAppVersion: string;
-    latestAppVersion: string;
-    previousAppVersion: string | null;
-    releaseFeedUrl: string;
-    releasePageUrl: string;
-    releaseApiSource: 'github_live' | 'cached_fallback';
-    updateAvailable: boolean;
-    releasePublishedAt: string | null;
-    releaseNotesSummary: string | null;
-    installerAssetName: string | null;
-    checksumAssetName: string | null;
-    expectedInstallerSha256: string | null;
-    verifyHashCommand: string | null;
-    deliveryMode: 'manual_github_verified' | 'signed_electron_updater';
-    status: AppSelfUpdateStatus;
-    statusMessage: string;
-    signatureVerified: boolean;
-    sha256Verified: boolean;
-    packageSha256: string | null;
-    lastCheckedAt: string;
-    lastAppliedAt: string | null;
-    postUpdateEndpointResynced: boolean;
-    preservedAssets: PreservedStateItem[];
-  };
-}
-
 export type ResourceHealthLevel = 'green' | 'amber' | 'red';
 
 export const MAX_GLOBAL_FLEET_POOLS = 250;
@@ -1081,7 +647,6 @@ export type ResourceGuardEnforcementMode = 'reported_only' | 'ps_script_only' | 
 
 export interface PcResourceGuardState {
   config: {
-    ecoModeEnabled: boolean;
     belowNormalDuringSync: boolean;
     autoEnforceHardwareLimit: boolean;
     scalingTier: ResourceGuardScalingTier;
@@ -1151,21 +716,6 @@ export interface PcResourceGuardState {
   warnings: string[];
 }
 
-/**
- * Unprivileged Windows Update pending-reboot & Active Hours status.
- */
-export interface WindowsUpdateGuardStatus {
-  pendingReboot: boolean;
-  pendingRebootSources: string[];
-  activeHoursStart: number | null;
-  activeHoursEnd: number | null;
-  updatesPausedUntil: string | null;
-  lastCheckedAt: string | null;
-  probeError?: string | null;
-  maintenanceWindowAligned?: boolean | null;
-  summary?: string;
-}
-
 export type HostPowerSource = 'ac' | 'battery' | 'ups' | 'unknown';
 
 export interface UpsPowerGuardConfig {
@@ -1190,337 +740,6 @@ export interface UpsPowerStatus {
   probeError?: string | null;
 }
 
-/**
- * Thermal & CPU throttling guard health status level.
- */
-export type ThermalGuardStatusLevel =
-  | 'healthy'
-  | 'warn'
-  | 'critical'
-  | 'unsupported'
-  | 'unverified'
-  | 'disabled';
-
-/**
- * Operator configuration for Tier 3 #14 Thermal & CPU Throttling Guard.
- */
-export interface ThermalGuardConfig {
-  enabled: boolean;
-  warnTempC: number;
-  criticalTempC: number;
-  autoEcoModeOnThermalWarn: boolean;
-}
-
-/**
- * Individual host temperature reading collected from ACPI, NVMe/SMART, or WMI sensors.
- */
-export interface ThermalSensorReading {
-  label: string;
-  tempC: number;
-  source: 'acpi' | 'nvme' | 'wmi';
-}
-
-/**
- * Live host CPU/NVMe thermal telemetry and automatic Eco Mode throttling status.
- */
-export interface ThermalGuardStatus {
-  config: ThermalGuardConfig;
-  status: ThermalGuardStatusLevel;
-  cpuTempC: number | null;
-  nvmeTempC: number | null;
-  maxTempC: number | null;
-  readings: ThermalSensorReading[];
-  supported: boolean;
-  requiresElevation: boolean;
-  consecutiveWarnSamples: number;
-  ecoModeAutoEngaged: boolean;
-  lastCheckedAt: string | null;
-  probeError: string | null;
-  summary: string;
-}
-
-/**
- * Operator configuration for Tier 3 #16 Unauthorized Wallet Spend & Ransomware Canary Guard.
- */
-export interface WalletSpendCanaryConfig {
-  spendGuardEnabled: boolean;
-  minUnexpectedDropMlt: number;
-  confirmationLagPolls: number;
-  autoLockOnUnexpectedSpend: boolean;
-  canaryEnabled: boolean;
-  autoLockOnCanaryTrip: boolean;
-}
-
-/**
- * Authorized outbound spend record tracked by PoolOps to distinguish expected spends
- * from unexpected out-of-band wallet balance drops.
- */
-export interface KnownOutboundSpendRecord {
-  id: string;
-  amountMlt: number;
-  reason: string;
-  txId?: string | null;
-  recordedAtMs: number;
-  expiresAtMs: number;
-}
-
-/**
- * Out-of-band unauthorized wallet spend detector status level.
- */
-export type WalletSpendGuardStatusLevel =
-  | 'monitoring'
-  | 'alert_unexpected_spend'
-  | 'disabled'
-  | 'uninitialized';
-
-/**
- * Live state of the out-of-band unauthorized wallet spend detector.
- */
-export interface WalletSpendGuardStatus {
-  enabled: boolean;
-  status: WalletSpendGuardStatusLevel;
-  lastObservedSpendableMlt: number | null;
-  baselineSpendableMlt: number | null;
-  lastUnexpectedDropMlt: number | null;
-  consecutiveUnexpectedPolls: number;
-  knownPendingOutboundMlt: number;
-  autoLockTriggered: boolean;
-  lastAlertAt: string | null;
-  lastCheckedAt: string | null;
-  summary: string;
-}
-
-/**
- * Isolated user-data ransomware canary integrity status level.
- */
-export type RansomwareCanaryStatusLevel =
-  | 'intact'
-  | 'tampered'
-  | 'missing'
-  | 'suspicious_extension'
-  | 'disabled'
-  | 'uninitialized';
-
-/**
- * Live integrity status of the local ransomware canary sentinel and suspicious-extension scan.
- */
-export interface RansomwareCanaryStatus {
-  enabled: boolean;
-  status: RansomwareCanaryStatusLevel;
-  canaryFilePath: string | null;
-  expectedSha256Prefix: string | null;
-  suspiciousFiles: string[];
-  autoLockTriggered: boolean;
-  lastVerifiedAt: string | null;
-  lastTripAt: string | null;
-  detail: string;
-}
-
-/**
- * Combined state for Tier 3 #16 Unauthorized Wallet Spend & Ransomware Canary Guard.
- */
-export interface WalletSpendCanaryState {
-  config: WalletSpendCanaryConfig;
-  spendGuard: WalletSpendGuardStatus;
-  ransomwareCanary: RansomwareCanaryStatus;
-}
-
-/**
- * Tier 2 #11 SSD / NVMe SMART health and chain-data growth forecast status level.
- */
-export type SsdSmartStatusLevel =
-  | 'healthy'
-  | 'warn'
-  | 'critical'
-  | 'unsupported'
-  | 'unverified';
-
-/**
- * Per-drive SSD / NVMe SMART wear, thermal, and uncorrected error telemetry.
- */
-export interface SsdSmartDriveHealth {
-  friendlyName: string;
-  mediaType: string;
-  healthStatus: string;
-  wearPct: number | null;
-  temperatureC: number | null;
-  readErrorsUncorrected: number | null;
-  writeErrorsUncorrected: number | null;
-  powerOnHours: number | null;
-}
-
-/**
- * Daily Mintlayer chain-data directory size and free-disk observation for linear growth forecasting.
- */
-export interface ChainGrowthSample {
-  dateIso: string;
-  chainDirGb: number;
-  freeDiskGb: number;
-}
-
-/**
- * Oversized log file detected inside Mintlayer data or PoolOps user-data directories.
- */
-export interface BloatedLogFile {
-  fileName: string;
-  sizeMb: number;
-  locationLabel: string;
-}
-
-/**
- * Operator configuration for Tier 2 #11 SSD / NVMe SMART Health & Chain-Data Growth Forecasting.
- */
-export interface SsdSmartGuardConfig {
-  enabled: boolean;
-  wearWarnPct: number;
-  forecastWarnDays: number;
-  logBloatThresholdMb: number;
-}
-
-/**
- * Live SSD / NVMe SMART health telemetry, chain-data growth forecast, and bloated log audit.
- */
-export interface SsdSmartForecastStatus {
-  config: SsdSmartGuardConfig;
-  status: SsdSmartStatusLevel;
-  drives: SsdSmartDriveHealth[];
-  maxWearPct: number | null;
-  totalUncorrectedErrors: number;
-  supported: boolean;
-  requiresElevation: boolean;
-  growthSamples: ChainGrowthSample[];
-  dailyGrowthGbPerDay: number | null;
-  daysUntil15GbWarning: number | null;
-  daysUntil5GbBrake: number | null;
-  bloatedLogs: BloatedLogFile[];
-  lastCheckedAt: string | null;
-  probeError: string | null;
-  summary: string;
-}
-
-/**
- * Tier 2 #12 continuous runtime binary integrity verification status level.
- */
-export type BinaryIntegrityStatusLevel =
-  | 'verified'
-  | 'mismatch'
-  | 'unbaselined'
-  | 'not_installed'
-  | 'unverified';
-
-/**
- * Managed daemon or watchdog artifact kind monitored by runtime binary integrity verification.
- */
-export type BinaryIntegrityArtifactKind =
-  | 'node_daemon'
-  | 'wallet_rpc_daemon'
-  | 'watchdog_script';
-
-/**
- * Per-binary SHA-256 baseline comparison and running executable path coherence record.
- */
-export interface BinaryIntegrityEntry {
-  kind: BinaryIntegrityArtifactKind;
-  fileName: string;
-  expectedSha256: string | null;
-  observedSha256: string | null;
-  diskPath: string | null;
-  runningExePath: string | null;
-  runningProcessMatches: boolean | null;
-  status: BinaryIntegrityStatusLevel;
-  version?: string | null;
-  detail: string;
-}
-
-/**
- * Operator configuration for Tier 2 #12 Continuous Runtime Binary Integrity Verification.
- */
-export interface BinaryIntegrityConfig {
-  enabled: boolean;
-  enforcePreOpGate: boolean;
-}
-
-/**
- * Live continuous runtime binary integrity status, sealed manifest metadata, and gate audit trail.
- */
-export interface BinaryIntegrityStatus {
-  config: BinaryIntegrityConfig;
-  status: BinaryIntegrityStatusLevel;
-  manifestSealedWithDpapi: boolean;
-  baselineRecordedAt: string | null;
-  entries: BinaryIntegrityEntry[];
-  mismatchedFiles: string[];
-  lastVerifiedAt: string | null;
-  lastBlockedOperation: string | null;
-  lastBlockedAt: string | null;
-  summary: string;
-}
-
-/**
- * Vault backup or sensitive key file found in an exposed or cloud-synced folder (filename only, no raw path leak).
- */
-export interface ExposedBackupFile {
-  fileName: string;
-  folderCategory: string;
-  riskReason: string;
-  sizeBytes: number;
-}
-
-/**
- * Rotated DPAPI-sealed configuration snapshot metadata stored in isolated user-data.
- */
-export interface ConfigSnapshotSummary {
-  fileName: string;
-  createdAt: string;
-  sizeBytes: number;
-  dpapiSealed: boolean;
-}
-
-/**
- * Metadata recorded when the operator last exported an encrypted vault backup bundle,
- * used to detect backup drift after fleet or cold-address changes.
- */
-export interface LastVaultBackupMetadata {
-  exportedAt: string;
-  poolCountAtExport: number;
-  coldAddressHash: string;
-  formatVersion?: number;
-}
-
-/**
- * Operator configuration for Tier 2 #13 Backup Drift Detection, Scheduled Integrity Checks & Cloud-Sync Exposure Warning.
- */
-export interface BackupGuardConfig {
-  scheduledIntegrityCheckEnabled: boolean;
-  integrityCheckIntervalDays: number;
-  configSnapshotsEnabled: boolean;
-  maxConfigSnapshots: number;
-  cloudSyncScanEnabled: boolean;
-}
-
-/**
- * Live backup drift posture, scheduled vault integrity verification, rotated config snapshots,
- * and cloud-sync / Downloads backup exposure warning status.
- */
-export interface BackupGuardStatus {
-  config: BackupGuardConfig;
-  backupDrifted: boolean;
-  driftReasons: string[];
-  lastBackupMeta: LastVaultBackupMetadata | null;
-  currentPoolCount: number;
-  currentColdAddressHash: string;
-  lastScheduledIntegrityCheckAt: string | null;
-  nextScheduledIntegrityCheckAt: string | null;
-  lastIntegrityOk: boolean | null;
-  lastIntegrityDetail: string;
-  configSnapshots: ConfigSnapshotSummary[];
-  lastSnapshotAt: string | null;
-  exposedBackupFiles: ExposedBackupFile[];
-  lastCloudScanAt: string | null;
-  cloudScanError: string | null;
-  summary: string;
-}
-
 export type DesktopPowerEventType =
   | 'on-battery'
   | 'on-ac'
@@ -1539,7 +758,7 @@ export interface DesktopPowerEventPayload {
 }
 
 /**
- * Canonical Companion SSE & Out-of-Band Alerting event types.
+ * Canonical Companion SSE event types.
  */
 export const POOLOPS_SSE_EVENT_TYPES = [
   'pool_decommissioned',
@@ -1550,116 +769,65 @@ export const POOLOPS_SSE_EVENT_TYPES = [
   'node_lag',
   'staking_stopped',
   'mempool_tx_seen',
-  'vpn_dropped',
   'clock_drift',
   'low_disk_brake',
   'wallet_locked_after_reboot',
   'power_on_battery',
-  'windows_reboot_pending',
   'exposed_rpc_socket',
-  'thermal_throttling',
-  'unexpected_wallet_spend',
-  'ransomware_canary_tripped',
-  'ssd_smart_warning',
-  'binary_integrity_alert',
-  'backup_exposure_warning',
 ] as const;
 
 export type PoolOpsSseEventType = (typeof POOLOPS_SSE_EVENT_TYPES)[number];
-
-export type AlertNotifierProvider = 'none' | 'webhook' | 'telegram' | 'discord';
-
-export type AlertSeverity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'INFO';
-
-/**
- * Sanitized Out-of-Band Alerting configuration returned to the HUD.
- * Raw webhook URLs / bot tokens are NEVER exposed to the frontend; only `configuredSecretSaved`.
- */
-export interface AlertNotifierConfig {
-  enabled: boolean;
-  provider: AlertNotifierProvider;
-  configuredSecretSaved: boolean;
-  telegramChatId?: string;
-  cooldownSeconds: number;
-  respectQuietHours: boolean;
-  urgentOverrideQuietHours: boolean;
-  redactAddressesAndBalances: boolean;
-  subscribedEvents: string[];
-}
-
-/**
- * Write-only update payload for POST /api/alerts/config.
- * `secretUrlOrToken` is DPAPI-sealed on disk and never echoed back.
- */
-export interface AlertNotifierConfigUpdatePayload {
-  enabled?: boolean;
-  provider?: AlertNotifierProvider;
-  secretUrlOrToken?: string;
-  clearSecret?: boolean;
-  telegramChatId?: string;
-  cooldownSeconds?: number;
-  respectQuietHours?: boolean;
-  urgentOverrideQuietHours?: boolean;
-  redactAddressesAndBalances?: boolean;
-  subscribedEvents?: string[];
-}
-
-export interface AlertNotifierStatus extends AlertNotifierConfig {
-  lastSentAt: string | null;
-  lastError: string | null;
-  lastEventType?: string | null;
-  suppressedByQuietHoursCount?: number;
-  suppressedByCooldownCount?: number;
-}
-
-export interface AlertDispatchEvent {
-  eventType: PoolOpsSseEventType | string;
-  severity: AlertSeverity;
-  title: string;
-  message: string;
-  urgent?: boolean;
-  timestampIso?: string;
-}
-
-export interface AlertTestResult {
-  ok: boolean;
-  delivered: boolean;
-  provider: AlertNotifierProvider;
-  message: string;
-  sentAt: string | null;
-  error: string | null;
-}
-
-/**
- * Desktop HUD security & screen-capture / idle-lock preferences.
- */
-export interface HudSecurityConfig {
-  contentProtectionEnabled: boolean;
-  idleLockMinutes: number;
-  lockOnWindowsLockScreen: boolean;
-  closeToTrayOnClose: boolean;
-  hudPinConfigured?: boolean;
-  hudLocked?: boolean;
-}
-
-/**
- * Live Electron desktop security status reported via IPC.
- */
-export interface HudSecurityRuntimeStatus {
-  contentProtectionEnabled: boolean;
-  contentProtectionSupported: boolean;
-  idleLockMinutes: number;
-  lockOnWindowsLockScreen: boolean;
-  closeToTrayOnClose: boolean;
-  hudLocked: boolean;
-  systemIdleSeconds: number;
-  webRtcPolicyApplied: boolean;
-}
 
 /**
  * Explicit desktop shutdown mode so Safe Quit never misleads operators about daemon state.
  */
 export type ShutdownMode = 'hud_only' | 'stop_staking_and_daemons';
+
+export type DaemonManagerStatus =
+  | 'not_installed'
+  | 'installed_stopped'
+  | 'downloading'
+  | 'verifying'
+  | 'extracting'
+  | 'starting_node'
+  | 'syncing_node'
+  | 'starting_wallet'
+  | 'running'
+  | 'stopping'
+  | 'error';
+
+export interface DaemonManagerState {
+  status: DaemonManagerStatus;
+  desiredRunning: boolean;
+  installed: boolean;
+  installedVersion: string | null;
+  availableVersion: string | null;
+  updateAvailable: boolean;
+  installSupported: boolean;
+  binDir: string;
+  nodeExePath: string | null;
+  walletExePath: string | null;
+  managedNodePid: number | null;
+  managedWalletPid: number | null;
+  adoptedExternalNode: boolean;
+  adoptedExternalWallet: boolean;
+  externalWatchdogDetected: boolean;
+  downloadProgressPct: number | null;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  syncProgressPct: number;
+  isInitialBlockDownload: boolean | null;
+  nodeRunning: boolean;
+  walletRunning: boolean;
+  walletNeedsUnlockNotice: boolean;
+  ibdShutdownInProgress: boolean;
+  ibdShutdownElapsedSec: number;
+  crashRetryCount: number;
+  nextRetryAt: string | null;
+  headline: string;
+  lastError: string | null;
+  lastActionAt: string | null;
+}
 
 export interface SafeShutdownResult {
   ok: boolean;
@@ -1667,6 +835,7 @@ export interface SafeShutdownResult {
   daemonsActuallyStopped: boolean;
   stakingStoppedViaRpc: boolean;
   nodeShutdownViaRpc: boolean;
+  ibdFlushStillInProgress?: boolean;
   walletStoppedFirstAt: string | null;
   nodeStoppedSecondAt: string | null;
   verifiedCleanFlush: boolean;
@@ -1678,12 +847,7 @@ export interface SafeShutdownResult {
 
 export type WindowsDeploymentArtifactId =
   | 'ps-watchdog'
-  | 'ps-autoupdater'
-  | 'task-xml'
-  | 'vpn-config'
-  | 'vpn-killswitch-ps1'
-  | 'vpn-killswitch-rollback-ps1'
-  | 'windows-active-hours-sync-ps1';
+  | 'task-xml';
 
 export interface WindowsDeploymentArtifact {
   id: WindowsDeploymentArtifactId | string;
@@ -1695,69 +859,25 @@ export interface WindowsDeploymentArtifact {
 }
 
 /**
- * Structured collection of generated Windows 11 deployment, watchdog, kill-switch, and active-hours scripts.
+ * Structured collection of generated Windows 11 watchdog & Task Scheduler startup artifacts.
  */
 export interface Windows11Artifacts {
   watchdogPs1: string;
-  autoUpdaterPs1: string;
   taskSchedulerXml: string;
-  vpnLoopbackGuardJson: string;
-  vpnKillSwitchPs1?: string;
-  vpnKillSwitchRollbackPs1?: string;
-  windowsActiveHoursSyncPs1?: string;
   items?: WindowsDeploymentArtifact[];
 }
 
 export interface PersistedSafeguardsPreferences {
-  autoConsolidateEnabled?: boolean;
-  fragmentThresholdCount?: number;
   clockAutoSyncEnabled?: boolean;
 }
 
 /**
- * Unified persisted PC & VPN protection preferences stored in isolated user-data.
+ * Unified persisted PC protection preferences stored in isolated user-data.
  */
 export interface PersistedProtectionPreferences {
   safeguards?: PersistedSafeguardsPreferences;
   authMode?: WalletRpcAuthMode;
-  autoRollbackOnFailure?: boolean;
-  autoInstallEnabled?: boolean;
-  vpnGuard?: Partial<VpnNetworkGuardConfig>;
-  alertNotifier?: Partial<AlertNotifierConfig>;
-  hudSecurity?: Partial<HudSecurityConfig>;
   upsGuard?: Partial<UpsPowerGuardConfig>;
-  thermalGuard?: ThermalGuardConfig;
-  outboundProxy?: OutboundProxyConfig;
-  walletSpendCanary?: WalletSpendCanaryConfig;
-  ssdSmartGuard?: SsdSmartGuardConfig;
-  binaryIntegrity?: BinaryIntegrityConfig;
-  backupGuard?: BackupGuardConfig;
-  lastVaultBackupMeta?: LastVaultBackupMetadata | null;
-}
-
-export type SmokeTestCheckStatus = 'pass' | 'awaiting_user' | 'fail';
-
-export interface SmokeTestCheckResult {
-  id: string;
-  title: string;
-  passed: boolean;
-  status: SmokeTestCheckStatus;
-  durationMs: number;
-  detail: string;
-}
-
-export interface SmokeTestReport {
-  ok: boolean;
-  ranAt: string;
-  totalDurationMs: number;
-  mode: OperatingMode;
-  passedCount: number;
-  awaitingUserCount: number;
-  failedCount: number;
-  totalCount: number;
-  mainnetReady: boolean;
-  summary: string;
-  checks: SmokeTestCheckResult[];
 }
 
 export interface LiveDaemonWalletState {
@@ -1792,7 +912,7 @@ export interface DashboardAnomalyItem {
   severity: 'warning' | 'critical';
   title: string;
   detail: string;
-  targetTab: 'command' | 'vault' | 'protection' | 'audit' | 'oversaturation';
+  targetTab: HudTabId;
   poolId?: string;
 }
 
@@ -1822,7 +942,7 @@ export interface DashboardTelemetryState {
     blocks7d: number;
     blocks30d: number;
     totalBlocksProduced: number;
-    windowSource: 'observed_session' | 'simulation';
+    windowSource: 'observed_session';
     estDailyYieldMl: number;
     estMonthlyYieldMl: number;
   };
@@ -1864,9 +984,7 @@ export interface DashboardTelemetryState {
 export interface OrchestratorState {
   mode: OperatingMode;
   autopilotEnabled: boolean;
-  simSpeed: SimSpeed;
-  simElapsedSeconds: number;
-  simBlockHeight: number;
+  daemonManager: DaemonManagerState;
   sharedNodeDaemon: {
     version: string;
     binarySha256: string;
@@ -1882,7 +1000,6 @@ export interface OrchestratorState {
   pendingColdDecommissionRequests: Record<string, PendingColdDecommissionRequest>;
   configSync: ConfigSyncState;
   startupController: StartupControllerState;
-  fullStackUpdater: FullStackUpdateState;
   resourceGuard: PcResourceGuardState;
   safeguards: StakingSafeguardsState;
   rewardStrategy: RewardStrategyState;
@@ -1903,23 +1020,10 @@ export interface OrchestratorState {
   vault: VaultState;
   poolWalletRegistry: PoolWalletRegistryState;
   storageIsolation: StorageIsolationInfo;
-  lastShareabilityScan: ShareabilityScanReport | null;
-  lastSmokeTestReport: SmokeTestReport | null;
   watchdogConfig: WatchdogConfig;
   watchdogStatus: WatchdogStatus;
-  vpnGuardConfig?: VpnNetworkGuardConfig;
-  vpnGuardStatus?: VpnNetworkGuardStatus;
   hostExposureAudit?: HostExposureAudit;
-  windowsUpdateGuard?: WindowsUpdateGuardStatus;
   upsPower?: UpsPowerStatus;
-  thermalGuard?: ThermalGuardStatus;
-  outboundProxy?: OutboundProxyStatus;
-  walletSpendCanary?: WalletSpendCanaryState;
-  ssdSmartForecast?: SsdSmartForecastStatus;
-  binaryIntegrity?: BinaryIntegrityStatus;
-  backupGuard?: BackupGuardStatus;
-  alertNotifier?: AlertNotifierStatus;
-  hudSecurity?: HudSecurityConfig;
   preFlightChecks: PreFlightCheckItem[];
   preFlightPassed: boolean;
   benchmark: NetworkBenchmark;
