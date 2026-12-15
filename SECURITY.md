@@ -2,7 +2,7 @@
 
 > **Independent Project Notice:** ML-PoolOps is an independent, community-built open-source Windows desktop application. It is not affiliated with, sponsored by, or officially endorsed by Mintlayer or RBB S.r.l.
 
-This document describes ML-PoolOps's **v1.6.1** security architecture, threat model, defense-in-depth controls, explicit operational boundaries, and automated verification suite.
+This document describes ML-PoolOps's **v1.6.2** security architecture, threat model, defense-in-depth controls, explicit operational boundaries, and automated verification suite.
 
 ---
 
@@ -66,6 +66,7 @@ This document describes ML-PoolOps's **v1.6.1** security architecture, threat mo
 - **Hashed Device Tokens & Lockout:** Paired Bearer tokens are persisted strictly as SHA-256 hashes (zero plaintext tokens on disk), compared with `crypto.timingSafeEqual`, and protected by 5-failure lockout and short-lived one-time pairing codes.
 - **Scoped UDP LAN Discovery (`UDP 41235`) & Hostname Hashing:** Replies only to loopback and the host's own physical LAN interface subnets (`isAllowedUdpDiscoverySource`), enforces per-IP and global rate limits, and hashes `node_id` (`computeUdpDiscoveryNodeId` -> `ml-node-<12-hex>`) so raw Windows `os.hostname()` is never broadcast.
 - **Single-Use Cold Decommission Broadcast Nonces:** Offline Cold Vault signed transaction broadcasts require a verified single-use broadcast nonce and strict SCALE payload validation against the pending decommission request.
+- **Opt-In Custom HTTPS Tunnel / Reverse Proxy (`POST /api/companion/tunnel-url`):** Disabled by default (`customTunnelUrl: null`). Operators who monitor remotely while keeping a commercial mobile VPN active may configure a single CA-signed `https://` public DNS origin (e.g., Cloudflare Tunnel, Caddy, Nginx, or Tailscale Serve) pointing at localhost — targeting the dedicated Companion-only TLS port `3001` is strongly recommended. Reverse proxies (especially proxies running on a separate LAN router, NAS, or single-board computer) **must preserve the original public `Host` header (`Host $http_host`)** so Mintlayer AIO verifies the proxy's CA certificate cleanly. ML-PoolOps enforces strict `https://` FQDN validation (blocking cleartext HTTP, IPs, paths, credentials, `.onion`, leading-zero ports, invisible Unicode format characters, and private suffixes), accepts the configured `Host` header **only** on `/api/poolops/v1/*` from allowed local/private sockets, rejects reverse-proxy forwarding headers (`CF-Ray`, `X-Forwarded-*`, `Forwarded`) with HTTP `403` on all desktop HUD routes (and on loopback-`Host` companion routes whenever the tunnel is disabled or cleartext `proto=http` is signaled), isolates authenticated paired-token rate limits from unauthenticated tunnel floods, closes active tunnel SSE streams and rotates/invalidates pairing codes when the tunnel changes or is disabled, omits self-signed `fp` pins for CA-signed tunnel origins so Android system trust roots verify the proxy TLS chain, and fails closed on tampered disk config.
 
 ### Host Resilience & Clock / Exposure Safeguards
 - **SNTP Millisecond Clock-Drift Guard:** Pure-Node RFC 4330 SNTP checks (startup, every 20 minutes, post-resume) with `>500 ms` amber / `>1,500 ms` critical thresholds and fail-closed `unknown` status when offline.
@@ -75,7 +76,7 @@ This document describes ML-PoolOps's **v1.6.1** security architecture, threat mo
 
 ## 4. Automated Security & Regression Verification Suite
 
-Run the complete verification pipeline locally via `npm test` (which executes `tsc --noEmit`, `npm run build:electron`, and all 11 isolated verification scripts with zero mutations to host Windows settings):
+Run the complete verification pipeline locally via `npm test` (which executes `tsc --noEmit`, `npm run build:electron`, and all 12 isolated verification scripts with zero mutations to host Windows settings):
 
 | Script | Coverage |
 |---|---|
@@ -90,6 +91,7 @@ Run the complete verification pipeline locally via `npm test` (which executes `t
 | `scripts/verify-streamlined-features.ts` | Streamlined 5-tab UI, Simple/Advanced defaults, bloat removal scan, VPN-agnostic health checks, and Electron packaging exclusions |
 | `scripts/verify-daemon-manager.ts` | Pure-Node `SafeZip` security checks, SHA-256 binary promotion, Phase 1->IBD->Phase 2 launch, crash supervision, fail-closed IBD shutdown, and Electron 195s reversible quit |
 | `scripts/verify-audit-fixes.ts` | Regression coverage for all 66 v1.6.1 audit findings + live Mainnet IBD stall recovery, Core v1.5.1 already-unlocked wallet handling, and Companion SSE recursion-storm prevention |
+| `scripts/verify-app-update-notice.ts` | Read-only `TheFlyingHotDog/ml-poolops` GitHub Releases watcher, `.exe` download/redirect blocking, `SHA256SUMS.txt` + digest cross-verification, dismiss persistence, and UI command/SHA sanitization |
 
 ---
 
@@ -98,10 +100,10 @@ Run the complete verification pipeline locally via `npm test` (which executes `t
 Always download Windows installers from the [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases) section of this GitHub repository and verify the SHA-256 hash against the `SHA256SUMS.txt` attached to the release before running it:
 
 ```powershell
-Get-FileHash .\ML-PoolOps-Setup-1.6.1-x64.exe -Algorithm SHA256
+Get-FileHash .\ML-PoolOps-Setup-1.6.2-x64.exe -Algorithm SHA256
 ```
 
-*(Replace `1.6.1` with the exact release version you downloaded.)*
+*(Replace `1.6.2` with the exact release version you downloaded.)*
 
 ---
 

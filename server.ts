@@ -12,12 +12,17 @@ import {
 } from './src/server/mintlayerRpc.ts';
 import {
   buildColdDecommissionDeepLink,
+  hasReverseProxyForwardingHeaders,
   isAllowedCompanionHostHeader,
+  isAllowedCompanionRemoteAddress,
+  type PoolOpsCompanionService,
   registerPoolOpsCompanionRoutes,
   renderQrDataUrlSafe,
   sanitizeCompanionBaseUrl,
+  validateCompanionReverseProxyHeaders,
 } from './src/server/companionInterop.ts';
 import { OrchestratorEngine } from './src/server/orchestratorEngine.ts';
+import { parseStrictStableAppSemver } from './src/shared/appUpdateNotice.ts';
 import {
   MAX_GLOBAL_FLEET_POOLS,
   type DesktopPowerEventPayload,
@@ -202,11 +207,21 @@ async function startServer() {
     next();
   });
 
+  let companionService: PoolOpsCompanionService | null = null;
+
   // 1. Loopback Socket & Anti-DNS-Rebinding Host Header Lockdown for all routes
   app.use((req, res, next) => {
     const isCompanionPath =
       req.path === '/api/poolops/v1' || req.path.startsWith('/api/poolops/v1/');
     if (isCompanionPath) {
+      if (!isAllowedCompanionRemoteAddress(req.socket?.remoteAddress)) {
+        res.status(403).json({
+          schema_version: 1,
+          ok: false,
+          error: 'Forbidden client IP address on companion API route.',
+        });
+        return;
+      }
       if (req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined) {
         res.status(403).json({
           schema_version: 1,
@@ -215,14 +230,39 @@ async function startServer() {
         });
         return;
       }
-      if (!isAllowedCompanionHostHeader(req.headers.host)) {
+      const allowedHost = companionService
+        ? companionService.isAllowedHostHeader(req.headers.host)
+        : isAllowedCompanionHostHeader(req.headers.host);
+      if (!allowedHost) {
         res.status(403).json({
           schema_version: 1,
           error: 'Forbidden Host header on companion API route.',
         });
         return;
       }
+      const proxyCheck = validateCompanionReverseProxyHeaders(
+        req.headers.host,
+        req.headers,
+        companionService ? companionService.getCustomTunnelUrl() : null
+      );
+      if (!proxyCheck.ok) {
+        res.status(403).json({
+          schema_version: 1,
+          ok: false,
+          error: proxyCheck.error,
+        });
+        return;
+      }
       next();
+      return;
+    }
+
+    // M6: Reject any request carrying reverse-proxy forwarding headers on desktop HUD routes
+    // so a Host-rewriting reverse proxy targeting port 3000 can NEVER serve static HUD HTML/JS.
+    if (hasReverseProxyForwardingHeaders(req.headers)) {
+      res.status(403).json({
+        error: 'Reverse-proxied requests are forbidden on desktop HUD routes.',
+      });
       return;
     }
 
@@ -291,10 +331,11 @@ async function startServer() {
     next();
   });
 
-  const companionService = registerPoolOpsCompanionRoutes(app, engine, PORT);
-  engine.setCompanionCallbackBaseUrlResolver(() => companionService.getPreferredExternalBaseUrl());
-  engine.setOperationalEventPublisher((ev) => companionService.publishOperationalEvent(ev));
-  engine.setCompanionPairedChecker(() => companionService.getPairedDeviceCount() > 0);
+  companionService = registerPoolOpsCompanionRoutes(app, engine, PORT);
+  const activeCompanionService = companionService;
+  engine.setCompanionCallbackBaseUrlResolver(() => activeCompanionService.getPreferredExternalBaseUrl());
+  engine.setOperationalEventPublisher((ev) => activeCompanionService.publishOperationalEvent(ev));
+  engine.setCompanionPairedChecker(() => activeCompanionService.getPairedDeviceCount() > 0);
 
   // 1. Full Orchestrator State Snapshot
   app.get('/api/state', (_req, res) => {
@@ -1200,13 +1241,14 @@ async function startServer() {
       if (rawCallbackInput && !isLoopbackUrl(rawCallbackInput)) {
         const sanitized = sanitizeCompanionBaseUrl(rawCallbackInput, '', {
           requireHttpsNonLoopback: true,
+          allowedCustomTunnelUrl: activeCompanionService.getCustomTunnelUrl(),
         });
         if (sanitized && sanitized.startsWith('https://') && !isLoopbackUrl(sanitized)) {
           cleanCallbackOrigin = sanitized;
         }
       }
       if (!cleanCallbackOrigin) {
-        const preferred = companionService.getPreferredExternalBaseUrl();
+        const preferred = activeCompanionService.getPreferredExternalBaseUrl();
         if (preferred && preferred.startsWith('https://')) {
           cleanCallbackOrigin = preferred;
         }
@@ -1703,7 +1745,7 @@ async function startServer() {
     res.json(engine.getState());
   });
 
-  // 8. Autonomous Config, Endpoint & Mintlayer Core Update Engine Routes
+  // 8. Autonomous Config, Endpoint & Mintlayer Core / ML-PoolOps Release Watcher Routes
   app.post(
     '/api/config-sync/redetect',
     enforceOsProbeRateLimit,
@@ -1712,6 +1754,52 @@ async function startServer() {
       res.json(engine.getState());
     })
   );
+
+  app.post(
+    '/api/app-update/check',
+    enforceOsProbeRateLimit,
+    asyncHandler(async (req, res) => {
+      const body = req.body;
+      if (body !== undefined && (typeof body !== 'object' || body === null || Array.isArray(body))) {
+        res.status(400).json({ error: 'App update check payload must be a JSON object.' });
+        return;
+      }
+      if (body?.clearDismissed !== undefined && typeof body.clearDismissed !== 'boolean') {
+        res.status(400).json({ error: 'clearDismissed must be a boolean.' });
+        return;
+      }
+      const clearDismissed = body?.clearDismissed !== false;
+      await engine.configUpdateEngine.checkAppGitHubReleases(true, {
+        force: true,
+        clearDismissed,
+      });
+      res.json(engine.getState());
+    })
+  );
+
+  app.post('/api/app-update/dismiss', (req, res) => {
+    const body = req.body;
+    if (body !== undefined && (typeof body !== 'object' || body === null || Array.isArray(body))) {
+      res.status(400).json({ error: 'Dismiss app update payload must be a JSON object.' });
+      return;
+    }
+    let versionTag: string | undefined;
+    if (body?.version !== undefined) {
+      if (typeof body.version !== 'string' || !parseStrictStableAppSemver(body.version)) {
+        res.status(400).json({
+          error: 'Invalid version tag. Expected strict stable semver (e.g. "v1.6.2").',
+        });
+        return;
+      }
+      versionTag = body.version.trim();
+    }
+    const ok = engine.configUpdateEngine.dismissAppUpdateNotice(versionTag);
+    if (!ok) {
+      res.status(400).json({ error: 'No valid ML-PoolOps release version available to dismiss.' });
+      return;
+    }
+    res.json(engine.getState());
+  });
 
   app.post('/api/startup/auth-mode', (req, res) => {
     const authMode = req.body?.authMode;
@@ -1733,7 +1821,7 @@ async function startServer() {
     if (shutdownInitiated) return;
     shutdownInitiated = true;
     try {
-      companionService.dispose();
+      activeCompanionService.dispose();
     } catch {
       // Non-fatal
     }
@@ -1799,7 +1887,7 @@ async function startServer() {
           return;
         }
         try {
-          companionService.dispose();
+          activeCompanionService.dispose();
         } catch {
           // Non-fatal
         }

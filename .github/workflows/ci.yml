@@ -74,3 +74,6 @@ jobs:
 
       - name: Run v1.6.1 bug audit & live Mainnet regression suite
         run: npx tsx scripts/verify-audit-fixes.ts
+
+      - name: Run read-only ML-PoolOps app update notice suite
+        run: npx tsx scripts/verify-app-update-notice.ts

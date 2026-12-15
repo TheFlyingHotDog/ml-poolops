@@ -121,7 +121,7 @@ function loadCompiledElectronMain(repoRoot: string): Record<string, any> {
   const fakeElectron = {
     app: {
       isPackaged: false,
-      getVersion: () => '1.6.1',
+      getVersion: () => '1.6.2',
       getPath: () => os.tmpdir(),
       requestSingleInstanceLock: () => false,
       quit: () => {},

@@ -177,6 +177,7 @@ interface PersistedCompanionConfig {
   createdAt: string;
   revokedAt: string | null;
   allowMobileLanAccess: boolean;
+  customTunnelUrl?: string | null;
   customWatchlist: PoolOpsWatchlistEntryV1[];
 }
 
@@ -200,7 +201,7 @@ interface PersistedCompanionTlsFile {
 export interface DetectedCompanionUrl {
   label: string;
   url: string;
-  kind: 'tailscale' | 'lan' | 'localhost';
+  kind: 'tunnel' | 'tailscale' | 'lan' | 'localhost';
 }
 
 interface RateBucket {
@@ -717,10 +718,23 @@ export function detectCompanionBaseUrls(
   useHttpsForLocalhost = false,
   opts?: {
     interfaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
+    customTunnelUrl?: string | null;
   }
 ): DetectedCompanionUrl[] {
   const results: DetectedCompanionUrl[] = [];
   const seen = new Set<string>();
+
+  if (opts?.customTunnelUrl) {
+    const normalizedTunnel = normalizeCustomTunnelUrl(opts.customTunnelUrl);
+    if (normalizedTunnel.ok && !seen.has(normalizedTunnel.normalizedUrl)) {
+      seen.add(normalizedTunnel.normalizedUrl);
+      results.push({
+        label: `HTTPS Tunnel (${normalizedTunnel.host})`,
+        url: normalizedTunnel.normalizedUrl,
+        kind: 'tunnel',
+      });
+    }
+  }
 
   if (optionalMeshDns) {
     const directPortUrl = `https://${optionalMeshDns}:${companionPort}`;
@@ -772,6 +786,7 @@ export function detectCompanionBaseUrls(
 
   results.sort((x, y) => {
     const rank = (u: DetectedCompanionUrl) => {
+      if (u.kind === 'tunnel') return 0;
       if (u.kind === 'tailscale') {
         const isNumericIp = /^https:\/\/\d+\./.test(u.url);
         return isNumericIp ? 2 : 1;
@@ -862,9 +877,383 @@ const MAX_PAIRED_DEVICE_TOKENS = 16;
 const MAX_SIGNED_TX_HEX_LEN = 200_000;
 const NETWORK_STAKE_FALLBACK_ML = FALLBACK_NETWORK_STAKE_ML;
 const TAILSCALE_DNS_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.ts\.net$/;
+const CUSTOM_TUNNEL_HOSTNAME_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const CUSTOM_TUNNEL_TLD_RE = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$/;
+const RESERVED_LOCAL_TUNNEL_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.lan',
+  '.localdomain',
+  '.internal',
+  '.home.arpa',
+  '.arpa',
+  '.invalid',
+  '.onion',
+];
+const INVISIBLE_UNICODE_FORMAT_RE = /[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]|\p{Cf}/u;
+const REVERSE_PROXY_HEADER_NAMES = new Set([
+  'cf-ray',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'forwarded',
+]);
+const CLEARTEXT_FORWARDED_PROTO_RE = /(?:^|[;,\s])proto\s*=\s*"?http"?(?=$|[;,\s])/i;
+
+function splitAndValidateHostAuthority(
+  rawAuthority: string
+): { ok: true; rawHostOnly: string; rawPort: string | null } | { ok: false } {
+  const raw = rawAuthority.trim();
+  if (!raw || /[/?#@\\\s\x00-\x1f\x7f]/.test(raw) || INVISIBLE_UNICODE_FORMAT_RE.test(raw)) {
+    return { ok: false };
+  }
+  if (raw.startsWith('[')) {
+    const closeIdx = raw.indexOf(']');
+    if (closeIdx === -1) return { ok: false };
+    const rawHostOnly = raw.slice(0, closeIdx + 1);
+    const rest = raw.slice(closeIdx + 1);
+    if (!rest) {
+      return { ok: true, rawHostOnly, rawPort: null };
+    }
+    if (!rest.startsWith(':')) return { ok: false };
+    const rawPort = rest.slice(1);
+    if (!/^[1-9]\d{0,4}$/.test(rawPort)) return { ok: false };
+    const portNum = Number.parseInt(rawPort, 10);
+    if (portNum < 1 || portNum > 65535) return { ok: false };
+    return { ok: true, rawHostOnly, rawPort };
+  }
+  if (raw.includes('[') || raw.includes(']')) {
+    return { ok: false };
+  }
+  const colonIdx = raw.indexOf(':');
+  if (colonIdx === -1) {
+    return { ok: true, rawHostOnly: raw, rawPort: null };
+  }
+  const rawHostOnly = raw.slice(0, colonIdx);
+  const rawPort = raw.slice(colonIdx + 1);
+  if (!rawHostOnly || !rawPort || rawPort.includes(':') || !/^[1-9]\d{0,4}$/.test(rawPort)) {
+    return { ok: false };
+  }
+  const portNum = Number.parseInt(rawPort, 10);
+  if (portNum < 1 || portNum > 65535) return { ok: false };
+  return { ok: true, rawHostOnly, rawPort };
+}
+
+function isLoopbackHostHeader(rawHostHeader: string | undefined): boolean {
+  const host = String(rawHostHeader || '').trim();
+  if (!host) return false;
+  if (LOOPBACK_HOST_HEADER_RE.test(host)) return true;
+  if (/[/?#@\\\s]/.test(host)) return false;
+  try {
+    const parsed = new URL(`https://${host}`);
+    const hostname = parsed.hostname.toLowerCase();
+    return (
+      hostname === '127.0.0.1' ||
+      hostname === 'localhost' ||
+      hostname === '[::1]' ||
+      (net.isIPv4(hostname) && hostname.startsWith('127.'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function readNormalizedHeaderValue(
+  headers: Record<string, unknown> | undefined,
+  targetLower: string
+): string {
+  if (!headers || typeof headers !== 'object') return '';
+  const values: string[] = [];
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() !== targetLower) continue;
+    if (typeof v === 'string') {
+      const trimmed = v.trim();
+      if (trimmed) values.push(trimmed);
+    } else if (Array.isArray(v)) {
+      const joined = v
+        .map((item) => String(item ?? '').trim())
+        .filter(Boolean)
+        .join(', ');
+      if (joined) values.push(joined);
+    }
+  }
+  return values.join(', ');
+}
+
+/**
+ * Returns true if the request carries any reverse-proxy forwarding header
+ * (`CF-Ray`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, or `Forwarded`).
+ */
+export function hasReverseProxyForwardingHeaders(
+  headers: Record<string, unknown> | undefined
+): boolean {
+  if (!headers || typeof headers !== 'object') return false;
+  for (const [k, v] of Object.entries(headers)) {
+    if (!REVERSE_PROXY_HEADER_NAMES.has(k.toLowerCase())) continue;
+    if (typeof v === 'string' && v.trim().length > 0) return true;
+    if (Array.isArray(v) && v.some((item) => String(item ?? '').trim().length > 0)) return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true when a reverse proxy explicitly signals cleartext `http` transport via
+ * `X-Forwarded-Proto: http` or RFC 7239 `Forwarded: ...;proto=http`.
+ */
+export function hasExplicitCleartextForwardedProto(
+  headers: Record<string, unknown> | undefined
+): boolean {
+  const xfp = readNormalizedHeaderValue(headers, 'x-forwarded-proto');
+  if (xfp) {
+    const tokens = xfp
+      .split(',')
+      .map((part) => part.trim().replace(/^"+|"+$/g, '').trim().toLowerCase())
+      .filter(Boolean);
+    if (tokens.some((tok) => tok === 'http')) {
+      return true;
+    }
+  }
+  const forwarded = readNormalizedHeaderValue(headers, 'forwarded');
+  if (forwarded && CLEARTEXT_FORWARDED_PROTO_RE.test(forwarded)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Validates reverse-proxy forwarding headers on `/api/poolops/v1/*` routes:
+ * - Rejects loopback-Host requests carrying forwarding headers when no Custom HTTPS Tunnel URL is configured.
+ * - Rejects explicit cleartext `X-Forwarded-Proto: http` or `Forwarded: ...proto=http`.
+ * Note: Tailscale Serve sends `Host: <node>.ts.net` (non-loopback) with `https` and remains unaffected.
+ */
+export function validateCompanionReverseProxyHeaders(
+  rawHostHeader: string | undefined,
+  headers: Record<string, unknown> | undefined,
+  customTunnelUrl: string | null | undefined
+): { ok: true } | { ok: false; error: string } {
+  const isLoopbackHost = isLoopbackHostHeader(rawHostHeader);
+  if (isLoopbackHost && hasReverseProxyForwardingHeaders(headers) && !customTunnelUrl) {
+    return {
+      ok: false,
+      error:
+        'Reverse-proxied companion requests are disabled because no Custom HTTPS Tunnel URL is configured.',
+    };
+  }
+  if (hasExplicitCleartextForwardedProto(headers)) {
+    return {
+      ok: false,
+      error:
+        'Cleartext reverse-proxied companion requests (http) are forbidden; HTTPS is required.',
+    };
+  }
+  return { ok: true };
+}
 const BROADCAST_NONCE_RE = /^[0-9a-fA-F]{32,128}$/;
 const COLD_DECOMM_BROADCAST_WINDOW_MS = 5 * 60 * 1000;
 const COLD_DECOMM_BROADCAST_MAX_PER_WINDOW = 5;
+
+export type NormalizedCustomTunnelResult =
+  | { ok: true; normalizedUrl: string; hostname: string; host: string }
+  | { ok: false; error: string };
+
+/**
+ * Validates and canonicalizes an opt-in remote HTTPS tunnel / reverse-proxy origin
+ * (e.g. Cloudflare Tunnel, Caddy, Nginx, Tailscale Serve).
+ * Strictly requires `https://` + public multi-label DNS FQDN with zero path, query,
+ * fragment, userinfo, backslashes, or IP literals.
+ */
+export function normalizeCustomTunnelUrl(raw: unknown): NormalizedCustomTunnelResult {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'Tunnel URL must be a string.' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Tunnel URL cannot be empty.' };
+  }
+  if (trimmed.length > 268) {
+    return { ok: false, error: 'Tunnel URL is too long (maximum 268 characters).' };
+  }
+  if (/[\s\x00-\x1f\x7f\\]/.test(trimmed)) {
+    return {
+      ok: false,
+      error: 'Tunnel URL must not contain spaces, control characters, or backslashes.',
+    };
+  }
+  if (INVISIBLE_UNICODE_FORMAT_RE.test(trimmed)) {
+    return {
+      ok: false,
+      error: 'Tunnel URL must not contain invisible Unicode format characters.',
+    };
+  }
+  if (!/^https:\/\//i.test(trimmed)) {
+    return {
+      ok: false,
+      error: 'Tunnel URL must start with https:// (cleartext http:// is strictly blocked).',
+    };
+  }
+  if (trimmed.includes('@') || trimmed.includes('?') || trimmed.includes('#')) {
+    return {
+      ok: false,
+      error: 'Tunnel URL must be an origin only (no credentials, query parameters, or fragments).',
+    };
+  }
+  const withoutTrailingSlashes = trimmed.replace(/\/+$/, '');
+  const rawAuthority = withoutTrailingSlashes.slice('https://'.length);
+  if (!rawAuthority || rawAuthority.includes('/')) {
+    return {
+      ok: false,
+      error: 'Tunnel URL must be an origin only (e.g. https://poolops.yourdomain.com) with no path.',
+    };
+  }
+  if (rawAuthority.includes('[') || rawAuthority.includes(']')) {
+    return {
+      ok: false,
+      error: 'Custom HTTPS Tunnel URL must use a CA-signed DNS hostname, not an IPv6 literal.',
+    };
+  }
+  const colonIdx = rawAuthority.indexOf(':');
+  if (colonIdx !== -1) {
+    const rawPort = rawAuthority.slice(colonIdx + 1);
+    if (!rawPort || rawPort.includes(':') || !/^[1-9]\d{0,4}$/.test(rawPort)) {
+      return {
+        ok: false,
+        error:
+          'Tunnel URL port must be a valid port number (1–65535) without leading zeros or a trailing empty colon.',
+      };
+    }
+    const rawPortNum = Number.parseInt(rawPort, 10);
+    if (rawPortNum < 1 || rawPortNum > 65535) {
+      return { ok: false, error: 'Tunnel URL port must be between 1 and 65535.' };
+    }
+  }
+  const rawHostOnly = colonIdx !== -1 ? rawAuthority.slice(0, colonIdx) : rawAuthority;
+  if (rawHostOnly.startsWith('.') || rawHostOnly.endsWith('.') || rawHostOnly.includes('..')) {
+    return {
+      ok: false,
+      error: 'Tunnel URL hostname must not start/end with a dot or contain empty labels.',
+    };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(withoutTrailingSlashes);
+  } catch {
+    return { ok: false, error: 'Invalid HTTPS Tunnel URL syntax.' };
+  }
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.username ||
+    parsed.password ||
+    parsed.pathname !== '/' ||
+    parsed.search !== '' ||
+    parsed.hash !== ''
+  ) {
+    return {
+      ok: false,
+      error: 'Tunnel URL must be a plain https:// origin with no path, credentials, query, or fragment.',
+    };
+  }
+
+  const hostname = parsed.hostname.toLowerCase();
+  if (
+    !hostname ||
+    hostname.length > 253 ||
+    hostname.includes(':') ||
+    net.isIPv4(hostname) ||
+    net.isIPv6(hostname)
+  ) {
+    return {
+      ok: false,
+      error: 'Custom HTTPS Tunnel URL must be a public DNS hostname (not an IP address).',
+    };
+  }
+  if (
+    hostname === 'localhost' ||
+    RESERVED_LOCAL_TUNNEL_SUFFIXES.some((suffix) => hostname.endsWith(suffix))
+  ) {
+    return {
+      ok: false,
+      error:
+        'Localhost, .onion, and private suffixes (.local, .lan, .internal, .home.arpa) are not valid CA-signed remote HTTPS tunnel hostnames.',
+    };
+  }
+  if (!CUSTOM_TUNNEL_HOSTNAME_RE.test(hostname)) {
+    return {
+      ok: false,
+      error: 'Tunnel URL must use a valid multi-label DNS hostname (e.g. https://poolops.yourdomain.com).',
+    };
+  }
+  const labels = hostname.split('.');
+  const tld = labels[labels.length - 1] || '';
+  if (!CUSTOM_TUNNEL_TLD_RE.test(tld)) {
+    return {
+      ok: false,
+      error: 'Tunnel URL hostname must end with a valid top-level domain.',
+    };
+  }
+  if (parsed.port) {
+    const portNum = Number.parseInt(parsed.port, 10);
+    if (!/^\d{1,5}$/.test(parsed.port) || portNum < 1 || portNum > 65535) {
+      return { ok: false, error: 'Tunnel URL port must be between 1 and 65535.' };
+    }
+    if (TAILSCALE_DNS_RE.test(hostname) && portNum !== 443) {
+      return {
+        ok: false,
+        error:
+          'Tailscale .ts.net HTTPS tunnel URLs must use default port 443 (https://<host>.ts.net). For direct self-signed port 3001, select the Mesh chip instead.',
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    normalizedUrl: parsed.origin,
+    hostname,
+    host: parsed.host.toLowerCase(),
+  };
+}
+
+/**
+ * Returns true when `baseUrl` uses a CA-signed public HTTPS certificate verified by the mobile OS
+ * trust store (Tailscale Serve `https://*.ts.net` on port 443, or the user's explicitly saved
+ * Custom HTTPS Tunnel origin), meaning self-signed LAN `fp` pinning must be omitted.
+ */
+export function isCaSignedCompanionOrigin(
+  baseUrl: string,
+  allowedCustomTunnelUrl?: string | null
+): boolean {
+  try {
+    const parsed = new URL(baseUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    if (
+      TAILSCALE_DNS_RE.test(parsed.hostname.toLowerCase()) &&
+      (!parsed.port || parsed.port === '443')
+    ) {
+      return true;
+    }
+    if (allowedCustomTunnelUrl) {
+      const normalized = normalizeCustomTunnelUrl(allowedCustomTunnelUrl);
+      if (normalized.ok && parsed.origin === normalized.normalizedUrl) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isLoopbackRemoteAddress(remoteAddress: string | undefined): boolean {
+  const raw = String(remoteAddress || '').trim().toLowerCase().split('%')[0] || '';
+  if (!raw) return false;
+  if (raw === '::1') return true;
+  const v4 = raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+  if (net.isIPv4(v4)) {
+    return v4.startsWith('127.');
+  }
+  return false;
+}
 
 function pruneRateLimitMap(map: Map<string, RateBucket>, nowMs: number): void {
   if (map.size < MAX_RATE_LIMIT_BUCKETS) return;
@@ -936,12 +1325,36 @@ function isAllowedCompanionHost(
 export function sanitizeCompanionBaseUrl(
   rawUrl: string | undefined,
   fallbackUrl: string,
-  opts?: { requireHttpsNonLoopback?: boolean }
+  opts?: {
+    requireHttpsNonLoopback?: boolean;
+    allowedCustomTunnelUrl?: string | null;
+  }
 ): string {
   if (!rawUrl || !rawUrl.trim()) return fallbackUrl;
+  const trimmed = rawUrl.trim();
+  const schemeMatch = /^(https?):\/\/([^/?#]+)/i.exec(trimmed);
+  if (!schemeMatch) return fallbackUrl;
+  const authorityCheck = splitAndValidateHostAuthority(schemeMatch[2]);
+  if (!authorityCheck.ok) return fallbackUrl;
   try {
-    const parsed = new URL(rawUrl.trim());
+    const parsed = new URL(trimmed);
     if (parsed.username || parsed.password) return fallbackUrl;
+    if (net.isIPv4(parsed.hostname) && authorityCheck.rawHostOnly.toLowerCase() !== parsed.hostname) {
+      return fallbackUrl;
+    }
+    if (parsed.hostname === '[::1]' && authorityCheck.rawHostOnly.toLowerCase() !== '[::1]') {
+      return fallbackUrl;
+    }
+    if (opts?.allowedCustomTunnelUrl) {
+      const allowedTunnel = normalizeCustomTunnelUrl(opts.allowedCustomTunnelUrl);
+      if (
+        allowedTunnel.ok &&
+        parsed.protocol === 'https:' &&
+        parsed.origin === allowedTunnel.normalizedUrl
+      ) {
+        return allowedTunnel.normalizedUrl;
+      }
+    }
     if (!isAllowedCompanionHost(parsed.hostname, parsed.protocol, Boolean(opts?.requireHttpsNonLoopback))) {
       return fallbackUrl;
     }
@@ -951,10 +1364,15 @@ export function sanitizeCompanionBaseUrl(
   }
 }
 
-export function isAllowedCompanionHostHeader(rawHostHeader: string | undefined): boolean {
+export function isAllowedCompanionHostHeader(
+  rawHostHeader: string | undefined,
+  allowedCustomTunnelUrl?: string | null
+): boolean {
   const host = String(rawHostHeader || '').trim();
-  // L4: Reject query/fragment/path/userinfo/whitespace injection in Host headers before URL parsing
-  if (!host || /[/?#@\\\s]/.test(host)) return false;
+  // L4 + H2: Reject query/fragment/path/userinfo/whitespace injection, trailing empty colons,
+  // leading-zero ports, invisible format chars, and non-canonical IP literals before URL parsing.
+  const authorityCheck = splitAndValidateHostAuthority(host);
+  if (!authorityCheck.ok) return false;
   try {
     const parsed = new URL(`https://${host}`);
     if (
@@ -966,7 +1384,22 @@ export function isAllowedCompanionHostHeader(rawHostHeader: string | undefined):
     ) {
       return false;
     }
-    return isAllowedCompanionHost(parsed.hostname, 'https:', false);
+    if (net.isIPv4(parsed.hostname) && authorityCheck.rawHostOnly.toLowerCase() !== parsed.hostname) {
+      return false;
+    }
+    if (parsed.hostname === '[::1]' && authorityCheck.rawHostOnly.toLowerCase() !== '[::1]') {
+      return false;
+    }
+    if (isAllowedCompanionHost(parsed.hostname, 'https:', false)) {
+      return true;
+    }
+    if (allowedCustomTunnelUrl) {
+      const normalized = normalizeCustomTunnelUrl(allowedCustomTunnelUrl);
+      if (normalized.ok && parsed.host.toLowerCase() === normalized.host) {
+        return true;
+      }
+    }
+    return false;
   } catch {
     return false;
   }
@@ -1009,6 +1442,7 @@ export class PoolOpsCompanionService {
   private config: PersistedCompanionConfig;
   private companionTlsIdentity: CompanionTlsIdentity | null = null;
   private readonly rateLimits = new Map<string, RateBucket>();
+  private readonly unauthRateLimits = new Map<string, RateBucket>();
   private readonly pairExchangeRateLimits = new Map<string, RateBucket>();
   private readonly coldDecommBroadcastRateLimits = new Map<string, RateBucket>();
   private readonly udpDiscoveryRateLimits = new Map<string, RateBucket>();
@@ -1022,6 +1456,7 @@ export class PoolOpsCompanionService {
     types: Set<PoolOpsSseEventV1['event_type']> | null;
     isDedicatedListener: boolean;
     tokenHashSha256: string;
+    viaCustomTunnel: boolean;
   }>();
   private seenAuditLogIds = new Set<string>();
   private prevPoolSnapshot = new Map<
@@ -1179,6 +1614,68 @@ export class PoolOpsCompanionService {
           // ignore
         }
       }
+    }
+  }
+
+  private terminateCustomTunnelSseClients(): void {
+    for (const client of Array.from(this.sseClients)) {
+      if (client.viaCustomTunnel) {
+        this.sseClients.delete(client);
+        try {
+          client.res.end();
+        } catch {
+          // ignore
+        }
+        try {
+          client.res.destroy();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private isRequestViaCustomTunnel(req: Request): boolean {
+    const customTunnelUrl = this.config.customTunnelUrl;
+    if (!customTunnelUrl) return false;
+    const normalized = normalizeCustomTunnelUrl(customTunnelUrl);
+    if (!normalized.ok) return false;
+    const hostHeader = String(req.headers.host || '').trim();
+    if (!hostHeader) return false;
+    try {
+      const parsed = new URL(`https://${hostHeader}`);
+      if (parsed.host.toLowerCase() === normalized.host) {
+        return true;
+      }
+    } catch {
+      // fall through
+    }
+    if (
+      isLoopbackHostHeader(hostHeader) &&
+      isLoopbackRemoteAddress(req.socket?.remoteAddress) &&
+      hasReverseProxyForwardingHeaders(req.headers)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private recordTunnelAuditLog(
+    summary: string,
+    detail: string,
+    severity: AuditLogEntry['severity'] = 'info'
+  ): void {
+    const recordAudit = (
+      this.engine as {
+        recordSecurityAuditLog?: (
+          summary: string,
+          detail: string,
+          severity?: AuditLogEntry['severity']
+        ) => void;
+      }
+    ).recordSecurityAuditLog;
+    if (typeof recordAudit === 'function') {
+      recordAudit.call(this.engine, summary, detail, severity);
     }
   }
 
@@ -1518,10 +2015,23 @@ export class PoolOpsCompanionService {
         });
         return;
       }
-      if (!isAllowedCompanionHostHeader(req.headers.host)) {
+      if (!this.isAllowedHostHeader(req.headers.host)) {
         res.status(403).json({
           schema_version: 1,
           error: 'Forbidden Host header on companion listener.',
+        });
+        return;
+      }
+      const proxyCheck = validateCompanionReverseProxyHeaders(
+        req.headers.host,
+        req.headers,
+        this.config.customTunnelUrl ?? null
+      );
+      if (!proxyCheck.ok) {
+        res.status(403).json({
+          schema_version: 1,
+          ok: false,
+          error: proxyCheck.error,
         });
         return;
       }
@@ -1860,7 +2370,73 @@ export class PoolOpsCompanionService {
     return this.companionHttpsServer !== null && this.companionListenPort !== null;
   }
 
+  public getCustomTunnelUrl(): string | null {
+    return this.config.customTunnelUrl ?? null;
+  }
+
+  public isAllowedHostHeader(rawHostHeader: string | undefined): boolean {
+    return isAllowedCompanionHostHeader(rawHostHeader, this.config.customTunnelUrl ?? null);
+  }
+
+  public setCustomTunnelUrl(
+    rawUrl: string | null | undefined
+  ): { ok: true; customTunnelUrl: string | null } | { ok: false; error: string } {
+    const previousTunnelUrl = this.config.customTunnelUrl ?? null;
+    const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+    if (!trimmed) {
+      this.config = {
+        ...this.config,
+        customTunnelUrl: null,
+      };
+      this.saveConfig(this.config);
+      this.terminateCustomTunnelSseClients();
+      this.activePairCode = null;
+      this.pairCodeFailedAttempts = 0;
+      if (previousTunnelUrl !== null) {
+        this.recordTunnelAuditLog(
+          'Disabled Custom HTTPS Companion Tunnel',
+          `Disabled Custom HTTPS Tunnel (${previousTunnelUrl}), terminated active tunnel SSE streams, and invalidated any pending pairing code.`,
+          'warning'
+        );
+      }
+      return { ok: true, customTunnelUrl: null };
+    }
+    const normalized = normalizeCustomTunnelUrl(trimmed);
+    if (!normalized.ok) {
+      return { ok: false, error: normalized.error };
+    }
+    const nextUrl = normalized.normalizedUrl;
+    const changed = previousTunnelUrl !== nextUrl;
+    this.config = {
+      ...this.config,
+      customTunnelUrl: nextUrl,
+    };
+    this.saveConfig(this.config);
+    if (previousTunnelUrl && changed) {
+      this.terminateCustomTunnelSseClients();
+      this.generateOneTimePairCode();
+      this.recordTunnelAuditLog(
+        'Updated Custom HTTPS Companion Tunnel',
+        `Changed Custom HTTPS Tunnel origin from ${previousTunnelUrl} to ${nextUrl}, terminated prior tunnel SSE streams, and rotated the one-time pairing code.`,
+        'info'
+      );
+    } else if (!previousTunnelUrl) {
+      this.generateOneTimePairCode();
+      this.recordTunnelAuditLog(
+        'Enabled Custom HTTPS Companion Tunnel',
+        `Configured opt-in CA-signed Custom HTTPS Tunnel origin (${nextUrl}) for /api/poolops/v1/* companion access.`,
+        'info'
+      );
+    } else if (!this.getActivePairCode()) {
+      this.generateOneTimePairCode();
+    }
+    return { ok: true, customTunnelUrl: nextUrl };
+  }
+
   public getPreferredExternalBaseUrl(): string | null {
+    if (this.config.customTunnelUrl) {
+      return this.config.customTunnelUrl;
+    }
     // M21a: Never emit a broken https://<LAN_IP>:3000 URL when the dedicated HTTPS listener is not running
     if (!this.config.allowMobileLanAccess || !this.isDedicatedListenerRunning()) return null;
     const candidates = detectCompanionBaseUrls(
@@ -1881,6 +2457,18 @@ export class PoolOpsCompanionService {
   public generateOneTimePairCode(): ActivePairCode {
     const now = Date.now();
     this.pairCodeFailedAttempts = 0;
+    // H1: Clear loopback rate-limit buckets when an authenticated desktop operator explicitly
+    // generates a fresh 6-digit code, so prior unauthenticated tunnel floods cannot lock out the operator.
+    for (const key of Array.from(this.pairExchangeRateLimits.keys())) {
+      if (
+        key === '127.0.0.1' ||
+        key === '::1' ||
+        key === '::ffff:127.0.0.1' ||
+        isLoopbackRemoteAddress(key)
+      ) {
+        this.pairExchangeRateLimits.delete(key);
+      }
+    }
     this.activePairCode = {
       code: generateSixDigitPairCode(),
       bootstrapToken: generateBootstrapPairingToken(),
@@ -1968,6 +2556,20 @@ export class PoolOpsCompanionService {
             }
           }
 
+          let hydratedCustomTunnelUrl: string | null = null;
+          if (typeof parsed.customTunnelUrl === 'string' && parsed.customTunnelUrl.trim().length > 0) {
+            const normTunnel = normalizeCustomTunnelUrl(parsed.customTunnelUrl);
+            if (normTunnel.ok) {
+              hydratedCustomTunnelUrl = normTunnel.normalizedUrl;
+              if (normTunnel.normalizedUrl !== parsed.customTunnelUrl) {
+                needsMigrationSave = true;
+              }
+            } else {
+              // Fail closed on tampered or invalid persisted tunnel URL
+              needsMigrationSave = true;
+            }
+          }
+
           const hydrated: PersistedCompanionConfig = {
             schemaVersion: 1,
             nodeId: sanitizeNodeId(parsed.nodeId),
@@ -1982,6 +2584,7 @@ export class PoolOpsCompanionService {
               typeof parsed.createdAt === 'string' ? parsed.createdAt : new Date().toISOString(),
             revokedAt: typeof parsed.revokedAt === 'string' ? parsed.revokedAt : null,
             allowMobileLanAccess: parsed.allowMobileLanAccess === true,
+            customTunnelUrl: hydratedCustomTunnelUrl,
             customWatchlist: Array.isArray(parsed.customWatchlist)
               ? parsed.customWatchlist.slice(0, MAX_CUSTOM_WATCHLIST_ENTRIES)
               : [],
@@ -2015,6 +2618,7 @@ export class PoolOpsCompanionService {
       createdAt: new Date().toISOString(),
       revokedAt: null,
       allowMobileLanAccess: false,
+      customTunnelUrl: null,
       customWatchlist: [],
     };
     this.saveConfig(fresh);
@@ -2033,6 +2637,7 @@ export class PoolOpsCompanionService {
       createdAt: cfg.createdAt,
       revokedAt: cfg.revokedAt,
       allowMobileLanAccess: cfg.allowMobileLanAccess,
+      customTunnelUrl: cfg.customTunnelUrl ?? null,
       customWatchlist: cfg.customWatchlist.slice(0, MAX_CUSTOM_WATCHLIST_ENTRIES),
     };
     writeJsonAtomically(this.configPath, diskPayload, 'companion-interop.json');
@@ -2050,7 +2655,10 @@ export class PoolOpsCompanionService {
     token: string | null;
     certFingerprintSha256: string;
     defaultBaseUrl: string;
+    customTunnelUrl: string | null;
+    usesCaSignedTls: boolean;
     listenPort: number;
+    mainListenPort: number;
     bindHost: string;
     allowMobileLanAccess: boolean;
     listenerRunning: boolean;
@@ -2065,28 +2673,50 @@ export class PoolOpsCompanionService {
   }> {
     const effectivePort = this.getEffectiveCompanionPort();
     const dedicatedRunning = this.isDedicatedListenerRunning();
-    // M21a: Only advertise LAN/mesh HTTPS URLs when the dedicated HTTPS listener is actually running
+    const customTunnelUrl = this.config.customTunnelUrl ?? null;
+    // M21a: Only advertise LAN/mesh HTTPS URLs when the dedicated HTTPS listener is actually running.
+    // L8: Omit the dead cleartext Localhost chip when a Custom HTTPS Tunnel is active and listener is OFF.
     const detectedBaseUrls: DetectedCompanionUrl[] = dedicatedRunning
-      ? detectCompanionBaseUrls(effectivePort, null, true)
-      : [
-          {
-            label: `Localhost (127.0.0.1:${this.mainListenPort})`,
-            url: `http://127.0.0.1:${this.mainListenPort}`,
-            kind: 'localhost',
-          },
-        ];
+      ? detectCompanionBaseUrls(effectivePort, null, true, { customTunnelUrl })
+      : customTunnelUrl
+        ? (() => {
+            const norm = normalizeCustomTunnelUrl(customTunnelUrl);
+            return norm.ok
+              ? [
+                  {
+                    label: `HTTPS Tunnel (${norm.host})`,
+                    url: norm.normalizedUrl,
+                    kind: 'tunnel' as const,
+                  },
+                ]
+              : [
+                  {
+                    label: `Localhost (127.0.0.1:${this.mainListenPort})`,
+                    url: `http://127.0.0.1:${this.mainListenPort}`,
+                    kind: 'localhost' as const,
+                  },
+                ];
+          })()
+        : [
+            {
+              label: `Localhost (127.0.0.1:${this.mainListenPort})`,
+              url: `http://127.0.0.1:${this.mainListenPort}`,
+              kind: 'localhost' as const,
+            },
+          ];
     const preferredUrl =
       detectedBaseUrls[0]?.url || `${dedicatedRunning ? 'https' : 'http'}://127.0.0.1:${effectivePort}`;
     // Reject stale cleartext http:// overrides (e.g. http://127.0.0.1:3000 cached while listener was OFF)
-    // whenever the dedicated HTTPS listener is live — Mintlayer AIO unconditionally blocks cleartext http://.
+    // whenever the dedicated HTTPS listener or a Custom HTTPS Tunnel is active — Mintlayer AIO unconditionally blocks cleartext http://.
     const effectiveBaseOverride =
-      dedicatedRunning &&
+      (dedicatedRunning || Boolean(customTunnelUrl)) &&
       typeof baseUrlOverride === 'string' &&
       /^http:\/\//i.test(baseUrlOverride.trim())
         ? undefined
         : baseUrlOverride;
     const cleanBase = sanitizeCompanionBaseUrl(effectiveBaseOverride, preferredUrl, {
       requireHttpsNonLoopback: true,
+      allowedCustomTunnelUrl: customTunnelUrl,
     });
     let certFingerprintSha256 = this.readPersistedCertFingerprintOnly() || '';
     if (!certFingerprintSha256) {
@@ -2096,19 +2726,8 @@ export class PoolOpsCompanionService {
         certFingerprintSha256 = this.readPersistedCertFingerprintOnly() || '';
       }
     }
-    const isTailscaleCaHost = (() => {
-      try {
-        const parsed = new URL(cleanBase);
-        return (
-          parsed.protocol === 'https:' &&
-          TAILSCALE_DNS_RE.test(parsed.hostname.toLowerCase()) &&
-          (!parsed.port || parsed.port === '443')
-        );
-      } catch {
-        return false;
-      }
-    })();
-    const uriCertPin = isTailscaleCaHost ? undefined : certFingerprintSha256;
+    const usesCaSignedTls = isCaSignedCompanionOrigin(cleanBase, customTunnelUrl);
+    const uriCertPin = usesCaSignedTls ? undefined : certFingerprintSha256;
 
     const pairCodeObj = this.getActivePairCode();
     // Never embed or re-expose any live mlpo_live_ Bearer token!
@@ -2159,7 +2778,10 @@ export class PoolOpsCompanionService {
       token: null,
       certFingerprintSha256,
       defaultBaseUrl: cleanBase,
+      customTunnelUrl,
+      usesCaSignedTls,
       listenPort: effectivePort,
+      mainListenPort: this.mainListenPort,
       bindHost: dedicatedRunning ? '0.0.0.0' : '127.0.0.1',
       allowMobileLanAccess: this.config.allowMobileLanAccess,
       listenerRunning: dedicatedRunning,
@@ -2254,6 +2876,20 @@ export class PoolOpsCompanionService {
     res: Response,
     isDedicatedListener = false
   ): void => {
+    const proxyCheck = validateCompanionReverseProxyHeaders(
+      req.headers.host,
+      req.headers,
+      this.config.customTunnelUrl ?? null
+    );
+    if (!proxyCheck.ok) {
+      res.status(403).json({
+        schema_version: 1,
+        ok: false,
+        error: proxyCheck.error,
+      });
+      return;
+    }
+
     const contentType = String(req.headers['content-type'] || '').toLowerCase();
     if (!contentType.includes('application/json')) {
       res.status(415).json({
@@ -2385,6 +3021,7 @@ export class PoolOpsCompanionService {
     // M22: Immediately close active SSE streams owned by any evicted oldest device token
     this.terminateSseClientsForTokenHashes(evictedHashes);
 
+    const customTunnelUrl = this.config.customTunnelUrl ?? null;
     const hostHeader = String(req.headers.host || '').trim();
     const isEncryptedSocket =
       isDedicatedListener ||
@@ -2397,31 +3034,28 @@ export class PoolOpsCompanionService {
         return false;
       }
     })();
-    const isLoopbackHost = LOOPBACK_HOST_HEADER_RE.test(hostHeader);
-    // Never downgrade *.ts.net (behind tailscale serve TLS) or non-loopback hosts to cleartext http://
+    const isLoopbackHost = isLoopbackHostHeader(hostHeader);
+    // Never downgrade *.ts.net (behind tailscale serve TLS), custom HTTPS tunnels, or non-loopback hosts to cleartext http://
     const proto = isEncryptedSocket || isTsHost || !isLoopbackHost ? 'https' : 'http';
     const fallbackBase =
       this.getPreferredExternalBaseUrl() ||
       `${this.isDedicatedListenerRunning() ? 'https' : 'http'}://127.0.0.1:${this.getEffectiveCompanionPort()}`;
-    const resolvedBase = sanitizeCompanionBaseUrl(
-      hostHeader ? `${proto}://${hostHeader}` : undefined,
-      fallbackBase,
-      { requireHttpsNonLoopback: true }
-    );
+    const hasLoopbackProxyHeaders =
+      Boolean(customTunnelUrl) &&
+      isLoopbackHost &&
+      isLoopbackRemoteAddress(req.socket?.remoteAddress) &&
+      hasReverseProxyForwardingHeaders(req.headers) &&
+      !hasExplicitCleartextForwardedProto(req.headers);
+    const resolvedBase =
+      hasLoopbackProxyHeaders && customTunnelUrl
+        ? customTunnelUrl
+        : sanitizeCompanionBaseUrl(hostHeader ? `${proto}://${hostHeader}` : undefined, fallbackBase, {
+            requireHttpsNonLoopback: true,
+            allowedCustomTunnelUrl: customTunnelUrl,
+          });
 
-    const isTailscaleCaHost = (() => {
-      try {
-        const parsed = new URL(resolvedBase);
-        return (
-          parsed.protocol === 'https:' &&
-          TAILSCALE_DNS_RE.test(parsed.hostname.toLowerCase()) &&
-          (!parsed.port || parsed.port === '443')
-        );
-      } catch {
-        return false;
-      }
-    })();
-    const includeSelfSignedPin = !isTailscaleCaHost;
+    const isCaSignedOrigin = isCaSignedCompanionOrigin(resolvedBase, customTunnelUrl);
+    const includeSelfSignedPin = !isCaSignedOrigin;
     const certFp = includeSelfSignedPin ? this.getCertFingerprintSha256() : '';
 
     res.json({
@@ -2437,16 +3071,67 @@ export class PoolOpsCompanionService {
   };
 
   public verifyBearerAuth = (req: Request, res: Response, next: NextFunction): void => {
-    const ip = req.ip || req.socket.remoteAddress || 'unknown';
     const now = Date.now();
+    const authHeader = String(req.headers.authorization || '').trim();
+    const supplied = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+
+    // H1: Authenticate Bearer token hash FIRST before checking rate limits so unauthenticated
+    // loopback tunnel floods can NEVER exhaust paired phones' rate-limit buckets or block broadcasts.
+    let matchedRecord: PersistedHashedCompanionDeviceToken | null = null;
+    if (this.config.hashedTokens.length > 0 && supplied) {
+      const suppliedHashBuf = crypto.createHash('sha256').update(supplied, 'utf8').digest();
+      for (const entry of this.config.hashedTokens) {
+        const expectedBuf = Buffer.from(entry.tokenHashSha256, 'hex');
+        if (expectedBuf.length === 32 && crypto.timingSafeEqual(expectedBuf, suppliedHashBuf)) {
+          matchedRecord = entry;
+        }
+      }
+    }
+
+    if (!matchedRecord) {
+      const ip = req.ip || req.socket.remoteAddress || 'unknown';
+      pruneRateLimitMap(this.unauthRateLimits, now);
+      const unauthBucket = this.unauthRateLimits.get(ip);
+      if (!unauthBucket || now >= unauthBucket.resetAtMs) {
+        this.unauthRateLimits.set(ip, { count: 1, resetAtMs: now + 60_000 });
+      } else {
+        unauthBucket.count += 1;
+        if (unauthBucket.count > 120) {
+          const retrySec = Math.max(1, Math.ceil((unauthBucket.resetAtMs - now) / 1000));
+          res.setHeader('Retry-After', String(retrySec));
+          res.status(429).json({
+            schema_version: 1,
+            error: 'Rate limit exceeded for unauthenticated requests on /api/poolops/v1.',
+            retry_after_seconds: retrySec,
+          });
+          return;
+        }
+      }
+      if (this.config.hashedTokens.length === 0 || !supplied) {
+        res.status(401).json({
+          schema_version: 1,
+          error: 'Unauthorized. Provide a valid ML-PoolOps Bearer token.',
+        });
+        return;
+      }
+      res.status(401).json({
+        schema_version: 1,
+        error: 'Bearer token is invalid or has been revoked.',
+      });
+      return;
+    }
+
+    // Per-device rate limit keyed by paired tokenHashSha256 (120 req / 60s)
     pruneRateLimitMap(this.rateLimits, now);
-    const bucket = this.rateLimits.get(ip);
-    if (!bucket || now >= bucket.resetAtMs) {
-      this.rateLimits.set(ip, { count: 1, resetAtMs: now + 60_000 });
+    const tokenBucket = this.rateLimits.get(matchedRecord.tokenHashSha256);
+    if (!tokenBucket || now >= tokenBucket.resetAtMs) {
+      this.rateLimits.set(matchedRecord.tokenHashSha256, { count: 1, resetAtMs: now + 60_000 });
     } else {
-      bucket.count += 1;
-      if (bucket.count > 120) {
-        const retrySec = Math.max(1, Math.ceil((bucket.resetAtMs - now) / 1000));
+      tokenBucket.count += 1;
+      if (tokenBucket.count > 120) {
+        const retrySec = Math.max(1, Math.ceil((tokenBucket.resetAtMs - now) / 1000));
         res.setHeader('Retry-After', String(retrySec));
         res.status(429).json({
           schema_version: 1,
@@ -2455,36 +3140,6 @@ export class PoolOpsCompanionService {
         });
         return;
       }
-    }
-
-    const authHeader = String(req.headers.authorization || '').trim();
-    const supplied = authHeader.toLowerCase().startsWith('bearer ')
-      ? authHeader.slice(7).trim()
-      : '';
-
-    if (this.config.hashedTokens.length === 0 || !supplied) {
-      res.status(401).json({
-        schema_version: 1,
-        error: 'Unauthorized. Provide a valid ML-PoolOps Bearer token.',
-      });
-      return;
-    }
-
-    const suppliedHashBuf = crypto.createHash('sha256').update(supplied, 'utf8').digest();
-    let matchedRecord: PersistedHashedCompanionDeviceToken | null = null;
-    for (const entry of this.config.hashedTokens) {
-      const expectedBuf = Buffer.from(entry.tokenHashSha256, 'hex');
-      if (expectedBuf.length === 32 && crypto.timingSafeEqual(expectedBuf, suppliedHashBuf)) {
-        matchedRecord = entry;
-      }
-    }
-
-    if (!matchedRecord) {
-      res.status(401).json({
-        schema_version: 1,
-        error: 'Bearer token is invalid or has been revoked.',
-      });
-      return;
     }
 
     // L4: Record lastUsedAt on verified paired device token (disk persistence throttled to 60s)
@@ -2562,12 +3217,16 @@ export class PoolOpsCompanionService {
     targetApp.post('/api/poolops/v1/cold-decommission/broadcast', async (req, res) => {
       try {
         // M22: Strict dedicated rate limiter (5 attempts / 5 min) separate from general 120 req/min telemetry bucket
-        const ip = req.ip || req.socket.remoteAddress || 'unknown';
+        const tokenRecord = res.locals.companionToken as
+          | PersistedHashedCompanionDeviceToken
+          | undefined;
+        const rateKey =
+          tokenRecord?.tokenHashSha256 || req.ip || req.socket.remoteAddress || 'unknown';
         const now = Date.now();
         pruneRateLimitMap(this.coldDecommBroadcastRateLimits, now);
-        const bcBucket = this.coldDecommBroadcastRateLimits.get(ip);
+        const bcBucket = this.coldDecommBroadcastRateLimits.get(rateKey);
         if (!bcBucket || now >= bcBucket.resetAtMs) {
-          this.coldDecommBroadcastRateLimits.set(ip, {
+          this.coldDecommBroadcastRateLimits.set(rateKey, {
             count: 1,
             resetAtMs: now + COLD_DECOMM_BROADCAST_WINDOW_MS,
           });
@@ -3221,6 +3880,7 @@ export class PoolOpsCompanionService {
       types: allowedTypes,
       isDedicatedListener,
       tokenHashSha256: tokenRecord?.tokenHashSha256 || '',
+      viaCustomTunnel: this.isRequestViaCustomTunnel(req),
     };
     this.sseClients.add(client);
 
@@ -3763,6 +4423,41 @@ export function registerPoolOpsCompanionRoutes(
         return;
       }
       res.json({ ...info, regenerated: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/companion/tunnel-url', async (req, res, next) => {
+    try {
+      if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+        res.status(400).json({
+          ok: false,
+          error: 'Request body must be a JSON object with a customTunnelUrl field.',
+        });
+        return;
+      }
+      const rawBodyVal = (req.body as { customTunnelUrl?: unknown }).customTunnelUrl;
+      const rawTunnelUrl =
+        typeof rawBodyVal === 'string'
+          ? rawBodyVal
+          : rawBodyVal === null || rawBodyVal === undefined
+            ? ''
+            : null;
+      if (rawTunnelUrl === null) {
+        res.status(400).json({
+          ok: false,
+          error: 'customTunnelUrl must be an https:// origin string or empty to disable.',
+        });
+        return;
+      }
+      const updateRes = companion.setCustomTunnelUrl(rawTunnelUrl);
+      if (!updateRes.ok) {
+        res.status(400).json({ ok: false, error: updateRes.error });
+        return;
+      }
+      const info = await companion.getPairingInfo(updateRes.customTunnelUrl || undefined);
+      res.json(info);
     } catch (err) {
       next(err);
     }

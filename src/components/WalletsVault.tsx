@@ -674,6 +674,10 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
   const daemonClipTimerRef = useRef<number | null>(null);
 
   const [addrMsg, setAddrMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [callbackOriginOptions, setCallbackOriginOptions] = useState<
+    Array<{ label: string; url: string; kind: 'tunnel' | 'tailscale' | 'lan' }>
+  >([]);
+  const [selectedCallbackOrigin, setSelectedCallbackOrigin] = useState('');
 
   type PendingColdDecommReq = NonNullable<OrchestratorState['pendingColdDecommissionRequest']>;
   const pendingDecommMap = state.pendingColdDecommissionRequests;
@@ -750,6 +754,37 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
   useEffect(() => {
     setColdAddr(state.vault.coldDecommissionAddress);
   }, [state.vault.coldDecommissionAddress]);
+
+  useEffect(() => {
+    let active = true;
+    const refreshCallbackOrigins = () => {
+      void api
+        .getCompanionPairing()
+        .then((info) => {
+          if (!active) return;
+          const httpsOptions = (info.detectedBaseUrls || []).filter(
+            (
+              item
+            ): item is { label: string; url: string; kind: 'tunnel' | 'tailscale' | 'lan' } =>
+              item.kind !== 'localhost' && /^https:\/\//i.test(item.url)
+          );
+          setCallbackOriginOptions(httpsOptions);
+          setSelectedCallbackOrigin((prev) => {
+            if (prev && httpsOptions.some((o) => o.url === prev)) return prev;
+            return httpsOptions[0]?.url || '';
+          });
+        })
+        .catch(() => {
+          // Companion pairing info is optional when generating offline hex
+        });
+    };
+    refreshCallbackOrigins();
+    window.addEventListener('focus', refreshCallbackOrigins);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', refreshCallbackOrigins);
+    };
+  }, []);
 
   useEffect(() => {
     const scrubSecretsOnHidden = () => {
@@ -829,7 +864,11 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
       setDecommBusy(true);
       setDecommMsg(null);
       try {
-        const res = await api.requestColdDecommissionHex(targetPool);
+        const res = await api.requestColdDecommissionHex(
+          targetPool,
+          undefined,
+          selectedCallbackOrigin || undefined
+        );
         setDecommPoolId(res.poolId || targetPool);
         setUnsignedHex(res.unsignedHex || '');
         setDecommDeepLinkUri(res.deepLinkUri || '');
@@ -2313,6 +2352,31 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
                 Generate Hex
               </button>
             </div>
+            {callbackOriginOptions.length > 1 && (
+              <div className="space-y-1 rounded-md border border-slate-800 bg-slate-950/60 p-2.5">
+                <label
+                  htmlFor="cold-decomm-callback-origin"
+                  className="block text-[11px] font-semibold text-sky-300"
+                >
+                  Mintlayer AIO Callback Origin (Match Paired Transport)
+                </label>
+                <select
+                  id="cold-decomm-callback-origin"
+                  value={selectedCallbackOrigin}
+                  onChange={(e) => setSelectedCallbackOrigin(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-white focus:border-sky-500 focus:outline-none"
+                >
+                  {callbackOriginOptions.map((opt) => (
+                    <option key={opt.url} value={opt.url}>
+                      {opt.label} — {opt.url}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[10.5px] leading-relaxed text-slate-400">
+                  Select the same origin Mintlayer AIO was paired with (Custom HTTPS Tunnel vs Home Wi-Fi LAN) so Cold Decommission callback verification succeeds.
+                </p>
+              </div>
+            )}
             {unsignedHex && (
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">

@@ -50,7 +50,7 @@ export const BABBAGE_TESTNET_DATADIR_NOTE =
  * (forwarded by Electron main for packaged builds) before reading `package.json` or fallback.
  */
 export function readPoolOpsPackageVersion(): string {
-  const fallback = '1.6.1';
+  const fallback = '1.6.2';
   const envVer = (process.env.ML_POOLOPS_APP_VERSION || '').trim().replace(/^v/i, '');
   if (/^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?$/.test(envVer)) {
     return envVer;
@@ -221,8 +221,24 @@ export function sanitizeAllowedGitHubReleaseUrl(
   if (!rawUrl || typeof rawUrl !== 'string') return fallback;
   try {
     const trimmed = rawUrl.trim();
+    const rawBeforeQuery = trimmed.split(/[?#]/, 1)[0];
+    if (
+      !trimmed ||
+      /[\s\u0000-\u001F\u007F\\]/.test(trimmed) ||
+      rawBeforeQuery.includes('..') ||
+      /%2e|%5c|%25/i.test(rawBeforeQuery)
+    ) {
+      return fallback;
+    }
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.username ||
+      parsed.password ||
+      parsed.port !== '' ||
+      parsed.search !== '' ||
+      parsed.hash !== ''
+    ) {
       return fallback;
     }
     if (parsed.hostname.toLowerCase() !== 'github.com') {
@@ -241,10 +257,25 @@ export function sanitizeAllowedGitHubReleaseUrl(
     ) {
       return fallback;
     }
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
     const expectedPrefix = `/${repoSlug.toLowerCase()}/releases`;
-    const lowerPath = parsed.pathname.toLowerCase();
-    if (lowerPath === expectedPrefix || lowerPath.startsWith(`${expectedPrefix}/`)) {
-      return `https://github.com${parsed.pathname}`;
+    const lowerPath = cleanPath.toLowerCase();
+    if (lowerPath === expectedPrefix) {
+      return fallback;
+    }
+    if (lowerPath === `${expectedPrefix}/latest`) {
+      return `https://github.com${cleanPath}`;
+    }
+    const tagPrefix = `${expectedPrefix}/tag/`;
+    if (lowerPath.startsWith(tagPrefix)) {
+      const tagSegment = cleanPath.slice(tagPrefix.length);
+      if (
+        /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(tagSegment) &&
+        !tagSegment.includes('..') &&
+        !tagSegment.includes('/')
+      ) {
+        return `https://github.com${cleanPath}`;
+      }
     }
   } catch {
     // Reject malformed URL cleanly
@@ -263,8 +294,22 @@ export function isAllowedGitHubAssetDownloadUrl(
   if (!rawUrl || typeof rawUrl !== 'string') return false;
   try {
     const trimmed = rawUrl.trim();
+    const rawBeforeQuery = trimmed.split(/[?#]/, 1)[0];
+    if (
+      !trimmed ||
+      /[\s\u0000-\u001F\u007F\\]/.test(trimmed) ||
+      rawBeforeQuery.includes('..') ||
+      /%2e|%5c|%25/i.test(rawBeforeQuery)
+    ) {
+      return false;
+    }
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.username ||
+      parsed.password ||
+      parsed.port !== ''
+    ) {
       return false;
     }
     let decodedPath = parsed.pathname;
@@ -273,11 +318,7 @@ export function isAllowedGitHubAssetDownloadUrl(
     } catch {
       return false;
     }
-    if (
-      trimmed.includes('..') ||
-      parsed.pathname.includes('..') ||
-      decodedPath.includes('..')
-    ) {
+    if (parsed.pathname.includes('..') || decodedPath.includes('..')) {
       return false;
     }
     const host = parsed.hostname.toLowerCase();
@@ -326,9 +367,10 @@ export function buildPowerShellGetFileHashCommand(
   assetFileName: string | null | undefined
 ): string | null {
   if (!assetFileName || typeof assetFileName !== 'string') return null;
-  const base = assetFileName.trim().split(/[\\/]/).pop() || '';
-  if (!/^[A-Za-z0-9._-]{3,128}$/.test(base)) return null;
-  return `Get-FileHash .\\${base} -Algorithm SHA256`;
+  const trimmed = assetFileName.trim();
+  if (!trimmed || /[\\/]/.test(trimmed) || trimmed.includes('..')) return null;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$/.test(trimmed)) return null;
+  return `Get-FileHash .\\${trimmed} -Algorithm SHA256`;
 }
 
 /**
@@ -361,32 +403,55 @@ export function selectWindowsReleaseZipAsset<T extends { name?: string }>(
 }
 
 /**
- * Parses an expected 64-hex SHA-256 digest for `targetFileName` from EITHER a `SHA256SUMS`
- * file OR a GitHub Release body (including Mintlayer Core v1.5.0's two-space format:
- * `<64-hex>  Mintlayer_Node_win_1.5.0.zip`, `*filename`, or backtick-wrapped lines).
+ * Extracts all unique lowercase 64-hex SHA-256 digests associated with `targetFileName`
+ * from EITHER a `SHA256SUMS` file OR a GitHub Release body.
  */
-export function parseExpectedSha256FromReleaseText(
+export function parseExpectedSha256MatchesFromReleaseText(
   text: string | null | undefined,
   targetFileName: string
-): string | null {
-  if (!text || !targetFileName) return null;
+): string[] {
+  if (!text || !targetFileName) return [];
   const targetBase = targetFileName.trim().split(/[\\/]/).pop()?.toLowerCase() || '';
-  if (!targetBase) return null;
+  if (!targetBase) return [];
+  const matches = new Set<string>();
   for (const rawLine of text.split(/\r?\n/)) {
     const cleaned = rawLine
       .trim()
       .replace(/^[-*•>\s`]+/, '')
       .replace(/[`]+$/g, '')
       .trim();
-    const match = /^([a-f0-9]{64})\s+\*?([^\s`|]+)$/i.exec(cleaned);
-    if (!match) continue;
-    const hash = match[1].toLowerCase();
-    const candidateBase = match[2].trim().split(/[\\/]/).pop()?.toLowerCase() || '';
-    if (candidateBase === targetBase) {
-      return hash;
+    const gnuMatch = /^([a-f0-9]{64})\s+\*?([^\s`|]+)$/i.exec(cleaned);
+    if (gnuMatch) {
+      const hash = gnuMatch[1].toLowerCase();
+      const candidateBase = gnuMatch[2].trim().split(/[\\/]/).pop()?.toLowerCase() || '';
+      if (candidateBase === targetBase) {
+        matches.add(hash);
+      }
+      continue;
+    }
+    const bsdMatch = /^SHA256\s*\(([^)\s`|]+)\)\s*=\s*([a-f0-9]{64})$/i.exec(cleaned);
+    if (bsdMatch) {
+      const candidateBase = bsdMatch[1].trim().split(/[\\/]/).pop()?.toLowerCase() || '';
+      if (candidateBase === targetBase) {
+        matches.add(bsdMatch[2].toLowerCase());
+      }
     }
   }
-  return null;
+  return Array.from(matches);
+}
+
+/**
+ * Parses an expected 64-hex SHA-256 digest for `targetFileName` from EITHER a `SHA256SUMS`
+ * file OR a GitHub Release body (including Mintlayer Core v1.5.0's two-space format:
+ * `<64-hex>  Mintlayer_Node_win_1.5.0.zip`, `*filename`, or backtick-wrapped lines).
+ * Fails closed (`null`) if conflicting hashes appear for the same target filename.
+ */
+export function parseExpectedSha256FromReleaseText(
+  text: string | null | undefined,
+  targetFileName: string
+): string | null {
+  const matches = parseExpectedSha256MatchesFromReleaseText(text, targetFileName);
+  return matches.length === 1 ? matches[0] : null;
 }
 
 /**
@@ -409,7 +474,11 @@ export function resolveExpectedAssetSha256(opts: {
   assetName: string;
   assetDigest?: string | null;
 }): { sha256: string | null; mismatch: boolean; source: 'body_and_digest' | 'body' | 'digest' | 'none' } {
-  const bodySha = parseExpectedSha256FromReleaseText(opts.releaseBody, opts.assetName);
+  const bodyMatches = parseExpectedSha256MatchesFromReleaseText(opts.releaseBody, opts.assetName);
+  if (bodyMatches.length > 1) {
+    return { sha256: null, mismatch: true, source: 'none' };
+  }
+  const bodySha = bodyMatches.length === 1 ? bodyMatches[0] : null;
   const digestSha = parseGitHubAssetSha256Digest(opts.assetDigest);
   if (bodySha && digestSha) {
     if (bodySha !== digestSha) {

@@ -1919,6 +1919,7 @@ export function isAllowedExternalUrl(rawUrl: string): boolean {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:') return false;
     if (parsed.username || parsed.password) return false;
+    if (parsed.port !== '') return false;
     return ALLOWED_EXTERNAL_HOSTS.has(parsed.hostname.toLowerCase());
   } catch {
     return false;

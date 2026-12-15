@@ -517,6 +517,37 @@ export interface CoreReleaseStatus {
   v150UpgradeReadiness?: CoreV150UpgradeReadiness;
 }
 
+export type AppReleaseChecksumSource =
+  | 'sha256sums_and_digest'
+  | 'sha256sums'
+  | 'body_and_digest'
+  | 'body'
+  | 'digest'
+  | 'mismatch_rejected'
+  | 'none';
+
+export interface AppReleaseStatus {
+  installedVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  dismissedVersion: string | null;
+  status: 'up_to_date' | 'checking' | 'update_available';
+  releaseName: string | null;
+  releaseUrl: string;
+  releasePublishedAt: string | null;
+  releaseSummary: string;
+  installerAssetName: string | null;
+  checksumAssetName: string | null;
+  checksumAssetUrl: string | null;
+  expectedInstallerSha256: string | null;
+  checksumSource: AppReleaseChecksumSource;
+  checksumMismatchDetected: boolean;
+  verifyHashCommand: string | null;
+  lastCheckedAt: string | null;
+  nextScheduledCheckAt: string;
+  source: 'github_live' | 'official_cache';
+}
+
 export interface ConfigSyncState {
   overallState: 'synced' | 'attention' | 'updating' | 'offline';
   lastAutoDiscoveryAt: string;
@@ -537,6 +568,7 @@ export interface ConfigSyncState {
     registry: IndexerEndpointCandidate[];
   };
   coreUpdater: CoreReleaseStatus;
+  appUpdater: AppReleaseStatus;
 }
 
 export type StartupPhaseId =

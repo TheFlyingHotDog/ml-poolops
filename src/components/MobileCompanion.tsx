@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  Globe,
   KeyRound,
   QrCode,
   RefreshCw,
@@ -22,6 +23,8 @@ interface MobileCompanionProps {
 
 export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) {
   const [companionBaseUrl, setCompanionBaseUrl] = useState('');
+  const [tunnelUrlInput, setTunnelUrlInput] = useState('');
+  const [tunnelError, setTunnelError] = useState<string | null>(null);
   const [pairing, setPairing] = useState<CompanionPairingInfo | null>(null);
   const [fallbackQrUrl, setFallbackQrUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -32,7 +35,16 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
 
   const isCleartextHttpUrl = (raw: string): boolean => /^http:\/\//i.test(raw.trim());
 
-  const loadPairing = async (baseOverride?: string, refreshNetworkProfile = false) => {
+  const applyPairingSnapshot = (info: CompanionPairingInfo) => {
+    setNowMs(Date.now());
+    setPairing(info);
+  };
+
+  const loadPairing = async (
+    baseOverride?: string,
+    refreshNetworkProfile = false,
+    syncTunnelInput = false
+  ) => {
     setBusy(true);
     try {
       const rawTarget = (baseOverride ?? companionBaseUrl).trim();
@@ -42,14 +54,65 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
         api.getCompanionPairing(targetUrl || undefined),
         refreshNetworkProfile ? api.runHostExposureAudit().catch(() => null) : Promise.resolve(null),
       ]);
-      setPairing(info);
+      applyPairingSnapshot(info);
+      if (syncTunnelInput) {
+        setTunnelUrlInput(info.customTunnelUrl || '');
+      }
       if (auditRes?.state && onStateChange) {
         onStateChange(auditRes.state);
       }
-      if (
-        info.defaultBaseUrl &&
-        (!targetUrl || (isCleartextHttpUrl(companionBaseUrl) && /^https:\/\//i.test(info.defaultBaseUrl)))
-      ) {
+      if (baseOverride !== undefined && info.defaultBaseUrl) {
+        const trimmedOverride = baseOverride.trim();
+        const parsedOverride = (() => {
+          try {
+            return new URL(trimmedOverride);
+          } catch {
+            return null;
+          }
+        })();
+        const canonicalizeOrigin = (raw: string): string => {
+          const clean = raw.trim().replace(/\/+$/, '');
+          try {
+            return new URL(clean).origin.toLowerCase();
+          } catch {
+            return clean.toLowerCase();
+          }
+        };
+        const normalizedOverride = canonicalizeOrigin(trimmedOverride);
+        const normalizedReturned = canonicalizeOrigin(info.defaultBaseUrl);
+        const rawOverrideAuthority = /^https?:\/\/([^/?#]+)/i.exec(trimmedOverride)?.[1] || '';
+        const hasMalformedAuthority =
+          !rawOverrideAuthority ||
+          rawOverrideAuthority.endsWith(':') ||
+          /:0\d*$/.test(rawOverrideAuthority);
+        setCompanionBaseUrl(info.defaultBaseUrl);
+        if (trimmedOverride && normalizedOverride !== normalizedReturned) {
+          if (
+            !parsedOverride ||
+            (parsedOverride.protocol !== 'https:' && parsedOverride.protocol !== 'http:') ||
+            Boolean(parsedOverride.username) ||
+            Boolean(parsedOverride.password) ||
+            hasMalformedAuthority
+          ) {
+            setMsg({
+              type: 'err',
+              text: 'Invalid URL syntax. Enter a valid https:// LAN/mesh address or your saved Custom HTTPS Tunnel origin.',
+            });
+          } else if (parsedOverride.protocol === 'http:') {
+            setMsg({
+              type: 'err',
+              text: 'Cleartext http:// URLs are blocked by Mintlayer AIO. Use an https:// LAN/mesh address or a saved Custom HTTPS Tunnel origin.',
+            });
+          } else {
+            setMsg({
+              type: 'err',
+              text: 'Unconfigured public hostnames are blocked from QR injection. Save your tunnel origin in the Remote HTTPS Tunnel section below first.',
+            });
+          }
+        } else if (trimmedOverride) {
+          setMsg(null);
+        }
+      } else if (info.defaultBaseUrl) {
         setCompanionBaseUrl(info.defaultBaseUrl);
       }
     } catch (err) {
@@ -63,7 +126,7 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
   };
 
   useEffect(() => {
-    void loadPairing();
+    void loadPairing(undefined, false, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -133,7 +196,7 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
         api.setCompanionNetworkAccess(nextVal, sanitizedOverride),
         nextVal ? api.runHostExposureAudit().catch(() => null) : Promise.resolve(null),
       ]);
-      setPairing(info);
+      applyPairingSnapshot(info);
       if (auditRes?.state && onStateChange) {
         onStateChange(auditRes.state);
       }
@@ -153,7 +216,9 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
           type: 'ok',
           text: nextVal
             ? `Mobile Companion is live on HTTPS port ${info.listenPort}. Scan the QR code or enter the 6-digit code in Mintlayer AIO.`
-            : 'Mobile Companion listener stopped. Desktop HUD & wallet controls remain strictly on 127.0.0.1.',
+            : info.customTunnelUrl
+              ? `Mobile Companion LAN listener stopped. Your Custom HTTPS Tunnel (${info.customTunnelUrl}) remains active on loopback /api/poolops/v1/*; desktop HUD & wallet controls remain locked to 127.0.0.1.`
+              : 'Mobile Companion listener stopped. Desktop HUD & wallet controls remain strictly on 127.0.0.1.',
         });
       }
     } catch (err) {
@@ -174,8 +239,8 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
         ? undefined
         : companionBaseUrl.trim() || undefined;
       const info = await api.generateCompanionPairCode(override);
-      setPairing(info);
-      if (info.defaultBaseUrl && isCleartextHttpUrl(companionBaseUrl)) {
+      applyPairingSnapshot(info);
+      if (info.defaultBaseUrl) {
         setCompanionBaseUrl(info.defaultBaseUrl);
       }
     } catch (err) {
@@ -193,7 +258,10 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
     setMsg(null);
     try {
       const info = await api.rotateCompanionToken(companionBaseUrl.trim() || undefined);
-      setPairing(info);
+      applyPairingSnapshot(info);
+      if (info.defaultBaseUrl) {
+        setCompanionBaseUrl(info.defaultBaseUrl);
+      }
       setMsg({
         type: 'ok',
         text: 'Rotated read-only Companion token. All previously paired mobile tokens were invalidated.',
@@ -213,7 +281,10 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
     setMsg(null);
     try {
       const info = await api.revokeCompanionToken(companionBaseUrl.trim() || undefined);
-      setPairing(info);
+      applyPairingSnapshot(info);
+      if (info.defaultBaseUrl) {
+        setCompanionBaseUrl(info.defaultBaseUrl);
+      }
       setMsg({
         type: 'ok',
         text: 'Revoked Mobile Companion access token immediately.',
@@ -233,7 +304,10 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
     setMsg(null);
     try {
       const info = await api.regenerateCompanionTls(companionBaseUrl.trim() || undefined);
-      setPairing(info);
+      applyPairingSnapshot(info);
+      if (info.defaultBaseUrl) {
+        setCompanionBaseUrl(info.defaultBaseUrl);
+      }
       setMsg({
         type: 'ok',
         text: 'Refreshed Companion TLS certificate with current LAN IP SANs. Re-scan the QR code in Mintlayer AIO to update the certificate pin.',
@@ -248,6 +322,59 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
     }
   };
 
+  const handleSaveTunnelUrl = async () => {
+    const trimmed = tunnelUrlInput.trim();
+    if (!trimmed) {
+      setTunnelError('Enter an https:// tunnel origin (e.g. https://poolops.yourdomain.com) or click Disable.');
+      return;
+    }
+    setBusy(true);
+    setTunnelError(null);
+    setMsg(null);
+    try {
+      const info = await api.setCompanionTunnelUrl(trimmed);
+      applyPairingSnapshot(info);
+      setTunnelUrlInput(info.customTunnelUrl || '');
+      if (info.defaultBaseUrl) {
+        setCompanionBaseUrl(info.defaultBaseUrl);
+      }
+      const hasPairedDevices = (info.pairedDeviceCount ?? pairedCount) > 0;
+      setMsg({
+        type: 'ok',
+        text: hasPairedDevices
+          ? `Saved Custom HTTPS Tunnel (${info.customTunnelUrl}). Re-pair your existing Mintlayer AIO device(s) using the updated QR code so Cold Decommission callback origins match the tunnel origin.`
+          : `Saved Custom HTTPS Tunnel (${info.customTunnelUrl}). Scan the updated QR code in Mintlayer AIO to connect remotely over CA-signed HTTPS.`,
+      });
+    } catch (err) {
+      setTunnelError(err instanceof Error ? err.message : 'Unable to save Custom HTTPS Tunnel URL.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleClearTunnelUrl = async () => {
+    setBusy(true);
+    setTunnelError(null);
+    setMsg(null);
+    try {
+      const info = await api.setCompanionTunnelUrl('');
+      applyPairingSnapshot(info);
+      setTunnelUrlInput('');
+      setCompanionBaseUrl(info.defaultBaseUrl || '');
+      const hasPairedDevices = (info.pairedDeviceCount ?? pairedCount) > 0;
+      setMsg({
+        type: 'ok',
+        text: hasPairedDevices
+          ? 'Disabled Custom HTTPS Tunnel. Re-pair your existing Mintlayer AIO device(s) over Home Wi-Fi / LAN so Cold Decommission callback origins match your local LAN address.'
+          : 'Disabled Custom HTTPS Tunnel. Companion access is back to local LAN / mesh addresses only.',
+      });
+    } catch (err) {
+      setTunnelError(err instanceof Error ? err.message : 'Unable to disable Custom HTTPS Tunnel.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const remainingSec = pairing?.pairCodeExpiresAtMs
     ? Math.max(0, Math.ceil((pairing.pairCodeExpiresAtMs - nowMs) / 1000))
     : 0;
@@ -255,13 +382,22 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
     pairing?.pairCode && remainingSec > 0
       ? `${pairing.pairCode.slice(0, 3)} ${pairing.pairCode.slice(3)}`
       : null;
+  const isUsingCustomTunnel =
+    Boolean(pairing?.customTunnelUrl) &&
+    pairing?.defaultBaseUrl?.trim() === pairing?.customTunnelUrl?.trim();
   const hasLiveHttpsQr =
-    Boolean(pairing?.listenerRunning) &&
+    (Boolean(pairing?.listenerRunning) || isUsingCustomTunnel) &&
     remainingSec > 0 &&
     Boolean(pairing?.pairingUri) &&
     !isCleartextHttpUrl(pairing?.defaultBaseUrl || '');
   const qrImageSrc = hasLiveHttpsQr ? pairing?.pairingQrDataUrl || fallbackQrUrl : null;
   const pairedCount = pairing?.pairedDeviceCount ?? 0;
+  const mainLoopbackPort = pairing?.mainListenPort ?? 3000;
+  const defaultDedicatedPort = mainLoopbackPort === 3000 ? 3001 : mainLoopbackPort + 1;
+  const activeCompanionPort = pairing?.listenerRunning ? pairing.listenPort : defaultDedicatedPort;
+  const cloudflaredExampleCmd = `cloudflared tunnel --url https://127.0.0.1:${activeCompanionPort} --no-tls-verify`;
+  const caddyExampleSnippet = `poolops.yourdomain.com {\n  reverse_proxy https://127.0.0.1:${activeCompanionPort} {\n    transport http {\n      tls_insecure_skip_verify\n    }\n  }\n}`;
+  const nginxExampleSnippet = `location /api/poolops/v1/ {\n  proxy_pass https://127.0.0.1:${activeCompanionPort};\n  proxy_set_header Host $http_host;\n  proxy_set_header Connection "";\n  proxy_http_version 1.1;\n  proxy_buffering off;\n  proxy_read_timeout 3600s;\n}`;
   const hostNetworkProfile =
     state.hostExposureAudit?.activeNetworkProfile ??
     state.safeguards.hostExposure?.activeNetworkProfile ??
@@ -289,6 +425,12 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
             {pairing?.lanDiscoveryActive && (
               <span className="rounded-full border border-sky-500/40 bg-sky-500/15 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-sky-300">
                 WI-FI AUTO-DISCOVERY ON
+              </span>
+            )}
+            {pairing?.customTunnelUrl && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-violet-500/40 bg-violet-500/15 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-violet-200">
+                <Globe className="h-3 w-3" />
+                <span>HTTPS TUNNEL ACTIVE</span>
               </span>
             )}
           </div>
@@ -324,7 +466,7 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
           <button
             type="button"
             disabled={busy}
-            onClick={() => void loadPairing(undefined, true)}
+            onClick={() => void loadPairing(undefined, true, true)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#111827] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-45"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
@@ -447,9 +589,9 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
             <div className="flex h-52 w-52 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-700 p-4 text-center text-xs text-slate-400">
               <QrCode className="h-8 w-8 text-slate-500" />
               <span>
-                {!pairing?.listenerRunning ? (
+                {!pairing?.listenerRunning && !isUsingCustomTunnel ? (
                   <>
-                    Enable <strong>Mobile Companion</strong> above to generate an HTTPS pairing QR code.
+                    Enable <strong>Mobile Companion</strong> above (or configure a Remote HTTPS Tunnel below) to generate an HTTPS pairing QR code.
                   </>
                 ) : (
                   <>
@@ -465,6 +607,11 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
           <div className="mt-0.5 text-center text-[11px] text-slate-400">
             Open Mintlayer AIO → Stake tab → Pair PoolOps Node → Scan QR
           </div>
+          {hasLiveHttpsQr && pairing?.usesCaSignedTls && (
+            <div className="mt-2 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-0.5 text-center font-mono text-[10px] font-medium text-emerald-300">
+              CA-Signed HTTPS · No Self-Signed Pin Required
+            </div>
+          )}
         </div>
 
         {/* Option 2: 6-Digit Code + Network URL Selector */}
@@ -549,7 +696,7 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
                 type="text"
                 value={companionBaseUrl}
                 onChange={(e) => setCompanionBaseUrl(e.target.value)}
-                placeholder="https://192.168.x.y:3001 or private tunnel address"
+                placeholder={`https://192.168.x.y:${activeCompanionPort} or private tunnel address`}
                 className="min-w-[220px] flex-1 rounded-lg border border-slate-700 bg-[#111827] px-3 py-2 font-mono text-xs text-white focus:border-sky-500 focus:outline-none"
               />
               <button
@@ -600,14 +747,14 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
                       type="button"
                       disabled={busy}
                       onClick={() => void handleRegenerateTlsCert()}
-                      className="rounded border border-slate-600 bg-slate-800/80 px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-45"
+                      className="inline-flex min-h-[26px] items-center rounded border border-slate-600 bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-45"
                     >
                       Refresh TLS Cert
                     </button>
                     <button
                       type="button"
                       onClick={() => void copyText('cert-fp', pairing.certFingerprintSha256 || '', false)}
-                      className="rounded border border-sky-500/40 bg-sky-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25"
+                      className="inline-flex min-h-[26px] items-center rounded border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25"
                     >
                       {copiedKey === 'cert-fp' ? 'TLS Pin Copied!' : 'Copy TLS Pin'}
                     </button>
@@ -616,6 +763,11 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
                 <div className="mt-1 break-all font-mono text-[11px] text-slate-200 select-all">
                   {pairing.certFingerprintSha256}
                 </div>
+                {pairing.usesCaSignedTls && (
+                  <p className="mt-1.5 text-[11px] text-slate-400">
+                    Not required for your active CA-signed HTTPS Tunnel (Mintlayer AIO verifies your tunnel&apos;s public certificate via Android system trust roots). Use this pin only for direct Home Wi-Fi / LAN pairing.
+                  </p>
+                )}
               </div>
             )}
 
@@ -625,6 +777,197 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
             </p>
           </div>
         </div>
+      </section>
+
+      {/* Optional Remote Access: Custom HTTPS Tunnel / Reverse Proxy (Works Alongside Any Phone VPN) */}
+      <section className="space-y-4 rounded-xl border border-slate-800 bg-[#111827] p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Globe className="h-4 w-4 text-violet-300" />
+              <h2 className="font-display text-sm font-semibold text-white">
+                Remote Access via Custom HTTPS Tunnel (Optional)
+              </h2>
+              {pairing?.customTunnelUrl ? (
+                <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                  ACTIVE
+                </span>
+              ) : (
+                <span className="rounded-full border border-slate-700 bg-slate-800 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-400">
+                  OFF (LAN / MESH ONLY)
+                </span>
+              )}
+            </div>
+            <p className="mt-1 text-xs leading-relaxed text-slate-400">
+              Monitor your staking node from Mintlayer AIO away from home — even while any commercial VPN stays active on your phone. Point a standard CA-signed HTTPS tunnel or reverse proxy (Cloudflare Tunnel, Caddy, Nginx, Tailscale Serve, etc.) to your local loopback Companion port, then save its{' '}
+              <span className="font-mono text-slate-200">https://</span> URL below.
+            </p>
+          </div>
+          <span className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-950/25 px-2.5 py-1 font-mono text-[11px] text-emerald-300">
+            <ShieldCheck className="h-3.5 w-3.5" />
+            <span>Zero public ports · Read-only /api/poolops/v1/* only</span>
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="url"
+            value={tunnelUrlInput}
+            onChange={(e) => {
+              setTunnelUrlInput(e.target.value);
+              if (tunnelError) setTunnelError(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !busy) {
+                e.preventDefault();
+                void handleSaveTunnelUrl();
+              }
+            }}
+            placeholder="https://poolops.yourdomain.com"
+            aria-label="Custom HTTPS Tunnel URL"
+            className="min-w-[260px] flex-1 rounded-lg border border-slate-700 bg-[#0b1120] px-3 py-2 font-mono text-xs text-white focus:border-violet-400 focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleSaveTunnelUrl()}
+            className="rounded-lg bg-violet-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-45"
+          >
+            Save Tunnel URL
+          </button>
+          {pairing?.customTunnelUrl && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleClearTunnelUrl()}
+              className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/25 disabled:opacity-45"
+            >
+              Disable
+            </button>
+          )}
+        </div>
+
+        {tunnelError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-500/45 bg-rose-950/35 px-3 py-2 text-xs text-rose-200"
+          >
+            {tunnelError}
+          </div>
+        )}
+
+        {pairedCount > 0 && (
+          <div
+            role="status"
+            className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-xs text-amber-100"
+          >
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+            <span>
+              <strong className="text-white">Re-pairing required when switching transport:</strong>{' '}
+              You currently have {pairedCount} paired Mintlayer AIO{' '}
+              {pairedCount === 1 ? 'device' : 'devices'}. Switching between Home Wi-Fi / LAN and a
+              Custom HTTPS Tunnel requires re-pairing Mintlayer AIO with the updated QR code so Cold
+              Decommission callback origins match.
+            </span>
+          </div>
+        )}
+
+        {pairing?.customTunnelUrl && !pairing?.listenerRunning && (
+          <div className="rounded-lg border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-xs text-amber-200">
+            <strong>Tip:</strong> Dedicated Companion HTTPS port {activeCompanionPort} is currently
+            OFF. We strongly recommend forwarding your tunnel to{' '}
+            <span className="font-mono text-white">https://127.0.0.1:{activeCompanionPort}</span>{' '}
+            (Companion-only port) by clicking <strong>Enable Mobile Companion</strong> above. If your
+            tunnel forwards to{' '}
+            <span className="font-mono text-white">http://127.0.0.1:{mainLoopbackPort}</span>, it
+            only works on <span className="font-mono text-white">/api/poolops/v1/*</span> (desktop
+            HUD routes block all reverse-proxied requests with HTTP 403).
+          </div>
+        )}
+
+        <details className="rounded-lg border border-slate-800 bg-[#0b1120] px-3.5 py-2.5 text-xs text-slate-300">
+          <summary className="cursor-pointer select-none font-semibold text-sky-300 hover:text-sky-200">
+            Quick Setup Examples (Cloudflare Tunnel · Caddy · Nginx)
+          </summary>
+          <div className="mt-3 space-y-3 text-[11px] leading-relaxed text-slate-300">
+            <p className="text-slate-400">
+              Always point your tunnel to dedicated Companion port{' '}
+              <span className="font-mono text-emerald-300">
+                https://127.0.0.1:{activeCompanionPort}
+              </span>{' '}
+              (not <span className="font-mono">localhost</span>, to avoid Windows IPv6 lookup
+              delays) and keep your Bearer token private. Reverse proxies — especially proxies
+              running on a separate LAN router, NAS, or Raspberry Pi —{' '}
+              <strong className="text-slate-200">
+                must preserve the original public <span className="font-mono">Host</span> header (
+                <span className="font-mono">Host $http_host</span>)
+              </strong>{' '}
+              so Mintlayer AIO verifies your proxy&apos;s CA certificate cleanly. Never disable token
+              auth or expose Mintlayer daemon ports (3030/3034).
+            </p>
+
+            <div className="space-y-1.5 rounded-lg border border-slate-800 bg-[#111827] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-white">
+                  1. Cloudflare Tunnel (Free, No Open Router Ports)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void copyText('cf-cmd', cloudflaredExampleCmd, false)}
+                  className="inline-flex min-h-[26px] items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[10px] font-semibold text-slate-200 hover:border-sky-500/50"
+                >
+                  {copiedKey === 'cf-cmd' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                  <span>{copiedKey === 'cf-cmd' ? 'Copied' : 'Copy Command'}</span>
+                </button>
+              </div>
+              <pre className="overflow-x-auto rounded bg-[#050b17] p-2 font-mono text-[11px] text-sky-200">
+                {cloudflaredExampleCmd}
+              </pre>
+              <p className="text-slate-400">
+                For a permanent URL, create a free Named Tunnel in Cloudflare Zero Trust Dashboard pointing your public hostname to{' '}
+                <span className="font-mono text-slate-200">https://127.0.0.1:{activeCompanionPort}</span>{' '}
+                (recommended) with{' '}
+                <strong className="text-slate-200">No TLS Verify</strong> enabled (loopback hop only), or to{' '}
+                <span className="font-mono text-slate-200">http://127.0.0.1:{mainLoopbackPort}</span>{' '}
+                with <span className="font-mono text-slate-200">Host</span> header preserved.
+              </p>
+            </div>
+
+            <div className="space-y-1.5 rounded-lg border border-slate-800 bg-[#111827] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-white">2. Caddy Reverse Proxy (Automatic Let&apos;s Encrypt)</span>
+                <button
+                  type="button"
+                  onClick={() => void copyText('caddy-cmd', caddyExampleSnippet, false)}
+                  className="inline-flex min-h-[26px] items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[10px] font-semibold text-slate-200 hover:border-sky-500/50"
+                >
+                  {copiedKey === 'caddy-cmd' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                  <span>{copiedKey === 'caddy-cmd' ? 'Copied' : 'Copy Caddyfile'}</span>
+                </button>
+              </div>
+              <pre className="overflow-x-auto rounded bg-[#050b17] p-2 font-mono text-[11px] text-sky-200">
+                {caddyExampleSnippet}
+              </pre>
+            </div>
+
+            <div className="space-y-1.5 rounded-lg border border-slate-800 bg-[#111827] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-white">3. Nginx Reverse Proxy (Preserve Host &amp; Live SSE)</span>
+                <button
+                  type="button"
+                  onClick={() => void copyText('nginx-cmd', nginxExampleSnippet, false)}
+                  className="inline-flex min-h-[26px] items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[10px] font-semibold text-slate-200 hover:border-sky-500/50"
+                >
+                  {copiedKey === 'nginx-cmd' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                  <span>{copiedKey === 'nginx-cmd' ? 'Copied' : 'Copy Nginx'}</span>
+                </button>
+              </div>
+              <pre className="overflow-x-auto rounded bg-[#050b17] p-2 font-mono text-[11px] text-sky-200">
+                {nginxExampleSnippet}
+              </pre>
+            </div>
+          </div>
+        </details>
       </section>
     </div>
   );

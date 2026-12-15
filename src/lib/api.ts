@@ -42,7 +42,10 @@ export interface CompanionPairingInfo {
   token: string | null;
   certFingerprintSha256?: string;
   defaultBaseUrl: string;
+  customTunnelUrl?: string | null;
+  usesCaSignedTls?: boolean;
   listenPort: number;
+  mainListenPort?: number;
   bindHost: string;
   allowMobileLanAccess: boolean;
   listenerRunning: boolean;
@@ -50,7 +53,7 @@ export interface CompanionPairingInfo {
   listenerError: string | null;
   pairCode: string | null;
   pairCodeExpiresAtMs: number | null;
-  detectedBaseUrls: Array<{ label: string; url: string; kind: 'tailscale' | 'lan' | 'localhost' }>;
+  detectedBaseUrls: Array<{ label: string; url: string; kind: 'tunnel' | 'tailscale' | 'lan' | 'localhost' }>;
   pairingUri: string | null;
   legacyPairingUri: string | null;
   pairingQrDataUrl: string | null;
@@ -425,6 +428,12 @@ export const api = {
       body: JSON.stringify({ allowMobileLanAccess, baseUrl }),
     }),
 
+  setCompanionTunnelUrl: (customTunnelUrl: string | null) =>
+    requestJson<CompanionPairingInfo>('/api/companion/tunnel-url', {
+      method: 'POST',
+      body: JSON.stringify({ customTunnelUrl: customTunnelUrl ?? '' }),
+    }),
+
   updateAddresses: (mainWalletDepositAddress: string, coldDecommissionAddress: string) =>
     requestJson<OrchestratorState>('/api/vault/addresses', {
       method: 'POST',
@@ -451,6 +460,18 @@ export const api = {
 
   redetectConfigSync: () =>
     requestJson<OrchestratorState>('/api/config-sync/redetect', { method: 'POST' }),
+
+  checkAppUpdates: (clearDismissed = true) =>
+    requestJson<OrchestratorState>('/api/app-update/check', {
+      method: 'POST',
+      body: JSON.stringify({ clearDismissed }),
+    }),
+
+  dismissAppUpdateNotice: (version?: string) =>
+    requestJson<OrchestratorState>('/api/app-update/dismiss', {
+      method: 'POST',
+      body: JSON.stringify(version ? { version } : {}),
+    }),
 
   setWalletAuthMode: (authMode: WalletRpcAuthMode) =>
     requestJson<OrchestratorState>('/api/startup/auth-mode', {

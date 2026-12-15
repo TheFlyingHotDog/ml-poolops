@@ -4,13 +4,28 @@ import fs from 'fs';
 import net from 'net';
 import os from 'os';
 import path from 'path';
+import {
+  APP_UPDATE_CHECK_INTERVAL_MS,
+  extractAppReleaseSummary,
+  isAllowedChecksumAssetFilename,
+  isRemoteAppVersionNewer,
+  normalizeAppVersionTag,
+  parseStrictStableAppSemver,
+  sanitizeAppChecksumAssetUrl,
+  sanitizeAppExpectedSha256,
+  sanitizeAppReleaseUrl,
+  sanitizeReleaseAssetBasename,
+} from '../shared/appUpdateNotice.ts';
 import type {
+  AppReleaseChecksumSource,
   AuditLogEntry,
   ConfigSyncState,
   IndexerEndpointCandidate,
 } from '../shared/types.ts';
 import {
+  APP_GITHUB_LATEST_API_URL,
   APP_GITHUB_RELEASES_URL,
+  buildPowerShellGetFileHashCommand,
   compareCoreSemver,
   CORE_GITHUB_RELEASES_URL,
   evaluateCoreVersionCompatibility,
@@ -18,19 +33,24 @@ import {
   evaluateMainnetV150UpgradeReadiness,
   fetchWithRetry429,
   formatOfficialWindowsZipAssetName,
+  isAllowedGitHubAssetDownloadUrl,
   isCoreV150OrNewer,
   MAINNET_V150_UPGRADE_BLOCK_HEIGHT,
+  parseExpectedSha256MatchesFromReleaseText,
+  parseGitHubAssetSha256Digest,
   performExternalFetch,
+  readPoolOpsPackageVersion,
   RECOMMENDED_CORE_VERSION,
   resolveExpectedAssetSha256,
   sanitizeAllowedGitHubReleaseUrl,
+  selectPoolOpsReleaseAssets,
   selectWindowsReleaseZipAsset,
   SUPPORTED_CORE_RANGE_LABEL,
 } from './mintlayerRpc.ts';
 import { isPathInside, writeJsonAtomically } from './userDataStore.ts';
 
 /**
- * Autonomous Config, Endpoint & Mintlayer Core Update Engine
+ * Autonomous Config, Endpoint, Mintlayer Core & ML-PoolOps Release Monitor
  *
  * 1. Dynamic Local Config & Cookie Auto-Discovery (startup + every 60s)
  *    - Treats .env variables as initial fallback defaults only.
@@ -42,6 +62,10 @@ import { isPathInside, writeJsonAtomically } from './userDataStore.ts';
  * 3. Official Mintlayer Core Release Watcher & Safe Auto-Updater
  *    - Polls https://api.github.com/repos/mintlayer/mintlayer-core/releases/latest on startup & every 6h.
  *    - Classifies Routine (non-consensus) vs. Mandatory Hard-Fork updates and verifies SHA-256 checksums.
+ * 4. Read-Only ML-PoolOps Desktop App Update Notice Watcher
+ *    - Polls https://api.github.com/repos/TheFlyingHotDog/ml-poolops/releases/latest every 6h.
+ *    - Fetches allowlisted SHA256SUMS.txt (<= 64 KB) & cross-verifies against release body / asset digest.
+ *    - Never auto-downloads or auto-executes unsigned installers; only surfaces a dismissible notice.
  */
 
 const ALLOWED_INDEXER_HOSTS = new Set(['api-server.mintlayer.org']);
@@ -49,7 +73,75 @@ const OFFICIAL_GITHUB_RELEASE_URL =
   'https://api.github.com/repos/mintlayer/mintlayer-core/releases/latest';
 
 const DISCOVERY_INTERVAL_MS = 60_000; // 60 seconds
-const RELEASE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const RELEASE_CHECK_INTERVAL_MS = APP_UPDATE_CHECK_INTERVAL_MS; // 6 hours
+const MAX_APP_RELEASE_JSON_BYTES = 256 * 1024; // 256 KB cap for GitHub Releases JSON
+const MAX_APP_SHA256SUMS_BYTES = 64 * 1024; // 64 KB cap for SHA256SUMS.txt
+const MAX_APP_CHECKSUM_REDIRECT_HOPS = 3;
+const APP_RELEASE_FETCH_TIMEOUT_MS = 10_000;
+const APP_RELEASE_TIMER_SKEW_TOLERANCE_MS = 60_000;
+
+const VALID_APP_VERIFIED_CHECKSUM_SOURCES = new Set<AppReleaseChecksumSource>([
+  'sha256sums_and_digest',
+  'sha256sums',
+  'body_and_digest',
+  'body',
+  'digest',
+]);
+
+async function readBoundedResponseUtf8(
+  res: Response,
+  maxBytes: number,
+  signal?: AbortSignal
+): Promise<string | null> {
+  const clHeader = res.headers.get('content-length');
+  if (clHeader !== null) {
+    const parsedLen = Number.parseInt(clHeader, 10);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // ignore
+      }
+      return null;
+    }
+  }
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          await reader.cancel().catch(() => undefined);
+          return null;
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          return null;
+        }
+        chunks.push(value);
+      }
+    } catch {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    if (total === 0) return '';
+    return Buffer.concat(chunks, total).toString('utf8');
+  }
+
+  try {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > maxBytes) return null;
+    return buf.toString('utf8');
+  } catch {
+    return null;
+  }
+}
 
 type LogCallback = (
   category: AuditLogEntry['category'],
@@ -558,6 +650,7 @@ export class ConfigUpdateEngine {
   private readonly configStorePath: string;
   private discoveryTimer: ReturnType<typeof setInterval> | null = null;
   private releaseTimer: ReturnType<typeof setInterval> | null = null;
+  private appReleaseTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
   private installedVersionVerifiedFromDisk = false;
   private readonly defaultNodePort: number;
@@ -566,6 +659,11 @@ export class ConfigUpdateEngine {
   private baselineWalletPort: number;
   private externalBlockHeightHint: number | null = null;
   private liveModeChecker: (() => boolean) | null = null;
+  private lastNotifiedAppReleaseTag: string | null = null;
+  private appReleaseCheckInFlight: Promise<void> | null = null;
+  private appReleaseCheckInFlightHasCustomFetch = false;
+  private appReleaseCheckAbort: AbortController | null = null;
+  private appReleaseCheckSeq = 0;
 
   constructor(log: LogCallback, onSync: StateSyncCallback, userDataDir?: string) {
     this.log = log;
@@ -721,6 +819,30 @@ export class ConfigUpdateEngine {
           currentBlockHeight: null,
         }),
       },
+      appUpdater: (() => {
+        const installedAppVersion = normalizeAppVersionTag(readPoolOpsPackageVersion()) || 'v1.6.2';
+        return {
+          installedVersion: installedAppVersion,
+          latestVersion: installedAppVersion,
+          updateAvailable: false,
+          dismissedVersion: null,
+          status: 'up_to_date' as const,
+          releaseName: null,
+          releaseUrl: APP_GITHUB_RELEASES_URL,
+          releasePublishedAt: null,
+          releaseSummary: `ML-PoolOps ${installedAppVersion} (unsigned community build). Checks TheFlyingHotDog/ml-poolops GitHub Releases every 6 hours; never auto-downloads or executes unsigned installers.`,
+          installerAssetName: null,
+          checksumAssetName: null,
+          checksumAssetUrl: null,
+          expectedInstallerSha256: null,
+          checksumSource: 'none' as const,
+          checksumMismatchDetected: false,
+          verifyHashCommand: null,
+          lastCheckedAt: null,
+          nextScheduledCheckAt: nextCheckIso,
+          source: 'official_cache' as const,
+        };
+      })(),
     };
 
     this.loadPersistedNonSecretConfig();
@@ -755,6 +877,22 @@ export class ConfigUpdateEngine {
         autoUpdateEnabled?: boolean;
         installedVersion?: string;
         installedVersionVerifiedFromDisk?: boolean;
+        appUpdater?: {
+          dismissedVersion?: string | null;
+          lastCheckedAt?: string | null;
+          cachedLatestVersion?: string | null;
+          cachedReleaseName?: string | null;
+          cachedReleaseUrl?: string | null;
+          cachedReleasePublishedAt?: string | null;
+          cachedReleaseSummary?: string | null;
+          cachedInstallerAssetName?: string | null;
+          cachedChecksumAssetName?: string | null;
+          cachedChecksumAssetUrl?: string | null;
+          cachedExpectedInstallerSha256?: string | null;
+          cachedChecksumSource?: string | null;
+          cachedChecksumMismatchDetected?: boolean;
+          cachedVerifyHashCommand?: string | null;
+        };
       };
       if (typeof raw.nodePort === 'number' && raw.nodePort >= 1024 && raw.nodePort <= 65535) {
         this.state.nodeRpc.port = raw.nodePort;
@@ -781,6 +919,90 @@ export class ConfigUpdateEngine {
         this.installedVersionVerifiedFromDisk = true;
         this.state.coreUpdater.installedVersionVerifiedFromDisk = true;
       }
+
+      if (raw.appUpdater && typeof raw.appUpdater === 'object' && !Array.isArray(raw.appUpdater)) {
+        const persistedApp = raw.appUpdater;
+        const au = this.state.appUpdater;
+        if (
+          typeof persistedApp.dismissedVersion === 'string' &&
+          parseStrictStableAppSemver(persistedApp.dismissedVersion)
+        ) {
+          const normDismissed = normalizeAppVersionTag(persistedApp.dismissedVersion);
+          if (isRemoteAppVersionNewer(normDismissed, au.installedVersion)) {
+            au.dismissedVersion = normDismissed;
+          }
+        }
+        if (
+          typeof persistedApp.lastCheckedAt === 'string' &&
+          !Number.isNaN(Date.parse(persistedApp.lastCheckedAt))
+        ) {
+          au.lastCheckedAt = persistedApp.lastCheckedAt;
+          const nextMs = Date.parse(persistedApp.lastCheckedAt) + RELEASE_CHECK_INTERVAL_MS;
+          if (Number.isFinite(nextMs)) {
+            au.nextScheduledCheckAt = new Date(nextMs).toISOString();
+          }
+        }
+        if (
+          typeof persistedApp.cachedLatestVersion === 'string' &&
+          isRemoteAppVersionNewer(persistedApp.cachedLatestVersion, au.installedVersion)
+        ) {
+          const normLatest = normalizeAppVersionTag(persistedApp.cachedLatestVersion);
+          const cleanInstaller = sanitizeReleaseAssetBasename(persistedApp.cachedInstallerAssetName);
+          const cleanChecksumName = isAllowedChecksumAssetFilename(
+            persistedApp.cachedChecksumAssetName
+          )
+            ? sanitizeReleaseAssetBasename(persistedApp.cachedChecksumAssetName)
+            : null;
+          const mismatch =
+            persistedApp.cachedChecksumMismatchDetected === true ||
+            persistedApp.cachedChecksumSource === 'mismatch_rejected';
+          const cleanSha =
+            mismatch || cleanInstaller === null
+              ? null
+              : sanitizeAppExpectedSha256(persistedApp.cachedExpectedInstallerSha256);
+          const cleanSource: AppReleaseChecksumSource = mismatch
+            ? 'mismatch_rejected'
+            : cleanInstaller === null || !cleanSha
+              ? 'none'
+              : typeof persistedApp.cachedChecksumSource === 'string' &&
+                  VALID_APP_VERIFIED_CHECKSUM_SOURCES.has(
+                    persistedApp.cachedChecksumSource as AppReleaseChecksumSource
+                  )
+                ? (persistedApp.cachedChecksumSource as AppReleaseChecksumSource)
+                : 'sha256sums';
+
+          au.latestVersion = normLatest;
+          au.updateAvailable = true;
+          au.status = 'update_available';
+          au.releaseName =
+            typeof persistedApp.cachedReleaseName === 'string' && persistedApp.cachedReleaseName.trim()
+              ? persistedApp.cachedReleaseName.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 120)
+              : `ML-PoolOps ${normLatest}`;
+          au.releaseUrl = sanitizeAppReleaseUrl(persistedApp.cachedReleaseUrl, normLatest);
+          au.releasePublishedAt =
+            typeof persistedApp.cachedReleasePublishedAt === 'string' &&
+            !Number.isNaN(Date.parse(persistedApp.cachedReleasePublishedAt))
+              ? persistedApp.cachedReleasePublishedAt
+              : null;
+          au.releaseSummary =
+            typeof persistedApp.cachedReleaseSummary === 'string'
+              ? persistedApp.cachedReleaseSummary.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 180)
+              : '';
+          au.installerAssetName = cleanInstaller;
+          au.checksumAssetName = cleanChecksumName;
+          au.checksumAssetUrl = sanitizeAppChecksumAssetUrl(
+            persistedApp.cachedChecksumAssetUrl,
+            normLatest
+          );
+          au.expectedInstallerSha256 = mismatch || cleanInstaller === null ? null : cleanSha;
+          au.checksumMismatchDetected = mismatch;
+          au.checksumSource = mismatch ? 'mismatch_rejected' : cleanSource;
+          au.verifyHashCommand = cleanInstaller
+            ? buildPowerShellGetFileHashCommand(cleanInstaller)
+            : null;
+          au.source = 'official_cache';
+        }
+      }
     } catch {
       // Ignore corrupt local cache and keep clean defaults
     }
@@ -792,6 +1014,31 @@ export class ConfigUpdateEngine {
       const resolved = path.resolve(this.configStorePath);
       if (!isPathInside(resolved, this.managedBaseDir)) return;
 
+      const au = this.state.appUpdater;
+      const appUpdaterPayload: Record<string, unknown> = {
+        dismissedVersion: au.dismissedVersion,
+        lastCheckedAt: au.lastCheckedAt,
+      };
+      if (au.updateAvailable && isRemoteAppVersionNewer(au.latestVersion, au.installedVersion)) {
+        appUpdaterPayload.cachedLatestVersion = au.latestVersion;
+        appUpdaterPayload.cachedReleaseName = au.releaseName;
+        appUpdaterPayload.cachedReleaseUrl = sanitizeAppReleaseUrl(au.releaseUrl, au.latestVersion);
+        appUpdaterPayload.cachedReleasePublishedAt = au.releasePublishedAt;
+        appUpdaterPayload.cachedReleaseSummary = au.releaseSummary;
+        appUpdaterPayload.cachedInstallerAssetName = au.installerAssetName;
+        appUpdaterPayload.cachedChecksumAssetName = au.checksumAssetName;
+        appUpdaterPayload.cachedChecksumAssetUrl = sanitizeAppChecksumAssetUrl(
+          au.checksumAssetUrl,
+          au.latestVersion
+        );
+        appUpdaterPayload.cachedExpectedInstallerSha256 = au.checksumMismatchDetected
+          ? null
+          : au.expectedInstallerSha256;
+        appUpdaterPayload.cachedChecksumSource = au.checksumSource;
+        appUpdaterPayload.cachedChecksumMismatchDetected = au.checksumMismatchDetected;
+        appUpdaterPayload.cachedVerifyHashCommand = au.verifyHashCommand;
+      }
+
       // Never write passwords or raw RPC cookies to disk
       const payload: Record<string, unknown> = {
         updatedAt: new Date().toISOString(),
@@ -799,6 +1046,7 @@ export class ConfigUpdateEngine {
         walletPort: this.state.walletRpc.port,
         activeIndexerUrl: this.normalizeOfficialIndexerUrl(this.state.indexer.activeUrl),
         autoUpdateEnabled: this.state.coreUpdater.autoUpdateEnabled,
+        appUpdater: appUpdaterPayload,
       };
       if (this.installedVersionVerifiedFromDisk) {
         payload.installedVersion = this.state.coreUpdater.installedVersion;
@@ -1147,16 +1395,47 @@ export class ConfigUpdateEngine {
     }, DISCOVERY_INTERVAL_MS);
     this.discoveryTimer.unref?.();
 
-    // 2. Poll official Mintlayer GitHub Releases API every 6 hours
+    // 2. Poll official Mintlayer Core GitHub Releases API every 6 hours
     this.releaseTimer = setInterval(() => {
       if (this.disposed) return;
       void this.checkOfficialCoreReleases(false).catch(() => {});
     }, RELEASE_CHECK_INTERVAL_MS);
     this.releaseTimer.unref?.();
+
+    // 3. Schedule ML-PoolOps GitHub Releases poll aligned to nextScheduledCheckAt (6h cadence without boot-skew collision)
+    this.scheduleNextAppReleasePoll();
+  }
+
+  private scheduleNextAppReleasePoll(nowMs = Date.now()): void {
+    if (this.appReleaseTimer !== null) {
+      clearTimeout(this.appReleaseTimer);
+      this.appReleaseTimer = null;
+    }
+    if (this.disposed) return;
+    const nextIso = this.state.appUpdater.nextScheduledCheckAt;
+    const targetMs = nextIso ? Date.parse(nextIso) : NaN;
+    const rawDelay = Number.isFinite(targetMs)
+      ? targetMs - nowMs + 250
+      : RELEASE_CHECK_INTERVAL_MS;
+    const delayMs = Math.max(1_000, Math.min(RELEASE_CHECK_INTERVAL_MS + 1_000, rawDelay));
+    this.appReleaseTimer = setTimeout(() => {
+      this.appReleaseTimer = null;
+      if (this.disposed) return;
+      void this.checkAppGitHubReleases(false, { scheduledTick: true })
+        .catch(() => {})
+        .finally(() => {
+          this.scheduleNextAppReleasePoll();
+        });
+    }, delayMs);
+    this.appReleaseTimer.unref?.();
   }
 
   public dispose(): void {
     this.disposed = true;
+    if (this.appReleaseCheckAbort !== null) {
+      this.appReleaseCheckAbort.abort();
+      this.appReleaseCheckAbort = null;
+    }
     if (this.discoveryTimer !== null) {
       clearInterval(this.discoveryTimer);
       this.discoveryTimer = null;
@@ -1164,6 +1443,10 @@ export class ConfigUpdateEngine {
     if (this.releaseTimer !== null) {
       clearInterval(this.releaseTimer);
       this.releaseTimer = null;
+    }
+    if (this.appReleaseTimer !== null) {
+      clearTimeout(this.appReleaseTimer);
+      this.appReleaseTimer = null;
     }
   }
 
@@ -1368,6 +1651,10 @@ export class ConfigUpdateEngine {
    * Mechanism 2: Live Indexer & API Endpoint Health + Version Verification
    */
   public async verifyIndexerEndpoints(userTriggered: boolean): Promise<void> {
+    if (this.disposed) return;
+    if (process.env.ML_POOLOPS_OFFLINE_TEST_MODE === '1') {
+      return;
+    }
     const nowIso = new Date().toISOString();
     this.state.indexer.status = 'probing';
 
@@ -1699,6 +1986,10 @@ export class ConfigUpdateEngine {
     userTriggered: boolean,
     opts: { fetchImpl?: typeof fetch } = {}
   ): Promise<void> {
+    if (this.disposed) return;
+    if (!opts.fetchImpl && process.env.ML_POOLOPS_OFFLINE_TEST_MODE === '1') {
+      return;
+    }
     const nowIso = new Date().toISOString();
     const nextCheckIso = new Date(Date.now() + RELEASE_CHECK_INTERVAL_MS).toISOString();
     const previousStatus = this.state.coreUpdater.status;
@@ -1724,6 +2015,7 @@ export class ConfigUpdateEngine {
       );
 
       if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
         throw new Error(`GitHub Releases HTTP ${res.status}`);
       }
 
@@ -1821,10 +2113,514 @@ export class ConfigUpdateEngine {
     this.onSync();
   }
 
+  /**
+   * Evaluates a GitHub Release payload from `TheFlyingHotDog/ml-poolops/releases/latest`
+   * (read-only notification only; never auto-downloads or executes unsigned installers).
+   * Cross-verifies SHA-256 across SHA256SUMS.txt, release body, and GitHub API assets[].digest,
+   * failing closed if any sources disagree. Exposed publicly for deterministic unit verification.
+   */
+  public applyEvaluatedAppRelease(
+    release: {
+      tag_name?: string;
+      name?: string;
+      body?: string;
+      html_url?: string;
+      published_at?: string;
+      draft?: boolean;
+      prerelease?: boolean;
+      assets?: Array<{ name?: string; browser_download_url?: string; digest?: string | null }>;
+    },
+    opts: {
+      userTriggered?: boolean;
+      checksumText?: string | null;
+      source?: 'github_live' | 'official_cache';
+      nowMs?: number;
+      internalSeq?: number;
+    } = {}
+  ): void {
+    if (opts.internalSeq === undefined) {
+      this.appReleaseCheckSeq += 1;
+    } else if (opts.internalSeq !== this.appReleaseCheckSeq) {
+      return;
+    }
+    const nowMs = opts.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const nextCheckIso = new Date(nowMs + RELEASE_CHECK_INTERVAL_MS).toISOString();
+    const au = this.state.appUpdater;
+
+    au.lastCheckedAt = nowIso;
+    au.nextScheduledCheckAt = nextCheckIso;
+
+    const rawTag = String(release?.tag_name || '').trim();
+    if (
+      release?.draft === true ||
+      release?.prerelease === true ||
+      !parseStrictStableAppSemver(rawTag)
+    ) {
+      au.status = au.updateAvailable ? 'update_available' : 'up_to_date';
+      this.persistNonSecretConfig();
+      this.scheduleNextAppReleasePoll(nowMs);
+      this.onSync();
+      return;
+    }
+
+    au.source = opts.source ?? 'github_live';
+
+    const latestTag = normalizeAppVersionTag(rawTag);
+    const safeReleaseUrl = sanitizeAppReleaseUrl(release.html_url, rawTag);
+    const { installerAsset, checksumAsset } = selectPoolOpsReleaseAssets(release.assets);
+    const fallbackInstallerName = `ML-PoolOps-Setup-${latestTag.replace(/^v/i, '')}-x64.exe`;
+    const cleanInstallerAssetName = sanitizeReleaseAssetBasename(installerAsset?.name);
+    const installerName = cleanInstallerAssetName || fallbackInstallerName;
+    const checksumName = isAllowedChecksumAssetFilename(checksumAsset?.name)
+      ? sanitizeReleaseAssetBasename(checksumAsset?.name)
+      : null;
+    const checksumAssetUrl = sanitizeAppChecksumAssetUrl(
+      checksumAsset?.browser_download_url,
+      rawTag
+    );
+    const verifyCmd = buildPowerShellGetFileHashCommand(installerName);
+
+    const isNewer = isRemoteAppVersionNewer(latestTag, au.installedVersion);
+
+    if (isNewer) {
+      const sumsMatches = opts.checksumText
+        ? parseExpectedSha256MatchesFromReleaseText(opts.checksumText, installerName)
+        : [];
+      const bodyMatches = parseExpectedSha256MatchesFromReleaseText(release.body, installerName);
+      const digestSha =
+        cleanInstallerAssetName !== null && cleanInstallerAssetName === installerName
+          ? parseGitHubAssetSha256Digest(installerAsset?.digest)
+          : null;
+
+      const allDistinctHashes = new Set<string>([
+        ...sumsMatches,
+        ...bodyMatches,
+        ...(digestSha ? [digestSha] : []),
+      ]);
+      const hasConflict =
+        sumsMatches.length > 1 || bodyMatches.length > 1 || allDistinctHashes.size > 1;
+
+      const sumsSha = sumsMatches.length === 1 ? sumsMatches[0] : null;
+      const bodySha = bodyMatches.length === 1 ? bodyMatches[0] : null;
+
+      let expectedSha: string | null = null;
+      let checksumSource: AppReleaseChecksumSource = 'none';
+      if (hasConflict) {
+        expectedSha = null;
+        checksumSource = 'mismatch_rejected';
+        this.log(
+          'security',
+          `SHA-256 checksum mismatch on ML-PoolOps release ${latestTag}`,
+          `SHA256SUMS.txt, release notes, and/or GitHub API assets[].digest disagreed for ${installerName}; rejected expected SHA-256 fail-closed. Verify ${safeReleaseUrl} manually before installing.`,
+          'critical'
+        );
+      } else if (sumsSha && digestSha) {
+        expectedSha = sumsSha;
+        checksumSource = 'sha256sums_and_digest';
+      } else if (sumsSha) {
+        expectedSha = sumsSha;
+        checksumSource = 'sha256sums';
+      } else if (bodySha && digestSha) {
+        expectedSha = bodySha;
+        checksumSource = 'body_and_digest';
+      } else if (bodySha) {
+        expectedSha = bodySha;
+        checksumSource = 'body';
+      } else if (digestSha) {
+        expectedSha = digestSha;
+        checksumSource = 'digest';
+      }
+
+      const cleanReleaseName = String(release.name || '')
+        .replace(/[\u0000-\u001F\u007F]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 120);
+
+      au.latestVersion = latestTag;
+      au.updateAvailable = true;
+      au.status = 'update_available';
+      au.releaseName = cleanReleaseName || `ML-PoolOps ${latestTag}`;
+      au.releaseUrl = safeReleaseUrl;
+      au.releasePublishedAt =
+        typeof release.published_at === 'string' && !Number.isNaN(Date.parse(release.published_at))
+          ? release.published_at
+          : null;
+      au.releaseSummary = extractAppReleaseSummary(release.body, release.name, latestTag);
+      au.installerAssetName = installerName;
+      au.checksumAssetName = checksumName;
+      au.checksumAssetUrl = checksumAssetUrl;
+      au.expectedInstallerSha256 = expectedSha;
+      au.checksumSource = checksumSource;
+      au.checksumMismatchDetected = hasConflict;
+      au.verifyHashCommand = verifyCmd;
+
+      if (opts.userTriggered || this.lastNotifiedAppReleaseTag !== latestTag) {
+        this.lastNotifiedAppReleaseTag = latestTag;
+        this.log(
+          'lifecycle',
+          `ML-PoolOps Update Available on GitHub Releases: ${latestTag}`,
+          `Installed ${au.installedVersion}. Read-only notice: download ${installerName} and ${checksumName || 'SHA256SUMS.txt'} from ${safeReleaseUrl} and verify with "${verifyCmd || 'Get-FileHash'}" before installing.`,
+          'info'
+        );
+      }
+    } else {
+      au.latestVersion = latestTag;
+      au.updateAvailable = false;
+      au.status = 'up_to_date';
+      au.releaseName =
+        String(release.name || '')
+          .replace(/[\u0000-\u001F\u007F]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 120) || null;
+      au.releaseUrl = safeReleaseUrl;
+      au.releasePublishedAt =
+        typeof release.published_at === 'string' && !Number.isNaN(Date.parse(release.published_at))
+          ? release.published_at
+          : null;
+      au.releaseSummary = `ML-PoolOps ${au.installedVersion} is up to date with GitHub Releases (latest published: ${latestTag}).`;
+      au.installerAssetName = null;
+      au.checksumAssetName = null;
+      au.checksumAssetUrl = null;
+      au.expectedInstallerSha256 = null;
+      au.checksumSource = 'none';
+      au.checksumMismatchDetected = false;
+      au.verifyHashCommand = null;
+
+      if (opts.userTriggered) {
+        this.log(
+          'lifecycle',
+          `ML-PoolOps is up to date (${au.installedVersion})`,
+          `Verified against TheFlyingHotDog/ml-poolops GitHub Releases (latest published: ${latestTag}).`,
+          'success'
+        );
+      }
+    }
+
+    this.persistNonSecretConfig();
+    this.scheduleNextAppReleasePoll(nowMs);
+    this.onSync();
+  }
+
+  private async fetchAllowlistedAppChecksumText(
+    rawUrl: string,
+    signal: AbortSignal,
+    fetchFn: (url: string, init: RequestInit) => Promise<Response>,
+    expectedTag?: string | null
+  ): Promise<string | null> {
+    const initialSafeUrl = sanitizeAppChecksumAssetUrl(rawUrl, expectedTag);
+    if (!initialSafeUrl) {
+      return null;
+    }
+    let targetUrl = initialSafeUrl;
+    for (let hop = 0; hop <= MAX_APP_CHECKSUM_REDIRECT_HOPS; hop += 1) {
+      if (hop === 0) {
+        if (!sanitizeAppChecksumAssetUrl(targetUrl, expectedTag)) return null;
+      } else {
+        try {
+          const parsedHop = new URL(targetUrl);
+          if (parsedHop.hostname.toLowerCase() === 'github.com') {
+            if (!sanitizeAppChecksumAssetUrl(targetUrl, expectedTag)) return null;
+          } else if (!isAllowedGitHubAssetDownloadUrl(targetUrl, 'TheFlyingHotDog/ml-poolops')) {
+            return null;
+          }
+        } catch {
+          return null;
+        }
+      }
+      try {
+        const res = await fetchFn(targetUrl, {
+          signal,
+          redirect: 'manual',
+          headers: {
+            Accept: 'text/plain',
+            'User-Agent': `ML-PoolOps/${this.state.appUpdater.installedVersion.replace(/^v/i, '')}`,
+          },
+        });
+        if (res.status >= 300 && res.status < 400) {
+          await res.body?.cancel().catch(() => undefined);
+          if (hop >= MAX_APP_CHECKSUM_REDIRECT_HOPS) return null;
+          const location = res.headers.get('location');
+          if (!location) return null;
+          const resolved = new URL(location, targetUrl).toString();
+          const parsedResolved = new URL(resolved);
+          if (parsedResolved.hostname.toLowerCase() === 'github.com') {
+            const safeGithubRedirect = sanitizeAppChecksumAssetUrl(resolved, expectedTag);
+            if (!safeGithubRedirect) return null;
+            targetUrl = safeGithubRedirect;
+          } else {
+            if (!isAllowedGitHubAssetDownloadUrl(resolved, 'TheFlyingHotDog/ml-poolops')) {
+              return null;
+            }
+            targetUrl = resolved;
+          }
+          continue;
+        }
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => undefined);
+          return null;
+        }
+        const text = await readBoundedResponseUtf8(res, MAX_APP_SHA256SUMS_BYTES, signal);
+        if (!text || text.includes('\u0000') || text.trim().length === 0) return null;
+        return text;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Lightweight, read-only GitHub Releases update checker for `TheFlyingHotDog/ml-poolops`.
+   * Throttled to once per 6 hours unless `userTriggered` or `opts.force` is true.
+   * Never downloads or executes installers — only reads release JSON (<= 256 KB) and
+   * allowlisted `SHA256SUMS.txt` (<= 64 KB) when a newer stable release is found.
+   */
+  public async checkAppGitHubReleases(
+    userTriggered: boolean,
+    opts: {
+      fetchImpl?: typeof fetch;
+      force?: boolean;
+      clearDismissed?: boolean;
+      scheduledTick?: boolean;
+      nowMs?: number;
+    } = {}
+  ): Promise<void> {
+    if (this.disposed) return;
+
+    const au = this.state.appUpdater;
+    if (opts.clearDismissed === true && au.dismissedVersion !== null) {
+      au.dismissedVersion = null;
+      this.persistNonSecretConfig();
+      this.onSync();
+    }
+
+    const nowMs = opts.nowMs ?? Date.now();
+    if (!opts.fetchImpl && process.env.ML_POOLOPS_OFFLINE_TEST_MODE === '1') {
+      au.status = au.updateAvailable ? 'update_available' : 'up_to_date';
+      au.source = 'official_cache';
+      au.nextScheduledCheckAt = new Date(nowMs + RELEASE_CHECK_INTERVAL_MS).toISOString();
+      this.persistNonSecretConfig();
+      this.scheduleNextAppReleasePoll(nowMs);
+      this.onSync();
+      return;
+    }
+
+    const force = Boolean(userTriggered || opts.force);
+    const effectiveIntervalMs = opts.scheduledTick
+      ? Math.max(0, RELEASE_CHECK_INTERVAL_MS - APP_RELEASE_TIMER_SKEW_TOLERANCE_MS)
+      : RELEASE_CHECK_INTERVAL_MS;
+    if (!force && au.lastCheckedAt) {
+      const lastMs = Date.parse(au.lastCheckedAt);
+      if (!Number.isNaN(lastMs) && nowMs - lastMs >= 0 && nowMs - lastMs < effectiveIntervalMs) {
+        return;
+      }
+    }
+
+    if (
+      this.appReleaseCheckInFlight !== null &&
+      (!force || (!opts.fetchImpl && !this.appReleaseCheckInFlightHasCustomFetch))
+    ) {
+      let current: Promise<void> | null = this.appReleaseCheckInFlight;
+      while (current !== null && !this.disposed) {
+        await current;
+        const next: Promise<void> | null = this.appReleaseCheckInFlight;
+        if (next === null || next === current) break;
+        current = next;
+      }
+      return;
+    }
+
+    const runCheck = async (): Promise<void> => {
+      if (this.disposed) return;
+      const mySeq = ++this.appReleaseCheckSeq;
+      const nowIso = new Date(nowMs).toISOString();
+      const nextCheckIso = new Date(nowMs + RELEASE_CHECK_INTERVAL_MS).toISOString();
+      au.status = 'checking';
+      this.onSync();
+
+      const runReleaseFetch = (url: string, init: RequestInit): Promise<Response> =>
+        performExternalFetch(
+          url,
+          init,
+          'release',
+          opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : undefined
+        );
+
+      if (this.appReleaseCheckAbort !== null) {
+        this.appReleaseCheckAbort.abort();
+      }
+      const controller = new AbortController();
+      this.appReleaseCheckAbort = controller;
+      const timer = setTimeout(() => controller.abort(), APP_RELEASE_FETCH_TIMEOUT_MS);
+      timer.unref?.();
+      try {
+        const res = await runReleaseFetch(APP_GITHUB_LATEST_API_URL, {
+          signal: controller.signal,
+          redirect: 'error',
+          headers: {
+            Accept: 'application/vnd.github+json',
+            'User-Agent': `ML-PoolOps/${au.installedVersion.replace(/^v/i, '')}`,
+          },
+        });
+        if (this.disposed || mySeq !== this.appReleaseCheckSeq) {
+          await res.body?.cancel().catch(() => undefined);
+          return;
+        }
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => undefined);
+          if (res.status === 403 || res.status === 429) {
+            au.lastCheckedAt = nowIso;
+            au.nextScheduledCheckAt = nextCheckIso;
+          }
+          throw new Error(`ML-PoolOps GitHub Releases HTTP ${res.status}`);
+        }
+
+        const rawJson = await readBoundedResponseUtf8(
+          res,
+          MAX_APP_RELEASE_JSON_BYTES,
+          controller.signal
+        );
+        if (!rawJson) {
+          throw new Error('ML-PoolOps GitHub Releases response empty or exceeded size limit');
+        }
+        const parsed: unknown = JSON.parse(rawJson);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('ML-PoolOps GitHub Releases payload was not a JSON object');
+        }
+        const release = parsed as {
+          tag_name?: string;
+          name?: string;
+          body?: string;
+          html_url?: string;
+          published_at?: string;
+          draft?: boolean;
+          prerelease?: boolean;
+          assets?: Array<{ name?: string; browser_download_url?: string; digest?: string | null }>;
+        };
+
+        if (this.disposed || mySeq !== this.appReleaseCheckSeq) return;
+
+        let checksumText: string | null = null;
+        const isCandidateNewerStable =
+          release.draft !== true &&
+          release.prerelease !== true &&
+          isRemoteAppVersionNewer(release.tag_name, au.installedVersion);
+
+        if (isCandidateNewerStable) {
+          const { checksumAsset } = selectPoolOpsReleaseAssets(release.assets);
+          const safeChecksumUrl = sanitizeAppChecksumAssetUrl(
+            checksumAsset?.browser_download_url,
+            release.tag_name
+          );
+          if (safeChecksumUrl) {
+            checksumText = await this.fetchAllowlistedAppChecksumText(
+              safeChecksumUrl,
+              controller.signal,
+              runReleaseFetch,
+              release.tag_name
+            );
+          }
+        }
+
+        if (this.disposed || mySeq !== this.appReleaseCheckSeq) return;
+
+        this.applyEvaluatedAppRelease(release, {
+          userTriggered,
+          checksumText,
+          source: 'github_live',
+          nowMs,
+          internalSeq: mySeq,
+        });
+        return;
+      } catch {
+        if (this.disposed || mySeq !== this.appReleaseCheckSeq) return;
+        au.status = au.updateAvailable ? 'update_available' : 'up_to_date';
+        au.source = 'official_cache';
+        au.nextScheduledCheckAt = nextCheckIso;
+        if (userTriggered) {
+          this.log(
+            'lifecycle',
+            `ML-PoolOps GitHub release check skipped (${au.installedVersion} installed)`,
+            'GitHub Releases API temporarily unreachable or rate-limited; retaining last verified ML-PoolOps release status.',
+            'info'
+          );
+        }
+        this.persistNonSecretConfig();
+        this.scheduleNextAppReleasePoll(nowMs);
+        this.onSync();
+      } finally {
+        clearTimeout(timer);
+        if (this.appReleaseCheckAbort === controller) {
+          this.appReleaseCheckAbort = null;
+        }
+      }
+    };
+
+    const promise = runCheck();
+    this.appReleaseCheckInFlight = promise;
+    this.appReleaseCheckInFlightHasCustomFetch = Boolean(opts.fetchImpl);
+    try {
+      await promise;
+    } finally {
+      if (this.appReleaseCheckInFlight === promise) {
+        this.appReleaseCheckInFlight = null;
+        this.appReleaseCheckInFlightHasCustomFetch = false;
+      }
+    }
+    // If this check was superseded by a newer in-flight check, await the superseding check
+    // so neither caller returns prematurely while status is still 'checking'.
+    let superseding: Promise<void> | null = this.appReleaseCheckInFlight;
+    while (superseding !== null && !this.disposed) {
+      await superseding;
+      const next: Promise<void> | null = this.appReleaseCheckInFlight;
+      if (next === null || next === superseding) break;
+      superseding = next;
+    }
+  }
+
+  public dismissAppUpdateNotice(versionTag?: string | null): boolean {
+    const au = this.state.appUpdater;
+    if (!au.updateAvailable) {
+      return false;
+    }
+    const activeLatest = normalizeAppVersionTag(au.latestVersion);
+    if (
+      !activeLatest ||
+      !parseStrictStableAppSemver(activeLatest) ||
+      !isRemoteAppVersionNewer(activeLatest, au.installedVersion)
+    ) {
+      return false;
+    }
+    const candidate = versionTag ? normalizeAppVersionTag(versionTag) : activeLatest;
+    if (
+      !candidate ||
+      !parseStrictStableAppSemver(candidate) ||
+      !isRemoteAppVersionNewer(candidate, au.installedVersion)
+    ) {
+      return false;
+    }
+    if (candidate.toLowerCase() !== activeLatest.toLowerCase()) {
+      return false;
+    }
+    au.dismissedVersion = activeLatest;
+    this.persistNonSecretConfig();
+    this.onSync();
+    return true;
+  }
+
   public async runFullRedetectAndSync(userTriggered: boolean): Promise<void> {
     await this.detectAndSyncDiskCoreVersion();
     await this.runLocalDiscoveryAndCookieSync(userTriggered);
     await this.verifyIndexerEndpoints(userTriggered);
-    await this.checkOfficialCoreReleases(userTriggered);
+    await Promise.all([
+      this.checkOfficialCoreReleases(userTriggered),
+      this.checkAppGitHubReleases(
+        userTriggered,
+        userTriggered ? { force: true, clearDismissed: true } : undefined
+      ),
+    ]);
   }
 }

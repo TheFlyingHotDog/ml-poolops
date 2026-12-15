@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { AppUpdateNoticeBanner } from './components/AppUpdateNoticeBanner';
 import { CommandCenter } from './components/CommandCenter';
 import { TopSummaryRibbon } from './components/TopSummaryRibbon';
 import { api } from './lib/api';
@@ -83,6 +84,7 @@ export default function App() {
   const [autopilotBusy, setAutopilotBusy] = useState(false);
   const [confirmMainnetAutopilotOpen, setConfirmMainnetAutopilotOpen] = useState(false);
   const [bannerBusyKey, setBannerBusyKey] = useState<string | null>(null);
+  const [appUpdateDismissBusy, setAppUpdateDismissBusy] = useState(false);
   const errorTimerRef = useRef<number | null>(null);
   const inFlightKeysRef = useRef<Set<string>>(new Set());
   const pollEpochRef = useRef<number>(0);
@@ -441,6 +443,23 @@ export default function App() {
       applyMutationState(next);
     } catch (err) {
       showError(err);
+    }
+  };
+
+  const handleDismissAppUpdateNotice = async (versionTag: string) => {
+    const lockKey = 'banner_app_update_dismiss';
+    if (inFlightKeysRef.current.has(lockKey)) return;
+    inFlightKeysRef.current.add(lockKey);
+    setAppUpdateDismissBusy(true);
+    pollEpochRef.current += 1;
+    try {
+      const next = await api.dismissAppUpdateNotice(versionTag);
+      applyMutationState(next);
+    } catch (err) {
+      showError(err);
+    } finally {
+      inFlightKeysRef.current.delete(lockKey);
+      setAppUpdateDismissBusy(false);
     }
   };
 
@@ -959,6 +978,13 @@ export default function App() {
             </div>
           </div>
         )}
+
+        {/* Read-Only ML-PoolOps Desktop Update Available Notice */}
+        <AppUpdateNoticeBanner
+          appUpdater={state.configSync.appUpdater}
+          onDismiss={handleDismissAppUpdateNotice}
+          dismissBusy={appUpdateDismissBusy}
+        />
 
         {/* Top Summary Ribbon */}
         <TopSummaryRibbon state={state} onNavigateTab={(tab) => setActiveTab(tab)} />

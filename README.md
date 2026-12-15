@@ -11,7 +11,7 @@
 Ready-to-run Windows installers are published on the [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases) page.
 
 1. Open the latest release under [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases).
-2. Download `ML-PoolOps-Setup-<version>-x64.exe` (e.g., `ML-PoolOps-Setup-1.6.1-x64.exe`) and `SHA256SUMS.txt`.
+2. Download `ML-PoolOps-Setup-<version>-x64.exe` (e.g., `ML-PoolOps-Setup-1.6.2-x64.exe`) and `SHA256SUMS.txt`.
 3. Verify the installer checksum in PowerShell before running:
    ```powershell
    Get-FileHash .\ML-PoolOps-Setup-<version>-x64.exe -Algorithm SHA256
@@ -45,7 +45,7 @@ Ready-to-run Windows installers are published on the [**Releases**](https://gith
 ### Streamlined 5-Tab Interface (`Simple | Advanced`)
 - **Overview:** 1-click Mintlayer Core quick-start card, Reward Strategy toggle (`Sweep to Main Wallet` vs. `Compound & Auto-Grow`), active Mainnet staking pool cards, and plain-English activity feed. Switch to **Advanced** for the Yield & Fee Calculator, Oversaturation Rules, and RPC/Harvest Telemetry.
 - **Wallets:** Local `127.0.0.1 wallet-rpc-daemon` Hot Wallet create/recover/unlock/lock controls, Main Wallet & Cold Decommission `mtc1…` custody separation, Mainnet Funding Readiness, Pool & Wallet Custody Registry, and the offline Cold Decommission WYSIWYS SCALE decoder & broadcaster.
-- **Mobile Companion:** Dedicated tab for pairing [**Mintlayer AIO**](https://github.com/TheFlyingHotDog/mintlayer-aio) over TLS 1.3 HTTPS with scoped bearer tokens, real-time SSE telemetry, and remote Cold Decommission signing — while desktop controls and hot keys remain strictly locked to `127.0.0.1`.
+- **Mobile Companion:** Dedicated tab for pairing [**Mintlayer AIO**](https://github.com/TheFlyingHotDog/mintlayer-aio) over TLS 1.3 HTTPS with scoped bearer tokens, real-time SSE telemetry, optional CA-signed Custom HTTPS Tunnel / reverse proxy support (Cloudflare Tunnel, Caddy, Nginx, Tailscale Serve — compatible with any commercial phone VPN), and remote Cold Decommission signing — while desktop controls and hot keys remain strictly locked to `127.0.0.1`.
 - **Activity:** Formula-safe RFC-4180 Tax & Reward CSV/JSON export, 7,200-block (~10-day) unbonding maturity queue, and filterable RPC/security audit log.
 - **System:** 1-click Mintlayer Core Install/Start/Stop/Update bar, Windows 11 Uptime & Desktop Controls (Auto-Start at Sign-In, Keep PC Awake While Staking, Minimize to System Tray, Quit HUD vs. Stop Daemons & Quit), Silent PoS Health Checks, and Advanced tools (127.0.0.1 RPC configuration & optional `ml-poolops-watchdog.ps1` export).
 
@@ -72,7 +72,7 @@ npm install
 npm run lint
 
 # Run the full automated verification suite:
-# tsc --noEmit + build:electron + all 10 verification scripts (including verify-daemon-manager.ts)
+# tsc --noEmit + build:electron + all 12 verification scripts (including verify-app-update-notice.ts)
 npm test
 
 # Run locally in browser development mode or Electron dev shell

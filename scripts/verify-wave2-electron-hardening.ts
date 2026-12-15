@@ -16,6 +16,7 @@ import { OrchestratorEngine } from '../src/server/orchestratorEngine.ts';
 interface CompiledElectronMainExports {
   ALLOWED_AUTO_UPDATE_HOSTS: Set<string>;
   ALLOWED_CHILD_ENV_KEYS: readonly string[];
+  isAllowedExternalUrl: (rawUrl: string) => boolean;
   resolveDesktopBindHost: (isPackaged: boolean, envBindHost?: string) => string;
   buildEmbeddedServerEnv: (
     sourceEnv: NodeJS.ProcessEnv,
@@ -68,7 +69,7 @@ function loadCompiledElectronMainWithMock(
       quit: () => {},
       on: () => {},
       whenReady: () => Promise.resolve(),
-      getVersion: () => '1.6.1',
+      getVersion: () => '1.6.2',
       getPath: () => os.tmpdir(),
       getAppPath: () => appPathOverride || repoRoot,
     },
@@ -205,6 +206,18 @@ async function runWave2ElectronHardeningSuite(): Promise<void> {
         mainMod.verifyRunningBinaryAuthenticodeSignature(unsignedDummyExe, true).verified,
         false,
         'Unsigned binary must fail closed on Authenticode signature check'
+      );
+
+      // Info: isAllowedExternalUrl must enforce default HTTPS port (parsed.port === '')
+      assert.equal(
+        mainMod.isAllowedExternalUrl('https://github.com/TheFlyingHotDog/ml-poolops/releases'),
+        true,
+        'Default HTTPS port 443 on github.com must be allowed'
+      );
+      assert.equal(
+        mainMod.isAllowedExternalUrl('https://github.com:8443/TheFlyingHotDog/ml-poolops/releases'),
+        false,
+        'Info: Non-default port (:8443) on github.com must be rejected by isAllowedExternalUrl'
       );
 
       // Assert fail-closed defaults inside electron/main.ts

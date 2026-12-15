@@ -17,10 +17,16 @@ import {
   buildColdDecommissionDeepLink,
   computeCertLeafFingerprintSha256,
   generateSelfSignedCompanionTlsIdentity,
+  hasExplicitCleartextForwardedProto,
+  hasReverseProxyForwardingHeaders,
+  isAllowedCompanionHostHeader,
+  isCaSignedCompanionOrigin,
   LAN_DISCOVERY_PROBE_MAGIC,
   LAN_DISCOVERY_UDP_PORT,
+  normalizeCustomTunnelUrl,
   PoolOpsCompanionService,
   sanitizeCompanionBaseUrl,
+  validateCompanionReverseProxyHeaders,
 } from '../src/server/companionInterop.ts';
 import { OrchestratorEngine } from '../src/server/orchestratorEngine.ts';
 
@@ -846,6 +852,303 @@ async function runWave1CompanionSecuritySuite(): Promise<void> {
           body: JSON.stringify({ poolId, outputAddress: attackerCold }),
         });
         assert.equal(overrideRes.status, 400, 'Arbitrary outputAddress override must be rejected with 400');
+
+        // Custom HTTPS Tunnel URL management + strict desktop route isolation on server.ts
+        const unauthTunnelRes = await rawHttpRequest({
+          port: authPort,
+          method: 'POST',
+          path: '/api/companion/tunnel-url',
+          headers: { 'X-PoolOps-HUD': '1' },
+          body: JSON.stringify({ customTunnelUrl: 'https://tunnel-test.example.com' }),
+        });
+        assert.equal(unauthTunnelRes.status, 401, 'POST /api/companion/tunnel-url must require desktop session token');
+
+        const missingHudTunnelRes = await rawHttpRequest({
+          port: authPort,
+          method: 'POST',
+          path: '/api/companion/tunnel-url',
+          headers: { 'X-PoolOps-Desktop-Token': desktopToken },
+          body: JSON.stringify({ customTunnelUrl: 'https://tunnel-test.example.com' }),
+        });
+        assert.equal(missingHudTunnelRes.status, 403, 'POST /api/companion/tunnel-url must require X-PoolOps-HUD header');
+
+        const badTunnelRes = await rawHttpRequest({
+          port: authPort,
+          method: 'POST',
+          path: '/api/companion/tunnel-url',
+          headers: {
+            'X-PoolOps-Desktop-Token': desktopToken,
+            'X-PoolOps-HUD': '1',
+          },
+          body: JSON.stringify({ customTunnelUrl: 'http://tunnel-test.example.com' }),
+        });
+        assert.equal(badTunnelRes.status, 400, 'Cleartext http:// tunnel URL must be rejected with 400');
+
+        const saveTunnelRes = await rawHttpRequest({
+          port: authPort,
+          method: 'POST',
+          path: '/api/companion/tunnel-url',
+          headers: {
+            'X-PoolOps-Desktop-Token': desktopToken,
+            'X-PoolOps-HUD': '1',
+          },
+          body: JSON.stringify({ customTunnelUrl: 'https://Tunnel-Test.Example.com/' }),
+        });
+        assert.equal(saveTunnelRes.status, 200);
+        const savedTunnelInfo = JSON.parse(saveTunnelRes.body) as {
+          customTunnelUrl: string | null;
+          defaultBaseUrl: string;
+          usesCaSignedTls: boolean;
+          pairCode: string | null;
+          pairingUri: string | null;
+        };
+        assert.equal(savedTunnelInfo.customTunnelUrl, 'https://tunnel-test.example.com');
+        assert.equal(savedTunnelInfo.defaultBaseUrl, 'https://tunnel-test.example.com');
+        assert.equal(savedTunnelInfo.usesCaSignedTls, true);
+        assert.ok(savedTunnelInfo.pairCode && /^\d{6}$/.test(savedTunnelInfo.pairCode));
+        assert.ok(
+          savedTunnelInfo.pairingUri &&
+            savedTunnelInfo.pairingUri.includes(encodeURIComponent('https://tunnel-test.example.com')) &&
+            !savedTunnelInfo.pairingUri.includes('&fp='),
+          'Saved CA-signed tunnel pairing URI must embed tunnel origin and omit self-signed fp='
+        );
+
+        // Exchange pairing code over custom tunnel Host header on port 3000
+        const tunnelExchRes = await rawHttpRequest({
+          port: authPort,
+          method: 'POST',
+          path: '/api/poolops/v1/pair/exchange',
+          headers: { Host: 'tunnel-test.example.com' },
+          body: JSON.stringify({ code: savedTunnelInfo.pairCode }),
+        });
+        assert.equal(tunnelExchRes.status, 200, 'Configured custom tunnel Host must be accepted on /api/poolops/v1/pair/exchange');
+        const tunnelExchJson = JSON.parse(tunnelExchRes.body) as {
+          token: string;
+          base_url: string;
+          fp?: string;
+          cert_fingerprint_sha256?: string;
+        };
+        assert.equal(tunnelExchJson.base_url, 'https://tunnel-test.example.com');
+        assert.equal(tunnelExchJson.fp, undefined, 'CA-signed custom tunnel exchange must omit self-signed fp');
+        assert.equal(tunnelExchJson.cert_fingerprint_sha256, undefined);
+
+        const tunnelHealthOk = await rawHttpRequest({
+          port: authPort,
+          method: 'GET',
+          path: '/api/poolops/v1/health',
+          headers: {
+            Host: 'tunnel-test.example.com',
+            Authorization: `Bearer ${tunnelExchJson.token}`,
+          },
+        });
+        assert.equal(tunnelHealthOk.status, 200, 'Authenticated /api/poolops/v1/health must succeed over configured custom tunnel Host');
+
+        // Unconfigured public Host must still be blocked on /api/poolops/v1/*
+        const wrongHostHealth = await rawHttpRequest({
+          port: authPort,
+          method: 'GET',
+          path: '/api/poolops/v1/health',
+          headers: {
+            Host: 'other-attacker.example.com',
+            Authorization: `Bearer ${tunnelExchJson.token}`,
+          },
+        });
+        assert.equal(wrongHostHealth.status, 403, 'Unconfigured public Host header must remain blocked with 403');
+
+        // Desktop HUD & management APIs MUST remain strictly blocked with 403 even for the configured tunnel Host!
+        const desktopRootViaTunnel = await rawHttpRequest({
+          port: authPort,
+          method: 'GET',
+          path: '/',
+          headers: { Host: 'tunnel-test.example.com' },
+        });
+        assert.equal(desktopRootViaTunnel.status, 403, 'Desktop HUD / must stay 403 on custom tunnel Host');
+
+        const desktopStateViaTunnel = await rawHttpRequest({
+          port: authPort,
+          method: 'GET',
+          path: '/api/state',
+          headers: {
+            Host: 'tunnel-test.example.com',
+            'X-PoolOps-Desktop-Token': desktopToken,
+          },
+        });
+        assert.equal(desktopStateViaTunnel.status, 403, 'Desktop /api/state must stay 403 on custom tunnel Host');
+
+        const companionMgmtViaTunnel = await rawHttpRequest({
+          port: authPort,
+          method: 'GET',
+          path: '/api/companion/pairing',
+          headers: {
+            Host: 'tunnel-test.example.com',
+            'X-PoolOps-Desktop-Token': desktopToken,
+          },
+        });
+        assert.equal(companionMgmtViaTunnel.status, 403, 'Desktop /api/companion/* must stay 403 on custom tunnel Host');
+
+        // L1: JSON array [] on POST /api/companion/tunnel-url must return 400 and NOT disable the tunnel
+        const arrayBodyTunnelRes = await rawHttpRequest({
+          port: authPort,
+          method: 'POST',
+          path: '/api/companion/tunnel-url',
+          headers: {
+            'X-PoolOps-Desktop-Token': desktopToken,
+            'X-PoolOps-HUD': '1',
+          },
+          body: JSON.stringify([]),
+        });
+        assert.equal(
+          arrayBodyTunnelRes.status,
+          400,
+          'L1: JSON array body on POST /api/companion/tunnel-url must return HTTP 400'
+        );
+
+        // M6: Reverse-proxy forwarding headers on desktop HUD routes (even with rewritten loopback Host) must return 403
+        const proxyHeaderCases: Array<Record<string, string>> = [
+          { 'CF-Ray': '9a1b2c3d-IAD' },
+          { 'X-Forwarded-For': '203.0.113.10' },
+          { 'X-Forwarded-Host': 'tunnel-test.example.com' },
+          { 'X-Forwarded-Proto': 'https' },
+          { Forwarded: 'for=203.0.113.10;proto=https' },
+        ];
+        for (const proxyHeader of proxyHeaderCases) {
+          const proxiedHudRoot = await rawHttpRequest({
+            port: authPort,
+            method: 'GET',
+            path: '/',
+            headers: {
+              Host: `127.0.0.1:${authPort}`,
+              ...proxyHeader,
+            },
+          });
+          assert.equal(
+            proxiedHudRoot.status,
+            403,
+            `M6: Desktop HUD / must reject forwarding header ${JSON.stringify(proxyHeader)} with 403`
+          );
+          const proxiedApiState = await rawHttpRequest({
+            port: authPort,
+            method: 'GET',
+            path: '/api/state',
+            headers: {
+              Host: `127.0.0.1:${authPort}`,
+              'X-PoolOps-Desktop-Token': desktopToken,
+              ...proxyHeader,
+            },
+          });
+          assert.equal(
+            proxiedApiState.status,
+            403,
+            `M6: Desktop /api/state must reject forwarding header ${JSON.stringify(proxyHeader)} with 403`
+          );
+        }
+
+        // H2: Cleartext X-Forwarded-Proto: http and Forwarded: proto=http must be rejected with 403 even while tunnel is active
+        const cleartextProtoXfp = await rawHttpRequest({
+          port: authPort,
+          method: 'GET',
+          path: '/api/poolops/v1/health',
+          headers: {
+            Host: `127.0.0.1:${authPort}`,
+            'X-Forwarded-Proto': 'http',
+            Authorization: `Bearer ${tunnelExchJson.token}`,
+          },
+        });
+        assert.equal(
+          cleartextProtoXfp.status,
+          403,
+          'H2: Cleartext X-Forwarded-Proto: http on /api/poolops/v1/* must return 403'
+        );
+
+        const cleartextProtoFwd = await rawHttpRequest({
+          port: authPort,
+          method: 'GET',
+          path: '/api/poolops/v1/health',
+          headers: {
+            Host: `127.0.0.1:${authPort}`,
+            Forwarded: 'for=203.0.113.10;proto=http',
+            Authorization: `Bearer ${tunnelExchJson.token}`,
+          },
+        });
+        assert.equal(
+          cleartextProtoFwd.status,
+          403,
+          'H2: Cleartext Forwarded: proto=http on /api/poolops/v1/* must return 403'
+        );
+
+        // Disabling custom tunnel immediately revokes Host acceptance AND rewritten-Host proxied requests
+        const clearTunnelRes = await rawHttpRequest({
+          port: authPort,
+          method: 'POST',
+          path: '/api/companion/tunnel-url',
+          headers: {
+            'X-PoolOps-Desktop-Token': desktopToken,
+            'X-PoolOps-HUD': '1',
+          },
+          body: JSON.stringify({ customTunnelUrl: '' }),
+        });
+        assert.equal(clearTunnelRes.status, 200);
+        const clearedInfo = JSON.parse(clearTunnelRes.body) as { customTunnelUrl: string | null };
+        assert.equal(clearedInfo.customTunnelUrl, null);
+
+        const healthAfterClear = await rawHttpRequest({
+          port: authPort,
+          method: 'GET',
+          path: '/api/poolops/v1/health',
+          headers: {
+            Host: 'tunnel-test.example.com',
+            Authorization: `Bearer ${tunnelExchJson.token}`,
+          },
+        });
+        assert.equal(healthAfterClear.status, 403, 'Disabled custom tunnel Host must immediately return 403');
+
+        // H2: Loopback Host (including non-canonical/parser-differential variants) + forwarding headers MUST return 403 when disabled
+        for (const bypassHost of [
+          `127.0.0.1:${authPort}`,
+          '127.0.0.1:',
+          'localhost:',
+          '[::1]:',
+          '127.0.0.1:0003000',
+          `127.1:${authPort}`,
+          `2130706433:${authPort}`,
+          `0x7f000001:${authPort}`,
+          `[::0:0:0:0:0:0:1]:${authPort}`,
+        ]) {
+          const rewrittenHostAfterClear = await rawHttpRequest({
+            port: authPort,
+            method: 'GET',
+            path: '/api/poolops/v1/health',
+            headers: {
+              Host: bypassHost,
+              'CF-Ray': 'disabled-tunnel-probe',
+              'X-Forwarded-For': '203.0.113.10',
+              Authorization: `Bearer ${tunnelExchJson.token}`,
+            },
+          });
+          assert.equal(
+            rewrittenHostAfterClear.status,
+            403,
+            `H2: Rewritten loopback Host (${bypassHost}) with CF-Ray/X-Forwarded-For must return 403 when Custom HTTPS Tunnel is disabled`
+          );
+        }
+
+        // Tailscale Serve (Host: *.ts.net + X-Forwarded-Proto: https) stays unaffected while customTunnelUrl is disabled
+        const tsServeHealthOk = await rawHttpRequest({
+          port: authPort,
+          method: 'GET',
+          path: '/api/poolops/v1/health',
+          headers: {
+            Host: 'my-staker.tail99.ts.net',
+            'X-Forwarded-Proto': 'https',
+            'X-Forwarded-For': '100.64.0.9',
+            Authorization: `Bearer ${tunnelExchJson.token}`,
+          },
+        });
+        assert.equal(
+          tsServeHealthOk.status,
+          200,
+          'Tailscale Serve *.ts.net with X-Forwarded-Proto: https must stay allowed when customTunnelUrl is disabled'
+        );
       } finally {
         authProc.kill('SIGTERM');
       }
@@ -897,6 +1200,631 @@ async function runWave1CompanionSecuritySuite(): Promise<void> {
       results.push({
         name: 'P1-12 Clipboard Secret Firewall (.mlvault lowercase ciphertextBase64, Numbered Seeds & Tokens)',
         detail: 'Blocked real .mlvault JSON, local vault DPAPI/ciphertextHex JSON, 24-line numbered seed sheets, and mlpo_live_/mlpo_pair_ tokens.',
+      });
+    }
+
+    // 6. Optional Remote Custom HTTPS Tunnel URL Validation, Persistence, Tamper Defense & Listener Guard
+    {
+      // Valid CA-signed origins
+      const normDefaultPort = normalizeCustomTunnelUrl('https://PoolOps.Example.COM:443/');
+      assert.equal(normDefaultPort.ok, true);
+      if (normDefaultPort.ok) {
+        assert.equal(normDefaultPort.normalizedUrl, 'https://poolops.example.com');
+        assert.equal(normDefaultPort.host, 'poolops.example.com');
+      }
+      const normCustomPort = normalizeCustomTunnelUrl('https://poolops.example.com:8443/');
+      assert.equal(normCustomPort.ok, true);
+      if (normCustomPort.ok) {
+        assert.equal(normCustomPort.normalizedUrl, 'https://poolops.example.com:8443');
+        assert.equal(normCustomPort.host, 'poolops.example.com:8443');
+      }
+      assert.equal(normalizeCustomTunnelUrl('https://staker.tail99.ts.net').ok, true);
+
+      // Invalid / dangerous tunnel URLs must fail closed
+      const badTunnelInputs = [
+        '',
+        '   ',
+        'http://poolops.example.com',
+        'javascript:alert(1)',
+        'https://192.168.1.50:3001',
+        'https://8.8.8.8',
+        'https://2130706433',
+        'https://0x7f000001',
+        'https://[::1]',
+        'https://localhost',
+        'https://node.local',
+        'https://node.lan',
+        'https://node.home.arpa',
+        'https://node.internal',
+        'https://singlelabel',
+        'https://poolops.example.com/path',
+        'https://poolops.example.com?a=1',
+        'https://poolops.example.com#frag',
+        'https://user:pass@poolops.example.com',
+        'https://poolops.example.com\\evil',
+        'https://poolops.example.com.',
+        'https://staker.tail99.ts.net:3001',
+        // L5: trailing empty colon, .onion, invisible Unicode format chars (incl. soft hyphen, ALM, MVS), and leading-zero ports
+        'https://poolops.example.com:',
+        'https://myvalidatorhiddenservice.onion',
+        'https://poolops\u200b.example.com',
+        'https://poolops\uFEFF.example.com',
+        'https://poolops\u00AD.example.com',
+        'https://poolops\u061C.example.com',
+        'https://poolops\u180E.example.com',
+        'https://poolops.example.com:08443',
+        'https://poolops.example.com:0443',
+        'https://poolops.example.com:0',
+      ];
+      for (const bad of badTunnelInputs) {
+        assert.equal(
+          normalizeCustomTunnelUrl(bad).ok,
+          false,
+          `normalizeCustomTunnelUrl must reject invalid tunnel URL: ${bad}`
+        );
+      }
+
+      // Host header & base URL sanitizer opt-in scoping
+      const fb = 'https://127.0.0.1:3001';
+      assert.equal(isAllowedCompanionHostHeader('poolops.example.com'), false);
+      assert.equal(isAllowedCompanionHostHeader('poolops.example.com', 'https://poolops.example.com'), true);
+      assert.equal(isAllowedCompanionHostHeader('poolops.example.com:443', 'https://poolops.example.com'), true);
+      assert.equal(isAllowedCompanionHostHeader('poolops.example.com:8443', 'https://poolops.example.com'), false);
+      assert.equal(isAllowedCompanionHostHeader('evil.example.com', 'https://poolops.example.com'), false);
+      assert.equal(isAllowedCompanionHostHeader('sub.poolops.example.com', 'https://poolops.example.com'), false);
+      assert.equal(
+        sanitizeCompanionBaseUrl('https://poolops.example.com/', fb, {
+          requireHttpsNonLoopback: true,
+          allowedCustomTunnelUrl: 'https://poolops.example.com',
+        }),
+        'https://poolops.example.com'
+      );
+      assert.equal(
+        sanitizeCompanionBaseUrl('http://poolops.example.com', fb, {
+          requireHttpsNonLoopback: true,
+          allowedCustomTunnelUrl: 'https://poolops.example.com',
+        }),
+        fb
+      );
+      assert.equal(isCaSignedCompanionOrigin('https://poolops.example.com', 'https://poolops.example.com'), true);
+      assert.equal(isCaSignedCompanionOrigin('https://192.168.1.50:3001', 'https://poolops.example.com'), false);
+
+      // M5: Custom-port tunnel URL requires $http_host (host:port) — $host (port stripped) fails closed
+      assert.equal(
+        isAllowedCompanionHostHeader('poolops.example.com:8443', 'https://poolops.example.com:8443'),
+        true,
+        'M5: Preserved $http_host with custom port :8443 must be accepted'
+      );
+      assert.equal(
+        isAllowedCompanionHostHeader('poolops.example.com', 'https://poolops.example.com:8443'),
+        false,
+        'M5: Stripped $host without :8443 must fail closed against custom-port tunnel'
+      );
+
+      // Shared reverse-proxy forwarding header & cleartext proto helpers (H2 / M1 / M6)
+      assert.equal(hasReverseProxyForwardingHeaders({}), false);
+      assert.equal(hasReverseProxyForwardingHeaders({ 'CF-Ray': 'abc' }), true);
+      assert.equal(hasReverseProxyForwardingHeaders({ 'x-forwarded-for': '1.2.3.4' }), true);
+      assert.equal(hasReverseProxyForwardingHeaders({ 'X-Forwarded-Host': 'a.b' }), true);
+      assert.equal(hasReverseProxyForwardingHeaders({ 'X-Forwarded-Proto': 'https' }), true);
+      assert.equal(hasReverseProxyForwardingHeaders({ Forwarded: 'for=1.2.3.4;proto=https' }), true);
+      assert.equal(hasExplicitCleartextForwardedProto({ 'x-forwarded-proto': 'https' }), false);
+      assert.equal(hasExplicitCleartextForwardedProto({ 'x-forwarded-proto': 'http' }), true);
+      assert.equal(hasExplicitCleartextForwardedProto({ 'x-forwarded-proto': '"http"' }), true);
+      assert.equal(hasExplicitCleartextForwardedProto({ 'x-forwarded-proto': 'https, http' }), true);
+      assert.equal(
+        hasExplicitCleartextForwardedProto({ 'X-Forwarded-Proto': 'https', 'x-forwarded-proto': 'http' }),
+        true,
+        'Mixed-case duplicate X-Forwarded-Proto headers must not hide cleartext http'
+      );
+      assert.equal(hasExplicitCleartextForwardedProto({ forwarded: 'for=1.2.3.4;proto=https' }), false);
+      assert.equal(hasExplicitCleartextForwardedProto({ forwarded: 'for=1.2.3.4;proto=http' }), true);
+      assert.equal(hasExplicitCleartextForwardedProto({ forwarded: 'for=1.2.3.4;proto="HTTP"' }), true);
+      assert.equal(
+        hasExplicitCleartextForwardedProto({
+          forwarded: 'for=1.2.3.4; proto=http, for=5.6.7.8; proto=https',
+        }),
+        true,
+        'Multi-hop Forwarded header with cleartext hop must be rejected'
+      );
+      for (const nonCanonicalLoopback of [
+        '127.0.0.1:',
+        'localhost:',
+        '[::1]:',
+        '127.0.0.1:0003000',
+        '127.1:3000',
+        '2130706433:3000',
+        '0x7f000001:3000',
+        '[::0:0:0:0:0:0:1]:3000',
+      ]) {
+        assert.equal(
+          isAllowedCompanionHostHeader(nonCanonicalLoopback, null),
+          false,
+          `H2: Non-canonical loopback Host (${nonCanonicalLoopback}) must be rejected`
+        );
+        assert.equal(
+          validateCompanionReverseProxyHeaders(
+            nonCanonicalLoopback,
+            { 'cf-ray': 'x', 'x-forwarded-for': '203.0.113.1' },
+            null
+          ).ok,
+          false,
+          `H2: validateCompanionReverseProxyHeaders must detect canonicalized loopback (${nonCanonicalLoopback})`
+        );
+      }
+      assert.equal(isAllowedCompanionHostHeader('poolops.example.com:', 'https://poolops.example.com'), false);
+      assert.equal(isAllowedCompanionHostHeader('poolops.example.com:08443', 'https://poolops.example.com:8443'), false);
+      assert.equal(isAllowedCompanionHostHeader('3232235777:3001', null), false);
+      assert.equal(
+        sanitizeCompanionBaseUrl('https://192.168.1.50:', fb, { requireHttpsNonLoopback: true }),
+        fb,
+        'sanitizeCompanionBaseUrl must reject trailing empty colon'
+      );
+      assert.equal(
+        validateCompanionReverseProxyHeaders('127.0.0.1:3001', { 'cf-ray': 'x' }, null).ok,
+        false
+      );
+      assert.equal(
+        validateCompanionReverseProxyHeaders('127.0.0.1:3001', { 'x-forwarded-proto': 'http' }, 'https://poolops.example.com').ok,
+        false
+      );
+      assert.equal(
+        validateCompanionReverseProxyHeaders('node.tail99.ts.net', { 'x-forwarded-proto': 'https' }, null).ok,
+        true
+      );
+
+      // Service persistence, dedicated HTTPS listener Host check, loopback proxy fallback, H1/H2/M1/M4/L3/L8 & tamper recovery
+      const tunnelSubDir = path.join(tempRoot, 'tunnel-unit-data');
+      process.env.ML_POOLOPS_USER_DATA_DIR = tunnelSubDir;
+      const engine = new OrchestratorEngine();
+      const basePort = await findFreePort(39620);
+      const comp = new PoolOpsCompanionService(engine, basePort);
+      try {
+        assert.equal(comp.getCustomTunnelUrl(), null);
+        const setRes = comp.setCustomTunnelUrl('https://my-node.example.com/');
+        assert.equal(setRes.ok, true);
+        assert.equal(comp.getCustomTunnelUrl(), 'https://my-node.example.com');
+        assert.equal(comp.getPreferredExternalBaseUrl(), 'https://my-node.example.com');
+        // L8.6: Enabling custom tunnel records security audit log entry
+        assert.ok(
+          engine
+            .getState()
+            .auditLogs.some((l) => l.summary.includes('Enabled Custom HTTPS Companion Tunnel')),
+          'L8.6: Enabling custom tunnel must record a security audit log entry'
+        );
+
+        const infoTunnel = await comp.getPairingInfo();
+        assert.equal(infoTunnel.customTunnelUrl, 'https://my-node.example.com');
+        assert.equal(infoTunnel.defaultBaseUrl, 'https://my-node.example.com');
+        assert.equal(infoTunnel.usesCaSignedTls, true);
+        assert.equal(infoTunnel.mainListenPort, basePort, 'L8: getPairingInfo must expose real mainListenPort');
+        assert.equal(infoTunnel.detectedBaseUrls[0]?.kind, 'tunnel');
+        assert.equal(
+          infoTunnel.detectedBaseUrls.some((u) => u.kind === 'localhost'),
+          false,
+          'L8: Dead cleartext Localhost chip must be omitted when customTunnelUrl is active and listener is OFF'
+        );
+        assert.ok(infoTunnel.pairingUri && !infoTunnel.pairingUri.includes('&fp='));
+
+        // Explicit LAN override still embeds self-signed fp=
+        const infoLanOverride = await comp.getPairingInfo('https://192.168.1.50:3001');
+        assert.equal(infoLanOverride.defaultBaseUrl, 'https://192.168.1.50:3001');
+        assert.equal(infoLanOverride.usesCaSignedTls, false);
+        assert.ok(infoLanOverride.pairingUri && infoLanOverride.pairingUri.includes('&fp='));
+
+        // Dedicated HTTPS listener honors configured custom tunnel Host & blocks other public hosts
+        const started = await comp.setAllowMobileLanAccess(true);
+        assert.equal(started.ok, true, `Dedicated HTTPS companion listener must start: ${started.error}`);
+        const listenPort = comp.getEffectiveCompanionPort();
+
+        const p1 = comp.generateOneTimePairCode();
+        const tunnelHttpsExch = await httpsJsonRequest({
+          port: listenPort,
+          method: 'POST',
+          path: '/api/poolops/v1/pair/exchange',
+          headers: { Host: 'my-node.example.com' },
+          body: JSON.stringify({ code: p1.code }),
+        });
+        assert.equal(tunnelHttpsExch.status, 200);
+        const exchPayload = JSON.parse(tunnelHttpsExch.body) as {
+          token: string;
+          base_url: string;
+          fp?: string;
+        };
+        assert.equal(exchPayload.base_url, 'https://my-node.example.com');
+        assert.equal(exchPayload.fp, undefined);
+
+        // M1: Loopback LAN Host (192.168.1.50:3001) + X-Forwarded-For MUST preserve self-signed fp!
+        const pLanFwd = comp.generateOneTimePairCode();
+        const lanWithFwdExch = await httpsJsonRequest({
+          port: listenPort,
+          method: 'POST',
+          path: '/api/poolops/v1/pair/exchange',
+          headers: {
+            Host: `192.168.1.50:${listenPort}`,
+            'X-Forwarded-For': '192.168.1.77',
+          },
+          body: JSON.stringify({ code: pLanFwd.code }),
+        });
+        assert.equal(lanWithFwdExch.status, 200);
+        const lanWithFwdPayload = JSON.parse(lanWithFwdExch.body) as {
+          base_url: string;
+          fp?: string;
+        };
+        assert.equal(lanWithFwdPayload.base_url, `https://192.168.1.50:${listenPort}`);
+        assert.equal(
+          lanWithFwdPayload.fp,
+          comp.getCertFingerprintSha256(),
+          'M1: LAN Host with X-Forwarded-For must NOT strip self-signed fp'
+        );
+
+        // M1 / H2: Dedicated listener rejects cleartext X-Forwarded-Proto: http & Forwarded: proto=http with 403
+        const pCleartext = comp.generateOneTimePairCode();
+        const cleartextExch = await httpsJsonRequest({
+          port: listenPort,
+          method: 'POST',
+          path: '/api/poolops/v1/pair/exchange',
+          headers: {
+            Host: `127.0.0.1:${listenPort}`,
+            'X-Forwarded-Proto': 'http',
+          },
+          body: JSON.stringify({ code: pCleartext.code }),
+        });
+        assert.equal(
+          cleartextExch.status,
+          403,
+          'M1/H2: Dedicated listener must reject cleartext X-Forwarded-Proto: http with 403'
+        );
+        const cleartextFwdExch = await httpsJsonRequest({
+          port: listenPort,
+          method: 'POST',
+          path: '/api/poolops/v1/pair/exchange',
+          headers: {
+            Host: `127.0.0.1:${listenPort}`,
+            Forwarded: 'for=203.0.113.5;proto=http',
+          },
+          body: JSON.stringify({ code: pCleartext.code }),
+        });
+        assert.equal(
+          cleartextFwdExch.status,
+          403,
+          'M1/H2: Dedicated listener must reject cleartext Forwarded: proto=http with 403'
+        );
+
+        // Loopback reverse proxy rewriting Host to 127.0.0.1 with X-Forwarded-Proto: https also omits fp
+        const p2 = comp.generateOneTimePairCode();
+        const proxyRewrittenExch = await httpsJsonRequest({
+          port: listenPort,
+          method: 'POST',
+          path: '/api/poolops/v1/pair/exchange',
+          headers: {
+            Host: `127.0.0.1:${listenPort}`,
+            'X-Forwarded-Proto': 'https',
+          },
+          body: JSON.stringify({ code: p2.code }),
+        });
+        assert.equal(proxyRewrittenExch.status, 200);
+        const proxyPayload = JSON.parse(proxyRewrittenExch.body) as {
+          base_url: string;
+          fp?: string;
+        };
+        assert.equal(proxyPayload.base_url, 'https://my-node.example.com');
+        assert.equal(proxyPayload.fp, undefined);
+
+        // H1a: Unauthenticated tunnel flood (>120 bad requests) must NEVER rate-limit paired Bearer token or broadcast!
+        let sawUnauth429 = false;
+        for (let i = 0; i < 125; i += 1) {
+          const spamRes = await httpsJsonRequest({
+            port: listenPort,
+            method: 'GET',
+            path: '/api/poolops/v1/health',
+            headers: {
+              Host: 'my-node.example.com',
+              Authorization: 'Bearer mlpo_live_invalid_attacker_token',
+            },
+          });
+          if (spamRes.status === 429) {
+            sawUnauth429 = true;
+          } else {
+            assert.equal(spamRes.status, 401);
+          }
+        }
+        assert.equal(sawUnauth429, true, 'H1: Unauthenticated flood must hit its own 429 bucket');
+
+        const pairedAfterFlood = await httpsJsonRequest({
+          port: listenPort,
+          method: 'GET',
+          path: '/api/poolops/v1/health',
+          headers: {
+            Host: 'my-node.example.com',
+            Authorization: `Bearer ${exchPayload.token}`,
+          },
+        });
+        assert.equal(
+          pairedAfterFlood.status,
+          200,
+          'H1: Valid paired Bearer token must NOT be DoS-blocked (429) by unauthenticated tunnel flood'
+        );
+
+        const broadcastAfterFlood = await httpsJsonRequest({
+          port: listenPort,
+          method: 'POST',
+          path: '/api/poolops/v1/cold-decommission/broadcast',
+          headers: {
+            Host: 'my-node.example.com',
+            Authorization: `Bearer ${exchPayload.token}`,
+          },
+          body: JSON.stringify({ signed_tx_hex: 'ab'.repeat(40) }),
+        });
+        assert.equal(
+          broadcastAfterFlood.status,
+          403,
+          'H1: Paired /cold-decommission/broadcast must bypass unauth flood (403 missing nonce, never 429)'
+        );
+
+        // H1b: 5 wrong pair guesses over loopback lock out the compromised code & trigger 429 on 6th attempt,
+        //      but operator generating a fresh 6-digit code clears loopback lockout immediately!
+        const doomedCode = comp.generateOneTimePairCode();
+        for (let i = 0; i < 5; i += 1) {
+          const wrongGuess = await httpsJsonRequest({
+            port: listenPort,
+            method: 'POST',
+            path: '/api/poolops/v1/pair/exchange',
+            headers: { Host: 'my-node.example.com' },
+            body: JSON.stringify({ code: doomedCode.code === '000000' ? '999999' : '000000' }),
+          });
+          assert.equal(wrongGuess.status, 401);
+        }
+        assert.equal(comp.getActivePairCode(), null, 'H1: 5 wrong attempts must still invalidate active pair code');
+        const sixthAttempt = await httpsJsonRequest({
+          port: listenPort,
+          method: 'POST',
+          path: '/api/poolops/v1/pair/exchange',
+          headers: { Host: 'my-node.example.com' },
+          body: JSON.stringify({ code: '123456' }),
+        });
+        assert.equal(sixthAttempt.status, 429, 'H1: Ongoing guesses must still hit 2-minute 429 rate limit');
+
+        // H1c: Verify IPv6 ::1 and ::ffff:127.0.0.1 lockout buckets clear on generateOneTimePairCode(),
+        //      while non-loopback LAN IP lockout buckets remain intact!
+        const rateMap = (
+          comp as unknown as {
+            pairExchangeRateLimits: Map<string, { count: number; resetAtMs: number }>;
+          }
+        ).pairExchangeRateLimits;
+        const futureReset = Date.now() + 120_000;
+        rateMap.set('::1', { count: 9, resetAtMs: futureReset });
+        rateMap.set('::ffff:127.0.0.1', { count: 9, resetAtMs: futureReset });
+        rateMap.set('192.168.1.99', { count: 9, resetAtMs: futureReset });
+        const freshOperatorCode = comp.generateOneTimePairCode();
+        assert.equal(rateMap.has('::1'), false, 'H1: ::1 loopback lockout must clear on fresh code');
+        assert.equal(
+          rateMap.has('::ffff:127.0.0.1'),
+          false,
+          'H1: ::ffff:127.0.0.1 loopback lockout must clear on fresh code'
+        );
+        assert.equal(
+          rateMap.has('192.168.1.99'),
+          true,
+          'H1: Non-loopback LAN attacker rate limit must be preserved when generating a fresh code'
+        );
+        rateMap.delete('192.168.1.99');
+        const freshExchange = await httpsJsonRequest({
+          port: listenPort,
+          method: 'POST',
+          path: '/api/poolops/v1/pair/exchange',
+          headers: { Host: 'my-node.example.com' },
+          body: JSON.stringify({ code: freshOperatorCode.code }),
+        });
+        assert.equal(
+          freshExchange.status,
+          200,
+          'H1: Generating a fresh 6-digit code from desktop HUD must clear loopback lockout immediately'
+        );
+
+        // M4 & L3: Active tunnel SSE stream closes on tunnel URL switch (and on disable) while direct SSE stays open,
+        //          and URL switch rotates pair code while disable invalidates pair code!
+        const openHttpsSse = (hostHeader: string) =>
+          new Promise<{ req: ReturnType<typeof https.request>; closedPromise: Promise<void>; isClosed: () => boolean }>(
+            (resolve, reject) => {
+              let closed = false;
+              let resolveClosed: () => void = () => {};
+              const closedPromise = new Promise<void>((r) => {
+                resolveClosed = r;
+              });
+              const markClosed = () => {
+                if (!closed) {
+                  closed = true;
+                  resolveClosed();
+                }
+              };
+              const req = https.request(
+                {
+                  host: '127.0.0.1',
+                  port: listenPort,
+                  method: 'GET',
+                  path: '/api/poolops/v1/events/stream',
+                  rejectUnauthorized: false,
+                  headers: {
+                    Host: hostHeader,
+                    Authorization: `Bearer ${exchPayload.token}`,
+                  },
+                },
+                (res) => {
+                  assert.equal(res.statusCode, 200, `SSE stream (${hostHeader}) must connect with 200`);
+                  res.once('data', () => {
+                    resolve({ req, closedPromise, isClosed: () => closed });
+                  });
+                  res.on('end', markClosed);
+                  res.on('close', markClosed);
+                }
+              );
+              req.on('error', (err) => {
+                markClosed();
+                reject(err);
+              });
+              req.end();
+            }
+          );
+
+        const tunnelSseA = await openHttpsSse('my-node.example.com');
+        const directSse = await openHttpsSse(`127.0.0.1:${listenPort}`);
+        const codeBeforeSwitch = comp.generateOneTimePairCode();
+
+        // Switch tunnel URL A -> B: closes Tunnel A SSE, keeps direct SSE open, rotates pair code, logs audit entry
+        const switchRes = comp.setCustomTunnelUrl('https://my-node-v2.example.com');
+        assert.equal(switchRes.ok, true);
+        await Promise.race([
+          tunnelSseA.closedPromise,
+          new Promise<void>((_r, rej) => setTimeout(() => rej(new Error('M4: Tunnel SSE A did not close on URL switch')), 3000)),
+        ]);
+        assert.equal(tunnelSseA.isClosed(), true, 'M4: Tunnel A SSE must close when switching tunnel URL');
+        assert.equal(directSse.isClosed(), false, 'M4: Non-tunnel direct SSE must remain open on tunnel URL switch');
+
+        const codeAfterSwitch = comp.getActivePairCode();
+        assert.ok(codeAfterSwitch, 'L3: Switching tunnel URL must rotate a fresh active pair code');
+        assert.notEqual(
+          codeAfterSwitch?.bootstrapToken,
+          codeBeforeSwitch.bootstrapToken,
+          'L3: Switching tunnel URL must rotate bootstrapToken (never reuse prior code)'
+        );
+        assert.ok(
+          engine
+            .getState()
+            .auditLogs.some((l) => l.summary.includes('Updated Custom HTTPS Companion Tunnel')),
+          'L8.6: Updating custom tunnel must record a security audit log entry'
+        );
+
+        // Open Tunnel B SSE, then disable tunnel: Tunnel B SSE closes, activePairCode becomes null, H2 blocks rewritten Host
+        const tunnelSseB = await openHttpsSse('my-node-v2.example.com');
+        const disableRes = comp.setCustomTunnelUrl('');
+        assert.equal(disableRes.ok, true);
+        await Promise.race([
+          tunnelSseB.closedPromise,
+          new Promise<void>((_r, rej) => setTimeout(() => rej(new Error('M4: Tunnel SSE B did not close on disable')), 3000)),
+        ]);
+        assert.equal(tunnelSseB.isClosed(), true, 'M4: Active tunnel SSE must close immediately on disable');
+        assert.equal(comp.getActivePairCode(), null, 'M4: Disabling custom tunnel must invalidate activePairCode');
+        assert.ok(
+          engine
+            .getState()
+            .auditLogs.some((l) => l.summary.includes('Disabled Custom HTTPS Companion Tunnel')),
+          'L8.6: Disabling custom tunnel must record a security audit log entry'
+        );
+
+        // H2 on dedicated listener: loopback Host (incl. parser-differential variants) + forwarding headers rejected 403 while disabled
+        for (const badDedicatedHost of [
+          `127.0.0.1:${listenPort}`,
+          '127.0.0.1:',
+          `127.1:${listenPort}`,
+          `2130706433:${listenPort}`,
+        ]) {
+          const dedicatedDisabledProxyRes = await httpsJsonRequest({
+            port: listenPort,
+            method: 'GET',
+            path: '/api/poolops/v1/health',
+            headers: {
+              Host: badDedicatedHost,
+              'CF-Ray': 'dedicated-disabled-probe',
+              'X-Forwarded-For': '203.0.113.5',
+              Authorization: `Bearer ${exchPayload.token}`,
+            },
+          });
+          assert.equal(
+            dedicatedDisabledProxyRes.status,
+            403,
+            `H2: Dedicated listener must reject Host=${badDedicatedHost} + forwarding headers with 403 when disabled`
+          );
+        }
+
+        try {
+          directSse.req.destroy();
+        } catch {
+          // ignore
+        }
+
+        // Re-enable my-node.example.com before spoofed-host & disk reload checks below
+        assert.equal(comp.setCustomTunnelUrl('https://my-node.example.com').ok, true);
+
+        const spoofedPublicHostRes = await httpsJsonRequest({
+          port: listenPort,
+          method: 'GET',
+          path: '/api/poolops/v1/health',
+          headers: {
+            Host: 'evil-spoof.example.com',
+            Authorization: `Bearer ${exchPayload.token}`,
+          },
+        });
+        assert.equal(spoofedPublicHostRes.status, 403);
+      } finally {
+        comp.dispose();
+        engine.dispose();
+      }
+
+      // H3, M2, M5 static UI/documentation contract verification
+      const mobileCompanionSrc = fs.readFileSync(
+        path.resolve('src', 'components', 'MobileCompanion.tsx'),
+        'utf8'
+      );
+      const walletsVaultSrc = fs.readFileSync(
+        path.resolve('src', 'components', 'WalletsVault.tsx'),
+        'utf8'
+      );
+      const securityMdSrc = fs.readFileSync(path.resolve('SECURITY.md'), 'utf8');
+      assert.ok(
+        mobileCompanionSrc.includes('Re-pairing required when switching transport') &&
+          mobileCompanionSrc.includes('Cold Decommission callback origins match'),
+        'H3: MobileCompanion.tsx must warn paired operators to re-pair when switching between LAN and tunnel'
+      );
+      assert.ok(
+        walletsVaultSrc.includes('cold-decomm-callback-origin') &&
+          walletsVaultSrc.includes('getCompanionPairing') &&
+          walletsVaultSrc.includes('selectedCallbackOrigin'),
+        'H3: WalletsVault.tsx must expose Cold Decommission callback origin selector when multiple HTTPS origins exist'
+      );
+      assert.ok(
+        mobileCompanionSrc.includes('proxy_set_header Host $http_host;') &&
+          mobileCompanionSrc.includes('proxy_set_header Connection "";'),
+        'M5: MobileCompanion.tsx Nginx snippet must use $http_host and Connection ""'
+      );
+      assert.ok(
+        mobileCompanionSrc.includes('LAN router, NAS') &&
+          securityMdSrc.includes('Host $http_host'),
+        'M2: MobileCompanion.tsx and SECURITY.md must document Host header preservation for reverse proxies'
+      );
+
+      // Reload from disk preserves valid customTunnelUrl; tampering on disk fails closed to null
+      const engineReload = new OrchestratorEngine();
+      const compReload = new PoolOpsCompanionService(engineReload, basePort);
+      try {
+        assert.equal(compReload.getCustomTunnelUrl(), 'https://my-node.example.com');
+      } finally {
+        compReload.dispose();
+        engineReload.dispose();
+      }
+
+      const cfgPath = path.join(tunnelSubDir, 'companion-interop.json');
+      const diskCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+      diskCfg.customTunnelUrl = 'http://tampered-cleartext.example.com';
+      fs.writeFileSync(cfgPath, JSON.stringify(diskCfg, null, 2), 'utf8');
+
+      const engineTampered = new OrchestratorEngine();
+      const compTampered = new PoolOpsCompanionService(engineTampered, basePort);
+      try {
+        assert.equal(
+          compTampered.getCustomTunnelUrl(),
+          null,
+          'Tampered non-HTTPS customTunnelUrl on disk must fail closed to null'
+        );
+      } finally {
+        compTampered.dispose();
+        engineTampered.dispose();
+        process.env.ML_POOLOPS_USER_DATA_DIR = tempUserData;
+      }
+
+      results.push({
+        name: 'Custom HTTPS Tunnel URL Validation, CA-Signed Pairing, Host Scoping & Tamper Defense',
+        detail: 'Verified strict https:// FQDN validation, CA-signed QR/exchange fp omission, desktop route 403 isolation, dedicated listener enforcement, and fail-closed disk tamper recovery.',
       });
     }
 

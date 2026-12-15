@@ -2247,6 +2247,14 @@ export class OrchestratorEngine {
     }
   }
 
+  public recordSecurityAuditLog(
+    summary: string,
+    detail: string,
+    severity: AuditLogEntry['severity'] = 'info'
+  ): void {
+    this.appendLog('security', summary, detail, severity);
+  }
+
   public dispose(): void {
     this.disposed = true;
     if (this.tickHandle !== null) {

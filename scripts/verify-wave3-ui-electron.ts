@@ -59,7 +59,7 @@ function loadCompiledElectronMainWithMock(repoRoot: string): CompiledElectronMai
       quit: () => {},
       on: () => {},
       whenReady: () => Promise.resolve(),
-      getVersion: () => '1.6.1',
+      getVersion: () => '1.6.2',
       getPath: () => os.tmpdir(),
       getAppPath: () => repoRoot,
     },
@@ -516,25 +516,25 @@ async function runWave3UiElectronSuite(): Promise<void> {
       // Tray status header label & removal of simulated Graceful Restart menu item
       assert.equal(
         mainMod.buildTrayStatusHeaderLabel({
-          appVersion: '1.6.1',
+          appVersion: '1.6.2',
           mode: 'mainnet',
           backendOnline: true,
           stakingActive: true,
           powerBlockerActive: true,
           onBattery: false,
         }),
-        'ML-PoolOps v1.6.1 — Mainnet · Staking · Awake Guard ON'
+        'ML-PoolOps v1.6.2 — Mainnet · Staking · Awake Guard ON'
       );
       assert.equal(
         mainMod.buildTrayStatusHeaderLabel({
-          appVersion: '1.6.1',
+          appVersion: '1.6.2',
           mode: 'mainnet',
           backendOnline: true,
           stakingActive: false,
           powerBlockerActive: false,
           onBattery: true,
         }),
-        'ML-PoolOps v1.6.1 — Mainnet · Staking Paused · On Battery'
+        'ML-PoolOps v1.6.2 — Mainnet · Staking Paused · On Battery'
       );
       assert.equal(
         mainTs.includes('Graceful Restart'),

@@ -7,6 +7,7 @@ import {
   Copy,
   Cpu,
   Download,
+  ExternalLink,
   FolderOpen,
   Globe,
   HardDrive,
@@ -29,6 +30,7 @@ import {
 import { useCallback, useEffect, useState } from 'react';
 import { api, downloadTextFile, updateUpsPowerConfig } from '../lib/api';
 import { writeClipboardTextSafe } from '../lib/clipboard';
+import { isRemoteAppVersionNewer, sanitizeAppReleaseUrl } from '../shared/appUpdateNotice';
 import type {
   OrchestratorState,
   ResourceGuardScalingTier,
@@ -102,6 +104,7 @@ export function SystemSettings({
   const exposure = state.hostExposureAudit ?? sg.hostExposure ?? null;
   const exposedSockets = exposure?.exposedRpcSockets ?? [];
   const configSync = state.configSync;
+  const appUpdater = configSync.appUpdater;
   const ups = state.upsPower;
   const isElectron = typeof window !== 'undefined' && Boolean(window.mlDesktop?.isElectron);
 
@@ -760,6 +763,72 @@ export function SystemSettings({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 border-t border-slate-800 pt-3">
+          <button
+            type="button"
+            disabled={busyKey !== null}
+            onClick={() =>
+              void runAction('app_update_check', async () => {
+                const next = await api.checkAppUpdates(true);
+                onStateChange(next);
+                const nextApp = next.configSync.appUpdater;
+                const hasNewer =
+                  nextApp.updateAvailable &&
+                  isRemoteAppVersionNewer(nextApp.latestVersion, nextApp.installedVersion);
+                if (hasNewer && nextApp.checksumMismatchDetected) {
+                  setFeedback({
+                    type: 'warn',
+                    text: `ML-PoolOps ${nextApp.latestVersion} was found, but release checksum metadata disagreed (fail-closed). Inspect SHA256SUMS.txt directly on GitHub Releases before installing.`,
+                  });
+                } else if (hasNewer && nextApp.source !== 'github_live') {
+                  setFeedback({
+                    type: 'warn',
+                    text: `GitHub Releases temporarily unreachable or rate-limited; showing last cached notice for ML-PoolOps ${nextApp.latestVersion} (installed: ${nextApp.installedVersion}).`,
+                  });
+                } else if (hasNewer) {
+                  setFeedback({
+                    type: 'ok',
+                    text: `ML-PoolOps ${nextApp.latestVersion} is available on GitHub Releases (installed: ${nextApp.installedVersion}). See the update banner above for SHA256SUMS.txt verification.`,
+                  });
+                } else if (nextApp.source === 'github_live') {
+                  setFeedback({
+                    type: 'ok',
+                    text: `ML-PoolOps ${nextApp.installedVersion} is up to date with GitHub Releases.`,
+                  });
+                } else {
+                  setFeedback({
+                    type: 'warn',
+                    text: `GitHub Releases temporarily unreachable or rate-limited; keeping last known status for ML-PoolOps ${nextApp.installedVersion}.`,
+                  });
+                }
+              })
+            }
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-45"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${busyKey === 'app_update_check' ? 'animate-spin' : ''}`} />
+            <span>
+              {busyKey === 'app_update_check' ? 'Checking Releases…' : 'Check for App Updates'}
+            </span>
+          </button>
+
+          {appUpdater && (
+            <a
+              href={sanitizeAppReleaseUrl(appUpdater.releaseUrl, appUpdater.latestVersion)}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-[#0b1120] px-2.5 py-1.5 font-mono text-[11px] text-slate-300 hover:border-sky-500/45 hover:text-white"
+            >
+              <span>
+                ML-PoolOps {appUpdater.installedVersion}
+                {appUpdater.updateAvailable &&
+                isRemoteAppVersionNewer(appUpdater.latestVersion, appUpdater.installedVersion)
+                  ? ` → ${appUpdater.latestVersion} available`
+                  : ''}
+              </span>
+              <ExternalLink className="h-3 w-3 text-sky-400" aria-hidden="true" />
+              <span className="sr-only"> (opens in external browser)</span>
+            </a>
+          )}
+
           {isElectron && window.mlDesktop?.openUserDataFolder && (
             <button
               type="button"
