@@ -50,7 +50,7 @@ export const BABBAGE_TESTNET_DATADIR_NOTE =
  * (forwarded by Electron main for packaged builds) before reading `package.json` or fallback.
  */
 export function readPoolOpsPackageVersion(): string {
-  const fallback = '1.6.0';
+  const fallback = '1.6.1';
   const envVer = (process.env.ML_POOLOPS_APP_VERSION || '').trim().replace(/^v/i, '');
   if (/^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?$/.test(envVer)) {
     return envVer;
@@ -454,8 +454,10 @@ export function validateNodeDaemonCliArgs(args: readonly string[]): {
 }
 
 /**
- * Builds deterministic `node-daemon.exe` launch arguments:
- *  - Passes explicit boolean values (`--p2p-enable-mdns=false`) required by Core v1.5.0.
+ * Builds deterministic `node-daemon.exe` launch arguments matching Mintlayer Core's clap CLI:
+ *  - Places top-level options (`--datadir`, and `--create-datadir-if-missing true` on v1.5.0+)
+ *    strictly BEFORE the `mainnet` subcommand (`Usage: node-daemon.exe [OPTIONS] [COMMAND]`).
+ *  - Omits removed legacy flags such as `--p2p-enable-mdns` (rejected by Core v1.5.x).
  *  - Conditionally passes `--enable-db-reckless-mode-in-ibd false` ONLY when detected
  *    `node-daemon` version is `>= v1.5.0` (or `--help` probe confirmed support), protecting
  *    the LMDB chainstate DB from power-loss/crash corruption during IBD without breaking v1.4.x.
@@ -467,18 +469,16 @@ export function buildNodeDaemonLaunchArgs(opts: {
   nodeVersion?: string | null;
   supportsSafeIbdFlag?: boolean;
 }): string[] {
-  const args: string[] = [
-    'mainnet',
-    '--datadir',
-    opts.dataDir,
-    '--rpc-bind-address',
-    opts.nodeBind,
-  ];
+  const isV150Plus = opts.supportsSafeIbdFlag === true || isCoreV150OrNewer(opts.nodeVersion);
+  const args: string[] = ['--datadir', opts.dataDir];
+  if (isV150Plus) {
+    args.push('--create-datadir-if-missing', 'true');
+  }
+  args.push('mainnet', '--rpc-bind-address', opts.nodeBind);
   if (opts.cookiePath && opts.cookiePath.trim()) {
     args.push('--rpc-cookie-file', opts.cookiePath.trim());
   }
-  args.push('--p2p-enable-mdns=false');
-  if (opts.supportsSafeIbdFlag === true || isCoreV150OrNewer(opts.nodeVersion)) {
+  if (isV150Plus) {
     args.push('--enable-db-reckless-mode-in-ibd', 'false');
   }
   return args;
@@ -955,6 +955,7 @@ export type MintlayerRpcMethod =
   | 'node_submit_transaction'
   | 'node_shutdown'
   | 'chainstate_info'
+  | 'chainstate_is_initial_block_download'
   | 'p2p_get_peer_count'
   | 'transaction_get'
   | 'transaction_inspect'
@@ -1101,6 +1102,8 @@ export async function probeMainnetPoolAndDelegationIndexer(
   marginRatioPct: number | null;
   decommissionDestination: string | null;
   decommissioned: boolean | null;
+  initialPledgeMl?: number | null;
+  initialPledgeAtoms?: bigint | null;
   http429Count: number;
   http503Count?: number;
   errorCount: number;
@@ -1177,6 +1180,8 @@ export async function probeMainnetPoolAndDelegationIndexer(
     let pledgeMl: number | null = null;
     let totalStakeAtoms: bigint | null = null;
     let pledgeAtoms: bigint | null = null;
+    let initialPledgeMl: number | null = null;
+    let initialPledgeAtoms: bigint | null = null;
     let costPerBlockMl: number | null = null;
     let marginRatioPct: number | null = null;
     let decommissionDestination: string | null = null;
@@ -1203,9 +1208,14 @@ export async function probeMainnetPoolAndDelegationIndexer(
           decommission_address?: string;
           decommissioned?: boolean;
         };
+        const rawInitialPledgeAtoms = parseDecimalToAtoms(pj?.pledge);
+        if (rawInitialPledgeAtoms !== null) {
+          initialPledgeAtoms = rawInitialPledgeAtoms;
+          initialPledgeMl = atomsToMlNumberExact(rawInitialPledgeAtoms, 6);
+        }
         const stakerAtoms =
           parseDecimalToAtoms(pj?.staker_balance) ??
-          parseDecimalToAtoms(pj?.pledge);
+          rawInitialPledgeAtoms;
         const delgsAtoms = parseDecimalToAtoms(pj?.delegations_balance) ?? 0n;
         const totalBalAtoms = parseDecimalToAtoms(pj?.balance);
         if (stakerAtoms !== null) {
@@ -1271,6 +1281,8 @@ export async function probeMainnetPoolAndDelegationIndexer(
       marginRatioPct,
       decommissionDestination,
       decommissioned,
+      initialPledgeMl,
+      initialPledgeAtoms,
       http429Count,
       http503Count,
       errorCount,
@@ -2501,7 +2513,7 @@ function Resolve-WalletCookieFile([string]$PrimaryPath) {
 function Get-WalletRpcAuthHeaders([string]$PrimaryCookiePath) {
   if ($WalletAuthMode -eq "user_pass") {
     $u = if (-not [string]::IsNullOrWhiteSpace($env:MINTLAYER_WALLET_RPC_USER)) { $env:MINTLAYER_WALLET_RPC_USER } else { $env:MINTLAYER_RPC_USER }
-    $p = if (-not [string]::IsNullOrWhiteSpace($env:MINTLAYER_WALLET_RPC_PASSWORD)) { $env:MINTLAYER_WALLET_RPC_PASSWORD } else { $env:MINTLAYER_RPC_PASSWORD }
+    $p = if (-not [string]::IsNullOrWhiteSpace($env:MINTLAYER_WALLET_RPC_PASSWORD)) { $env:MINTLAYER_WALLET_RPC_PASSWORD } elseif (-not [string]::IsNullOrWhiteSpace($env:MINTLAYER_WALLET_RPC_PASS)) { $env:MINTLAYER_WALLET_RPC_PASS } elseif (-not [string]::IsNullOrWhiteSpace($env:MINTLAYER_RPC_PASSWORD)) { $env:MINTLAYER_RPC_PASSWORD } else { $env:MINTLAYER_RPC_PASS }
     if (-not [string]::IsNullOrWhiteSpace($u) -and -not [string]::IsNullOrWhiteSpace($p)) {
       return @{ "Authorization" = "Basic " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$($u):$($p)")) }
     }
@@ -2585,9 +2597,7 @@ function Stop-WalletDaemonGracefully([string]$WalletRpcEndpoint, [int]$WaitTimeo
   try {
     Invoke-MintlayerJsonRpc -Uri $wRpcUrl -Headers $wHeaders -Body '{"jsonrpc":"2.0","id":9901,"method":"wallet_close","params":[]}' -TimeoutSec 4 -MaxRetries 1 | Out-Null
   } catch { }
-  try {
-    Invoke-MintlayerJsonRpc -Uri $wRpcUrl -Headers $wHeaders -Body '{"jsonrpc":"2.0","id":9902,"method":"shutdown","params":[]}' -TimeoutSec 3 -MaxRetries 0 | Out-Null
-  } catch { }
+  # Note: wallet-rpc-daemon does not expose a shutdown RPC method; proceed directly to graceful process signal after wallet_close.
 
   $stillAfterRpc = @(Get-Process -Name "wallet-rpc-daemon" -ErrorAction SilentlyContinue)
   if ($stillAfterRpc.Count -gt 0) {
@@ -2643,17 +2653,19 @@ function Stop-MintlayerGracefully {
         }
       }
     }
-    $nodeWaitSec = if ($inIbd -eq $true) { 180 } else { 30 }
-    if ($inIbd -eq $true) {
-      Write-Warning "[Shutdown 2/2] node-daemon Initial Block Download (IBD) is active - waiting up to 180s for clean LMDB flush and refusing force-kill to prevent chainstate corruption."
+    $failClosedIbd = ($inIbd -ne $false)
+    $nodeWaitSec = if ($failClosedIbd) { 180 } else { 30 }
+    if ($failClosedIbd) {
+      $ibdReason = if ($inIbd -eq $true) { "active" } else { "unknown/RPC timed out (fail-closed)" }
+      Write-Warning "[Shutdown 2/2] node-daemon Initial Block Download (IBD) is $ibdReason - waiting up to 180s for clean LMDB flush and refusing force-kill to prevent chainstate corruption."
     }
     $nodeProc | Wait-Process -Timeout $nodeWaitSec -ErrorAction SilentlyContinue
     $stillNode = @(Get-Process -Name "node-daemon" -ErrorAction SilentlyContinue)
     if ($stillNode.Count -gt 0) {
-      if ($inIbd -eq $true) {
-        Write-Warning "[Shutdown 2/2] node-daemon is still flushing LMDB during IBD after 180s - REFUSING Stop-Process -Force to prevent chainstate database corruption! Wait for node-daemon.exe to exit cleanly."
+      if ($failClosedIbd) {
+        Write-Warning "[Shutdown 2/2] node-daemon is still flushing LMDB (IBD=$inIbd) after 180s - REFUSING Stop-Process -Force to prevent chainstate database corruption! Wait for node-daemon.exe to exit cleanly."
       } else {
-        Write-Warning "[Shutdown 2/2] node-daemon did not exit within 30s (IBD inactive); escalating to Stop-Process -Force."
+        Write-Warning "[Shutdown 2/2] node-daemon did not exit within 30s (IBD confirmed false); escalating to Stop-Process -Force."
         $stillNode | Stop-Process -Force -ErrorAction SilentlyContinue
       }
     }
@@ -2872,12 +2884,13 @@ try {
   # --- Phase 1: Launch & Wait for 100% Sync on node-daemon.exe mainnet ---
   $nodeCookiePath = "$DataDir\\node-rpc-cookie"
   $walletCookiePath = "$DataDir\\wallet-rpc-cookie"
-  # Core v1.5.0 requires explicit true/false values on all Option<bool> flags and defaults to reckless DB mode in IBD.
-  # Only pass --enable-db-reckless-mode-in-ibd false when detected node-daemon is >= v1.5.0 (older v1.4.x rejects unknown flags).
-  $nodeArgs = @("mainnet", "--datadir", $DataDir, "--rpc-bind-address", $NodeBind, "--rpc-cookie-file", $nodeCookiePath, "--p2p-enable-mdns=false")
+  # Core v1.5.x clap layout: top-level --datadir (and --create-datadir-if-missing true) BEFORE 'mainnet',
+  # subcommand options AFTER 'mainnet', and explicit true/false on all Option<bool> flags.
   if (Test-NodeDaemonSupportsSafeIbdFlag $Bins.NodeExe) {
-    $nodeArgs += @("--enable-db-reckless-mode-in-ibd", "false")
+    $nodeArgs = @("--datadir", $DataDir, "--create-datadir-if-missing", "true", "mainnet", "--rpc-bind-address", $NodeBind, "--rpc-cookie-file", $nodeCookiePath, "--enable-db-reckless-mode-in-ibd", "false")
     Write-Output "[Phase 1] Core v1.5.0+ detected - enabled safe disk-synced IBD (--enable-db-reckless-mode-in-ibd false)."
+  } else {
+    $nodeArgs = @("--datadir", $DataDir, "mainnet", "--rpc-bind-address", $NodeBind, "--rpc-cookie-file", $nodeCookiePath)
   }
   $nodeArgLine = Format-PsArgumentList $nodeArgs
   if (-not (Get-Process -Name "node-daemon" -ErrorAction SilentlyContinue)) {
@@ -2931,9 +2944,9 @@ try {
   )
   if ($WalletAuthMode -eq "user_pass") {
     $rpcUser = if (-not [string]::IsNullOrWhiteSpace($env:MINTLAYER_WALLET_RPC_USER)) { $env:MINTLAYER_WALLET_RPC_USER } else { $env:MINTLAYER_RPC_USER }
-    $rpcPass = if (-not [string]::IsNullOrWhiteSpace($env:MINTLAYER_WALLET_RPC_PASSWORD)) { $env:MINTLAYER_WALLET_RPC_PASSWORD } else { $env:MINTLAYER_RPC_PASSWORD }
+    $rpcPass = if (-not [string]::IsNullOrWhiteSpace($env:MINTLAYER_WALLET_RPC_PASSWORD)) { $env:MINTLAYER_WALLET_RPC_PASSWORD } elseif (-not [string]::IsNullOrWhiteSpace($env:MINTLAYER_WALLET_RPC_PASS)) { $env:MINTLAYER_WALLET_RPC_PASS } elseif (-not [string]::IsNullOrWhiteSpace($env:MINTLAYER_RPC_PASSWORD)) { $env:MINTLAYER_RPC_PASSWORD } else { $env:MINTLAYER_RPC_PASS }
     if ([string]::IsNullOrWhiteSpace($rpcUser) -or [string]::IsNullOrWhiteSpace($rpcPass)) {
-      throw "[Phase 2] authMode=user_pass requires MINTLAYER_WALLET_RPC_USER and MINTLAYER_WALLET_RPC_PASSWORD (or MINTLAYER_RPC_USER / MINTLAYER_RPC_PASSWORD) environment variables."
+      throw "[Phase 2] authMode=user_pass requires MINTLAYER_WALLET_RPC_USER and MINTLAYER_WALLET_RPC_PASSWORD (or MINTLAYER_RPC_USER / MINTLAYER_RPC_PASSWORD / MINTLAYER_RPC_PASS) environment variables."
     }
     $walletArgs += @("--rpc-username", $rpcUser, "--rpc-password", $rpcPass)
   } else {

@@ -553,22 +553,113 @@ export class LocalUserDataStore {
       }
 
       const newLines: string[] = [];
+      const pendingIds: string[] = [];
       for (const ev of events) {
         // Strictly persist Mainnet ML events only — never pollute rewards.jsonl with synthetic simML rows
         if (ev.unit === 'simML') continue;
         const id = typeof ev.id === 'string' ? ev.id : '';
         if (id && this.persistedLedgerIds.has(id)) continue;
-        if (id) this.persistedLedgerIds.add(id);
+        if (id) pendingIds.push(id);
         newLines.push(JSON.stringify(ev));
       }
       if (newLines.length > 0) {
         fs.appendFileSync(filePath, newLines.join('\n') + '\n', { encoding: 'utf8', mode: 0o600 });
+        for (const id of pendingIds) {
+          this.persistedLedgerIds.add(id);
+        }
       }
     } catch (err) {
       console.error(
         '[LocalUserDataStore] Failed to append tax ledger events:',
         err instanceof Error ? err.message : err
       );
+    }
+  }
+
+  public removeTaxLedgerEventByTxHash(txHash: string): boolean {
+    return this.removeEvictedHarvestTaxEvent({ txHash });
+  }
+
+  public removeEvictedHarvestTaxEvent(opts: {
+    txHash?: string | null;
+    poolLabel?: string;
+    amountMl?: number;
+    lastHarvestAt?: string | null;
+  }): boolean {
+    if (!this.isOutsideAppDir) return false;
+    const cleanHash = (opts.txHash || '').trim().toLowerCase();
+    const hasValidHash = /^[0-9a-f]{64}$/.test(cleanHash);
+    const hasSentinelMatcher =
+      !hasValidHash &&
+      typeof opts.poolLabel === 'string' &&
+      opts.poolLabel.trim().length > 0 &&
+      typeof opts.amountMl === 'number' &&
+      Number.isFinite(opts.amountMl) &&
+      opts.amountMl > 0;
+    if (!hasValidHash && !hasSentinelMatcher) return false;
+    const targetHarvestMs = opts.lastHarvestAt ? Date.parse(opts.lastHarvestAt) : NaN;
+    let tmpPath: string | null = null;
+    try {
+      const filePath = this.getLedgerFilePath();
+      if (!fs.existsSync(filePath)) return false;
+      const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter(Boolean);
+      const kept: string[] = [];
+      const nextIds = new Set<string>();
+      let removed = false;
+      for (const line of lines) {
+        try {
+          const parsed = JSON.parse(line) as Record<string, unknown>;
+          const rowHash = typeof parsed?.txHash === 'string' ? parsed.txHash.trim().toLowerCase() : '';
+          if (hasValidHash && rowHash === cleanHash && parsed?.eventType === 'reward_harvest') {
+            removed = true;
+            continue;
+          }
+          if (
+            !removed &&
+            hasSentinelMatcher &&
+            parsed?.eventType === 'reward_harvest' &&
+            rowHash === '' &&
+            typeof parsed?.poolLabel === 'string' &&
+            parsed.poolLabel.trim() === opts.poolLabel!.trim() &&
+            typeof parsed?.mlAmount === 'number' &&
+            Number.isFinite(parsed.mlAmount) &&
+            Math.abs(parsed.mlAmount - opts.amountMl!) < 1e-5
+          ) {
+            const rowTsMs = typeof parsed.timestamp === 'string' ? Date.parse(parsed.timestamp) : NaN;
+            if (
+              !Number.isFinite(targetHarvestMs) ||
+              (Number.isFinite(rowTsMs) && Math.abs(rowTsMs - targetHarvestMs) <= 120_000)
+            ) {
+              removed = true;
+              continue;
+            }
+          }
+          if (typeof parsed?.id === 'string') nextIds.add(parsed.id);
+          kept.push(line);
+        } catch {
+          // Drop unparseable corrupt lines during compaction
+        }
+      }
+      if (!removed) return false;
+      tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+      fs.writeFileSync(tmpPath, kept.length > 0 ? `${kept.join('\n')}\n` : '', {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      fs.renameSync(tmpPath, filePath);
+      tmpPath = null;
+      this.persistedLedgerIds = nextIds;
+      this.persistedLedgerPath = filePath;
+      return true;
+    } catch {
+      if (tmpPath) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore
+        }
+      }
+      return false;
     }
   }
 
@@ -583,12 +674,67 @@ export class LocalUserDataStore {
       for (const line of lines) {
         try {
           const parsed = JSON.parse(line) as Record<string, unknown>;
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            if (typeof parsed.id === 'string') ids.add(parsed.id);
-            // Filter out any legacy synthetic simML rows written by <= v1.4.3
-            if (parsed.unit === 'simML') continue;
-            out.push(parsed);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+          if (typeof parsed.id === 'string') ids.add(parsed.id);
+          // Filter out any legacy synthetic simML rows written by <= v1.4.3
+          if (parsed.unit === 'simML') continue;
+          const timestamp = typeof parsed.timestamp === 'string' && parsed.timestamp.trim() ? parsed.timestamp.trim() : null;
+          const eventType = typeof parsed.eventType === 'string' && parsed.eventType.trim() ? parsed.eventType.trim() : null;
+          // M14: Strictly require real finite numbers (reject null/""/[] which Number() would silently coerce to 0)
+          if (typeof parsed.mlAmount !== 'number' || !Number.isFinite(parsed.mlAmount)) {
+            continue;
           }
+          const mlAmount = parsed.mlAmount;
+          const usdPriceAtEvent =
+            parsed.usdPriceAtEvent === undefined
+              ? 0
+              : typeof parsed.usdPriceAtEvent === 'number' && Number.isFinite(parsed.usdPriceAtEvent)
+                ? parsed.usdPriceAtEvent
+                : NaN;
+          const usdValueAtEvent =
+            parsed.usdValueAtEvent === undefined
+              ? 0
+              : typeof parsed.usdValueAtEvent === 'number' && Number.isFinite(parsed.usdValueAtEvent)
+                ? parsed.usdValueAtEvent
+                : NaN;
+          const feeMl =
+            parsed.feeMl === undefined
+              ? 0
+              : typeof parsed.feeMl === 'number' && Number.isFinite(parsed.feeMl)
+                ? parsed.feeMl
+                : NaN;
+          const blockHeight =
+            parsed.blockHeight === undefined
+              ? 0
+              : typeof parsed.blockHeight === 'number' && Number.isFinite(parsed.blockHeight)
+                ? parsed.blockHeight
+                : NaN;
+          if (
+            !timestamp ||
+            !eventType ||
+            !Number.isFinite(usdPriceAtEvent) ||
+            !Number.isFinite(usdValueAtEvent) ||
+            !Number.isFinite(feeMl) ||
+            !Number.isFinite(blockHeight)
+          ) {
+            continue;
+          }
+          out.push({
+            ...parsed,
+            id: typeof parsed.id === 'string' && parsed.id.trim() ? parsed.id.trim() : `ledger-row-${out.length}`,
+            timestamp,
+            eventType,
+            poolLabel: typeof parsed.poolLabel === 'string' ? parsed.poolLabel : '',
+            mlAmount,
+            unit: 'ML',
+            usdPriceAtEvent,
+            usdValueAtEvent,
+            feeMl,
+            destinationAddress: typeof parsed.destinationAddress === 'string' ? parsed.destinationAddress : '',
+            txHash: typeof parsed.txHash === 'string' ? parsed.txHash : '',
+            blockHeight: Math.max(0, Math.round(blockHeight)),
+            notes: typeof parsed.notes === 'string' ? parsed.notes : '',
+          });
         } catch {}
       }
       this.persistedLedgerIds = ids;
@@ -694,6 +840,8 @@ export class LocalUserDataStore {
       const raw = fs.readFileSync(filePath, 'utf8');
       const parsed = JSON.parse(raw) as Partial<PersistedUserProfile>;
       if (parsed.schemaVersion !== 1) return null;
+      const finiteNum = (v: unknown): number | undefined =>
+        typeof v === 'number' && Number.isFinite(v) ? v : undefined;
       return {
         schemaVersion: 1,
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
@@ -710,11 +858,9 @@ export class LocalUserDataStore {
           parsed.rewardStrategyMode === 'hold_and_accumulate'
             ? parsed.rewardStrategyMode
             : undefined,
-        maxPoolCap: typeof parsed.maxPoolCap === 'number' ? parsed.maxPoolCap : undefined,
-        sweepThresholdMl:
-          typeof parsed.sweepThresholdMl === 'number' ? parsed.sweepThresholdMl : undefined,
-        harvestThresholdMl:
-          typeof parsed.harvestThresholdMl === 'number' ? parsed.harvestThresholdMl : undefined,
+        maxPoolCap: finiteNum(parsed.maxPoolCap),
+        sweepThresholdMl: finiteNum(parsed.sweepThresholdMl),
+        harvestThresholdMl: finiteNum(parsed.harvestThresholdMl),
         harvestPreset:
           parsed.harvestPreset === 'frequent_25_usd' ||
           parsed.harvestPreset === 'balanced_100_usd' ||
@@ -723,17 +869,9 @@ export class LocalUserDataStore {
             ? parsed.harvestPreset
             : undefined,
         harvestCustomUsdAnchor:
-          parsed.harvestCustomUsdAnchor === null || typeof parsed.harvestCustomUsdAnchor === 'number'
-            ? parsed.harvestCustomUsdAnchor
-            : undefined,
-        customLaunchThresholdMl:
-          typeof parsed.customLaunchThresholdMl === 'number'
-            ? parsed.customLaunchThresholdMl
-            : undefined,
-        launchSelfDelegationMl:
-          typeof parsed.launchSelfDelegationMl === 'number'
-            ? parsed.launchSelfDelegationMl
-            : undefined,
+          parsed.harvestCustomUsdAnchor === null ? null : finiteNum(parsed.harvestCustomUsdAnchor),
+        customLaunchThresholdMl: finiteNum(parsed.customLaunchThresholdMl),
+        launchSelfDelegationMl: finiteNum(parsed.launchSelfDelegationMl),
         launchPreset:
           parsed.launchPreset === 'fastest_25_usd' ||
           parsed.launchPreset === 'balanced_1000_usd' ||
@@ -742,28 +880,56 @@ export class LocalUserDataStore {
             ? parsed.launchPreset
             : undefined,
         launchSelfCustomUsdAnchor:
-          parsed.launchSelfCustomUsdAnchor === null ||
-          typeof parsed.launchSelfCustomUsdAnchor === 'number'
-            ? parsed.launchSelfCustomUsdAnchor
-            : undefined,
+          parsed.launchSelfCustomUsdAnchor === null
+            ? null
+            : finiteNum(parsed.launchSelfCustomUsdAnchor),
         launchBehavior:
           parsed.launchBehavior === 'auto_launch' || parsed.launchBehavior === 'manual_hold'
-            ? parsed.launchBehavior
+            ? 'manual_hold'
             : undefined,
         autoAdjustWithPrice:
           typeof parsed.autoAdjustWithPrice === 'boolean'
             ? parsed.autoAdjustWithPrice
             : undefined,
         manualBaseMlUsdPrice:
-          parsed.manualBaseMlUsdPrice === null || typeof parsed.manualBaseMlUsdPrice === 'number'
-            ? parsed.manualBaseMlUsdPrice
-            : undefined,
-        globalConfigDefaults:
-          parsed.globalConfigDefaults &&
-          typeof parsed.globalConfigDefaults === 'object' &&
-          !Array.isArray(parsed.globalConfigDefaults)
-            ? parsed.globalConfigDefaults
-            : undefined,
+          parsed.manualBaseMlUsdPrice === null ? null : finiteNum(parsed.manualBaseMlUsdPrice),
+        globalConfigDefaults: (() => {
+          const rawCfg = parsed.globalConfigDefaults;
+          if (!rawCfg || typeof rawCfg !== 'object' || Array.isArray(rawCfg)) return undefined;
+          const rec = rawCfg as Record<string, unknown>;
+          const cleanCfg: NonNullable<PersistedUserProfile['globalConfigDefaults']> = {};
+          const setNum = (
+            k:
+              | 'defaultPledgeMl'
+              | 'defaultSelfDelegationMl'
+              | 'defaultCostPerBlockMl'
+              | 'defaultMarginRatioPct'
+              | 'defaultOversaturationThresholdPct'
+              | 'targetMonthlyProfitMl'
+          ) => {
+            const v = finiteNum(rec[k]);
+            if (v !== undefined) cleanCfg[k] = v;
+          };
+          setNum('defaultPledgeMl');
+          setNum('defaultSelfDelegationMl');
+          setNum('defaultCostPerBlockMl');
+          setNum('defaultMarginRatioPct');
+          setNum('defaultOversaturationThresholdPct');
+          setNum('targetMonthlyProfitMl');
+          const rawHold = rec.defaultHoldPolicy;
+          if (rawHold && typeof rawHold === 'object' && !Array.isArray(rawHold)) {
+            const h = rawHold as { type?: unknown; days?: unknown };
+            if (h.type === 'indefinite') {
+              cleanCfg.defaultHoldPolicy = { type: 'indefinite' };
+            } else if (h.type === 'days' && typeof h.days === 'number' && Number.isFinite(h.days)) {
+              cleanCfg.defaultHoldPolicy = {
+                type: 'days',
+                days: Math.max(1, Math.min(365, Math.round(h.days))),
+              };
+            }
+          }
+          return Object.keys(cleanCfg).length > 0 ? cleanCfg : undefined;
+        })(),
         watchdogConfig: parsePersistedWatchdogConfig(parsed.watchdogConfig),
         resourceGuardConfig: parsePersistedResourceGuardConfig(parsed.resourceGuardConfig),
         safeguards: parsePersistedSafeguardsPreferences(parsed.safeguards),

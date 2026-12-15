@@ -216,10 +216,21 @@ export function AuditLogs({ state }: AuditLogsProps) {
                   </td>
                 </tr>
               ) : (
-                state.taxLedger.slice(0, 15).map((ev) => (
+                state.taxLedger.slice(0, 15).map((ev) => {
+                  const safeMlAmount =
+                    typeof ev.mlAmount === 'number' && Number.isFinite(ev.mlAmount)
+                      ? ev.mlAmount
+                      : 0;
+                  const safeUsdValue =
+                    typeof ev.usdValueAtEvent === 'number' && Number.isFinite(ev.usdValueAtEvent)
+                      ? ev.usdValueAtEvent
+                      : 0;
+                  const safeTimestamp = typeof ev.timestamp === 'string' ? ev.timestamp : '';
+                  const safeTxHash = typeof ev.txHash === 'string' ? ev.txHash : '';
+                  return (
                   <tr key={ev.id} className="hover:bg-slate-800/30">
                     <td className="px-3 py-2 text-slate-400 whitespace-nowrap">
-                      {ev.timestamp.replace('T', ' ').slice(0, 19)}
+                      {safeTimestamp ? safeTimestamp.replace('T', ' ').slice(0, 19) : '—'}
                     </td>
                     <td className="px-3 py-2 whitespace-nowrap">
                       <span
@@ -233,21 +244,22 @@ export function AuditLogs({ state }: AuditLogsProps) {
                                 : 'text-slate-300'
                         }
                       >
-                        {ev.eventType}
+                        {ev.eventType || 'event'}
                       </span>
                     </td>
-                    <td className="px-3 py-2 text-slate-200 whitespace-nowrap">{ev.poolLabel}</td>
+                    <td className="px-3 py-2 text-slate-200 whitespace-nowrap">{ev.poolLabel || '—'}</td>
                     <td className="px-3 py-2 text-right text-white whitespace-nowrap">
-                      {ev.mlAmount.toLocaleString(undefined, { maximumFractionDigits: 2 })} {ev.unit}
+                      {safeMlAmount.toLocaleString(undefined, { maximumFractionDigits: 2 })} {ev.unit || 'ML'}
                     </td>
                     <td className="px-3 py-2 text-right text-emerald-300 whitespace-nowrap">
-                      {formatUsd(ev.usdValueAtEvent)}
+                      {formatUsd(safeUsdValue)}
                     </td>
                     <td className="px-3 py-2 text-slate-400 whitespace-nowrap">
-                      {ev.txHash.slice(0, 14)}…
+                      {safeTxHash ? `${safeTxHash.slice(0, 14)}…` : '—'}
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>

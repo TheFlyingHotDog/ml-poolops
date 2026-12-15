@@ -2,7 +2,7 @@
 
 > **Independent Project Notice:** ML-PoolOps is an independent, community-built open-source Windows desktop application. It is not affiliated with, sponsored by, or officially endorsed by Mintlayer or RBB S.r.l.
 
-This document describes ML-PoolOps's **v1.6.0** security architecture, threat model, defense-in-depth controls, explicit operational boundaries, and automated verification suite.
+This document describes ML-PoolOps's **v1.6.1** security architecture, threat model, defense-in-depth controls, explicit operational boundaries, and automated verification suite.
 
 ---
 
@@ -75,7 +75,7 @@ This document describes ML-PoolOps's **v1.6.0** security architecture, threat mo
 
 ## 4. Automated Security & Regression Verification Suite
 
-Run the complete verification pipeline locally via `npm test` (which executes `tsc --noEmit`, `npm run build:electron`, and all 10 isolated verification scripts with zero mutations to host Windows settings):
+Run the complete verification pipeline locally via `npm test` (which executes `tsc --noEmit`, `npm run build:electron`, and all 11 isolated verification scripts with zero mutations to host Windows settings):
 
 | Script | Coverage |
 |---|---|
@@ -89,6 +89,7 @@ Run the complete verification pipeline locally via `npm test` (which executes `t
 | `scripts/verify-bug-audit.ts` | Pre-flight smoke checks, Mainnet-only boot invariants, persistence regressions, and isolated `LocalUserDataStore` verification |
 | `scripts/verify-streamlined-features.ts` | Streamlined 5-tab UI, Simple/Advanced defaults, bloat removal scan, VPN-agnostic health checks, and Electron packaging exclusions |
 | `scripts/verify-daemon-manager.ts` | Pure-Node `SafeZip` security checks, SHA-256 binary promotion, Phase 1->IBD->Phase 2 launch, crash supervision, fail-closed IBD shutdown, and Electron 195s reversible quit |
+| `scripts/verify-audit-fixes.ts` | Regression coverage for all 66 v1.6.1 audit findings + live Mainnet IBD stall recovery, Core v1.5.1 already-unlocked wallet handling, and Companion SSE recursion-storm prevention |
 
 ---
 
@@ -97,10 +98,10 @@ Run the complete verification pipeline locally via `npm test` (which executes `t
 Always download Windows installers from the [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases) section of this GitHub repository and verify the SHA-256 hash against the `SHA256SUMS.txt` attached to the release before running it:
 
 ```powershell
-Get-FileHash .\ML-PoolOps-Setup-1.6.0-x64.exe -Algorithm SHA256
+Get-FileHash .\ML-PoolOps-Setup-1.6.1-x64.exe -Algorithm SHA256
 ```
 
-*(Replace `1.6.0` with the exact release version you downloaded.)*
+*(Replace `1.6.1` with the exact release version you downloaded.)*
 
 ---
 

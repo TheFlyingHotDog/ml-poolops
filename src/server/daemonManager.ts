@@ -42,6 +42,8 @@ const DEFAULT_IBD_SHUTDOWN_WAIT_SEC = 180;
 const DEFAULT_SYNCED_SHUTDOWN_WAIT_SEC = 30;
 const DEFAULT_WALLET_SHUTDOWN_WAIT_SEC = 15;
 const DEFAULT_SYNC_POLL_INTERVAL_MS = 3_000;
+const DEFAULT_IBD_STALL_THRESHOLD_MS = 10 * 60_000;
+const DEFAULT_MAX_IBD_STALL_AUTO_RESTARTS = 3;
 const DEFAULT_SUPERVISION_INTERVAL_MS = 15_000;
 const DEFAULT_CRASH_BACKOFF_SCHEDULE_MS = [5_000, 15_000, 30_000, 60_000, 120_000];
 const HEALTHY_UPTIME_RESET_MS = 5 * 60 * 1000;
@@ -55,6 +57,7 @@ export interface DaemonRpcResponse {
   ok: boolean;
   result?: unknown;
   error?: string;
+  rpcResponded?: boolean;
 }
 
 export interface DaemonStopResult {
@@ -92,6 +95,9 @@ export interface DaemonManagerDeps {
   syncedShutdownMaxWaitSec?: number;
   walletShutdownMaxWaitSec?: number;
   syncPollIntervalMs?: number;
+  ibdStallThresholdMs?: number;
+  maxIbdStallAutoRestarts?: number;
+  nowFn?: () => number;
   supervisionIntervalMs?: number;
   crashBackoffScheduleMs?: number[];
   fetchFn?: typeof fetch;
@@ -104,8 +110,14 @@ export interface DaemonManagerDeps {
     timeoutMs?: number
   ) => Promise<DaemonRpcResponse>;
   isPidAliveFn?: (pid: number) => boolean;
+  gracefulStopPidFn?: (pid: number) => void;
   forceKillPidFn?: (pid: number) => void;
   sleepFn?: (ms: number) => Promise<void>;
+  getNetworkTipHeight?: () => number | null;
+  onNodeProbeTelemetry?: (info: {
+    bestBlockHeight: number | null;
+    isInitialBlockDownload: boolean | null;
+  }) => void;
   isLowDiskBrakeActiveFn: () => boolean;
   getEndpoints: () => DaemonEndpointsSnapshot;
   getWalletStatus: () => DaemonWalletSnapshot;
@@ -148,6 +160,24 @@ function defaultIsPidAlive(pid: number): boolean {
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     return code === 'EPERM';
+  }
+}
+
+function defaultGracefulStopPid(pid: number, platform: NodeJS.Platform): void {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  try {
+    if (platform === 'win32') {
+      const taskkillExe = resolveSystem32Binary('taskkill.exe');
+      execFileSync(taskkillExe, ['/PID', String(pid)], {
+        timeout: 3_000,
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+    } else {
+      process.kill(pid, 'SIGTERM');
+    }
+  } catch {
+    // Process may ignore graceful signal or have already exited
   }
 }
 
@@ -200,7 +230,8 @@ function extractMajorMinor(version: string): string | null {
 function normalizeTagVersion(raw: string): string {
   const trimmed = (raw || '').trim();
   if (!trimmed) return RECOMMENDED_CORE_VERSION;
-  return trimmed.startsWith('v') || trimmed.startsWith('V') ? `v${trimmed.slice(1)}` : `v${trimmed}`;
+  const cleaned = trimmed.replace(/^v+/i, '');
+  return cleaned ? `v${cleaned}` : RECOMMENDED_CORE_VERSION;
 }
 
 function sha256FileHex(filePath: string): string {
@@ -249,19 +280,32 @@ export class DaemonManager {
   private readonly spawnFn: (exe: string, args: string[], options: SpawnOptions) => SpawnedDaemonHandle;
   private readonly execVersionFn: (exePath: string) => Promise<string | null>;
   private readonly isPidAliveFn: (pid: number) => boolean;
+  private readonly gracefulStopPidFn: (pid: number) => void;
   private readonly forceKillPidFn: (pid: number) => void;
   private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly hasCustomSleepFn: boolean;
+  private readonly nowFn: () => number;
 
   private state: DaemonManagerState;
   private operationInFlight: 'install' | 'start' | 'stop' | null = null;
   private activeOperationPromise: Promise<unknown> | null = null;
   private activeAbortController: AbortController | null = null;
+  private supervisionInFlight = false;
+  private supervisionAbortController: AbortController | null = null;
+  private supervisionWalletStopPromise: Promise<unknown> | null = null;
+  private consecutiveNodeRpcTimeouts = 0;
+  private consecutiveWalletRpcTimeouts = 0;
   private stopRequested = false;
+  private restartInFlight = false;
   private disposed = false;
   private supervisionTimer: ReturnType<typeof setInterval> | null = null;
   private runningHealthySinceMs: number | null = null;
   private walletUnlockNoticeDismissed = false;
   private recoverableCrashRetryActive = false;
+  private ibdLastHeight: number | null = null;
+  private ibdLastAdvanceMs: number | null = null;
+  private ibdStallAlertLoggedForHeight: number | null = null;
+  private ibdLastAutoRestartHeight: number | null = null;
 
   constructor(deps: DaemonManagerDeps) {
     this.deps = deps;
@@ -281,8 +325,12 @@ export class DaemonManager {
       });
     this.execVersionFn = deps.execVersionFn ?? defaultExecVersionProbe;
     this.isPidAliveFn = deps.isPidAliveFn ?? defaultIsPidAlive;
+    this.gracefulStopPidFn =
+      deps.gracefulStopPidFn ?? ((pid) => defaultGracefulStopPid(pid, this.platform));
     this.forceKillPidFn = deps.forceKillPidFn ?? ((pid) => defaultForceKillPid(pid, this.platform));
+    this.hasCustomSleepFn = Boolean(deps.sleepFn);
     this.sleepFn = deps.sleepFn ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.nowFn = deps.nowFn ?? (() => Date.now());
 
     this.state = {
       status: 'not_installed',
@@ -310,6 +358,10 @@ export class DaemonManager {
       walletNeedsUnlockNotice: false,
       ibdShutdownInProgress: false,
       ibdShutdownElapsedSec: 0,
+      ibdStallDetected: false,
+      ibdStalledMinutes: 0,
+      ibdStalledAtHeight: null,
+      ibdStallAutoRestartCount: 0,
       crashRetryCount: 0,
       nextRetryAt: null,
       headline: 'Checking local Mintlayer Core installation…',
@@ -323,7 +375,83 @@ export class DaemonManager {
   }
 
   public isBusy(): boolean {
-    return this.operationInFlight !== null;
+    return this.operationInFlight !== null || this.restartInFlight;
+  }
+
+  private resetIbdStallTracking(resetAutoRestartCounter = true): void {
+    this.ibdLastHeight = null;
+    this.ibdLastAdvanceMs = null;
+    this.ibdStallAlertLoggedForHeight = null;
+    this.state.ibdStallDetected = false;
+    this.state.ibdStalledMinutes = 0;
+    this.state.ibdStalledAtHeight = null;
+    if (resetAutoRestartCounter) {
+      this.ibdLastAutoRestartHeight = null;
+      this.state.ibdStallAutoRestartCount = 0;
+    }
+  }
+
+  private observeIbdHeightProgress(
+    height: number | null,
+    isInitialBlockDownload: boolean | null
+  ): { stalled: boolean; stalledMinutes: number } {
+    if (isInitialBlockDownload === false) {
+      this.resetIbdStallTracking(true);
+      return { stalled: false, stalledMinutes: 0 };
+    }
+    if (
+      isInitialBlockDownload !== true ||
+      height === null ||
+      !Number.isFinite(height) ||
+      height < 0
+    ) {
+      return {
+        stalled: this.state.ibdStallDetected,
+        stalledMinutes: this.state.ibdStalledMinutes,
+      };
+    }
+
+    const rounded = Math.round(height);
+    const now = this.nowFn();
+    if (this.ibdLastHeight === null || rounded > this.ibdLastHeight) {
+      if (this.ibdLastAutoRestartHeight !== null && rounded > this.ibdLastAutoRestartHeight) {
+        this.state.ibdStallAutoRestartCount = 0;
+        this.ibdLastAutoRestartHeight = null;
+      }
+      this.ibdLastHeight = rounded;
+      this.ibdLastAdvanceMs = now;
+      this.ibdStallAlertLoggedForHeight = null;
+      this.state.ibdStallDetected = false;
+      this.state.ibdStalledMinutes = 0;
+      this.state.ibdStalledAtHeight = null;
+      return { stalled: false, stalledMinutes: 0 };
+    }
+
+    const baselineMs = this.ibdLastAdvanceMs ?? now;
+    if (this.ibdLastAdvanceMs === null) {
+      this.ibdLastAdvanceMs = baselineMs;
+    }
+    const elapsedMs = Math.max(0, now - baselineMs);
+    const thresholdMs = this.deps.ibdStallThresholdMs ?? DEFAULT_IBD_STALL_THRESHOLD_MS;
+    if (elapsedMs >= thresholdMs) {
+      const stalledMinutes = Math.max(1, Math.floor(elapsedMs / 60_000));
+      this.state.ibdStallDetected = true;
+      this.state.ibdStalledMinutes = stalledMinutes;
+      this.state.ibdStalledAtHeight = this.ibdLastHeight;
+      if (this.ibdStallAlertLoggedForHeight !== this.ibdLastHeight) {
+        this.ibdStallAlertLoggedForHeight = this.ibdLastHeight;
+        this.deps.log(
+          'watchdog',
+          'IBD sync stall detected',
+          `Mintlayer node-daemon has not advanced past Block #${this.ibdLastHeight.toLocaleString()} for ${stalledMinutes}m during Initial Block Download (typical of wedged P2P peers).`,
+          'warning',
+          'chainstate_info'
+        );
+      }
+      return { stalled: true, stalledMinutes };
+    }
+
+    return { stalled: false, stalledMinutes: 0 };
   }
 
   public dispose(): void {
@@ -334,10 +462,35 @@ export class DaemonManager {
     } catch {
       // Non-fatal
     }
+    try {
+      this.supervisionAbortController?.abort();
+    } catch {
+      // Non-fatal
+    }
     if (this.supervisionTimer !== null) {
       clearInterval(this.supervisionTimer);
       this.supervisionTimer = null;
     }
+  }
+
+  private async sleepCancelable(ms: number, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted || this.disposed || this.stopRequested) return false;
+    if (this.hasCustomSleepFn) {
+      await this.sleepFn(ms);
+      return !signal?.aborted && !this.disposed && !this.stopRequested;
+    }
+    return await new Promise<boolean>((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve(!signal?.aborted && !this.disposed && !this.stopRequested);
+      }, ms);
+      timer.unref?.();
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
   }
 
   private emitChanged(): void {
@@ -534,12 +687,12 @@ export class DaemonManager {
     return primary;
   }
 
-  private async probeNodeRpc(): Promise<{
+  private async probeNodeRpc(timeoutMs = 3_000): Promise<{
     reachable: boolean;
     isInitialBlockDownload: boolean | null;
     bestBlockHeight: number | null;
   }> {
-    const res = await this.deps.rpcCall('node', 'chainstate_info', [], 3_000);
+    const res = await this.deps.rpcCall('node', 'chainstate_info', [], timeoutMs);
     if (!res.ok) {
       return { reachable: false, isInitialBlockDownload: null, bestBlockHeight: null };
     }
@@ -547,8 +700,19 @@ export class DaemonManager {
       is_initial_block_download?: unknown;
       best_block_height?: unknown;
     };
-    const ibd =
+    let ibd: boolean | null =
       typeof r.is_initial_block_download === 'boolean' ? r.is_initial_block_download : null;
+    if (ibd === null) {
+      const ibdRes = await this.deps.rpcCall(
+        'node',
+        'chainstate_is_initial_block_download',
+        [],
+        Math.min(timeoutMs, 3_000)
+      );
+      if (ibdRes.ok && typeof ibdRes.result === 'boolean') {
+        ibd = ibdRes.result;
+      }
+    }
     const height =
       typeof r.best_block_height === 'number' && Number.isFinite(r.best_block_height)
         ? r.best_block_height
@@ -558,13 +722,28 @@ export class DaemonManager {
 
   private async probeWalletRpc(): Promise<{ reachable: boolean; walletOpen: boolean }> {
     const res = await this.deps.rpcCall('wallet', 'wallet_info', [], 3_000);
-    if (!res.ok) {
-      return { reachable: false, walletOpen: false };
+    if (res.ok) {
+      const r = (res.result && typeof res.result === 'object' ? res.result : {}) as {
+        wallet_open?: unknown;
+        wallet_id?: unknown;
+        account_names?: unknown;
+      };
+      const walletOpen =
+        typeof r.wallet_open === 'boolean'
+          ? r.wallet_open
+          : Boolean(r.wallet_id || Array.isArray(r.account_names) || Object.keys(r).length > 0);
+      return { reachable: true, walletOpen };
     }
-    const r = (res.result && typeof res.result === 'object' ? res.result : {}) as {
-      wallet_open?: unknown;
-    };
-    return { reachable: true, walletOpen: Boolean(r.wallet_open) };
+    // Mintlayer Core wallet-rpc-daemon answers `wallet_info` with a JSON-RPC error ("No wallet opened")
+    // when the daemon IS healthy & reachable on 127.0.0.1 but no wallet file has been loaded yet.
+    const errText = (res.error || '').toLowerCase();
+    const daemonAnsweredJsonRpc =
+      res.rpcResponded === true ||
+      /rejected\s+wallet_info|no wallet|wallet.*not\s+(open|loaded)|not\s+opened/i.test(errText);
+    if (daemonAnsweredJsonRpc) {
+      return { reachable: true, walletOpen: false };
+    }
+    return { reachable: false, walletOpen: false };
   }
 
   private startSupervisionLoop(): void {
@@ -683,6 +862,7 @@ export class DaemonManager {
     walletReachable: boolean;
     isInitialBlockDownload: boolean | null;
     syncProgressPct: number;
+    bestBlockHeight?: number | null;
     availableVersion?: string | null;
     updateAvailable?: boolean;
     walletOpen?: boolean;
@@ -707,8 +887,10 @@ export class DaemonManager {
     if (this.operationInFlight !== null) {
       if (this.operationInFlight === 'start' && info.nodeReachable) {
         this.state.nodeRunning = true;
-        this.state.isInitialBlockDownload = info.isInitialBlockDownload;
-        this.state.syncProgressPct = info.syncProgressPct;
+        if (this.state.status !== 'syncing_node' || info.isInitialBlockDownload === false) {
+          this.state.isInitialBlockDownload = info.isInitialBlockDownload;
+          this.state.syncProgressPct = info.syncProgressPct;
+        }
       }
       return;
     }
@@ -751,6 +933,11 @@ export class DaemonManager {
     this.state.isInitialBlockDownload = info.isInitialBlockDownload;
     if (info.nodeReachable) {
       this.state.syncProgressPct = info.syncProgressPct;
+      if (info.bestBlockHeight !== undefined) {
+        this.observeIbdHeightProgress(info.bestBlockHeight, info.isInitialBlockDownload);
+      }
+    } else {
+      this.resetIbdStallTracking(false);
     }
 
     if (info.nodeReachable && !this.state.managedNodePid) {
@@ -1030,15 +1217,19 @@ export class DaemonManager {
     this.operationInFlight = 'install';
     this.stopRequested = false;
     this.recoverableCrashRetryActive = false;
+    try {
+      this.supervisionAbortController?.abort();
+    } catch {
+      // Non-fatal
+    }
     const controller = new AbortController();
     this.activeAbortController = controller;
 
     // Immediately reflect transitional status synchronously for responsive HTTP replies
+    // (Keep live staking daemons running until download, SHA-256 verification, and version checks succeed!)
     this.setStatus(
-      this.state.nodeRunning || this.state.walletRunning ? 'stopping' : 'downloading',
-      this.state.nodeRunning || this.state.walletRunning
-        ? 'Stopping running daemons safely before updating…'
-        : 'Preparing Mintlayer Core v1.5.x download…',
+      'downloading',
+      'Preparing Mintlayer Core v1.5.x download…',
       null
     );
 
@@ -1055,21 +1246,6 @@ export class DaemonManager {
         fs.mkdirSync(stagingDir, { recursive: true });
         hardenWindowsDirectoryAcl(this.deps.managedRootDir);
         hardenWindowsDirectoryAcl(this.binRoot);
-
-        // If managed daemons are currently running, stop them IBD-safely BEFORE modifying binRoot
-        if (this.state.nodeRunning || this.state.walletRunning) {
-          const stopRes = await this.performStopInternal({
-            clearDesiredRunning: false,
-            reason: 'Pre-upgrade graceful daemon stop',
-          });
-          if (!stopRes.ok) {
-            const msg = stopRes.ibdFlushStillInProgress
-              ? 'Update aborted safely: node-daemon is still flushing chainstate during IBD.'
-              : stopRes.warnings[0] || 'Could not stop running daemons before updating.';
-            this.setStatus('error', msg, msg);
-            return { ok: false, error: msg };
-          }
-        }
 
         this.setStatus('downloading', 'Checking latest compatible Mintlayer Core v1.5.x release…', null);
         const rel = await this.fetchCompatibleRelease(controller.signal);
@@ -1095,7 +1271,13 @@ export class DaemonManager {
           }
           const msg = `SHA-256 verification mismatch for ${rel.assetName} (corrupted download deleted).`;
           this.deps.log('security', 'Mintlayer Core SHA-256 mismatch', msg, 'critical');
-          this.setStatus('error', msg, msg);
+          this.setStatus(
+            this.state.nodeRunning && this.state.walletRunning ? 'running' : 'error',
+            this.state.nodeRunning && this.state.walletRunning
+              ? 'Update aborted (SHA-256 mismatch); existing Mintlayer daemons kept running.'
+              : msg,
+            msg
+          );
           return { ok: false, error: msg };
         }
 
@@ -1124,6 +1306,22 @@ export class DaemonManager {
           throw new Error(
             `Extracted binary version mismatch between node-daemon (${nodeVer}) and wallet-rpc-daemon (${walletVer}).`
           );
+        }
+
+        // Only stop live managed daemons AFTER release lookup, download, SHA-256, extraction & version checks succeed
+        if (this.state.nodeRunning || this.state.walletRunning) {
+          this.setStatus('stopping', 'Stopping running daemons safely before swapping verified binaries…', null);
+          const stopRes = await this.performStopInternal({
+            clearDesiredRunning: false,
+            reason: 'Pre-upgrade graceful daemon stop',
+          });
+          if (!stopRes.ok) {
+            const msg = stopRes.ibdFlushStillInProgress
+              ? 'Update aborted safely: node-daemon is still flushing chainstate during IBD.'
+              : stopRes.warnings[0] || 'Could not stop running daemons before updating.';
+            this.setStatus(this.state.nodeRunning ? 'running' : 'error', msg, msg);
+            return { ok: false, error: msg };
+          }
         }
 
         // Promote versioned copy + active direct binRoot copies atomically (.tmp + rename)
@@ -1240,9 +1438,22 @@ export class DaemonManager {
         const msg = err instanceof Error ? err.message : 'Mintlayer Core installation failed.';
         const cancelled = this.stopRequested || controller.signal.aborted;
         this.state.downloadProgressPct = null;
+        const daemonsStillRunning = this.state.nodeRunning && this.state.walletRunning;
         this.setStatus(
-          cancelled ? (this.state.installed ? 'installed_stopped' : 'not_installed') : 'error',
-          cancelled ? 'Mintlayer Core download cancelled.' : msg,
+          daemonsStillRunning
+            ? 'running'
+            : cancelled
+              ? this.state.installed
+                ? 'installed_stopped'
+                : 'not_installed'
+              : 'error',
+          daemonsStillRunning
+            ? cancelled
+              ? 'Update cancelled; Mintlayer Core daemons remain running.'
+              : `Update failed (${msg}); existing Mintlayer Core daemons remain running.`
+            : cancelled
+              ? 'Mintlayer Core download cancelled.'
+              : msg,
           cancelled ? null : msg
         );
         return { ok: false, error: msg };
@@ -1294,6 +1505,11 @@ export class DaemonManager {
     this.stopRequested = false;
     if (!opts.isSupervisionRetry) {
       this.recoverableCrashRetryActive = false;
+      try {
+        this.supervisionAbortController?.abort();
+      } catch {
+        // Non-fatal
+      }
     }
     const controller = new AbortController();
     this.activeAbortController = controller;
@@ -1312,25 +1528,44 @@ export class DaemonManager {
         this.state.ibdShutdownInProgress = false;
         this.state.ibdShutdownElapsedSec = 0;
 
-        const nodeBind = sanitizeSocketAddr(ep.nodeBind, '127.0.0.1:3030');
-        const walletBind = sanitizeSocketAddr(ep.walletBind, '127.0.0.1:3034');
-        const dataDir = ep.dataDir || path.resolve(this.deps.managedRootDir, 'mainnet-ssd');
+        let nodeBind = sanitizeSocketAddr(ep.nodeBind, '127.0.0.1:3030');
+        let walletBind = sanitizeSocketAddr(ep.walletBind, '127.0.0.1:3034');
+        let dataDir = ep.dataDir || path.resolve(this.deps.managedRootDir, 'mainnet-ssd');
         fs.mkdirSync(dataDir, { recursive: true });
         hardenWindowsDirectoryAcl(dataDir);
 
         // --- PHASE 1: node-daemon ---
-        let nodeProbe = await this.probeNodeRpc();
-        if (nodeProbe.reachable) {
-          this.state.nodeRunning = true;
-          if (!this.state.managedNodePid) {
-            this.state.adoptedExternalNode = true;
+        const ensureNodeStartedAndProbed = async (): Promise<{
+          reachable: boolean;
+          isInitialBlockDownload: boolean | null;
+          bestBlockHeight: number | null;
+        }> => {
+          let probe = await this.probeNodeRpc();
+          if (probe.reachable) {
+            this.state.nodeRunning = true;
+            if (!this.state.managedNodePid) {
+              this.state.adoptedExternalNode = true;
+            }
+            return probe;
           }
-        } else {
-          if (!this.state.nodeExePath || !verifyConfinedManagedBinaryPath(this.state.nodeExePath, this.binRoot, 'node-daemon.exe')) {
+
+          if (
+            !this.state.nodeExePath ||
+            !verifyConfinedManagedBinaryPath(this.state.nodeExePath, this.binRoot, 'node-daemon.exe')
+          ) {
             throw new Error(
               'Mintlayer Core binaries are not installed in the confined bin folder. Click "Install & Start Mintlayer Core" first.'
             );
           }
+
+          // Re-sync config right before spawning so any idle stale reassigned port heals to default 3030
+          await this.deps.onConfigResync().catch(() => {});
+          const freshEp = this.deps.getEndpoints();
+          nodeBind = sanitizeSocketAddr(freshEp.nodeBind, '127.0.0.1:3030');
+          walletBind = sanitizeSocketAddr(freshEp.walletBind, '127.0.0.1:3034');
+          dataDir = freshEp.dataDir || path.resolve(this.deps.managedRootDir, 'mainnet-ssd');
+          fs.mkdirSync(dataDir, { recursive: true });
+          hardenWindowsDirectoryAcl(dataDir);
 
           this.setStatus('starting_node', 'Starting Mintlayer Node (Phase 1 of 2)…', null);
           const nodeCookiePath = path.resolve(dataDir, 'node-rpc-cookie');
@@ -1377,45 +1612,176 @@ export class DaemonManager {
               throw new Error('Node startup cancelled.');
             }
             this.mirrorCookieIfPresent(this.resolveActiveNodeCookiePath(), 'node-rpc-cookie');
-            nodeProbe = await this.probeNodeRpc();
-            if (nodeProbe.reachable) break;
+            probe = await this.probeNodeRpc();
+            if (probe.reachable) break;
             if (this.state.managedNodePid && !this.isPidAliveFn(this.state.managedNodePid)) {
               throw new Error('node-daemon.exe exited immediately during startup. Check logs/node-daemon.log.');
             }
             await this.sleepFn(pollMs);
           }
-          if (!nodeProbe.reachable) {
+          if (!probe.reachable) {
             throw new Error('Timed out waiting for local node-daemon RPC on 127.0.0.1.');
           }
           this.state.nodeRunning = true;
-        }
+          return probe;
+        };
+
+        let nodeProbe = await ensureNodeStartedAndProbed();
 
         // Wait for Phase 1 sync (IBD complete) before spawning Phase 2 wallet-rpc-daemon
         this.mirrorCookieIfPresent(this.resolveActiveNodeCookiePath(), 'node-rpc-cookie');
         await this.deps.onConfigResync().catch(() => {});
 
         const syncPollMs = this.deps.syncPollIntervalMs ?? DEFAULT_SYNC_POLL_INTERVAL_MS;
+        const maxAutoRestarts =
+          this.deps.maxIbdStallAutoRestarts ?? DEFAULT_MAX_IBD_STALL_AUTO_RESTARTS;
+        let consecutiveIbdTimeouts = 0;
+        let consecutiveNullIbdPolls = 0;
+        const maxIbdTimeouts = 10;
+        const maxNullIbdPolls = 10;
         while (nodeProbe.isInitialBlockDownload !== false) {
           if (this.stopRequested || controller.signal.aborted) {
             throw new Error('Node sync wait cancelled.');
           }
-          this.state.isInitialBlockDownload = true;
+          if (nodeProbe.isInitialBlockDownload === null) {
+            consecutiveNullIbdPolls += 1;
+            const tipHeight = this.deps.getNetworkTipHeight?.() ?? null;
+            if (
+              tipHeight !== null &&
+              tipHeight > 0 &&
+              nodeProbe.bestBlockHeight !== null &&
+              nodeProbe.bestBlockHeight >= tipHeight - 5
+            ) {
+              break;
+            }
+            if (consecutiveNullIbdPolls >= maxNullIbdPolls) {
+              throw new Error(
+                'node-daemon did not report is_initial_block_download status after repeated checks.'
+              );
+            }
+          } else {
+            consecutiveNullIbdPolls = 0;
+          }
+
+          this.state.isInitialBlockDownload = nodeProbe.isInitialBlockDownload;
+          this.deps.onNodeProbeTelemetry?.({
+            bestBlockHeight: nodeProbe.bestBlockHeight,
+            isInitialBlockDownload: nodeProbe.isInitialBlockDownload,
+          });
+          const stallCheck = this.observeIbdHeightProgress(
+            nodeProbe.bestBlockHeight,
+            nodeProbe.isInitialBlockDownload
+          );
+          const tipHeight = this.deps.getNetworkTipHeight?.() ?? null;
+          if (
+            nodeProbe.bestBlockHeight !== null &&
+            nodeProbe.bestBlockHeight > 0 &&
+            tipHeight !== null &&
+            tipHeight > 0
+          ) {
+            const pct = Math.max(
+              1,
+              Math.min(99, Math.round((nodeProbe.bestBlockHeight / tipHeight) * 100))
+            );
+            this.state.syncProgressPct = pct;
+          } else if (nodeProbe.bestBlockHeight !== null && nodeProbe.bestBlockHeight > 0) {
+            this.state.syncProgressPct = Math.max(1, Math.min(99, this.state.syncProgressPct || 1));
+          }
+
+          if (stallCheck.stalled) {
+            const canAutoRecover =
+              !this.state.adoptedExternalNode &&
+              !this.state.externalWatchdogDetected &&
+              this.state.desiredRunning &&
+              this.state.ibdStallAutoRestartCount < maxAutoRestarts;
+            if (canAutoRecover) {
+              const attempt = this.state.ibdStallAutoRestartCount + 1;
+              this.state.ibdStallAutoRestartCount = attempt;
+              this.ibdLastAutoRestartHeight = this.ibdLastHeight;
+              const stalledBlockText =
+                this.ibdLastHeight !== null
+                  ? `Block #${this.ibdLastHeight.toLocaleString()}`
+                  : 'current block';
+              this.deps.log(
+                'watchdog',
+                `Auto-recovering stalled IBD via graceful restart (${attempt}/${maxAutoRestarts})`,
+                `No block progress at ${stalledBlockText} for ${stallCheck.stalledMinutes}m during IBD. Issuing graceful node_shutdown + clean restart to clear wedged P2P peers.`,
+                'warning',
+                'node_shutdown'
+              );
+              const stopRes = await this.performStopInternal({
+                clearDesiredRunning: false,
+                reason: `ibd-stall-auto-recovery-${attempt}`,
+              });
+              if (this.stopRequested || controller.signal.aborted) {
+                throw new Error('Node sync wait cancelled.');
+              }
+              if (stopRes.ibdFlushStillInProgress) {
+                return {
+                  ok: false,
+                  error:
+                    'IBD stall auto-recovery paused: Mintlayer Node is still flushing LMDB safely.',
+                };
+              }
+              if (!stopRes.ok) {
+                throw new Error(
+                  stopRes.warnings[0] ||
+                    'IBD stall auto-recovery could not confirm clean node shutdown.'
+                );
+              }
+              // Reset timer window after clean restart while retaining auto-restart counter & height cap
+              this.ibdLastAdvanceMs = this.nowFn();
+              this.state.ibdStallDetected = false;
+              this.state.ibdStalledMinutes = 0;
+              this.state.ibdStalledAtHeight = null;
+              nodeProbe = await ensureNodeStartedAndProbed();
+              this.mirrorCookieIfPresent(this.resolveActiveNodeCookiePath(), 'node-rpc-cookie');
+              await this.deps.onConfigResync().catch(() => {});
+              consecutiveIbdTimeouts = 0;
+              consecutiveNullIbdPolls = 0;
+              continue;
+            }
+          }
+
+          const pctLabel =
+            this.state.syncProgressPct > 0 ? ` (${this.state.syncProgressPct}%)` : '';
           this.setStatus(
             'syncing_node',
-            nodeProbe.bestBlockHeight
-              ? `Syncing Mintlayer blockchain (Block #${nodeProbe.bestBlockHeight.toLocaleString()})…`
-              : 'Syncing Mintlayer blockchain (Initial Block Download)…',
+            stallCheck.stalled && nodeProbe.bestBlockHeight !== null
+              ? `Sync stalled at Block #${nodeProbe.bestBlockHeight.toLocaleString()}${pctLabel} (${stallCheck.stalledMinutes}m without progress — click Restart Node Safely)`
+              : nodeProbe.bestBlockHeight
+                ? `Syncing Mintlayer blockchain (Block #${nodeProbe.bestBlockHeight.toLocaleString()}${pctLabel})…`
+                : 'Syncing Mintlayer blockchain (Initial Block Download)…',
             null
           );
-          await this.sleepFn(syncPollMs);
-          nodeProbe = await this.probeNodeRpc();
-          if (!nodeProbe.reachable) {
-            throw new Error('Lost connection to node-daemon while syncing.');
+          const slept = await this.sleepCancelable(syncPollMs, controller.signal);
+          if (!slept) {
+            throw new Error('Node sync wait cancelled.');
           }
+          const nextProbe = await this.probeNodeRpc(5_000);
+          if (!nextProbe.reachable) {
+            const managedPid = this.state.managedNodePid;
+            if (managedPid !== null && !this.isPidAliveFn(managedPid)) {
+              throw new Error('node-daemon.exe exited while syncing.');
+            }
+            consecutiveIbdTimeouts += 1;
+            const limit = managedPid !== null ? maxIbdTimeouts : 5;
+            if (consecutiveIbdTimeouts >= limit) {
+              throw new Error('Lost connection to node-daemon while syncing.');
+            }
+            continue;
+          }
+          consecutiveIbdTimeouts = 0;
+          nodeProbe = nextProbe;
         }
 
+        this.resetIbdStallTracking(true);
         this.state.isInitialBlockDownload = false;
         this.state.syncProgressPct = 100;
+        this.deps.onNodeProbeTelemetry?.({
+          bestBlockHeight: nodeProbe.bestBlockHeight,
+          isInitialBlockDownload: false,
+        });
 
         // --- PHASE 2: wallet-rpc-daemon (strictly AFTER node 100% synced, cookie_file only, NO premature staking flag) ---
         let walletProbe = await this.probeWalletRpc();
@@ -1594,34 +1960,47 @@ export class DaemonManager {
       const stopStaking = await this.deps.rpcCall('wallet', 'staking_stop', { account: 0 }, 3_000);
       if (stopStaking.ok) {
         stakingStoppedViaRpc = true;
-      } else {
+      } else if (initialWalletProbe.walletOpen) {
         warnings.push(`wallet-rpc-daemon staking_stop did not confirm: ${stopStaking.error || 'unreachable'}`);
       }
 
       const closeWallet = await this.deps.rpcCall('wallet', 'wallet_close', [], 3_000);
       if (closeWallet.ok) {
         walletClosedViaRpc = true;
-      } else {
+      } else if (initialWalletProbe.walletOpen) {
         warnings.push(`wallet-rpc-daemon wallet_close did not confirm: ${closeWallet.error || 'unreachable'}`);
       }
-
-      const shutdownWallet = await this.deps.rpcCall('wallet', 'shutdown', [], 3_000);
-      if (shutdownWallet.ok) {
-        walletShutdownViaRpc = true;
-      }
+      // Note: Real Mintlayer Core wallet-rpc-daemon does NOT implement a `shutdown` JSON-RPC method.
+      // After staking_stop + wallet_close safely close the wallet DB, terminate managed process gracefully.
     }
 
-    const maxWaitSec = this.deps.walletShutdownMaxWaitSec ?? DEFAULT_WALLET_SHUTDOWN_WAIT_SEC;
+    if (this.state.managedWalletPid !== null && this.isPidAliveFn(this.state.managedWalletPid)) {
+      this.gracefulStopPidFn(this.state.managedWalletPid);
+    }
+
+    const maxWaitSec = Math.min(
+      this.deps.walletShutdownMaxWaitSec ?? DEFAULT_WALLET_SHUTDOWN_WAIT_SEC,
+      hadManagedWalletPid ? 5 : 2
+    );
     let exited = false;
-    for (let sec = 0; sec < maxWaitSec; sec++) {
+    for (let sec = 0; sec <= maxWaitSec; sec++) {
       const pidAlive =
         this.state.managedWalletPid !== null && this.isPidAliveFn(this.state.managedWalletPid);
-      const rpcAlive = (await this.probeWalletRpc()).reachable;
-      if (!pidAlive && !rpcAlive) {
+      if (hadManagedWalletPid && !pidAlive) {
         exited = true;
         break;
       }
-      await this.sleepFn(1_000);
+      if (!hadManagedWalletPid) {
+        const rpcAlive = (await this.probeWalletRpc()).reachable;
+        if (!rpcAlive) {
+          exited = true;
+          break;
+        }
+        break;
+      }
+      if (sec < maxWaitSec) {
+        await this.sleepFn(1_000);
+      }
     }
 
     if (!exited && this.state.managedWalletPid !== null && this.isPidAliveFn(this.state.managedWalletPid)) {
@@ -1629,11 +2008,20 @@ export class DaemonManager {
         `wallet-rpc-daemon (PID ${this.state.managedWalletPid}) did not exit within ${maxWaitSec}s after wallet_close; terminating cleanly.`
       );
       this.forceKillPidFn(this.state.managedWalletPid);
+      exited = true;
     }
 
-    this.state.walletRunning = false;
+    const externalWalletStillAlive =
+      !hadManagedWalletPid && !exited && (await this.probeWalletRpc()).reachable;
+    if (externalWalletStillAlive) {
+      warnings.push(
+        'Adopted external wallet-rpc-daemon had staking stopped and wallet closed via RPC, but its external process is still running on 127.0.0.1.'
+      );
+    }
+
+    this.state.walletRunning = externalWalletStillAlive;
     this.state.managedWalletPid = null;
-    this.state.adoptedExternalWallet = false;
+    this.state.adoptedExternalWallet = externalWalletStillAlive;
     this.state.walletNeedsUnlockNotice = false;
     if (stakingStoppedViaRpc || walletClosedViaRpc || walletShutdownViaRpc || hadManagedWalletPid) {
       walletStoppedAt = new Date().toISOString();
@@ -1650,6 +2038,11 @@ export class DaemonManager {
       this.state.desiredRunning = false;
       this.recoverableCrashRetryActive = false;
       this.deps.savePersistedDesiredRunning(false);
+      this.resetIbdStallTracking(true);
+    } else {
+      this.state.ibdStallDetected = false;
+      this.state.ibdStalledMinutes = 0;
+      this.state.ibdStalledAtHeight = null;
     }
 
     this.setStatus('stopping', 'Stopping Wallet Daemon cleanly (Step 1 of 2)…', null);
@@ -1819,6 +2212,11 @@ export class DaemonManager {
   }
 
   public async stop(opts: { clearDesiredRunning?: boolean; reason?: string } = {}): Promise<DaemonStopResult> {
+    try {
+      this.supervisionAbortController?.abort();
+    } catch {
+      // Non-fatal
+    }
     // Cancel any active install/start first and await its unwind cleanly (no racing mutex overwrite)
     if (this.operationInFlight === 'install' || this.operationInFlight === 'start') {
       this.stopRequested = true;
@@ -1833,7 +2231,17 @@ export class DaemonManager {
         await pending.catch(() => {});
       }
     } else if (this.operationInFlight === 'stop' && this.activeOperationPromise) {
+      if (opts.clearDesiredRunning !== false) {
+        this.state.desiredRunning = false;
+        this.recoverableCrashRetryActive = false;
+        this.deps.savePersistedDesiredRunning(false);
+      }
       return (await this.activeOperationPromise) as DaemonStopResult;
+    }
+
+    // H4: If crash supervision is mid-wallet-stop, await its unwind before acquiring the stop mutex
+    if (this.supervisionWalletStopPromise) {
+      await this.supervisionWalletStopPromise.catch(() => {});
     }
 
     this.operationInFlight = 'stop';
@@ -1853,12 +2261,76 @@ export class DaemonManager {
     return await ownPromise;
   }
 
+  public async restart(
+    opts: { reason?: string } = {}
+  ): Promise<{ ok: boolean; error?: string; started?: boolean }> {
+    if (this.restartInFlight) {
+      return { ok: false, error: 'A safe daemon restart is already in progress.' };
+    }
+    if (this.operationInFlight === 'install') {
+      return {
+        ok: false,
+        error: 'Cannot restart while Mintlayer Core installation is in progress.',
+      };
+    }
+    if (this.state.externalWatchdogDetected) {
+      return {
+        ok: false,
+        error:
+          'External PowerShell watchdog is active. Stop the external watchdog before restarting daemons in-app.',
+      };
+    }
+    if (!this.state.installed) {
+      return { ok: false, error: 'Mintlayer Core is not installed yet.' };
+    }
+    if (this.deps.isLowDiskBrakeActiveFn()) {
+      return {
+        ok: false,
+        error:
+          'Cannot restart Mintlayer Node: less than 5 GB SSD free space (Low-Disk Emergency Brake active).',
+      };
+    }
+    if (this.deps.getEndpoints().authMode === 'user_pass') {
+      return {
+        ok: false,
+        error: 'In-app managed daemons require cookie_file RPC auth.',
+      };
+    }
+
+    this.restartInFlight = true;
+    try {
+      this.state.desiredRunning = true;
+      this.deps.savePersistedDesiredRunning(true);
+      const stopRes = await this.stop({
+        clearDesiredRunning: false,
+        reason: opts.reason || 'Operator requested safe restart',
+      });
+      if (!this.state.desiredRunning || this.disposed) {
+        return { ok: false, error: 'Restart cancelled by operator stop.' };
+      }
+      if (stopRes.ibdFlushStillInProgress || !stopRes.ok) {
+        return {
+          ok: false,
+          error: stopRes.ibdFlushStillInProgress
+            ? 'Mintlayer Node is still flushing LMDB safely — wait for flush to complete before restarting.'
+            : stopRes.warnings[0] || 'Could not confirm clean daemon shutdown before restarting.',
+        };
+      }
+      this.resetIbdStallTracking(true);
+      await this.deps.onConfigResync().catch(() => {});
+      return await this.start();
+    } finally {
+      this.restartInFlight = false;
+    }
+  }
+
   private async runSupervisionTick(): Promise<void> {
     const canSuperviseNow =
       this.state.status === 'running' ||
       (this.state.status === 'error' && this.recoverableCrashRetryActive);
     if (
       this.disposed ||
+      this.supervisionInFlight ||
       this.operationInFlight !== null ||
       !this.state.desiredRunning ||
       !canSuperviseNow
@@ -1870,75 +2342,176 @@ export class DaemonManager {
       return;
     }
 
-    const nodeAlive =
-      this.state.adoptedExternalNode ||
-      ((this.state.managedNodePid !== null && this.isPidAliveFn(this.state.managedNodePid)) &&
-        (await this.probeNodeRpc()).reachable);
-    const walletAlive =
-      this.state.adoptedExternalWallet ||
-      ((this.state.managedWalletPid !== null && this.isPidAliveFn(this.state.managedWalletPid)) &&
-        (await this.probeWalletRpc()).reachable);
+    this.supervisionInFlight = true;
+    const controller = new AbortController();
+    this.supervisionAbortController = controller;
+    try {
+      const nodePidAlive =
+        this.state.managedNodePid !== null && this.isPidAliveFn(this.state.managedNodePid);
+      const walletPidAlive =
+        this.state.managedWalletPid !== null && this.isPidAliveFn(this.state.managedWalletPid);
 
-    if (nodeAlive && walletAlive) {
-      this.recoverableCrashRetryActive = false;
-      if (
-        this.runningHealthySinceMs &&
-        Date.now() - this.runningHealthySinceMs >= HEALTHY_UPTIME_RESET_MS
-      ) {
-        this.state.crashRetryCount = 0;
-        this.state.nextRetryAt = null;
+      let nodeNeedsRestart = false;
+      if (!this.state.adoptedExternalNode) {
+        if (!nodePidAlive) {
+          nodeNeedsRestart = true;
+          this.consecutiveNodeRpcTimeouts = 0;
+        } else {
+          const probe = await this.probeNodeRpc();
+          if (probe.reachable) {
+            this.consecutiveNodeRpcTimeouts = 0;
+          } else {
+            // PID is still alive (e.g., busy LMDB compaction/IBD). NEVER clear managedNodePid
+            // or spawn a duplicate daemon while the live process still owns the datadir!
+            this.consecutiveNodeRpcTimeouts += 1;
+            if (this.consecutiveNodeRpcTimeouts === 3) {
+              this.deps.log(
+                'watchdog',
+                `node-daemon (PID ${this.state.managedNodePid}) RPC slow/unresponsive`,
+                'Managed node-daemon process is still alive; continuing to monitor without restarting to avoid LMDB lock conflict or external adoption.',
+                'warning'
+              );
+            }
+          }
+        }
       }
-      return;
-    }
 
-    const schedule = this.deps.crashBackoffScheduleMs ?? DEFAULT_CRASH_BACKOFF_SCHEDULE_MS;
-    if (this.state.crashRetryCount >= schedule.length) {
-      this.recoverableCrashRetryActive = false;
-      const msg =
-        'Mintlayer Core stopped repeatedly (5 crash recovery attempts reached). Inspect logs and click Retry.';
-      this.setStatus('error', msg, msg);
-      return;
-    }
-
-    const backoffMs = schedule[this.state.crashRetryCount] ?? schedule[schedule.length - 1];
-    this.state.crashRetryCount += 1;
-    this.state.nextRetryAt = new Date(Date.now() + backoffMs).toISOString();
-    this.emitChanged();
-
-    if (!nodeAlive && !this.state.adoptedExternalNode) {
-      const logTail = this.readSanitizedDaemonLogTail('node-daemon.log');
-      // Stop managed wallet FIRST before restarting node-daemon
-      this.deps.log(
-        'watchdog',
-        `node-daemon exited unexpectedly (retry #${this.state.crashRetryCount})`,
-        `Stopping wallet-rpc-daemon cleanly before restarting node-daemon after ${Math.round(backoffMs / 1000)}s backoff.${logTail ? ` Last log: ${logTail}` : ''}`,
-        'warning'
-      );
+      let walletNeedsRestart = false;
+      let walletLiveButHung = false;
       if (!this.state.adoptedExternalWallet) {
-        await this.stopWalletDaemonOnly([]);
+        if (!walletPidAlive) {
+          walletNeedsRestart = true;
+          this.consecutiveWalletRpcTimeouts = 0;
+        } else {
+          const probe = await this.probeWalletRpc();
+          if (probe.reachable) {
+            this.consecutiveWalletRpcTimeouts = 0;
+          } else {
+            this.consecutiveWalletRpcTimeouts += 1;
+            if (this.consecutiveWalletRpcTimeouts >= 3) {
+              walletLiveButHung = true;
+              walletNeedsRestart = true;
+              this.consecutiveWalletRpcTimeouts = 0;
+            }
+          }
+        }
       }
-      this.state.nodeRunning = false;
-      this.state.managedNodePid = null;
-      await this.sleepFn(backoffMs);
-      if (!this.disposed && this.state.desiredRunning) {
-        await this.start({ isSupervisionRetry: true });
-      }
-      return;
-    }
 
-    if (!walletAlive && !this.state.adoptedExternalWallet) {
-      const logTail = this.readSanitizedDaemonLogTail('wallet-rpc-daemon.log');
-      this.deps.log(
-        'watchdog',
-        `wallet-rpc-daemon exited unexpectedly (retry #${this.state.crashRetryCount})`,
-        `Restarting wallet-rpc-daemon after ${Math.round(backoffMs / 1000)}s backoff.${logTail ? ` Last log: ${logTail}` : ''}`,
-        'warning'
-      );
-      this.state.walletRunning = false;
-      this.state.managedWalletPid = null;
-      await this.sleepFn(backoffMs);
-      if (!this.disposed && this.state.desiredRunning) {
-        await this.start({ isSupervisionRetry: true });
+      if (!nodeNeedsRestart && !walletNeedsRestart) {
+        if (this.consecutiveNodeRpcTimeouts === 0 && this.consecutiveWalletRpcTimeouts === 0) {
+          this.recoverableCrashRetryActive = false;
+          if (
+            this.runningHealthySinceMs &&
+            Date.now() - this.runningHealthySinceMs >= HEALTHY_UPTIME_RESET_MS
+          ) {
+            this.state.crashRetryCount = 0;
+            this.state.nextRetryAt = null;
+          }
+        }
+        return;
+      }
+
+      if (
+        this.disposed ||
+        controller.signal.aborted ||
+        !this.state.desiredRunning ||
+        this.operationInFlight !== null
+      ) {
+        return;
+      }
+
+      const schedule = this.deps.crashBackoffScheduleMs ?? DEFAULT_CRASH_BACKOFF_SCHEDULE_MS;
+      if (this.state.crashRetryCount >= schedule.length) {
+        this.recoverableCrashRetryActive = false;
+        const msg =
+          'Mintlayer Core stopped repeatedly (5 crash recovery attempts reached). Inspect logs and click Retry.';
+        this.setStatus('error', msg, msg);
+        return;
+      }
+
+      const backoffMs = schedule[this.state.crashRetryCount] ?? schedule[schedule.length - 1];
+      this.state.crashRetryCount += 1;
+      this.state.nextRetryAt = new Date(Date.now() + backoffMs).toISOString();
+      this.emitChanged();
+
+      if (nodeNeedsRestart && !this.state.adoptedExternalNode) {
+        const logTail = this.readSanitizedDaemonLogTail('node-daemon.log');
+        // Stop managed wallet FIRST before restarting node-daemon
+        this.deps.log(
+          'watchdog',
+          `node-daemon exited unexpectedly (retry #${this.state.crashRetryCount})`,
+          `Stopping wallet-rpc-daemon cleanly before restarting node-daemon after ${Math.round(backoffMs / 1000)}s backoff.${logTail ? ` Last log: ${logTail}` : ''}`,
+          'warning'
+        );
+        if (!this.state.adoptedExternalWallet) {
+          this.operationInFlight = 'stop';
+          const ownWalletStop = this.stopWalletDaemonOnly([]).finally(() => {
+            if (this.supervisionWalletStopPromise === ownWalletStop) {
+              this.supervisionWalletStopPromise = null;
+            }
+            if (this.operationInFlight === 'stop' && this.activeOperationPromise === null) {
+              this.operationInFlight = null;
+            }
+          });
+          this.supervisionWalletStopPromise = ownWalletStop;
+          await ownWalletStop;
+        }
+        this.state.nodeRunning = false;
+        this.state.managedNodePid = null;
+        const slept = await this.sleepCancelable(backoffMs, controller.signal);
+        if (
+          slept &&
+          !this.disposed &&
+          !this.stopRequested &&
+          this.state.desiredRunning &&
+          this.operationInFlight === null
+        ) {
+          await this.start({ isSupervisionRetry: true });
+        }
+        return;
+      }
+
+      if (walletNeedsRestart && !this.state.adoptedExternalWallet) {
+        const logTail = this.readSanitizedDaemonLogTail('wallet-rpc-daemon.log');
+        this.deps.log(
+          'watchdog',
+          walletLiveButHung
+            ? `wallet-rpc-daemon unresponsive across 3 checks (retry #${this.state.crashRetryCount})`
+            : `wallet-rpc-daemon exited unexpectedly (retry #${this.state.crashRetryCount})`,
+          `Restarting wallet-rpc-daemon after ${Math.round(backoffMs / 1000)}s backoff.${logTail ? ` Last log: ${logTail}` : ''}`,
+          'warning'
+        );
+        if (walletLiveButHung) {
+          this.operationInFlight = 'stop';
+          const ownWalletStop = this.stopWalletDaemonOnly([]).finally(() => {
+            if (this.supervisionWalletStopPromise === ownWalletStop) {
+              this.supervisionWalletStopPromise = null;
+            }
+            if (this.operationInFlight === 'stop' && this.activeOperationPromise === null) {
+              this.operationInFlight = null;
+            }
+          });
+          this.supervisionWalletStopPromise = ownWalletStop;
+          await ownWalletStop;
+        } else {
+          this.state.walletRunning = false;
+          this.state.managedWalletPid = null;
+        }
+        const slept = await this.sleepCancelable(backoffMs, controller.signal);
+        if (
+          slept &&
+          !this.disposed &&
+          !this.stopRequested &&
+          this.state.desiredRunning &&
+          this.operationInFlight === null
+        ) {
+          await this.start({ isSupervisionRetry: true });
+        }
+      }
+    } finally {
+      this.supervisionInFlight = false;
+      if (this.supervisionAbortController === controller) {
+        this.supervisionAbortController = null;
       }
     }
   }

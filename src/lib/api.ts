@@ -169,6 +169,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({}),
     }),
+  restartCoreDaemons: () =>
+    requestJson<OrchestratorState>('/api/daemons/restart', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
   dismissWalletUnlockNotice: () =>
     requestJson<OrchestratorState>('/api/daemons/dismiss-unlock-notice', {
       method: 'POST',
@@ -396,6 +401,12 @@ export const api = {
       body: JSON.stringify({ baseUrl, label }),
     }),
 
+  regenerateCompanionTls: (baseUrl?: string) =>
+    requestJson<CompanionPairingInfo>('/api/companion/tls/regenerate', {
+      method: 'POST',
+      body: JSON.stringify({ baseUrl }),
+    }),
+
   revokeCompanionToken: (baseUrl?: string) =>
     requestJson<CompanionPairingInfo>('/api/companion/token/revoke', {
       method: 'POST',
@@ -541,7 +552,14 @@ export function downloadTextFile(filename: string, content: string, mime = 'text
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  // L10: Defer Blob URL revocation so browser/Electron download streams never race synchronous revoke
+  window.setTimeout(() => {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+  }, 10_000);
 }
 
 export async function computeBrowserSha256(text: string): Promise<string> {

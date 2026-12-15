@@ -59,7 +59,7 @@ function loadCompiledElectronMainWithMock(repoRoot: string): CompiledElectronMai
       quit: () => {},
       on: () => {},
       whenReady: () => Promise.resolve(),
-      getVersion: () => '1.6.0',
+      getVersion: () => '1.6.1',
       getPath: () => os.tmpdir(),
       getAppPath: () => repoRoot,
     },
@@ -139,7 +139,7 @@ function buildScaleV1DecommTxBodyHex(opts: {
     '01', // TxOutput::LockThenTransfer
     '00', // OutputValue::Coin
     encodeScaleCompactBigInt(opts.amountAtoms),
-    '02', // Destination::PublicKeyHash
+    '01', // Destination::PublicKeyHash (Mintlayer Core SCALE discriminant 0x01)
     opts.destPkh20Hex,
     '02', // OutputTimeLock::ForBlockCount
     encodeScaleCompactBigInt(opts.lockBlocks),
@@ -359,7 +359,7 @@ async function runWave3UiElectronSuite(): Promise<void> {
 
       // WalletsVault Cold Decommission SCALE WYSIWYS Decoder unit tests
       const pkh20 = Buffer.alloc(20, 0xab);
-      const expectedColdAddr = encodeBech32m('mtc', new Uint8Array([0x00, ...pkh20]));
+      const expectedColdAddr = encodeBech32m('mtc', new Uint8Array([0x01, ...pkh20]));
       const poolId = encodeBech32m('mpool', new Uint8Array(32).fill(0x33));
       const returnAtoms = 40_000_500_000_000_00n; // 40,000.5 ML
       const txBodyHex = buildScaleV1DecommTxBodyHex({
@@ -402,7 +402,7 @@ async function runWave3UiElectronSuite(): Promise<void> {
       assert.equal(decodedSigned.warnings.length, 0);
 
       // Destination hijack detection
-      const attackerAddr = encodeBech32m('mtc', new Uint8Array([0x00, ...Buffer.alloc(20, 0xef)]));
+      const attackerAddr = encodeBech32m('mtc', new Uint8Array([0x01, ...Buffer.alloc(20, 0xef)]));
       const hijacked = decodeColdDecommissionTxHex(signedTxHex, {
         poolId,
         stakerBalanceMl: 40_000.6,
@@ -516,25 +516,25 @@ async function runWave3UiElectronSuite(): Promise<void> {
       // Tray status header label & removal of simulated Graceful Restart menu item
       assert.equal(
         mainMod.buildTrayStatusHeaderLabel({
-          appVersion: '1.6.0',
+          appVersion: '1.6.1',
           mode: 'mainnet',
           backendOnline: true,
           stakingActive: true,
           powerBlockerActive: true,
           onBattery: false,
         }),
-        'ML-PoolOps v1.6.0 — Mainnet · Staking · Awake Guard ON'
+        'ML-PoolOps v1.6.1 — Mainnet · Staking · Awake Guard ON'
       );
       assert.equal(
         mainMod.buildTrayStatusHeaderLabel({
-          appVersion: '1.6.0',
+          appVersion: '1.6.1',
           mode: 'mainnet',
           backendOnline: true,
           stakingActive: false,
           powerBlockerActive: false,
           onBattery: true,
         }),
-        'ML-PoolOps v1.6.0 — Mainnet · Staking Paused · On Battery'
+        'ML-PoolOps v1.6.1 — Mainnet · Staking Paused · On Battery'
       );
       assert.equal(
         mainTs.includes('Graceful Restart'),

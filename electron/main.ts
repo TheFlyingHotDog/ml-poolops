@@ -32,7 +32,7 @@ import type {
   SafeShutdownResult,
   ShutdownMode,
 } from '../src/shared/types';
-import { execFileSync } from 'child_process';
+import { execFile, execFileSync } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
 import net from 'net';
@@ -98,19 +98,39 @@ export const ELECTRON_STOP_DAEMONS_HTTP_TIMEOUT_MS = 195_000; // 180s IBD LMDB f
 export const ELECTRON_HUD_ONLY_HTTP_TIMEOUT_MS = 3_500;
 export const EXPECTED_AUTHENTICODE_PUBLISHER_PATTERNS = ['Mintlayer', 'ML-PoolOps'] as const;
 
-const WINDOWS_SYSTEM_ROOT_REGEX = /^[A-Za-z]:\\(?:[A-Za-z0-9._ -]+\\?)*$/;
+// M18: Linear O(N) single-segment Windows root validation (eliminates catastrophic ReDoS
+// and rejects multi-segment user-writable paths like C:\Users\Public\evil).
+const SINGLE_SEGMENT_SYSTEM_ROOT_REGEX = /^[A-Za-z]:\\[A-Za-z0-9._ -]+$/;
 
-export function isValidWindowsSystemRoot(candidate: string): boolean {
+export function isValidWindowsSystemRoot(candidate: string, verifyOnDisk = false): boolean {
   if (typeof candidate !== 'string') return false;
   const trimmed = candidate.trim();
   if (!trimmed || trimmed.length > 120) return false;
   if (trimmed.startsWith('\\\\') || trimmed.includes('..')) return false;
-  return WINDOWS_SYSTEM_ROOT_REGEX.test(trimmed);
+  const normalized = path.win32.normalize(trimmed).replace(/[\\/]+$/, '');
+  if (!SINGLE_SEGMENT_SYSTEM_ROOT_REGEX.test(normalized)) {
+    return false;
+  }
+  if (verifyOnDisk && process.platform === 'win32') {
+    try {
+      const kernel = path.win32.join(normalized, 'System32', 'kernel32.dll');
+      const icacls = path.win32.join(normalized, 'System32', 'icacls.exe');
+      return (
+        fs.existsSync(kernel) &&
+        fs.statSync(kernel).isFile() &&
+        fs.existsSync(icacls) &&
+        fs.statSync(icacls).isFile()
+      );
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function resolveWindowsSystem32Exe(
   exeRelativePath: string,
-  systemRoot: string = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows'
+  systemRoot?: string
 ): string {
   const cleanRel = String(exeRelativePath || '').trim();
   if (
@@ -121,7 +141,14 @@ export function resolveWindowsSystem32Exe(
   ) {
     throw new Error(`Invalid System32 executable relative path: "${exeRelativePath}"`);
   }
-  const safeRoot = isValidWindowsSystemRoot(systemRoot) ? systemRoot.trim() : 'C:\\Windows';
+  const hasExplicitRoot = typeof systemRoot === 'string';
+  const candidateRoot = hasExplicitRoot
+    ? systemRoot
+    : process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+  // Verify kernel32.dll + icacls.exe on disk when reading ambient environment variables (M18)
+  const safeRoot = isValidWindowsSystemRoot(candidateRoot, !hasExplicitRoot)
+    ? path.win32.normalize(candidateRoot.trim()).replace(/[\\/]+$/, '')
+    : 'C:\\Windows';
   return path.win32.join(safeRoot, 'System32', cleanRel);
 }
 
@@ -275,6 +302,16 @@ export const ALLOWED_CHILD_ENV_KEYS = [
   'MINTLAYER_WALLET_RPC_URL',
   'MINTLAYER_NODE_RPC_COOKIE_FILE',
   'MINTLAYER_WALLET_RPC_COOKIE_FILE',
+  // H27: Allowlist user_pass RPC auth environment variables so packaged Electron preserves them
+  'MINTLAYER_RPC_USER',
+  'MINTLAYER_RPC_PASS',
+  'MINTLAYER_RPC_PASSWORD',
+  'MINTLAYER_NODE_RPC_USER',
+  'MINTLAYER_NODE_RPC_PASS',
+  'MINTLAYER_NODE_RPC_PASSWORD',
+  'MINTLAYER_WALLET_RPC_USER',
+  'MINTLAYER_WALLET_RPC_PASS',
+  'MINTLAYER_WALLET_RPC_PASSWORD',
   'MINTLAYER_INDEXER_URL',
 ] as const;
 
@@ -445,6 +482,49 @@ export interface AuthenticodeVerificationResult {
   reason: string;
 }
 
+function parseX509DnAttributes(subject: string): Array<{ key: string; value: string }> {
+  const attrs: Array<{ key: string; value: string }> = [];
+  // Split RFC 4514 DN fields cleanly respecting quoted values (e.g., O="Mintlayer, Inc.")
+  const parts: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < subject.length; i += 1) {
+    const ch = subject[i];
+    if (ch === '"' && subject[i - 1] !== '\\') {
+      inQuotes = !inQuotes;
+      current += ch;
+    } else if (ch === ',' && !inQuotes) {
+      parts.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) parts.push(current.trim());
+  for (const part of parts) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim().toUpperCase();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    const value = rawVal.replace(/^"(.*)"$/, '$1').trim();
+    if (key && value) {
+      attrs.push({ key, value });
+    }
+  }
+  return attrs;
+}
+
+function dnFieldMatchesPublisher(fieldValue: string, expected: string): boolean {
+  const val = fieldValue.trim().toLowerCase();
+  const exp = expected.trim().toLowerCase();
+  if (!val || !exp) return false;
+  if (val === exp) return true;
+  // Anchored prefix + word boundary (e.g. "Mintlayer", "Mintlayer Foundation", "ML-PoolOps")
+  // Rejects unanchored phishing substrings such as "Fake-Mintlayer" or "NotMintlayer Inc."
+  const escaped = exp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${escaped}(?:\\s|,|$)`).test(val);
+}
+
 export function verifyAuthenticodeSignerIdentity(
   subject: string,
   thumbprint?: string,
@@ -473,8 +553,18 @@ export function verifyAuthenticodeSignerIdentity(
     }
   }
 
+  // M19: Match strictly against parsed CN / O Distinguished Name fields with anchored boundaries
+  const dnAttrs = parseX509DnAttributes(cleanSubject);
+  const identityValues = dnAttrs
+    .filter((a) => a.key === 'CN' || a.key === 'O')
+    .map((a) => a.value);
+
   if (pinnedPublisher) {
-    if (!cleanSubject.toLowerCase().includes(pinnedPublisher.toLowerCase())) {
+    const matchedPinned =
+      identityValues.length > 0
+        ? identityValues.some((v) => dnFieldMatchesPublisher(v, pinnedPublisher))
+        : dnFieldMatchesPublisher(cleanSubject, pinnedPublisher);
+    if (!matchedPinned) {
       return {
         ok: false,
         reason: `Authenticode signer subject "${cleanSubject}" does not match expected publisher "${pinnedPublisher}".`,
@@ -486,9 +576,10 @@ export function verifyAuthenticodeSignerIdentity(
     };
   }
 
-  const lowerSubj = cleanSubject.toLowerCase();
-  const matchesDefault = EXPECTED_AUTHENTICODE_PUBLISHER_PATTERNS.some((pattern) =>
-    lowerSubj.includes(pattern.toLowerCase())
+  const matchesDefault = identityValues.some((val) =>
+    EXPECTED_AUTHENTICODE_PUBLISHER_PATTERNS.some((pattern) =>
+      dnFieldMatchesPublisher(val, pattern)
+    )
   );
   if (!matchesDefault) {
     return {
@@ -502,6 +593,51 @@ export function verifyAuthenticodeSignerIdentity(
     reason: 'Running binary has a valid publisher-verified Windows Authenticode signature.',
   };
 }
+
+function parseAuthenticodePowerShellOutput(
+  out: string,
+  expectedIdentity?: { publisher?: string; thumbprint?: string }
+): AuthenticodeVerificationResult {
+  const trimmed = String(out || '').trim();
+  if (trimmed.startsWith('VALID:') && trimmed.length > 6) {
+    const payload = trimmed.slice(6).trim();
+    const pipeIdx = payload.indexOf('|');
+    const thumbprint = pipeIdx >= 0 ? payload.slice(0, pipeIdx).trim() : '';
+    const subject = pipeIdx >= 0 ? payload.slice(pipeIdx + 1).trim() : payload;
+    const identityCheck = verifyAuthenticodeSignerIdentity(
+      subject,
+      thumbprint,
+      expectedIdentity?.publisher,
+      expectedIdentity?.thumbprint
+    );
+    if (!identityCheck.ok) {
+      return {
+        verified: false,
+        subject,
+        thumbprint: thumbprint || undefined,
+        publisherMatched: false,
+        reason: identityCheck.reason,
+      };
+    }
+    return {
+      verified: true,
+      subject,
+      thumbprint: thumbprint || undefined,
+      publisherMatched: true,
+      reason: identityCheck.reason,
+    };
+  }
+  return {
+    verified: false,
+    reason: `Running binary is not Authenticode-signed (${trimmed || 'NotSigned'}).`,
+  };
+}
+
+const AUTHENTICODE_PS_SCRIPT =
+  '$sig = Get-AuthenticodeSignature -LiteralPath $env:ML_SIG_TARGET; ' +
+  'if ($sig -and $sig.Status -eq "Valid" -and $sig.SignerCertificate -and $sig.SignerCertificate.Subject) { ' +
+  'Write-Output ("VALID:" + $sig.SignerCertificate.Thumbprint + "|" + $sig.SignerCertificate.Subject) } ' +
+  'else { Write-Output ("INVALID:" + $(if ($sig) { $sig.Status } else { "Missing" })) }';
 
 export function verifyRunningBinaryAuthenticodeSignature(
   exePath: string = process.execPath,
@@ -527,14 +663,9 @@ export function verifyRunningBinaryAuthenticodeSignature(
     };
   }
   try {
-    const psScript =
-      '$sig = Get-AuthenticodeSignature -LiteralPath $env:ML_SIG_TARGET; ' +
-      'if ($sig -and $sig.Status -eq "Valid" -and $sig.SignerCertificate -and $sig.SignerCertificate.Subject) { ' +
-      'Write-Output ("VALID:" + $sig.SignerCertificate.Thumbprint + "|" + $sig.SignerCertificate.Subject) } ' +
-      'else { Write-Output ("INVALID:" + $(if ($sig) { $sig.Status } else { "Missing" })) }';
     const out = execFileSync(
       resolveWindowsSystem32Exe(path.win32.join('WindowsPowerShell', 'v1.0', 'powershell.exe')),
-      ['-NoProfile', '-NonInteractive', '-Command', psScript],
+      ['-NoProfile', '-NonInteractive', '-Command', AUTHENTICODE_PS_SCRIPT],
       {
         encoding: 'utf8',
         timeout: 4_000,
@@ -543,44 +674,71 @@ export function verifyRunningBinaryAuthenticodeSignature(
         env: buildEmbeddedServerEnv(process.env, { ML_SIG_TARGET: path.resolve(exePath) }),
       }
     ).trim();
-    if (out.startsWith('VALID:') && out.length > 6) {
-      const payload = out.slice(6).trim();
-      const pipeIdx = payload.indexOf('|');
-      const thumbprint = pipeIdx >= 0 ? payload.slice(0, pipeIdx).trim() : '';
-      const subject = pipeIdx >= 0 ? payload.slice(pipeIdx + 1).trim() : payload;
-      const identityCheck = verifyAuthenticodeSignerIdentity(
-        subject,
-        thumbprint,
-        expectedIdentity?.publisher,
-        expectedIdentity?.thumbprint
-      );
-      if (!identityCheck.ok) {
-        return {
-          verified: false,
-          subject,
-          thumbprint: thumbprint || undefined,
-          publisherMatched: false,
-          reason: identityCheck.reason,
-        };
-      }
-      return {
-        verified: true,
-        subject,
-        thumbprint: thumbprint || undefined,
-        publisherMatched: true,
-        reason: identityCheck.reason,
-      };
-    }
-    return {
-      verified: false,
-      reason: `Running binary is not Authenticode-signed (${out || 'NotSigned'}).`,
-    };
+    return parseAuthenticodePowerShellOutput(out, expectedIdentity);
   } catch {
     return {
       verified: false,
       reason: 'Unable to verify Windows Authenticode signature (failing closed).',
     };
   }
+}
+
+/**
+ * M19: Non-blocking async Authenticode signature check used at startup so PowerShell never
+ * blocks Electron's main thread for up to 4 seconds before creating the BrowserWindow.
+ */
+export async function verifyRunningBinaryAuthenticodeSignatureAsync(
+  exePath: string = process.execPath,
+  isPackagedRuntime: boolean = app?.isPackaged ?? false,
+  expectedIdentity?: { publisher?: string; thumbprint?: string }
+): Promise<AuthenticodeVerificationResult> {
+  if (!isPackagedRuntime) {
+    return {
+      verified: false,
+      reason: 'Running unpackaged development build — Authenticode auto-update disabled.',
+    };
+  }
+  if (process.platform !== 'win32') {
+    return {
+      verified: false,
+      reason: 'Windows Authenticode verification unavailable on non-Windows platform.',
+    };
+  }
+  if (!exePath || !fs.existsSync(exePath)) {
+    return {
+      verified: false,
+      reason: 'Running executable path not found for Authenticode verification.',
+    };
+  }
+  return await new Promise<AuthenticodeVerificationResult>((resolve) => {
+    try {
+      execFile(
+        resolveWindowsSystem32Exe(path.win32.join('WindowsPowerShell', 'v1.0', 'powershell.exe')),
+        ['-NoProfile', '-NonInteractive', '-Command', AUTHENTICODE_PS_SCRIPT],
+        {
+          encoding: 'utf8',
+          timeout: 4_000,
+          windowsHide: true,
+          env: buildEmbeddedServerEnv(process.env, { ML_SIG_TARGET: path.resolve(exePath) }),
+        },
+        (err, stdout) => {
+          if (err) {
+            resolve({
+              verified: false,
+              reason: 'Unable to verify Windows Authenticode signature (failing closed).',
+            });
+            return;
+          }
+          resolve(parseAuthenticodePowerShellOutput(stdout || '', expectedIdentity));
+        }
+      );
+    } catch {
+      resolve({
+        verified: false,
+        reason: 'Unable to verify Windows Authenticode signature (failing closed).',
+      });
+    }
+  });
 }
 
 let autoUpdaterGuardStatus = {
@@ -605,13 +763,16 @@ let isQuitting = false;
 let teardownCompleted = false;
 let teardownPromise: Promise<SafeShutdownResult> | null = null;
 let lastShutdownResult: SafeShutdownResult | null = null;
+let sessionEndPromise: Promise<void> | null = null;
+let ibdAbortGuardActive = false;
 let shownTrayBalloon = false;
 let serverRestartAttempts = 0;
 let serverRestartWindowStart = 0;
 let serverRestartInProgress = false;
 const currentOperatingMode: 'mainnet' = 'mainnet';
 let stakingActiveForPowerGuard = false;
-let stakingActiveExplicitlySynced = false;
+let lastStakingExplicitSyncAtMs = 0;
+const STAKING_EXPLICIT_SYNC_STALE_MS = 60_000;
 let lastLoginItemError: string | null = null;
 let webRtcHardened = false;
 let cspInterceptorAttached = false;
@@ -1005,13 +1166,23 @@ function bindEphemeralLoopbackPort(): Promise<number | null> {
   });
 }
 
+// H24: Never allocate Mintlayer Core daemon ports (3030 node RPC, 3031 P2P, 3034 wallet RPC) to the desktop HUD
+export const RESERVED_MINTLAYER_DAEMON_PORTS = new Set<number>([3030, 3031, 3034]);
+
 export async function findFreeLoopbackPort(preferred: number): Promise<number> {
   for (let p = preferred; p < preferred + 40; p += 1) {
+    if (RESERVED_MINTLAYER_DAEMON_PORTS.has(p)) continue;
     if (await probePortOpen(p)) return p;
   }
-  const ephemeralPort = await bindEphemeralLoopbackPort();
-  if (ephemeralPort !== null && ephemeralPort > 0) {
-    return ephemeralPort;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const ephemeralPort = await bindEphemeralLoopbackPort();
+    if (
+      ephemeralPort !== null &&
+      ephemeralPort > 0 &&
+      !RESERVED_MINTLAYER_DAEMON_PORTS.has(ephemeralPort)
+    ) {
+      return ephemeralPort;
+    }
   }
   throw new Error(`Unable to bind any free loopback port starting at ${preferred} or ephemeral port 0.`);
 }
@@ -1146,7 +1317,8 @@ async function startEmbeddedBackendServer(): Promise<string | null> {
 
   child.on('exit', (code) => {
     exitedServerProcesses.add(child);
-    const unexpectedExit = !isQuitting && !teardownCompleted && code !== 0;
+    // M19: Treat ANY backend exit (including code === 0) while the desktop app is NOT quitting as unexpected
+    const unexpectedExit = !isQuitting && !teardownCompleted;
     if (unexpectedExit) {
       spawnFailed = true;
       console.error(
@@ -1417,9 +1589,18 @@ async function syncOperatingModeFromBackend(timeoutMs = 1_500): Promise<'mainnet
     if (res.ok) {
       const data = (await res.json()) as {
         liveDaemonWallet?: { stakingStatus?: unknown };
+        daemonManager?: { ibdShutdownInProgress?: unknown };
       };
+      // H7: Clear IBD abort guard as soon as backend confirms LMDB flush completed
+      if (ibdAbortGuardActive && data?.daemonManager?.ibdShutdownInProgress === false) {
+        ibdAbortGuardActive = false;
+      }
       let needsTrayRebuild = false;
-      if (!stakingActiveExplicitlySynced) {
+      // M19: Resume main-process PowerGuard polling fallback if renderer hasn't synced within 60s
+      const rendererSyncFresh =
+        lastStakingExplicitSyncAtMs > 0 &&
+        Date.now() - lastStakingExplicitSyncAtMs < STAKING_EXPLICIT_SYNC_STALE_MS;
+      if (!rendererSyncFresh) {
         const derivedStaking = data?.liveDaemonWallet?.stakingStatus === 'staking';
         if (derivedStaking !== stakingActiveForPowerGuard) {
           stakingActiveForPowerGuard = derivedStaking;
@@ -1751,21 +1932,32 @@ function sha256HexDigest(val: string): string {
   return crypto.createHash('sha256').update(val, 'utf8').digest('hex');
 }
 
-async function wipeSensitiveClipboardNow(unconditional = false): Promise<void> {
+const MAX_CLIPBOARD_WIPE_RETRIES = 5;
+
+async function wipeSensitiveClipboardNow(
+  unconditional = false,
+  opts?: { expectedSha256?: string | null; retryAttempt?: number }
+): Promise<void> {
   if (sensitiveClipTimer !== null) {
     clearTimeout(sensitiveClipTimer);
     sensitiveClipTimer = null;
   }
+  const targetSha = opts?.expectedSha256 || activeSensitiveClipSha256;
+  const retryAttempt = opts?.retryAttempt ?? 0;
+
   try {
     if (unconditional) {
       clipboard.clear();
       activeSensitiveClipSha256 = null;
       return;
     }
-    if (!activeSensitiveClipSha256) return;
+    if (!targetSha) return;
     const current = await clipboard.readText();
-    if (typeof current === 'string' && sha256HexDigest(current) === activeSensitiveClipSha256) {
+    if (typeof current === 'string' && sha256HexDigest(current) === targetSha) {
       clipboard.clear();
+    }
+    if (!opts?.expectedSha256 || opts.expectedSha256 === activeSensitiveClipSha256) {
+      activeSensitiveClipSha256 = null;
     }
   } catch {
     if (unconditional) {
@@ -1774,9 +1966,22 @@ async function wipeSensitiveClipboardNow(unconditional = false): Promise<void> {
       } catch {
         // Non-fatal
       }
+      activeSensitiveClipSha256 = null;
+      return;
     }
-  } finally {
-    activeSensitiveClipSha256 = null;
+    // M17: On transient Windows OpenClipboard contention, DO NOT lose activeSensitiveClipSha256;
+    // retry up to 5 times so the secret is still wiped once the lock clears.
+    if (targetSha && retryAttempt < MAX_CLIPBOARD_WIPE_RETRIES) {
+      sensitiveClipTimer = setTimeout(() => {
+        void wipeSensitiveClipboardNow(false, {
+          expectedSha256: targetSha,
+          retryAttempt: retryAttempt + 1,
+        });
+      }, 1_000);
+      sensitiveClipTimer.unref();
+    } else if (!opts?.expectedSha256 || opts.expectedSha256 === activeSensitiveClipSha256) {
+      activeSensitiveClipSha256 = null;
+    }
   }
 }
 
@@ -1800,7 +2005,8 @@ export async function writeClipboardHardened(
   text: string,
   sensitive: boolean,
   ttlMs = 30_000,
-  deps?: ClipboardWriteDependencies
+  deps?: ClipboardWriteDependencies,
+  opts?: { allowCloudSync?: boolean }
 ): Promise<HardenedClipboardWriteResult> {
   const expectedSha = sha256HexDigest(text);
   const effectivePlatform = deps?.platform ?? process.platform;
@@ -1811,9 +2017,10 @@ export async function writeClipboardHardened(
   const createItem =
     deps?.createClipboardItem ?? ((data: Record<string, Blob>) => new ClipboardItem(data));
   const isSensitivePayload = sensitive || detectSecretClipboardPayload(text).isSecret;
+  const allowCloudSync = Boolean(opts?.allowCloudSync);
 
   try {
-    if (isSensitivePayload && effectivePlatform === 'win32') {
+    if (isSensitivePayload && !allowCloudSync && effectivePlatform === 'win32') {
       try {
         const zeroDword = new Blob([new Uint8Array([0, 0, 0, 0])]);
         await writeItems([
@@ -1894,12 +2101,39 @@ function attachNativeContextMenu(contents: WebContents): void {
 
     const hasClipboardText = clipText.length > 0;
     const isPasswordField = params.formControlType === 'input-password';
+    // M17: Allow right-click Paste in explicit BIP-39 recovery textareas marked data-allow-secret-paste="true"
+    // Check both hit-tested element at (params.x, params.y) AND activeElement so right-clicking an unfocused textarea works
+    let isExplicitSecretPasteField = false;
+    if (params.isEditable && !isPasswordField) {
+      const clickX = Number.isFinite(params.x) ? Math.round(params.x) : -1;
+      const clickY = Number.isFinite(params.y) ? Math.round(params.y) : -1;
+      try {
+        isExplicitSecretPasteField = Boolean(
+          await contents.executeJavaScript(
+            `(() => {
+              const hasAttr = (node) => Boolean(node && typeof node.closest === 'function' && node.closest('[data-allow-secret-paste="true"]'));
+              const activeEl = document.activeElement;
+              if (hasAttr(activeEl)) return true;
+              const hitEl = ${clickX} >= 0 && ${clickY} >= 0 ? document.elementFromPoint(${clickX}, ${clickY}) : null;
+              return hasAttr(hitEl);
+            })()`
+          )
+        );
+      } catch {
+        isExplicitSecretPasteField = false;
+      }
+      if (contents.isDestroyed()) return;
+    }
+    const allowSecretPasteField = isPasswordField || isExplicitSecretPasteField;
     const secretCheck = hasClipboardText
       ? detectSecretClipboardPayload(clipText)
       : { isSecret: false };
+    const selectionText = typeof params.selectionText === 'string' ? params.selectionText : '';
+    const selectionIsSecret =
+      selectionText.length > 0 && detectSecretClipboardPayload(selectionText).isSecret;
 
     const pasteItem: MenuItemConstructorOptions =
-      !isPasswordField && secretCheck.isSecret
+      !allowSecretPasteField && secretCheck.isSecret
         ? {
             label: 'Paste Blocked (Recovery Phrase / Private Key)',
             enabled: false,
@@ -1911,7 +2145,7 @@ function attachNativeContextMenu(contents: WebContents): void {
             click: () => {
               void (async () => {
                 if (contents.isDestroyed()) return;
-                if (!isPasswordField) {
+                if (!allowSecretPasteField) {
                   try {
                     const latest = await clipboard.readText();
                     if (detectSecretClipboardPayload(typeof latest === 'string' ? latest : '').isSecret) {
@@ -1947,13 +2181,31 @@ function attachNativeContextMenu(contents: WebContents): void {
             label: 'Cut',
             accelerator: 'CmdOrCtrl+X',
             enabled: !isPasswordField && params.editFlags.canCut,
-            click: () => contents.cut(),
+            click: () => {
+              // M17: Route secret Cut through hardened clipboard-history exclusion + 30s auto-wipe
+              if (selectionText && selectionIsSecret) {
+                void writeClipboardHardened(selectionText, true).then((res) => {
+                  if (res.ok && !contents.isDestroyed()) {
+                    contents.delete();
+                  }
+                }).catch(() => {});
+              } else {
+                contents.cut();
+              }
+            },
           },
           {
             label: 'Copy',
             accelerator: 'CmdOrCtrl+C',
             enabled: !isPasswordField && params.editFlags.canCopy,
-            click: () => contents.copy(),
+            click: () => {
+              // M17: Route secret Copy through hardened clipboard-history exclusion + 30s auto-wipe
+              if (selectionText && selectionIsSecret) {
+                void writeClipboardHardened(selectionText, true).catch(() => {});
+              } else {
+                contents.copy();
+              }
+            },
           },
           pasteItem,
           { type: 'separator' },
@@ -1969,13 +2221,15 @@ function attachNativeContextMenu(contents: WebContents): void {
             label: 'Copy',
             accelerator: 'CmdOrCtrl+C',
             enabled:
-              Boolean(params.selectionText && params.selectionText.length > 0) ||
+              Boolean(selectionText.length > 0) ||
               params.editFlags.canCopy,
             click: () => {
-              if (params.editFlags.canCopy) {
+              // M17: Always route selected text through writeClipboardHardened so secrets
+              // copied via right-click get Win+V exclusion + 30s auto-wipe
+              if (selectionText) {
+                void writeClipboardHardened(selectionText, selectionIsSecret).catch(() => {});
+              } else if (params.editFlags.canCopy) {
                 contents.copy();
-              } else if (params.selectionText) {
-                void writeClipboardHardened(params.selectionText, false).catch(() => {});
               }
             },
           },
@@ -2228,9 +2482,14 @@ function createMainWindow(serverUrl: string | null): void {
   // Windows shutdown / restart / log-off notification (win32 equivalent of powerMonitor 'shutdown')
   if (process.platform === 'win32') {
     mainWindow.on('session-end', () => {
-      void (async () => {
-        await wipeSensitiveClipboardNow(true);
-        await emitDesktopPowerEvent('shutdown', 12_000);
+      // H7: Store promise so before-quit coordinates with session-end instead of racing teardown
+      sessionEndPromise = (async () => {
+        try {
+          await wipeSensitiveClipboardNow(false);
+          await emitDesktopPowerEvent('shutdown', 12_000);
+        } finally {
+          sessionEndPromise = null;
+        }
       })();
     });
   }
@@ -2262,11 +2521,14 @@ function createMainWindow(serverUrl: string | null): void {
   }
 }
 
-function forceTerminateProcessTree(proc: UtilityProcess): void {
+// H5: NEVER pass `/T` to taskkill.exe — detached Mintlayer daemons spawned by DaemonManager
+// retain InheritedFromUniqueProcessId === backendPid on Windows, so `/T` would force-kill
+// node-daemon.exe / wallet-rpc-daemon.exe even during "Quit HUD (Keep Daemons)" and risk LMDB corruption.
+function forceTerminateBackendProcessOnly(proc: UtilityProcess): void {
   const pid = proc.pid;
   if (process.platform === 'win32' && typeof pid === 'number' && pid > 0) {
     try {
-      execFileSync(resolveWindowsSystem32Exe('taskkill.exe'), ['/PID', String(pid), '/T', '/F'], {
+      execFileSync(resolveWindowsSystem32Exe('taskkill.exe'), ['/PID', String(pid), '/F'], {
         timeout: 2_500,
         windowsHide: true,
         stdio: 'ignore',
@@ -2286,7 +2548,7 @@ function forceTerminateProcessTree(proc: UtilityProcess): void {
 }
 
 async function stopEmbeddedServerProcess(
-  timeoutMs = 2_500,
+  timeoutMs = 6_000,
   waitGracefullyBeforeKill = true
 ): Promise<void> {
   const proc = serverProcess;
@@ -2306,7 +2568,7 @@ async function stopEmbeddedServerProcess(
 
     const forceKillTimer = setTimeout(() => {
       if (!exitedServerProcesses.has(proc)) {
-        forceTerminateProcessTree(proc);
+        forceTerminateBackendProcessOnly(proc);
       }
       finish();
     }, timeoutMs);
@@ -2315,7 +2577,7 @@ async function stopEmbeddedServerProcess(
     proc.once('error', finish);
 
     if (!waitGracefullyBeforeKill) {
-      forceTerminateProcessTree(proc);
+      forceTerminateBackendProcessOnly(proc);
     } else if (process.platform !== 'win32') {
       try {
         proc.kill();
@@ -2415,6 +2677,7 @@ async function runGracefulTeardown(mode: ShutdownMode = 'hud_only'): Promise<Saf
       }
       if (shutdownResult.ibdFlushStillInProgress) {
         abortedForIbdFlush = true;
+        ibdAbortGuardActive = true;
         showFriendlyWindowsNotice(
           'Mintlayer Node Still Flushing Chainstate',
           'node-daemon.exe is still flushing LMDB blockchain data during Initial Block Download. Quit was cancelled to prevent database corruption — keep Windows powered on until flushing finishes.'
@@ -2422,6 +2685,7 @@ async function runGracefulTeardown(mode: ShutdownMode = 'hud_only'): Promise<Saf
         return shutdownResult;
       }
 
+      ibdAbortGuardActive = false;
       // Clear pending boot-guard flag ONLY after confirming quit is not aborted for IBD LMDB flushing
       const bootState = readBootGuardState();
       writeBootGuardState({
@@ -2432,7 +2696,8 @@ async function runGracefulTeardown(mode: ShutdownMode = 'hud_only'): Promise<Saf
       });
 
       applyNativePowerGuard(false);
-      await stopEmbeddedServerProcess(2_500, true);
+      // H5: Allow >= 6s so server.ts completes its graceful HTTP close without triggering forced kill
+      await stopEmbeddedServerProcess(6_000, true);
 
       if (trayModeSyncInterval !== null) {
         clearInterval(trayModeSyncInterval);
@@ -2506,11 +2771,23 @@ function readBootGuardState(): BootGuardState {
 }
 
 function writeBootGuardState(state: BootGuardState): void {
+  let tmpPath: string | null = null;
   try {
     ensureIsolatedProfileDirs();
-    fs.writeFileSync(getBootGuardPath(), JSON.stringify(state, null, 2), 'utf8');
+    const targetPath = getBootGuardPath();
+    // L9: Atomic temp + rename write prevents partial/corrupt boot-guard.json on sudden power loss
+    tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf8');
+    fs.renameSync(tmpPath, targetPath);
+    tmpPath = null;
   } catch {
-    // Non-fatal
+    if (tmpPath) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Non-fatal
+      }
+    }
   }
 }
 
@@ -2579,8 +2856,11 @@ function armBootCrashLoopGuard(): void {
     );
   }
 
-  // Mark boot healthy after 25 seconds of stable operation
+  // Mark boot healthy after 25 seconds of stable operation — NEVER mark healthy in offline static fallback (L9)
   setTimeout(() => {
+    if (activeServerOrigin === null) {
+      return;
+    }
     const latest = readBootGuardState();
     if (latest.version === currentVer) {
       writeBootGuardState({
@@ -2593,7 +2873,7 @@ function armBootCrashLoopGuard(): void {
   }, 25_000).unref();
 }
 
-function initializeAutoUpdater(): void {
+async function initializeAutoUpdaterAsync(): Promise<void> {
   try {
     // Only consider electron-updater when a published app-update.yml feed is bundled in packaged mode
     const updateConfigPath = path.join(process.resourcesPath || '', 'app-update.yml');
@@ -2650,7 +2930,10 @@ function initializeAutoUpdater(): void {
     autoUpdater.autoDownload = false;
     autoUpdater.autoInstallOnAppQuit = false;
 
-    const sigCheck = verifyRunningBinaryAuthenticodeSignature(process.execPath, app.isPackaged);
+    const sigCheck = await verifyRunningBinaryAuthenticodeSignatureAsync(
+      process.execPath,
+      app.isPackaged
+    );
     if (!sigCheck.verified) {
       autoUpdaterGuardStatus = {
         enabled: false,
@@ -2759,7 +3042,7 @@ function registerIpcHandlers(): void {
       }
       if (typeof prefs?.stakingActive === 'boolean') {
         stakingActiveForPowerGuard = prefs.stakingActive;
-        stakingActiveExplicitlySynced = true;
+        lastStakingExplicitSyncAtMs = Date.now();
       }
       if (typeof prefs?.keepPcAwakeWhileStaking === 'boolean') {
         desktopPrefs.keepPcAwakeWhileStaking = prefs.keepPcAwakeWhileStaking;
@@ -2823,8 +3106,18 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('ml-desktop:read-clipboard-safe', async (event, rawKind: unknown) => {
-    if (!isAuthorizedIpcSender(event) || !mainWindow?.isFocused()) {
-      return { ok: false, value: '', reason: 'Window must be focused to read clipboard.' };
+    if (!isAuthorizedIpcSender(event) || !mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) {
+      return { ok: false, value: '', reason: 'Window must be visible to read clipboard.' };
+    }
+    // Side-by-side Windows Phone Link support: if the user copied in Phone Link and immediately
+    // clicked a Paste button inside our visible window before Windows finished focusing Electron,
+    // bring focus cleanly rather than silently dropping the paste.
+    if (!mainWindow.isFocused()) {
+      try {
+        mainWindow.focus();
+      } catch {
+        // Non-fatal
+      }
     }
     const kind: SafePasteKind = rawKind === 'tx_hex' ? 'tx_hex' : 'address';
     try {
@@ -2839,24 +3132,41 @@ function registerIpcHandlers(): void {
     assertAuthorized(event);
     const obj =
       typeof payload === 'string'
-        ? { text: payload, sensitive: false, ttlMs: DEFAULT_CLIPBOARD_TTL_MS }
-        : (payload as { text?: unknown; sensitive?: unknown; ttlMs?: unknown } | null) || {};
+        ? { text: payload, sensitive: false, ttlMs: DEFAULT_CLIPBOARD_TTL_MS, allowCloudSync: false }
+        : (payload as {
+            text?: unknown;
+            sensitive?: unknown;
+            ttlMs?: unknown;
+            allowCloudSync?: unknown;
+          } | null) || {};
     const text = typeof obj.text === 'string' ? obj.text : '';
     if (text.length > MAX_CLIPBOARD_TEXT_LEN) {
       return { ok: false, readBackSha256: '' };
     }
     const sensitive = Boolean(obj.sensitive);
+    const allowCloudSync = Boolean(obj.allowCloudSync);
     const ttlMs = sanitizeClipboardTtlMs(obj.ttlMs);
     if (text === '') {
-      await wipeSensitiveClipboardNow(true);
+      // M17: Conditional wipe only — never wipe unrelated clipboard content copied by the user
+      await wipeSensitiveClipboardNow(false);
       return { ok: true, readBackSha256: '' };
     }
-    return await writeClipboardHardened(text, sensitive, ttlMs);
+    return await writeClipboardHardened(text, sensitive, ttlMs, undefined, { allowCloudSync });
   });
 
-  ipcMain.handle('ml-desktop:clear-clipboard', async (event) => {
+  ipcMain.handle('ml-desktop:clear-clipboard', async (event, opts?: unknown) => {
     assertAuthorized(event);
-    await wipeSensitiveClipboardNow(true);
+    const parsed =
+      opts && typeof opts === 'object' && !Array.isArray(opts)
+        ? (opts as { expectedSha256?: unknown; force?: unknown })
+        : {};
+    const expectedSha256 =
+      typeof parsed.expectedSha256 === 'string' && /^[0-9a-f]{64}$/i.test(parsed.expectedSha256)
+        ? parsed.expectedSha256.toLowerCase()
+        : null;
+    // M17: Default to hash-guarded conditional clear so auto-wipe timers never erase unrelated user clipboard text
+    const unconditional = parsed.force === true;
+    await wipeSensitiveClipboardNow(unconditional, { expectedSha256 });
     return { ok: true };
   });
 
@@ -2886,7 +3196,8 @@ if (!gotSingleInstanceLock) {
     hydrateDesktopPrefsFromUserProfile();
     registerIpcHandlers();
     armBootCrashLoopGuard();
-    initializeAutoUpdater();
+    // M19: Run Authenticode check asynchronously so PowerShell never stalls window startup
+    void initializeAutoUpdaterAsync();
     initializePowerMonitorHooks();
     applyNativePowerGuard(
       evaluateShouldBlockSleep(desktopPrefs.keepPcAwakeWhileStaking, stakingActiveForPowerGuard)
@@ -2916,10 +3227,31 @@ if (!gotSingleInstanceLock) {
       return;
     }
     event.preventDefault();
+    // H7: Honor IBD LMDB flush abort safeguard — verify fresh backend state so quit stays blocked
+    // while node-daemon is still flushing, but automatically unlocks once LMDB flush completes.
     isQuitting = true;
-    void runGracefulTeardown('hud_only').finally(() => {
+    void (async () => {
+      if (ibdAbortGuardActive && !teardownPromise) {
+        await syncOperatingModeFromBackend(1_000).catch(() => undefined);
+        if (ibdAbortGuardActive) {
+          isQuitting = false;
+          showMainWindow();
+          return;
+        }
+      }
+      if (sessionEndPromise) {
+        await sessionEndPromise.catch(() => undefined);
+      }
+      const res = teardownPromise
+        ? await teardownPromise
+        : await runGracefulTeardown('hud_only');
+      if (res.ibdFlushStillInProgress) {
+        isQuitting = false;
+        showMainWindow();
+        return;
+      }
       app.quit();
-    });
+    })();
   });
 
   app.on('window-all-closed', () => {

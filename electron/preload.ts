@@ -68,15 +68,15 @@ const desktopBridge = {
   ): Promise<{ ok: boolean; value: string; blockedSecret?: boolean; reason?: string }> =>
     ipcRenderer.invoke('ml-desktop:read-clipboard-safe', kind),
   writeClipboardText: (
-    payload: string | { text: string; sensitive?: boolean; ttlMs?: number }
+    payload: string | { text: string; sensitive?: boolean; ttlMs?: number; allowCloudSync?: boolean }
   ): Promise<{
     ok: boolean;
     readBackSha256?: string;
     fallbackBlocked?: boolean;
     error?: string;
   }> => ipcRenderer.invoke('ml-desktop:write-clipboard-text', payload),
-  clearClipboard: (): Promise<{ ok: boolean }> =>
-    ipcRenderer.invoke('ml-desktop:clear-clipboard'),
+  clearClipboard: (opts?: { expectedSha256?: string; force?: boolean }): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('ml-desktop:clear-clipboard', opts),
   quitSafely: (mode?: ShutdownMode): Promise<SafeShutdownResult | void> =>
     ipcRenderer.invoke('ml-desktop:quit-safely', mode),
   getPowerStatus: (): Promise<DesktopPowerStatus> =>

@@ -209,9 +209,14 @@ async function runBugAuditVerification(): Promise<void> {
       const mainnetState = engineRestarted.getState();
       assert.equal(mainnetState.mode, 'mainnet');
       assert.equal(
-        mainnetState.sharedNodeDaemon.chainHeight,
+        mainnetState.benchmark.liveChainHeight,
         814_250,
-        'Live Mainnet mode must propagate liveChainHeight to sharedNodeDaemon.chainHeight'
+        'Live Mainnet mode must propagate public indexer liveChainHeight to benchmark.liveChainHeight'
+      );
+      assert.equal(
+        mainnetState.sharedNodeDaemon.chainHeight,
+        0,
+        'M6: Remote public indexer height must NOT overwrite local sharedNodeDaemon.chainHeight when local node-daemon is offline'
       );
       assert.equal(
         mainnetState.auditLogs[0].blockHeight,
@@ -221,7 +226,7 @@ async function runBugAuditVerification(): Promise<void> {
 
       results.push({
         suite: 'Live Mainnet Block Height Propagation',
-        detail: 'Block #814,250 propagated to sharedNodeDaemon.chainHeight and auditLogs[0].blockHeight',
+        detail: 'Block #814,250 propagated to benchmark.liveChainHeight and auditLogs[0].blockHeight while keeping offline sharedNodeDaemon.chainHeight at 0',
       });
 
       // -----------------------------------------------------------------------

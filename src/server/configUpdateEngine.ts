@@ -271,9 +271,12 @@ function probePortAvailable(port: number): Promise<boolean> {
 /**
  * Probes whether a busy 127.0.0.1 port is already owned by a local Mintlayer JSON-RPC daemon
  * (`node-daemon` or `wallet-rpc-daemon`) rather than an unrelated conflicting application.
- * Mintlayer daemons respond with HTTP 401/403 when cookie/basic auth is enabled, or a JSON-RPC 2.0 envelope.
+ * Returns a tri-state so a busy Mintlayer daemon timing out under IBD/Argon2id load NEVER
+ * gets mistaken for a foreign port conflict and hijacked onto another port.
  */
-async function isActiveMintlayerJsonRpcDaemon(port: number): Promise<boolean> {
+async function probeMintlayerJsonRpcPortStatus(
+  port: number
+): Promise<'mintlayer' | 'foreign' | 'timeout_or_transient'> {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/`, {
       method: 'POST',
@@ -285,25 +288,44 @@ async function isActiveMintlayerJsonRpcDaemon(port: number): Promise<boolean> {
         jsonrpc: '2.0',
         id: 1,
         method: 'chainstate_best_block_id',
-        params: {},
+        params: [],
       }),
       redirect: 'error',
-      signal: AbortSignal.timeout(800),
+      signal: AbortSignal.timeout(3_000),
     });
 
     if (res.status === 401 || res.status === 403 || res.status === 429) {
-      return true;
+      return 'mintlayer';
     }
 
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     const text = await res.text();
     if (text.includes('"jsonrpc"') && (contentType.includes('json') || text.trim().startsWith('{'))) {
-      return true;
+      return 'mintlayer';
     }
-    return false;
+    return 'foreign';
   } catch {
-    return false;
+    return 'timeout_or_transient';
   }
+}
+
+function resolveEnvRpcUserPass(target: 'node' | 'wallet'): { user: string; pass: string } | null {
+  const user = (
+    (target === 'node'
+      ? process.env.MINTLAYER_NODE_RPC_USER
+      : process.env.MINTLAYER_WALLET_RPC_USER) ||
+    process.env.MINTLAYER_RPC_USER ||
+    ''
+  ).trim();
+  const pass = (
+    (target === 'node'
+      ? process.env.MINTLAYER_NODE_RPC_PASSWORD || process.env.MINTLAYER_NODE_RPC_PASS
+      : process.env.MINTLAYER_WALLET_RPC_PASSWORD || process.env.MINTLAYER_WALLET_RPC_PASS) ||
+    process.env.MINTLAYER_RPC_PASSWORD ||
+    process.env.MINTLAYER_RPC_PASS ||
+    ''
+  ).trim();
+  return user && pass ? { user, pass } : null;
 }
 
 async function probeLocalNodeChainstateInfo(
@@ -313,10 +335,17 @@ async function probeLocalNodeChainstateInfo(
   reachable: boolean;
   httpStatus: number | null;
   height: number | null;
+  isInitialBlockDownload: boolean | null;
   latencyMs: number | null;
 }> {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    return { reachable: false, httpStatus: null, height: null, latencyMs: null };
+    return {
+      reachable: false,
+      httpStatus: null,
+      height: null,
+      isInitialBlockDownload: null,
+      latencyMs: null,
+    };
   }
   const startMs = Date.now();
   try {
@@ -336,7 +365,7 @@ async function probeLocalNodeChainstateInfo(
           jsonrpc: '2.0',
           id: 1,
           method: 'chainstate_info',
-          params: {},
+          params: [],
         }),
         redirect: 'error',
         signal: AbortSignal.timeout(2200),
@@ -345,20 +374,46 @@ async function probeLocalNodeChainstateInfo(
     );
     const latencyMs = Math.max(1, Date.now() - startMs);
     if (!res.ok) {
-      return { reachable: false, httpStatus: res.status, height: null, latencyMs };
+      return {
+        reachable: false,
+        httpStatus: res.status,
+        height: null,
+        isInitialBlockDownload: null,
+        latencyMs,
+      };
     }
     const json = (await res.json()) as {
-      result?: { best_block_height?: number; bestBlockHeight?: number };
+      result?: {
+        best_block_height?: number;
+        bestBlockHeight?: number;
+        is_initial_block_download?: unknown;
+        isInitialBlockDownload?: unknown;
+      };
       error?: unknown;
     };
     if (json?.error || !json?.result || typeof json.result !== 'object') {
-      return { reachable: false, httpStatus: res.status, height: null, latencyMs };
+      return {
+        reachable: false,
+        httpStatus: res.status,
+        height: null,
+        isInitialBlockDownload: null,
+        latencyMs,
+      };
     }
     const rawHeight = Number(json.result.best_block_height ?? json.result.bestBlockHeight);
     const height = Number.isFinite(rawHeight) && rawHeight > 0 ? Math.round(rawHeight) : null;
-    return { reachable: true, httpStatus: res.status, height, latencyMs };
+    const rawIbd =
+      json.result.is_initial_block_download ?? json.result.isInitialBlockDownload;
+    const isInitialBlockDownload = typeof rawIbd === 'boolean' ? rawIbd : null;
+    return { reachable: true, httpStatus: res.status, height, isInitialBlockDownload, latencyMs };
   } catch {
-    return { reachable: false, httpStatus: null, height: null, latencyMs: null };
+    return {
+      reachable: false,
+      httpStatus: null,
+      height: null,
+      isInitialBlockDownload: null,
+      latencyMs: null,
+    };
   }
 }
 
@@ -393,7 +448,7 @@ async function execVersionProbe(
   });
 }
 
-const RESERVED_POOLOPS_PORTS = new Set<number>([3000, 3001]);
+const RESERVED_POOLOPS_PORTS = new Set<number>([3000, 3001, 3031]);
 
 async function findOpenLoopbackPort(startPort: number, avoidPorts: Set<number>): Promise<number> {
   const base = Math.max(1024, Math.min(65535, Math.floor(startPort)));
@@ -505,6 +560,8 @@ export class ConfigUpdateEngine {
   private releaseTimer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
   private installedVersionVerifiedFromDisk = false;
+  private readonly defaultNodePort: number;
+  private readonly defaultWalletPort: number;
   private baselineNodePort: number;
   private baselineWalletPort: number;
   private externalBlockHeightHint: number | null = null;
@@ -534,6 +591,8 @@ export class ConfigUpdateEngine {
 
     const initialNode = parseLoopbackUrl(process.env.MINTLAYER_NODE_RPC_URL, 3030);
     const initialWallet = parseLoopbackUrl(process.env.MINTLAYER_WALLET_RPC_URL, 3034);
+    this.defaultNodePort = initialNode.port;
+    this.defaultWalletPort = initialWallet.port;
     this.baselineNodePort = initialNode.port;
     this.baselineWalletPort = initialWallet.port;
     const initialIndexerBase = this.normalizeOfficialIndexerUrl(
@@ -576,9 +635,8 @@ export class ConfigUpdateEngine {
 
     const initialNodeCookie = this.inspectNativeCookieFile('node-rpc-cookie');
     const initialWalletCookie = this.inspectNativeCookieFile('wallet-rpc-cookie');
-    const initialEnvHasUserPass = Boolean(
-      process.env.MINTLAYER_RPC_USER && process.env.MINTLAYER_RPC_PASS
-    );
+    const initialNodeEnvUserPass = Boolean(resolveEnvRpcUserPass('node'));
+    const initialWalletEnvUserPass = Boolean(resolveEnvRpcUserPass('wallet'));
 
     this.state = {
       overallState: 'offline',
@@ -592,7 +650,7 @@ export class ConfigUpdateEngine {
         port: initialNode.port,
         authSource: initialNodeCookie.found
           ? 'cookie_file'
-          : initialEnvHasUserPass
+          : initialNodeEnvUserPass
             ? 'env_fallback'
             : 'none',
         cookieDetected: initialNodeCookie.found,
@@ -610,7 +668,7 @@ export class ConfigUpdateEngine {
         port: initialWallet.port,
         authSource: initialWalletCookie.found
           ? 'cookie_file'
-          : initialEnvHasUserPass
+          : initialWalletEnvUserPass
             ? 'env_fallback'
             : 'none',
         cookieDetected: initialWalletCookie.found,
@@ -977,7 +1035,15 @@ export class ConfigUpdateEngine {
     }
   }
 
-  private readNativeCookieAuthHeader(fileName: 'node-rpc-cookie' | 'wallet-rpc-cookie'): string | null {
+  private readCandidateAuthHeaders(fileName: 'node-rpc-cookie' | 'wallet-rpc-cookie'): string[] {
+    const headers: string[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (hdr: string) => {
+      if (!seen.has(hdr)) {
+        seen.add(hdr);
+        headers.push(hdr);
+      }
+    };
     const candidateDirs = this.getCookieSearchDirs();
     const candidateNames =
       fileName === 'node-rpc-cookie'
@@ -991,7 +1057,7 @@ export class ConfigUpdateEngine {
           if (fs.existsSync(target) && fs.statSync(target).isFile()) {
             const content = fs.readFileSync(target, 'utf8').trim();
             if (content.length > 0) {
-              return `Basic ${Buffer.from(content, 'utf8').toString('base64')}`;
+              pushUnique(`Basic ${Buffer.from(content, 'utf8').toString('base64')}`);
             }
           }
         } catch {
@@ -999,7 +1065,13 @@ export class ConfigUpdateEngine {
         }
       }
     }
-    return null;
+    const envCreds = resolveEnvRpcUserPass(fileName === 'node-rpc-cookie' ? 'node' : 'wallet');
+    if (envCreds) {
+      pushUnique(
+        `Basic ${Buffer.from(`${envCreds.user}:${envCreds.pass}`, 'utf8').toString('base64')}`
+      );
+    }
+    return headers;
   }
 
   public async detectAndSyncDiskCoreVersion(): Promise<string | null> {
@@ -1105,27 +1177,54 @@ export class ConfigUpdateEngine {
    */
   public async runLocalDiscoveryAndCookieSync(userTriggered: boolean): Promise<void> {
     const nowIso = new Date().toISOString();
-    const envHasUserPass = Boolean(process.env.MINTLAYER_RPC_USER && process.env.MINTLAYER_RPC_PASS);
+    const nodeEnvHasUserPass = Boolean(resolveEnvRpcUserPass('node'));
+    const walletEnvHasUserPass = Boolean(resolveEnvRpcUserPass('wallet'));
 
     // Inspect real cookie files if present on disk
     const nodeCookie = this.inspectNativeCookieFile('node-rpc-cookie');
     const walletCookie = this.inspectNativeCookieFile('wallet-rpc-cookie');
 
-    // Check loopback port conflicts (distinguishing active Mintlayer JSON-RPC daemons from foreign port conflicts)
+    // Check loopback port conflicts (distinguishing active/busy Mintlayer daemons from verified foreign port conflicts)
     let nodePort = this.state.nodeRpc.port;
     let walletPort = this.state.walletRpc.port;
 
     let nodeDaemonActive = false;
+    let nodeBusyTimeout = false;
     let nodePortConflict = false;
-    const nodePortFree = await probePortAvailable(nodePort);
+    let nodePortFree = await probePortAvailable(nodePort);
     if (!nodePortFree) {
-      nodeDaemonActive = await isActiveMintlayerJsonRpcDaemon(nodePort);
-      nodePortConflict = !nodeDaemonActive;
+      const probeState = await probeMintlayerJsonRpcPortStatus(nodePort);
+      nodeDaemonActive = probeState === 'mintlayer';
+      nodeBusyTimeout = probeState === 'timeout_or_transient';
+      // Only reassign when a confirmed non-Mintlayer HTTP service responded on the port
+      nodePortConflict = probeState === 'foreign';
+    } else if (nodePort !== this.defaultNodePort) {
+      // Self-heal stale reassigned ports (e.g. 3047 from an older conflict) back to default 3030
+      // whenever the reassigned port is unused and the preferred default port is free or running Mintlayer.
+      const defaultFree = await probePortAvailable(this.defaultNodePort);
+      const defaultProbe = defaultFree
+        ? 'free'
+        : await probeMintlayerJsonRpcPortStatus(this.defaultNodePort);
+      if (defaultFree || defaultProbe === 'mintlayer') {
+        const oldPort = nodePort;
+        nodePort = this.defaultNodePort;
+        this.baselineNodePort = nodePort;
+        this.state.nodeRpc.port = nodePort;
+        this.state.nodeRpc.url = `http://127.0.0.1:${nodePort}`;
+        nodePortFree = defaultFree;
+        nodeDaemonActive = defaultProbe === 'mintlayer';
+        this.log(
+          'watchdog',
+          `Restored Node RPC port ${oldPort} -> default 127.0.0.1:${nodePort}`,
+          `Previous reassigned port ${oldPort} was idle and default port ${nodePort} is available.`,
+          'info'
+        );
+      }
     }
 
     if (nodePortConflict) {
       const oldPort = nodePort;
-      nodePort = await findOpenLoopbackPort(oldPort + 2, new Set([walletPort, 3000, 3001]));
+      nodePort = await findOpenLoopbackPort(oldPort + 2, new Set([walletPort, 3000, 3001, 3031]));
       this.baselineNodePort = nodePort;
       this.state.nodeRpc.port = nodePort;
       this.state.nodeRpc.url = `http://127.0.0.1:${nodePort}`;
@@ -1135,7 +1234,7 @@ export class ConfigUpdateEngine {
       this.log(
         'watchdog',
         `Auto-reassigned busy Node RPC port ${oldPort} -> 127.0.0.1:${nodePort}`,
-        'Detected non-Mintlayer port conflict during 60-second local config scan. Updated managed config store and avoided reserved HUD/Companion ports 3000 & 3001.',
+        'Detected non-Mintlayer port conflict during 60-second local config scan. Updated managed config store and avoided reserved HUD/Companion/P2P ports 3000, 3001, 3031.',
         'warning'
       );
     } else if (nodeDaemonActive) {
@@ -1143,9 +1242,13 @@ export class ConfigUpdateEngine {
       this.state.nodeRpc.daemonReachable = true;
       this.state.nodeRpc.plainEnglishNote = nodeCookie.found
         ? `Connected to live Mintlayer node-daemon JSON-RPC on 127.0.0.1:${nodePort} (verified node-rpc-cookie).`
-        : envHasUserPass
+        : nodeEnvHasUserPass
           ? `Connected to live Mintlayer node-daemon JSON-RPC on 127.0.0.1:${nodePort} (.env credentials).`
           : `Connected to live Mintlayer node-daemon JSON-RPC on 127.0.0.1:${nodePort}.`;
+    } else if (nodeBusyTimeout) {
+      // Preserve existing port & avoid hijacking during heavy IBD or LMDB compaction
+      this.state.nodeRpc.status = 'recovering';
+      this.state.nodeRpc.plainEnglishNote = `Node RPC port 127.0.0.1:${nodePort} is busy (likely under IBD/LMDB load) — keeping configured port unchanged.`;
     } else {
       this.state.nodeRpc.status = 'offline_port_free';
       this.state.nodeRpc.daemonReachable = false;
@@ -1155,19 +1258,42 @@ export class ConfigUpdateEngine {
     }
 
     let walletDaemonActive = false;
+    let walletBusyTimeout = false;
     let walletPortConflict = walletPort === nodePort;
     let walletPortFree = false;
     if (!walletPortConflict) {
       walletPortFree = await probePortAvailable(walletPort);
       if (!walletPortFree) {
-        walletDaemonActive = await isActiveMintlayerJsonRpcDaemon(walletPort);
-        walletPortConflict = !walletDaemonActive;
+        const probeState = await probeMintlayerJsonRpcPortStatus(walletPort);
+        walletDaemonActive = probeState === 'mintlayer';
+        walletBusyTimeout = probeState === 'timeout_or_transient';
+        walletPortConflict = probeState === 'foreign';
+      } else if (walletPort !== this.defaultWalletPort && this.defaultWalletPort !== nodePort) {
+        const defaultWFree = await probePortAvailable(this.defaultWalletPort);
+        const defaultWProbe = defaultWFree
+          ? 'free'
+          : await probeMintlayerJsonRpcPortStatus(this.defaultWalletPort);
+        if (defaultWFree || defaultWProbe === 'mintlayer') {
+          const oldWPort = walletPort;
+          walletPort = this.defaultWalletPort;
+          this.baselineWalletPort = walletPort;
+          this.state.walletRpc.port = walletPort;
+          this.state.walletRpc.url = `http://127.0.0.1:${walletPort}`;
+          walletPortFree = defaultWFree;
+          walletDaemonActive = defaultWProbe === 'mintlayer';
+          this.log(
+            'watchdog',
+            `Restored Wallet RPC port ${oldWPort} -> default 127.0.0.1:${walletPort}`,
+            `Previous reassigned port ${oldWPort} was idle and default port ${walletPort} is available.`,
+            'info'
+          );
+        }
       }
     }
 
     if (walletPortConflict) {
       const oldWPort = walletPort;
-      walletPort = await findOpenLoopbackPort(oldWPort + 2, new Set([nodePort, 3000, 3001]));
+      walletPort = await findOpenLoopbackPort(oldWPort + 2, new Set([nodePort, 3000, 3001, 3031]));
       this.baselineWalletPort = walletPort;
       this.state.walletRpc.port = walletPort;
       this.state.walletRpc.url = `http://127.0.0.1:${walletPort}`;
@@ -1177,7 +1303,7 @@ export class ConfigUpdateEngine {
       this.log(
         'watchdog',
         `Auto-reassigned busy Wallet RPC port ${oldWPort} -> 127.0.0.1:${walletPort}`,
-        'Wallet RPC automatically rebound to an open local loopback port (excluding ports 3000 & 3001).',
+        'Wallet RPC automatically rebound to an open local loopback port (excluding ports 3000, 3001 & 3031).',
         'warning'
       );
     } else if (walletDaemonActive) {
@@ -1185,9 +1311,12 @@ export class ConfigUpdateEngine {
       this.state.walletRpc.daemonReachable = true;
       this.state.walletRpc.plainEnglishNote = walletCookie.found
         ? `Connected to live Mintlayer wallet-rpc-daemon JSON-RPC on 127.0.0.1:${walletPort} (verified wallet-rpc-cookie).`
-        : envHasUserPass
+        : walletEnvHasUserPass
           ? `Connected to live Mintlayer wallet-rpc-daemon JSON-RPC on 127.0.0.1:${walletPort} (.env credentials).`
           : `Connected to live Mintlayer wallet-rpc-daemon JSON-RPC on 127.0.0.1:${walletPort}.`;
+    } else if (walletBusyTimeout) {
+      this.state.walletRpc.status = 'recovering';
+      this.state.walletRpc.plainEnglishNote = `Wallet RPC port 127.0.0.1:${walletPort} is busy (likely syncing or unlocking) — keeping configured port unchanged.`;
     } else {
       this.state.walletRpc.status = 'offline_port_free';
       this.state.walletRpc.daemonReachable = false;
@@ -1198,7 +1327,7 @@ export class ConfigUpdateEngine {
 
     this.state.nodeRpc.authSource = nodeCookie.found
       ? 'cookie_file'
-      : envHasUserPass
+      : nodeEnvHasUserPass
         ? 'env_fallback'
         : 'none';
     // Never fabricate cookieDetected=true when no real RPC cookie file exists on disk
@@ -1207,7 +1336,7 @@ export class ConfigUpdateEngine {
 
     this.state.walletRpc.authSource = walletCookie.found
       ? 'cookie_file'
-      : envHasUserPass
+      : walletEnvHasUserPass
         ? 'env_fallback'
         : 'none';
     this.state.walletRpc.cookieDetected = walletCookie.found;
@@ -1263,7 +1392,7 @@ export class ConfigUpdateEngine {
 
       const startMs = Date.now();
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 3500);
+      const timer = setTimeout(() => controller.abort(), 5000);
       try {
         const { response: res } = await fetchWithRetry429(
           `${candidate.url}/chain/tip`,
@@ -1296,7 +1425,10 @@ export class ConfigUpdateEngine {
             this.state.indexer.status = 'healthy';
             this.state.indexer.httpStatus = res.status;
             this.state.indexer.schemaCompatible = true;
-            this.state.indexer.liveChainHeight = json.block_height ?? null;
+            if (typeof json.block_height === 'number' && json.block_height > 0) {
+              const prevTip = this.state.indexer.liveChainHeight ?? 0;
+              this.state.indexer.liveChainHeight = Math.max(prevTip, Math.round(json.block_height));
+            }
 
             const rawTs = json.block_timestamp ?? json.timestamp;
             const tsSec =
@@ -1347,18 +1479,30 @@ export class ConfigUpdateEngine {
       this.state.indexer.activeApiVersion = 'local-rpc-fallback';
       this.state.indexer.status = 'failover_local_rpc';
 
-      const localProbe = await probeLocalNodeChainstateInfo(
+      const candidateAuthHeaders = this.readCandidateAuthHeaders('node-rpc-cookie');
+      const authAttempts: Array<string | null> =
+        candidateAuthHeaders.length > 0 ? candidateAuthHeaders : [null];
+      let localProbe = await probeLocalNodeChainstateInfo(
         this.state.nodeRpc.port,
-        this.readNativeCookieAuthHeader('node-rpc-cookie')
+        authAttempts[0]
       );
+      for (let i = 1; i < authAttempts.length && !localProbe.reachable; i += 1) {
+        if (localProbe.httpStatus !== 401 && localProbe.httpStatus !== 403) break;
+        localProbe = await probeLocalNodeChainstateInfo(this.state.nodeRpc.port, authAttempts[i]);
+      }
       localCandidate.status = localProbe.reachable ? 'active' : 'unreachable';
       localCandidate.httpStatus = localProbe.httpStatus;
       localCandidate.latencyMs = localProbe.latencyMs;
       localCandidate.schemaCompatible = localProbe.reachable;
       this.state.indexer.httpStatus = localProbe.httpStatus;
       this.state.indexer.schemaCompatible = localProbe.reachable;
-      if (localProbe.height !== null) {
-        this.state.indexer.liveChainHeight = localProbe.height;
+      // Never overwrite the Mainnet network tip with a local node still in IBD (or unknown IBD),
+      // and never regress below a previously confirmed higher network tip.
+      if (localProbe.height !== null && localProbe.isInitialBlockDownload === false) {
+        const prevTip = this.state.indexer.liveChainHeight ?? 0;
+        if (localProbe.height > prevTip) {
+          this.state.indexer.liveChainHeight = localProbe.height;
+        }
       }
       const officialV2Status = this.state.indexer.registry.find(
         (r) => r.id === 'official-v2'
@@ -1369,8 +1513,9 @@ export class ConfigUpdateEngine {
           : officialV2Status === 429
             ? 'Public API v2 rate-limited (HTTP 429)'
             : 'Public indexer unreachable';
+      const localIbdSuffix = localProbe.isInitialBlockDownload === true ? ', IBD syncing' : '';
       this.state.indexer.tipFreshnessNote = localProbe.reachable
-        ? `${publicReason} — verified local shared node-daemon RPC (${localCandidate.url}, chainstate_info OK${localProbe.height ? ` · #${localProbe.height.toLocaleString()}` : ''}).`
+        ? `${publicReason} — verified local shared node-daemon RPC (${localCandidate.url}, chainstate_info OK${localProbe.height ? ` · #${localProbe.height.toLocaleString()}${localIbdSuffix}` : ''}).`
         : `${publicReason} AND local node-daemon RPC (${localCandidate.url}) did not respond to chainstate_info (HTTP ${localProbe.httpStatus ?? 'offline'}). Start node-daemon to restore live chain telemetry.`;
 
       if (userTriggered) {
@@ -1507,7 +1652,7 @@ export class ConfigUpdateEngine {
         this.log(
           'lifecycle',
           `Compatible Mintlayer Core patch available (${this.state.coreUpdater.installedVersion} -> ${latestTag})`,
-          `${parsed.summary} Within tested range ${SUPPORTED_CORE_RANGE_LABEL}; apply via ml-poolops-autoupdater.ps1 or official SHA-256 verified Windows release archive.`,
+          `${parsed.summary} Within tested range ${SUPPORTED_CORE_RANGE_LABEL}; apply via in-app 1-click Core update or the official SHA-256 verified Windows release archive.`,
           'info'
         );
       }
@@ -1638,10 +1783,10 @@ export class ConfigUpdateEngine {
     this.persistNonSecretConfig();
     this.log(
       'lifecycle',
-      `Scripted Core Patch Auto-Update preference turned ${enabled ? 'ON' : 'OFF'}`,
+      `Core Patch Update Alerting preference turned ${enabled ? 'ON' : 'OFF'}`,
       enabled
-        ? `Optional Windows script (ml-poolops-autoupdater.ps1) will stage, SHA-256 verify, and apply compatible ${SUPPORTED_CORE_RANGE_LABEL} patch releases during safe maintenance windows. Minor/major/hard-fork releases remain blocked pending manual review.`
-        : 'Scripted Core patch updates paused. Compatibility & hard-fork monitoring alerts remain active.',
+        ? `Compatible ${SUPPORTED_CORE_RANGE_LABEL} patch releases will be highlighted for SHA-256 verified in-app updates during safe maintenance windows. Minor/major/hard-fork releases remain blocked pending manual review.`
+        : 'Core patch update prompts paused. Compatibility & hard-fork monitoring alerts remain active.',
       'info'
     );
     this.recomputeOverallState();

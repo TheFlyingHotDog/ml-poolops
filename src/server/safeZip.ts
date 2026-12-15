@@ -86,12 +86,19 @@ function validateAndNormalizeEntryPath(rawName: string): {
     return { relativePosix: '', isDirectory: true };
   }
   const segments = trimmed.split('/');
+  const windowsReservedNameRe = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\s*\.|$)/i;
   for (const seg of segments) {
     if (!seg || seg === '.' || seg === '..') {
       throw new Error(`Unsafe path traversal segment in ZIP entry: "${rawName}"`);
     }
-    if (seg.includes(':')) {
-      throw new Error(`Unsafe drive/stream specifier in ZIP entry: "${rawName}"`);
+    if (seg.includes(':') || /[<>:"|?*\x00-\x1f]/.test(seg)) {
+      throw new Error(`Unsafe drive/stream or forbidden Windows character in ZIP entry: "${rawName}"`);
+    }
+    if (seg.endsWith('.') || seg.endsWith(' ')) {
+      throw new Error(`Unsafe trailing dot/space in ZIP entry path: "${rawName}"`);
+    }
+    if (windowsReservedNameRe.test(seg)) {
+      throw new Error(`Unsafe Windows reserved device name in ZIP entry: "${rawName}"`);
     }
   }
   return { relativePosix: segments.join('/'), isDirectory };
@@ -326,11 +333,20 @@ export function locateExtractedCoreBinaries(extractRoot: string): LocatedCoreBin
   }
   const binaryDir = foundDir ?? path.dirname(foundNode);
   const siblingDlls: string[] = [];
-  for (const entry of fs.readdirSync(binaryDir, { withFileTypes: true })) {
-    if (entry.isFile() && /\.dll$/i.test(entry.name)) {
-      const dllPath = path.resolve(binaryDir, entry.name);
-      if (isPathInside(dllPath, canonicalRoot)) {
-        siblingDlls.push(dllPath);
+  const seenDllPaths = new Set<string>();
+  const dllSearchDirs = Array.from(
+    new Set([binaryDir, path.dirname(foundNode), path.dirname(foundWallet)])
+  );
+  for (const dllDir of dllSearchDirs) {
+    if (!isPathInside(fs.realpathSync(dllDir), canonicalRoot)) continue;
+    for (const entry of fs.readdirSync(dllDir, { withFileTypes: true })) {
+      if (entry.isFile() && /\.dll$/i.test(entry.name)) {
+        const dllPath = path.resolve(dllDir, entry.name);
+        const dedupeKey = dllPath.toLowerCase();
+        if (!seenDllPaths.has(dedupeKey) && isPathInside(dllPath, canonicalRoot)) {
+          seenDllPaths.add(dedupeKey);
+          siblingDlls.push(dllPath);
+        }
       }
     }
   }

@@ -34,11 +34,14 @@ import {
 import { writeJsonAtomically } from './userDataStore.ts';
 import {
   dpapiProtectUtf8,
-  dpapiUnprotectUtf8,
+  dpapiProtectUtf8Async,
+  dpapiUnprotectUtf8Async,
   dpapiUnprotectUtf8WithMeta,
+  dpapiUnprotectUtf8WithMetaAsync,
   resolveWindowsPowerShellPath,
   sha256Hex,
 } from './dpapi.ts';
+import { WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET } from './stakingSafeguards.ts';
 
 /**
  * Mintlayer AIO <-> ML-PoolOps Interoperability Server (`v1`)
@@ -277,8 +280,14 @@ async function detectActiveWindowsNetworkProfile(): Promise<HostNetworkProfile> 
   if (process.platform !== 'win32') return 'Unknown';
   return new Promise((resolve) => {
     try {
-      const psScript =
-        '$p = Get-NetConnectionProfile -ErrorAction SilentlyContinue | Select-Object -First 1; if ($p) { [string]$p.NetworkCategory } else { "Unknown" }';
+      // H21: Inspect active physical adapters (excluding WSL/Hyper-V/Docker/VPN virtual adapters)
+      // and fail closed to 'Public' if ANY active physical adapter is on the Public profile.
+      const psScript = [
+        '$ProgressPreference = "SilentlyContinue"',
+        '$ErrorActionPreference = "SilentlyContinue"',
+        WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET,
+        '$activeCat',
+      ].join('\n');
       const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
       execFile(
         resolveWindowsPowerShellPath(),
@@ -782,16 +791,17 @@ export function detectCompanionBaseUrls(
   return results;
 }
 
-export const COMPANION_RESERVED_DAEMON_PORTS = new Set<number>([3030, 3034]);
+// H24: Exclude all Mintlayer Core daemon ports (3030 node RPC, 3031 P2P listen, 3034 wallet RPC)
+export const COMPANION_RESERVED_DAEMON_PORTS = new Set<number>([3030, 3031, 3034]);
 
 /**
  * Generates fallback Companion listener port candidates while strictly avoiding
- * Mintlayer Core daemon RPC ports (3030 node-daemon, 3034 wallet-rpc-daemon).
+ * Mintlayer Core daemon ports (3030 node RPC, 3031 P2P listen, 3034 wallet RPC).
  * Default preferred port 3001 scans strictly 3001..3029.
  */
 export function getCompanionPortCandidates(preferred: number): number[] {
   const candidates: number[] = [];
-  const maxSpan = preferred === 3001 ? 29 : 29;
+  const maxSpan = 29;
   for (let offset = 0; offset < maxSpan; offset += 1) {
     const port = preferred + offset;
     if (port > 65535) break;
@@ -810,12 +820,13 @@ function probePortAvailableOnAllInterfaces(port: number): Promise<boolean> {
   });
 }
 
-async function findFreeCompanionPort(preferred: number): Promise<number> {
+async function findFreeCompanionPort(preferred: number): Promise<number | null> {
   const candidates = getCompanionPortCandidates(preferred);
   for (const p of candidates) {
     if (await probePortAvailableOnAllInterfaces(p)) return p;
   }
-  return COMPANION_RESERVED_DAEMON_PORTS.has(preferred) ? 3001 : preferred;
+  // H24: Fail explicitly instead of colliding with a busy/reserved port on exhaustion
+  return null;
 }
 
 function generateCompanionToken(): string {
@@ -849,9 +860,11 @@ const MAX_RATE_LIMIT_BUCKETS = 512;
 const MAX_PAIR_CODE_GLOBAL_FAILURES = 5;
 const MAX_PAIRED_DEVICE_TOKENS = 16;
 const MAX_SIGNED_TX_HEX_LEN = 200_000;
-const NETWORK_STAKE_FALLBACK_ML = 189_000_000;
+const NETWORK_STAKE_FALLBACK_ML = FALLBACK_NETWORK_STAKE_ML;
 const TAILSCALE_DNS_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.ts\.net$/;
 const BROADCAST_NONCE_RE = /^[0-9a-fA-F]{32,128}$/;
+const COLD_DECOMM_BROADCAST_WINDOW_MS = 5 * 60 * 1000;
+const COLD_DECOMM_BROADCAST_MAX_PER_WINDOW = 5;
 
 function pruneRateLimitMap(map: Map<string, RateBucket>, nowMs: number): void {
   if (map.size < MAX_RATE_LIMIT_BUCKETS) return;
@@ -878,6 +891,23 @@ function isAllowedCompanionHost(
   if (TAILSCALE_DNS_RE.test(lower)) {
     // Strictly require HTTPS for *.ts.net (never allow cleartext http://*.ts.net)
     return protocol === 'https:';
+  }
+  // L4: Permit bracketed IPv6 ULA (fc00::/7) and link-local (fe80::/10) matching isAllowedCompanionRemoteAddress
+  if (lower.startsWith('[') && lower.endsWith(']')) {
+    const innerIpv6 = lower.slice(1, -1).split('%')[0] || '';
+    if (net.isIPv6(innerIpv6)) {
+      const firstSeg = innerIpv6.split(':')[0] || '';
+      const firstGroup = firstSeg ? Number.parseInt(firstSeg, 16) : NaN;
+      if (
+        Number.isFinite(firstGroup) &&
+        ((firstGroup & 0xfe00) === 0xfc00 || (firstGroup & 0xffc0) === 0xfe80)
+      ) {
+        return requireHttpsNonLoopback
+          ? protocol === 'https:'
+          : protocol === 'https:' || protocol === 'http:';
+      }
+    }
+    return false;
   }
   const ipv4Parts = lower.split('.');
   if (ipv4Parts.length === 4 && ipv4Parts.every((p) => /^\d{1,3}$/.test(p))) {
@@ -923,10 +953,19 @@ export function sanitizeCompanionBaseUrl(
 
 export function isAllowedCompanionHostHeader(rawHostHeader: string | undefined): boolean {
   const host = String(rawHostHeader || '').trim();
-  if (!host) return false;
+  // L4: Reject query/fragment/path/userinfo/whitespace injection in Host headers before URL parsing
+  if (!host || /[/?#@\\\s]/.test(host)) return false;
   try {
     const parsed = new URL(`https://${host}`);
-    if (parsed.username || parsed.password || parsed.pathname !== '/') return false;
+    if (
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== '/' ||
+      parsed.search !== '' ||
+      parsed.hash !== ''
+    ) {
+      return false;
+    }
     return isAllowedCompanionHost(parsed.hostname, 'https:', false);
   } catch {
     return false;
@@ -971,6 +1010,7 @@ export class PoolOpsCompanionService {
   private companionTlsIdentity: CompanionTlsIdentity | null = null;
   private readonly rateLimits = new Map<string, RateBucket>();
   private readonly pairExchangeRateLimits = new Map<string, RateBucket>();
+  private readonly coldDecommBroadcastRateLimits = new Map<string, RateBucket>();
   private readonly udpDiscoveryRateLimits = new Map<string, RateBucket>();
   private udpGlobalRateBucket: RateBucket = { count: 0, resetAtMs: 0 };
   private activePairCode: ActivePairCode | null = null;
@@ -981,6 +1021,7 @@ export class PoolOpsCompanionService {
     res: Response;
     types: Set<PoolOpsSseEventV1['event_type']> | null;
     isDedicatedListener: boolean;
+    tokenHashSha256: string;
   }>();
   private seenAuditLogIds = new Set<string>();
   private prevPoolSnapshot = new Map<
@@ -994,6 +1035,7 @@ export class PoolOpsCompanionService {
     }
   >();
   private prevStakingActive = false;
+  private prevLastSyncedAt: string | null = null;
   private prevOperationalFlags = {
     clockDrift: false,
     lowDiskBrake: false,
@@ -1003,7 +1045,9 @@ export class PoolOpsCompanionService {
   };
   private lastBlockProducedHeight = 0;
   private lastBlockProducedAtMs = 0;
+  private readonly eventBootEpoch = crypto.randomBytes(3).toString('hex');
   private eventSeq = 0;
+  private lastTokenUsagePersistMs = 0;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
@@ -1011,6 +1055,9 @@ export class PoolOpsCompanionService {
   // Dedicated zero-restart Mobile Companion HTTPS (TLS 1.3) server + hardened UDP Discovery responder
   private companionHttpsServer: https.Server | null = null;
   private companionListenPort: number | null = null;
+  private listenerGeneration = 0;
+  private lanAccessToggleGeneration = 0;
+  private listenerStartGeneration: number | null = null;
   private listenerStartPromise: Promise<{ ok: boolean; port: number | null; error?: string }> | null = null;
   private lanDiscoverySocket: dgram.Socket | null = null;
   private companionListenerError: string | null = null;
@@ -1025,8 +1072,46 @@ export class PoolOpsCompanionService {
     this.seedBaselineFromState(engine.getState());
     this.startWatchers();
 
+    if (this.config.dpapiProtectedTokenBase64) {
+      // M20 / H23: Retry pending legacy DPAPI token migration asynchronously without blocking boot
+      void this.tryMigrateLegacyDpapiTokenAsync();
+    }
+
     if (this.config.allowMobileLanAccess) {
       void this.autoStartDedicatedCompanionListenerAtBoot();
+    }
+  }
+
+  private async tryMigrateLegacyDpapiTokenAsync(): Promise<void> {
+    const pendingBlob = this.config.dpapiProtectedTokenBase64;
+    if (!pendingBlob || this.disposed) return;
+    try {
+      const legacyToken = await dpapiUnprotectUtf8Async(pendingBlob);
+      if (this.disposed || !legacyToken) return;
+      const hash = sha256Hex(legacyToken);
+      const nextTokens = this.config.hashedTokens.some((t) => t.tokenHashSha256 === hash)
+        ? this.config.hashedTokens
+        : [
+            ...this.config.hashedTokens,
+            {
+              id: 'migrated-legacy-device',
+              tokenHashSha256: hash,
+              maskedToken: maskTokenFingerprint(hash),
+              scope: 'read:telemetry' as const,
+              label: 'Migrated Companion Device',
+              createdAt: this.config.createdAt,
+              lastUsedAt: null,
+            },
+          ].slice(-MAX_PAIRED_DEVICE_TOKENS);
+      this.config = {
+        ...this.config,
+        token: null,
+        dpapiProtectedTokenBase64: null,
+        hashedTokens: nextTokens,
+      };
+      this.saveConfig(this.config);
+    } catch {
+      // Preserve pendingBlob on disk for next attempt
     }
   }
 
@@ -1078,49 +1163,96 @@ export class PoolOpsCompanionService {
     this.sseClients.clear();
   }
 
-  private ensureCompanionTlsIdentity(): CompanionTlsIdentity {
+  private terminateSseClientsForTokenHashes(revokedHashes: Set<string>): void {
+    if (revokedHashes.size === 0) return;
+    for (const client of Array.from(this.sseClients)) {
+      if (client.tokenHashSha256 && revokedHashes.has(client.tokenHashSha256)) {
+        this.sseClients.delete(client);
+        try {
+          client.res.end();
+        } catch {
+          // ignore
+        }
+        try {
+          client.res.destroy();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private readPersistedCertFingerprintOnly(): string | null {
+    try {
+      if (!fs.existsSync(this.tlsConfigPath)) return null;
+      const parsed = JSON.parse(
+        fs.readFileSync(this.tlsConfigPath, 'utf8')
+      ) as Partial<PersistedCompanionTlsFile>;
+      if (parsed && parsed.schemaVersion === 1 && typeof parsed.certPem === 'string' && parsed.certPem.trim()) {
+        return computeCertLeafFingerprintSha256(parsed.certPem);
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  /**
+   * M20 + H23 + M21b: Non-blocking async Companion TLS identity loader/rotator.
+   * - Uses async DPAPI (`dpapiUnprotectUtf8WithMetaAsync` / `dpapiProtectUtf8Async`) so Node never blocks up to 12s.
+   * - NEVER overwrites an existing valid non-expired `companion-tls.json` on transient Windows DPAPI failure
+   *   (protects paired phones' leaf cert pins).
+   * - Hot-updates live `https.Server` via `setSecureContext()` when rotating an expiring or refreshed certificate.
+   */
+  private async ensureCompanionTlsIdentityAsync(opts?: {
+    forceRegenerate?: boolean;
+  }): Promise<CompanionTlsIdentity> {
+    const forceRegenerate = Boolean(opts?.forceRegenerate);
     const now = Date.now();
     const minRemainingMs = 30 * 24 * 60 * 60 * 1000;
     if (
+      !forceRegenerate &&
       this.companionTlsIdentity &&
       this.companionTlsIdentity.notAfterMs - now > minRemainingMs
     ) {
       return this.companionTlsIdentity;
     }
 
-    // Attempt to hydrate persisted TLS cert + DPAPI-protected private key
-    try {
-      if (fs.existsSync(this.tlsConfigPath)) {
-        const parsed = JSON.parse(
-          fs.readFileSync(this.tlsConfigPath, 'utf8')
-        ) as Partial<PersistedCompanionTlsFile>;
-        if (parsed && parsed.schemaVersion === 1 && typeof parsed.certPem === 'string') {
-          let recoveredKeyPem: string | null = null;
-          let shouldResealWithV2Entropy = false;
-          if (
-            typeof parsed.dpapiProtectedKeyBase64 === 'string' &&
-            parsed.dpapiProtectedKeyBase64.trim().length > 0
-          ) {
-            const unsealed = dpapiUnprotectUtf8WithMeta(parsed.dpapiProtectedKeyBase64);
-            if (unsealed) {
-              recoveredKeyPem = unsealed.value;
-              shouldResealWithV2Entropy = unsealed.usedLegacyNullEntropy;
-            }
-          } else if (
-            process.platform !== 'win32' &&
-            typeof parsed.privateKeyPem === 'string' &&
-            parsed.privateKeyPem.trim().length > 0
-          ) {
-            recoveredKeyPem = parsed.privateKeyPem;
-          }
-
-          if (recoveredKeyPem) {
+    if (!forceRegenerate) {
+      let existingValidCertWaitingForDpapi = false;
+      try {
+        if (fs.existsSync(this.tlsConfigPath)) {
+          const parsed = JSON.parse(
+            fs.readFileSync(this.tlsConfigPath, 'utf8')
+          ) as Partial<PersistedCompanionTlsFile>;
+          if (parsed && parsed.schemaVersion === 1 && typeof parsed.certPem === 'string') {
             const x509 = new crypto.X509Certificate(parsed.certPem);
             const notAfterMs = Date.parse(x509.validTo);
+            const certStillFresh = Number.isFinite(notAfterMs) && notAfterMs - now > minRemainingMs;
+
+            let recoveredKeyPem: string | null = null;
+            let shouldResealWithV2Entropy = false;
             if (
-              Number.isFinite(notAfterMs) &&
-              notAfterMs - now > minRemainingMs
+              typeof parsed.dpapiProtectedKeyBase64 === 'string' &&
+              parsed.dpapiProtectedKeyBase64.trim().length > 0
             ) {
+              const unsealed = await dpapiUnprotectUtf8WithMetaAsync(parsed.dpapiProtectedKeyBase64);
+              if (unsealed) {
+                recoveredKeyPem = unsealed.value;
+                shouldResealWithV2Entropy = unsealed.usedLegacyNullEntropy;
+              } else if (certStillFresh && process.platform === 'win32') {
+                // H23: Transient DPAPI failure on an existing valid pinned certificate — NEVER overwrite!
+                existingValidCertWaitingForDpapi = true;
+              }
+            } else if (
+              process.platform !== 'win32' &&
+              typeof parsed.privateKeyPem === 'string' &&
+              parsed.privateKeyPem.trim().length > 0
+            ) {
+              recoveredKeyPem = parsed.privateKeyPem;
+            }
+
+            if (recoveredKeyPem && certStillFresh) {
               const fingerprintSha256 = computeCertLeafFingerprintSha256(parsed.certPem);
               this.companionTlsIdentity = {
                 certPem: parsed.certPem,
@@ -1129,7 +1261,7 @@ export class PoolOpsCompanionService {
                 notAfterMs,
               };
               if (shouldResealWithV2Entropy && process.platform === 'win32') {
-                const resealedBlob = dpapiProtectUtf8(recoveredKeyPem);
+                const resealedBlob = await dpapiProtectUtf8Async(recoveredKeyPem);
                 if (resealedBlob) {
                   const resealedPayload: PersistedCompanionTlsFile = {
                     schemaVersion: 1,
@@ -1150,9 +1282,165 @@ export class PoolOpsCompanionService {
             }
           }
         }
+      } catch {
+        // Corrupt or unreadable companion-tls.json — regenerate fresh below unless DPAPI failed on valid cert
+      }
+
+      if (existingValidCertWaitingForDpapi) {
+        throw new Error(
+          'Windows DPAPI temporarily failed to unseal the existing Companion TLS private key; preserving pinned certificate on disk.'
+        );
+      }
+    }
+
+    const generated = generateSelfSignedCompanionTlsIdentity(this.config.nodeId);
+    this.companionTlsIdentity = generated;
+
+    // Seal private key with Windows DPAPI on win32; refuse writing plaintext private key to disk on win32
+    let dpapiBlob: string | null = null;
+    let diskPrivateKey: string | null = null;
+    if (process.platform === 'win32') {
+      dpapiBlob = await dpapiProtectUtf8Async(generated.privateKeyPem);
+      if (!dpapiBlob) {
+        console.error(
+          '[ML-PoolOps] Windows DPAPI sealing unavailable for companion TLS private key; keeping TLS identity ephemeral in memory.'
+        );
+      }
+    } else {
+      diskPrivateKey = generated.privateKeyPem;
+    }
+
+    if (dpapiBlob || diskPrivateKey) {
+      const payload: PersistedCompanionTlsFile = {
+        schemaVersion: 1,
+        certPem: generated.certPem,
+        dpapiProtectedKeyBase64: dpapiBlob,
+        privateKeyPem: dpapiBlob ? null : diskPrivateKey,
+        fingerprintSha256: generated.fingerprintSha256,
+        createdAt: new Date().toISOString(),
+        notAfter: new Date(generated.notAfterMs).toISOString(),
+      };
+      writeJsonAtomically(this.tlsConfigPath, payload, 'companion-tls.json');
+    }
+
+    // M21b: Hot-swap live TLS context when rotating an expiring or manually regenerated certificate
+    if (this.companionHttpsServer) {
+      try {
+        this.companionHttpsServer.setSecureContext({
+          key: generated.privateKeyPem,
+          cert: generated.certPem,
+        });
+      } catch {
+        // Non-fatal if server is closing
+      }
+    }
+
+    return generated;
+  }
+
+  /**
+   * M21b: Allows operators to regenerate the Companion self-signed TLS certificate (refreshing LAN SANs
+   * after an IP change) and immediately hot-apply it to the running HTTPS listener.
+   */
+  public async regenerateCompanionTlsCertificate(): Promise<{
+    ok: boolean;
+    certFingerprintSha256: string;
+    error?: string;
+  }> {
+    try {
+      const nextId = await this.ensureCompanionTlsIdentityAsync({ forceRegenerate: true });
+      this.companionListenerError = null;
+      return { ok: true, certFingerprintSha256: nextId.fingerprintSha256 };
+    } catch (err) {
+      const msg = sanitizeCompanionErrorMessage(
+        err instanceof Error ? err.message : '',
+        'Unable to regenerate Companion TLS certificate.'
+      );
+      return { ok: false, certFingerprintSha256: this.readPersistedCertFingerprintOnly() || '', error: msg };
+    }
+  }
+
+  private ensureCompanionTlsIdentity(): CompanionTlsIdentity {
+    const now = Date.now();
+    const minRemainingMs = 30 * 24 * 60 * 60 * 1000;
+    if (
+      this.companionTlsIdentity &&
+      this.companionTlsIdentity.notAfterMs - now > minRemainingMs
+    ) {
+      return this.companionTlsIdentity;
+    }
+
+    // Attempt to hydrate persisted TLS cert + DPAPI-protected private key
+    let existingValidCertWaitingForDpapi = false;
+    try {
+      if (fs.existsSync(this.tlsConfigPath)) {
+        const parsed = JSON.parse(
+          fs.readFileSync(this.tlsConfigPath, 'utf8')
+        ) as Partial<PersistedCompanionTlsFile>;
+        if (parsed && parsed.schemaVersion === 1 && typeof parsed.certPem === 'string') {
+          const x509 = new crypto.X509Certificate(parsed.certPem);
+          const notAfterMs = Date.parse(x509.validTo);
+          const certStillFresh = Number.isFinite(notAfterMs) && notAfterMs - now > minRemainingMs;
+
+          let recoveredKeyPem: string | null = null;
+          let shouldResealWithV2Entropy = false;
+          if (
+            typeof parsed.dpapiProtectedKeyBase64 === 'string' &&
+            parsed.dpapiProtectedKeyBase64.trim().length > 0
+          ) {
+            const unsealed = dpapiUnprotectUtf8WithMeta(parsed.dpapiProtectedKeyBase64);
+            if (unsealed) {
+              recoveredKeyPem = unsealed.value;
+              shouldResealWithV2Entropy = unsealed.usedLegacyNullEntropy;
+            } else if (certStillFresh && process.platform === 'win32') {
+              existingValidCertWaitingForDpapi = true;
+            }
+          } else if (
+            process.platform !== 'win32' &&
+            typeof parsed.privateKeyPem === 'string' &&
+            parsed.privateKeyPem.trim().length > 0
+          ) {
+            recoveredKeyPem = parsed.privateKeyPem;
+          }
+
+          if (recoveredKeyPem && certStillFresh) {
+            const fingerprintSha256 = computeCertLeafFingerprintSha256(parsed.certPem);
+            this.companionTlsIdentity = {
+              certPem: parsed.certPem,
+              privateKeyPem: recoveredKeyPem,
+              fingerprintSha256,
+              notAfterMs,
+            };
+            if (shouldResealWithV2Entropy && process.platform === 'win32') {
+              const resealedBlob = dpapiProtectUtf8(recoveredKeyPem);
+              if (resealedBlob) {
+                const resealedPayload: PersistedCompanionTlsFile = {
+                  schemaVersion: 1,
+                  certPem: parsed.certPem,
+                  dpapiProtectedKeyBase64: resealedBlob,
+                  privateKeyPem: null,
+                  fingerprintSha256,
+                  createdAt:
+                    typeof parsed.createdAt === 'string'
+                      ? parsed.createdAt
+                      : new Date().toISOString(),
+                  notAfter: new Date(notAfterMs).toISOString(),
+                };
+                writeJsonAtomically(this.tlsConfigPath, resealedPayload, 'companion-tls.json');
+              }
+            }
+            return this.companionTlsIdentity;
+          }
+        }
       }
     } catch {
-      // Regenerate fresh self-signed TLS identity below
+      // Regenerate fresh self-signed TLS identity below unless DPAPI failed on valid cert
+    }
+
+    if (existingValidCertWaitingForDpapi) {
+      throw new Error(
+        'Windows DPAPI temporarily failed to unseal the existing Companion TLS private key; preserving pinned certificate on disk.'
+      );
     }
 
     const generated = generateSelfSignedCompanionTlsIdentity(this.config.nodeId);
@@ -1185,6 +1473,17 @@ export class PoolOpsCompanionService {
       writeJsonAtomically(this.tlsConfigPath, payload, 'companion-tls.json');
     }
 
+    if (this.companionHttpsServer) {
+      try {
+        this.companionHttpsServer.setSecureContext({
+          key: generated.privateKeyPem,
+          cert: generated.certPem,
+        });
+      } catch {
+        // non-fatal
+      }
+    }
+
     return generated;
   }
 
@@ -1193,6 +1492,11 @@ export class PoolOpsCompanionService {
   }
 
   public getCertFingerprintSha256(): string {
+    if (this.companionTlsIdentity) {
+      return this.companionTlsIdentity.fingerprintSha256;
+    }
+    const diskFp = this.readPersistedCertFingerprintOnly();
+    if (diskFp) return diskFp;
     return this.ensureCompanionTlsIdentity().fingerprintSha256;
   }
 
@@ -1248,22 +1552,73 @@ export class PoolOpsCompanionService {
   }
 
   public async startDedicatedCompanionListener(): Promise<{ ok: boolean; port: number | null; error?: string }> {
+    if (this.disposed || !this.config.allowMobileLanAccess) {
+      return { ok: false, port: null, error: 'Mobile Companion LAN access is disabled.' };
+    }
     if (this.companionHttpsServer && this.companionListenPort !== null) {
       return { ok: true, port: this.companionListenPort };
     }
     if (this.listenerStartPromise) {
-      return this.listenerStartPromise;
+      // H22: If an older start attempt was invalidated by stopDedicatedCompanionListener(),
+      // await its unwind instead of returning its cancelled result to a fresh enable() call!
+      if (this.listenerStartGeneration === this.listenerGeneration) {
+        return this.listenerStartPromise;
+      }
+      await this.listenerStartPromise.catch(() => {});
+      if (this.disposed || !this.config.allowMobileLanAccess) {
+        return { ok: false, port: null, error: 'Mobile Companion LAN access is disabled.' };
+      }
+      if (this.companionHttpsServer && this.companionListenPort !== null) {
+        return { ok: true, port: this.companionListenPort };
+      }
     }
 
-    this.listenerStartPromise = (async () => {
+    // H22: Monotonic generation token prevents start/stop/dispose races from leaking an orphaned 0.0.0.0 listener
+    const startGen = ++this.listenerGeneration;
+    this.listenerStartGeneration = startGen;
+    const isStartCancelled = (): boolean =>
+      this.disposed || !this.config.allowMobileLanAccess || startGen !== this.listenerGeneration;
+
+    let ownStartPromise: Promise<{ ok: boolean; port: number | null; error?: string }> | null = null;
+    ownStartPromise = (async () => {
       try {
         this.companionListenerError = null;
         const preferredPort = this.mainListenPort === 3000 ? 3001 : this.mainListenPort + 1;
         const targetPort = await findFreeCompanionPort(preferredPort);
-        const tlsIdentity = this.ensureCompanionTlsIdentity();
+        if (isStartCancelled()) {
+          return { ok: false, port: null, error: 'Companion listener startup cancelled.' };
+        }
+        if (targetPort === null) {
+          this.companionListenerError =
+            'All Mobile Companion HTTPS ports (3001–3029) are busy or unavailable.';
+          return { ok: false, port: null, error: this.companionListenerError };
+        }
+
+        let tlsIdentity: CompanionTlsIdentity;
+        try {
+          tlsIdentity = await this.ensureCompanionTlsIdentityAsync();
+        } catch (err) {
+          this.companionListenerError = sanitizeCompanionErrorMessage(
+            err instanceof Error ? err.message : '',
+            'Unable to load Companion TLS identity.'
+          );
+          return { ok: false, port: null, error: this.companionListenerError };
+        }
+
+        if (isStartCancelled()) {
+          return { ok: false, port: null, error: 'Companion listener startup cancelled.' };
+        }
+
         const app = this.createCompanionOnlyApp();
 
         return await new Promise<{ ok: boolean; port: number | null; error?: string }>((resolve) => {
+          let settled = false;
+          const finish = (res: { ok: boolean; port: number | null; error?: string }) => {
+            if (settled) return;
+            settled = true;
+            resolve(res);
+          };
+
           const server = https.createServer(
             {
               key: tlsIdentity.privateKeyPem,
@@ -1272,32 +1627,65 @@ export class PoolOpsCompanionService {
             },
             app
           );
-          server.once('error', (err) => {
-            this.companionListenerError = sanitizeCompanionErrorMessage(
+
+          // M21c: Persistent error listener closes both HTTPS server & UDP socket cleanly on any post-listen fault
+          server.on('error', (err) => {
+            const msg = sanitizeCompanionErrorMessage(
               err instanceof Error ? err.message : '',
               'Unable to start mobile companion HTTPS listener.'
             );
-            this.companionHttpsServer = null;
-            this.companionListenPort = null;
-            resolve({ ok: false, port: null, error: this.companionListenerError });
+            this.companionListenerError = msg;
+            if (!settled) {
+              try {
+                server.closeAllConnections?.();
+                server.close();
+              } catch {
+                // ignore
+              }
+              finish({ ok: false, port: null, error: msg });
+            } else if (this.companionHttpsServer === server) {
+              this.stopDedicatedCompanionListener();
+            }
           });
+
           server.listen(targetPort, '0.0.0.0', () => {
+            if (isStartCancelled()) {
+              try {
+                server.closeAllConnections?.();
+                server.close();
+              } catch {
+                // ignore
+              }
+              finish({ ok: false, port: null, error: 'Companion listener startup cancelled.' });
+              return;
+            }
             this.companionHttpsServer = server;
             this.companionListenPort = targetPort;
-            void this.startLanDiscoveryResponder(targetPort).finally(() => {
-              resolve({ ok: true, port: targetPort });
+            void this.startLanDiscoveryResponder(targetPort, startGen).finally(() => {
+              if (isStartCancelled()) {
+                this.stopDedicatedCompanionListener();
+                finish({ ok: false, port: null, error: 'Companion listener startup cancelled.' });
+                return;
+              }
+              finish({ ok: true, port: targetPort });
             });
           });
         });
       } finally {
-        this.listenerStartPromise = null;
+        if (this.listenerStartPromise === ownStartPromise) {
+          this.listenerStartPromise = null;
+          this.listenerStartGeneration = null;
+        }
       }
     })();
 
-    return this.listenerStartPromise;
+    this.listenerStartPromise = ownStartPromise;
+    return ownStartPromise;
   }
 
   public stopDedicatedCompanionListener(): void {
+    // H22: Invalidate any in-flight startDedicatedCompanionListener() call immediately
+    this.listenerGeneration += 1;
     if (this.lanDiscoverySocket) {
       try {
         this.lanDiscoverySocket.close();
@@ -1339,42 +1727,56 @@ export class PoolOpsCompanionService {
     this.companionListenPort = null;
   }
 
-  private startLanDiscoveryResponder(companionPort: number): Promise<boolean> {
+  private startLanDiscoveryResponder(companionPort: number, expectedGen?: number): Promise<boolean> {
     if (this.lanDiscoverySocket) return Promise.resolve(true);
     return new Promise((resolve) => {
       let settled = false;
+      let sock: dgram.Socket | null = null;
       const finish = (bound: boolean) => {
         if (settled) return;
         settled = true;
         clearTimeout(bindTimer);
         resolve(bound);
       };
-      const bindTimer = setTimeout(() => finish(false), 1500);
-      bindTimer.unref?.();
-
-      try {
-        const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
-        sock.on('error', () => {
-          // Non-fatal if UDP port 41235 is busy or restricted by firewall/sandbox
+      const bindTimer = setTimeout(() => {
+        // M22: Close socket on bind timeout so UDP handle is never leaked
+        if (sock && this.lanDiscoverySocket !== sock) {
           try {
             sock.close();
           } catch {
             // ignore
           }
-          if (this.lanDiscoverySocket === sock) {
+        }
+        finish(false);
+      }, 1500);
+      bindTimer.unref?.();
+
+      try {
+        // M22: Do NOT set reuseAddr: true on UDP 41235 (prevents local socket hijacking on Windows)
+        sock = dgram.createSocket('udp4');
+        const activeSock = sock;
+        activeSock.on('error', () => {
+          // Non-fatal if UDP port 41235 is busy or restricted by firewall/sandbox
+          try {
+            activeSock.close();
+          } catch {
+            // ignore
+          }
+          if (this.lanDiscoverySocket === activeSock) {
             this.lanDiscoverySocket = null;
           }
           finish(false);
         });
-        sock.on('close', () => {
-          if (this.lanDiscoverySocket === sock) {
+        activeSock.on('close', () => {
+          if (this.lanDiscoverySocket === activeSock) {
             this.lanDiscoverySocket = null;
           }
         });
-        sock.once('listening', () => {
-          if (this.disposed || !this.companionHttpsServer) {
+        activeSock.once('listening', () => {
+          const genMismatch = expectedGen !== undefined && expectedGen !== this.listenerGeneration;
+          if (this.disposed || !this.companionHttpsServer || genMismatch || settled) {
             try {
-              sock.close();
+              activeSock.close();
             } catch {
               // ignore
             }
@@ -1382,12 +1784,13 @@ export class PoolOpsCompanionService {
             return;
           }
           // Only mark UDP discovery active once socket has actually bound & is listening (fixes M4 bind race)
-          this.lanDiscoverySocket = sock;
+          this.lanDiscoverySocket = activeSock;
           finish(true);
         });
-        sock.on('message', (msg, rinfo) => {
+        activeSock.on('message', (msg, rinfo) => {
           // Restrict replies strictly to loopback and the host's own physical LAN interface subnets
-          if (!isAllowedUdpDiscoverySource(rinfo.address)) return;
+          const physicalSubnets = collectPhysicalLanSubnets();
+          if (!isAllowedUdpDiscoverySource(rinfo.address, physicalSubnets)) return;
           if (msg.length > 128) return;
           const text = msg.toString('utf8').trim();
           if (!text.startsWith(LAN_DISCOVERY_PROBE_MAGIC)) return;
@@ -1409,20 +1812,39 @@ export class PoolOpsCompanionService {
             if (ipBucket.count > 4) return;
           }
 
-          const urls = detectCompanionBaseUrls(companionPort, null, true);
-          const preferredLan = urls.find((u) => u.kind === 'lan') || urls.find((u) => u.kind === 'tailscale');
+          // M22: Match base_url IP to the requester's LAN subnet (or 127.0.0.1 for loopback probes)
+          let replyBaseUrl = '';
+          const requesterInt = ipv4ToUint32(rinfo.address);
+          if (requesterInt !== null) {
+            if ((requesterInt >>> 24) === 127) {
+              replyBaseUrl = `https://127.0.0.1:${companionPort}`;
+            } else {
+              const matchedSubnet = physicalSubnets.find(
+                (sub) => ((requesterInt & sub.maskInt) >>> 0) === sub.networkInt
+              );
+              if (matchedSubnet) {
+                replyBaseUrl = `https://${matchedSubnet.address}:${companionPort}`;
+              }
+            }
+          }
+          if (!replyBaseUrl) {
+            const urls = detectCompanionBaseUrls(companionPort, null, true);
+            const preferredLan =
+              urls.find((u) => u.kind === 'lan') || urls.find((u) => u.kind === 'tailscale');
+            replyBaseUrl = preferredLan?.url || '';
+          }
           // Hash node_id in unauthenticated UDP replies (never broadcast raw Windows os.hostname())
           const reply = JSON.stringify({
             proto: 'ML_POOLOPS_V1',
             node_id: computeUdpDiscoveryNodeId(this.config.nodeId),
             label: this.config.label,
             port: companionPort,
-            base_url: preferredLan?.url || '',
+            base_url: replyBaseUrl,
           });
           const buf = Buffer.from(reply, 'utf8');
-          sock.send(buf, 0, buf.length, rinfo.port, rinfo.address, () => {});
+          activeSock.send(buf, 0, buf.length, rinfo.port, rinfo.address, () => {});
         });
-        sock.bind(LAN_DISCOVERY_UDP_PORT, '0.0.0.0');
+        activeSock.bind(LAN_DISCOVERY_UDP_PORT, '0.0.0.0');
       } catch {
         this.lanDiscoverySocket = null;
         finish(false);
@@ -1439,11 +1861,12 @@ export class PoolOpsCompanionService {
   }
 
   public getPreferredExternalBaseUrl(): string | null {
-    if (!this.config.allowMobileLanAccess) return null;
+    // M21a: Never emit a broken https://<LAN_IP>:3000 URL when the dedicated HTTPS listener is not running
+    if (!this.config.allowMobileLanAccess || !this.isDedicatedListenerRunning()) return null;
     const candidates = detectCompanionBaseUrls(
       this.getEffectiveCompanionPort(),
       null,
-      this.isDedicatedListenerRunning()
+      true
     );
     const nonLoopback = candidates.find(
       (c) => (c.kind === 'tailscale' || c.kind === 'lan') && c.url.startsWith('https://')
@@ -1516,14 +1939,15 @@ export class PoolOpsCompanionService {
             }
           }
 
-          // Migrate legacy single DPAPI/plaintext token seamlessly into SHA-256 hashed storage
+          // Migrate legacy single plaintext token immediately; defer DPAPI-protected legacy token
+          // migration strictly to tryMigrateLegacyDpapiTokenAsync() so boot never blocks synchronously (M20 / H23).
           let legacyToken: string | null = null;
+          let preservedPendingDpapiBlob: string | null = null;
           if (
             typeof parsed.dpapiProtectedTokenBase64 === 'string' &&
             parsed.dpapiProtectedTokenBase64.trim().length > 0
           ) {
-            legacyToken = dpapiUnprotectUtf8(parsed.dpapiProtectedTokenBase64);
-            needsMigrationSave = true;
+            preservedPendingDpapiBlob = parsed.dpapiProtectedTokenBase64.trim();
           } else if (typeof parsed.token === 'string' && parsed.token.trim().length > 0) {
             legacyToken = parsed.token.trim();
             needsMigrationSave = true;
@@ -1552,7 +1976,7 @@ export class PoolOpsCompanionService {
                 ? parsed.label.trim().slice(0, 64)
                 : 'ML-PoolOps Desktop',
             token: null,
-            dpapiProtectedTokenBase64: null,
+            dpapiProtectedTokenBase64: preservedPendingDpapiBlob,
             hashedTokens: hashedTokens.slice(-MAX_PAIRED_DEVICE_TOKENS),
             createdAt:
               typeof parsed.createdAt === 'string' ? parsed.createdAt : new Date().toISOString(),
@@ -1602,9 +2026,9 @@ export class PoolOpsCompanionService {
       schemaVersion: 1,
       nodeId: sanitizeNodeId(cfg.nodeId),
       label: cfg.label,
-      // Zero plaintext or recoverable Bearer tokens on disk — only SHA-256 device hashes!
+      // Zero plaintext Bearer tokens on disk; preserve unmigrated DPAPI blob only until migration succeeds
       token: null,
-      dpapiProtectedTokenBase64: null,
+      dpapiProtectedTokenBase64: cfg.dpapiProtectedTokenBase64 ?? null,
       hashedTokens: cfg.hashedTokens.slice(-MAX_PAIRED_DEVICE_TOKENS),
       createdAt: cfg.createdAt,
       revokedAt: cfg.revokedAt,
@@ -1641,13 +2065,37 @@ export class PoolOpsCompanionService {
   }> {
     const effectivePort = this.getEffectiveCompanionPort();
     const dedicatedRunning = this.isDedicatedListenerRunning();
-    const detectedBaseUrls = detectCompanionBaseUrls(effectivePort, null, dedicatedRunning);
+    // M21a: Only advertise LAN/mesh HTTPS URLs when the dedicated HTTPS listener is actually running
+    const detectedBaseUrls: DetectedCompanionUrl[] = dedicatedRunning
+      ? detectCompanionBaseUrls(effectivePort, null, true)
+      : [
+          {
+            label: `Localhost (127.0.0.1:${this.mainListenPort})`,
+            url: `http://127.0.0.1:${this.mainListenPort}`,
+            kind: 'localhost',
+          },
+        ];
     const preferredUrl =
       detectedBaseUrls[0]?.url || `${dedicatedRunning ? 'https' : 'http'}://127.0.0.1:${effectivePort}`;
-    const cleanBase = sanitizeCompanionBaseUrl(baseUrlOverride, preferredUrl, {
+    // Reject stale cleartext http:// overrides (e.g. http://127.0.0.1:3000 cached while listener was OFF)
+    // whenever the dedicated HTTPS listener is live — Mintlayer AIO unconditionally blocks cleartext http://.
+    const effectiveBaseOverride =
+      dedicatedRunning &&
+      typeof baseUrlOverride === 'string' &&
+      /^http:\/\//i.test(baseUrlOverride.trim())
+        ? undefined
+        : baseUrlOverride;
+    const cleanBase = sanitizeCompanionBaseUrl(effectiveBaseOverride, preferredUrl, {
       requireHttpsNonLoopback: true,
     });
-    const certFingerprintSha256 = this.getCertFingerprintSha256();
+    let certFingerprintSha256 = this.readPersistedCertFingerprintOnly() || '';
+    if (!certFingerprintSha256) {
+      try {
+        certFingerprintSha256 = (await this.ensureCompanionTlsIdentityAsync()).fingerprintSha256;
+      } catch {
+        certFingerprintSha256 = this.readPersistedCertFingerprintOnly() || '';
+      }
+    }
     const isTailscaleCaHost = (() => {
       try {
         const parsed = new URL(cleanBase);
@@ -1727,24 +2175,43 @@ export class PoolOpsCompanionService {
   }
 
   public async setAllowMobileLanAccess(enabled: boolean): Promise<{ ok: boolean; error?: string }> {
-    this.config = {
-      ...this.config,
-      allowMobileLanAccess: enabled,
-    };
-    this.saveConfig(this.config);
+    const callGen = ++this.lanAccessToggleGeneration;
     if (enabled) {
+      const prevEnabled = this.config.allowMobileLanAccess;
+      this.config = {
+        ...this.config,
+        allowMobileLanAccess: true,
+      };
+      // M21c: Persist allowMobileLanAccess: true ONLY after the HTTPS listener binds successfully
       const started = await this.startDedicatedCompanionListener();
       if (!started.ok) {
+        // H22: Never clobber a newer concurrent toggle call's allowMobileLanAccess state
+        if (callGen === this.lanAccessToggleGeneration) {
+          this.config = {
+            ...this.config,
+            allowMobileLanAccess: prevEnabled && this.isDedicatedListenerRunning(),
+          };
+        }
         return { ok: false, error: started.error };
       }
+      if (callGen !== this.lanAccessToggleGeneration) {
+        return { ok: false, error: 'Companion listener toggle superseded.' };
+      }
+      this.saveConfig(this.config);
       if (!this.getActivePairCode()) {
         this.generateOneTimePairCode();
       }
       return { ok: true };
     } else {
+      this.config = {
+        ...this.config,
+        allowMobileLanAccess: false,
+      };
       this.stopDedicatedCompanionListener();
       this.activePairCode = null;
       this.pairCodeFailedAttempts = 0;
+      this.companionListenerError = null;
+      this.saveConfig(this.config);
       return { ok: true };
     }
   }
@@ -1900,14 +2367,23 @@ export class PoolOpsCompanionService {
       lastUsedAt: null,
     };
 
+    const combinedTokens = [...this.config.hashedTokens, deviceRecord];
+    const evictedCount = Math.max(0, combinedTokens.length - MAX_PAIRED_DEVICE_TOKENS);
+    const evictedHashes = new Set<string>(
+      combinedTokens.slice(0, evictedCount).map((t) => t.tokenHashSha256)
+    );
+    const retainedTokens = combinedTokens.slice(-MAX_PAIRED_DEVICE_TOKENS);
+
     this.config = {
       ...this.config,
       token: null,
-      dpapiProtectedTokenBase64: null,
-      hashedTokens: [...this.config.hashedTokens, deviceRecord].slice(-MAX_PAIRED_DEVICE_TOKENS),
+      dpapiProtectedTokenBase64: this.config.dpapiProtectedTokenBase64 ?? null,
+      hashedTokens: retainedTokens,
       revokedAt: null,
     };
     this.saveConfig(this.config);
+    // M22: Immediately close active SSE streams owned by any evicted oldest device token
+    this.terminateSseClientsForTokenHashes(evictedHashes);
 
     const hostHeader = String(req.headers.host || '').trim();
     const isEncryptedSocket =
@@ -2011,6 +2487,17 @@ export class PoolOpsCompanionService {
       return;
     }
 
+    // L4: Record lastUsedAt on verified paired device token (disk persistence throttled to 60s)
+    matchedRecord.lastUsedAt = new Date(now).toISOString();
+    if (now - this.lastTokenUsagePersistMs >= 60_000) {
+      this.lastTokenUsagePersistMs = now;
+      try {
+        this.saveConfig(this.config);
+      } catch {
+        // non-fatal
+      }
+    }
+
     res.locals.companionToken = matchedRecord;
     next();
   };
@@ -2074,6 +2561,32 @@ export class PoolOpsCompanionService {
 
     targetApp.post('/api/poolops/v1/cold-decommission/broadcast', async (req, res) => {
       try {
+        // M22: Strict dedicated rate limiter (5 attempts / 5 min) separate from general 120 req/min telemetry bucket
+        const ip = req.ip || req.socket.remoteAddress || 'unknown';
+        const now = Date.now();
+        pruneRateLimitMap(this.coldDecommBroadcastRateLimits, now);
+        const bcBucket = this.coldDecommBroadcastRateLimits.get(ip);
+        if (!bcBucket || now >= bcBucket.resetAtMs) {
+          this.coldDecommBroadcastRateLimits.set(ip, {
+            count: 1,
+            resetAtMs: now + COLD_DECOMM_BROADCAST_WINDOW_MS,
+          });
+        } else {
+          bcBucket.count += 1;
+          if (bcBucket.count > COLD_DECOMM_BROADCAST_MAX_PER_WINDOW) {
+            const retrySec = Math.max(1, Math.ceil((bcBucket.resetAtMs - now) / 1000));
+            res.setHeader('Retry-After', String(retrySec));
+            res.status(429).json({
+              schema_version: 1,
+              ok: false,
+              error:
+                'Too many cold-decommission broadcast attempts. Wait 5 minutes before retrying.',
+              retry_after_seconds: retrySec,
+            });
+            return;
+          }
+        }
+
         const body = (req.body ?? {}) as {
           signed_tx_hex?: unknown;
           signedTxHex?: unknown;
@@ -2183,13 +2696,20 @@ export class PoolOpsCompanionService {
         p.state !== 'UNBONDING_LOCK' &&
         p.state !== 'DECOMMISSIONING'
     ).length;
-    const walletLocked = Boolean(st.liveDaemonWallet.walletLocked);
+    // Fail closed: never report "Wallet Unlocked" to mobile Companion when wallet-rpc-daemon is offline or has no wallet loaded
+    const walletLocked =
+      Boolean(st.liveDaemonWallet.walletLocked) ||
+      !walletDaemonReachable ||
+      st.liveDaemonWallet.walletOpen === false;
     const stakingEnabled =
       walletDaemonReachable &&
       st.liveDaemonWallet.stakingStatus === 'staking' &&
       !walletLocked &&
       activePoolsOperated > 0;
-    const totalStakeMl = st.pools.reduce((acc, p) => acc + (p.effectiveBalanceMl || 0), 0);
+    // M23: Sum expected 7d blocks ONLY across active staking pools (never inactive/unbonding/decommissioned pools)
+    const totalStakeMl = st.pools
+      .filter((p) => p.state === 'STAKING_ACTIVE' || p.state === 'OVERSATURATED_HOLD')
+      .reduce((acc, p) => acc + (p.effectiveBalanceMl || 0), 0);
     const networkStakeMl = st.benchmark.liveNetworkStakeMl || NETWORK_STAKE_FALLBACK_ML;
     const expectedBlocks7d =
       networkStakeMl > 0
@@ -2416,6 +2936,21 @@ export class PoolOpsCompanionService {
         ? rawOperatorAddress.trim()
         : '';
 
+    // M23: Precompute active fleet stake & 24h harvest ledger totals for accurate per-pool metrics
+    const activeFleetEffectiveStakeMl = st.pools
+      .filter((p) => p.state === 'STAKING_ACTIVE' || p.state === 'OVERSATURATED_HOLD')
+      .reduce((sum, p) => sum + (p.effectiveBalanceMl || 0), 0);
+    const cut24hMs = nowMs - 86_400_000;
+    const harvest24hByPoolLabel = new Map<string, number>();
+    for (const ev of st.taxLedger || []) {
+      if (ev.eventType !== 'reward_harvest' || ev.unit !== 'ML') continue;
+      const ts = Date.parse(ev.timestamp);
+      if (!Number.isFinite(ts) || ts < cut24hMs) continue;
+      const key = (ev.poolLabel || '').trim().toLowerCase();
+      if (!key) continue;
+      harvest24hByPoolLabel.set(key, (harvest24hByPoolLabel.get(key) ?? 0) + (ev.mlAmount || 0));
+    }
+
     const pools = st.pools.map((p: StakingPool) => {
       const isDecomm =
         p.state === 'DECOMMISSIONING' ||
@@ -2457,6 +2992,34 @@ export class PoolOpsCompanionService {
       const delegatedBalance = Number(
         ((p.selfDelegation?.stakedMl || 0) + (p.externalDelegatedMl || 0)).toFixed(4)
       );
+      const isPoolActiveStaking =
+        p.state === 'STAKING_ACTIVE' || p.state === 'OVERSATURATED_HOLD';
+      const ownDelegatorCount = Math.max(
+        p.selfDelegation?.enabled ? 1 : 0,
+        Array.isArray(p.allDelegationIds) ? p.allDelegationIds.length : 0
+      );
+      const delegatorCount = ownDelegatorCount + (p.externalDelegatedMl > 0 ? 1 : 0);
+      // M23: Derive windowed 24h/7d per-pool blocks from fleet windowed counters apportioned by active stake share
+      // (never misreport lifetime blocksSigned as 7d or round(lifetime/7) as 24h)
+      const stakeShare =
+        isPoolActiveStaking && activeFleetEffectiveStakeMl > 0
+          ? Math.max(0, Math.min(1, effectiveBalanceMl / activeFleetEffectiveStakeMl))
+          : 0;
+      const poolBlocks24h = isPoolActiveStaking
+        ? Math.round((dt.fleetYield.blocks24h || 0) * stakeShare)
+        : 0;
+      const poolBlocks7d = isPoolActiveStaking
+        ? Math.round((dt.fleetYield.blocks7d || 0) * stakeShare)
+        : 0;
+      // M23: Report actual 24h harvested rewards (or realized 24h block-share yield ONLY when blocks were produced);
+      // never misreport multi-week unharvested pendingRewardsMl or fabricate 24h earnings on 0 blocks.
+      const harvested24hMl = harvest24hByPoolLabel.get((p.label || '').trim().toLowerCase()) ?? 0;
+      const realized24hFromBlocksMl =
+        isPoolActiveStaking && poolBlocks24h > 0
+          ? Number(((dt.fleetYield.estDailyYieldMl || 0) * stakeShare).toFixed(4))
+          : 0;
+      const rewards24hMl =
+        harvested24hMl > 0 ? Number(harvested24hMl.toFixed(4)) : realized24hFromBlocksMl;
 
       return {
         pool_id: p.poolAddress || p.id,
@@ -2477,10 +3040,10 @@ export class PoolOpsCompanionService {
         effective_yield_efficiency_ratio: effectiveYieldEfficiencyRatio,
         saturation_pct: computedSatPct,
         saturation_percent: computedSatPct,
-        delegator_count: p.externalDelegatedMl > 0 ? 2 : p.selfDelegation?.enabled ? 1 : 0,
-        blocks_produced_24h: Math.min(p.blocksSigned || 0, Math.max(0, Math.round((p.blocksSigned || 0) / 7))),
-        blocks_produced_7d: p.blocksSigned || 0,
-        rewards_earned_24h_ml: Number((p.selfDelegation?.pendingRewardsMl || 0).toFixed(4)),
+        delegator_count: delegatorCount,
+        blocks_produced_24h: poolBlocks24h,
+        blocks_produced_7d: poolBlocks7d,
+        rewards_earned_24h_ml: rewards24hMl,
         last_parameter_change_height: 0,
         health_flags: healthFlags,
       };
@@ -2617,7 +3180,9 @@ export class PoolOpsCompanionService {
     let startIdx = 0;
     if (lastEventId) {
       const found = this.eventRing.findIndex((e) => e.event_id === lastEventId);
-      startIdx = found >= 0 ? found + 1 : this.eventRing.length;
+      // M22: When Last-Event-ID is missing from the ring (e.g. after desktop restart or >200 event gap),
+      // replay the latest 10 events instead of replaying 0 events and silently dropping recent alerts.
+      startIdx = found >= 0 ? found + 1 : Math.max(0, this.eventRing.length - 10);
     } else {
       startIdx = Math.max(0, this.eventRing.length - 10);
     }
@@ -2638,9 +3203,25 @@ export class PoolOpsCompanionService {
 
     if (res.writableEnded || res.destroyed) return;
     const clientId = crypto.randomUUID();
-    res.write(`: connected node_id=${sanitizeNodeId(this.config.nodeId)} client_id=${clientId}\n\n`);
+    try {
+      res.write(`: connected node_id=${sanitizeNodeId(this.config.nodeId)} client_id=${clientId}\n\n`);
+    } catch {
+      try {
+        res.destroy();
+      } catch {
+        // ignore
+      }
+      return;
+    }
 
-    const client = { clientId, res, types: allowedTypes, isDedicatedListener };
+    const tokenRecord = res.locals.companionToken as PersistedHashedCompanionDeviceToken | undefined;
+    const client = {
+      clientId,
+      res,
+      types: allowedTypes,
+      isDedicatedListener,
+      tokenHashSha256: tokenRecord?.tokenHashSha256 || '',
+    };
     this.sseClients.add(client);
 
     let cleaned = false;
@@ -2718,12 +3299,17 @@ export class PoolOpsCompanionService {
   }
 
   private emitEvent(partial: Omit<PoolOpsSseEventV1, 'schema_version' | 'event_id' | 'timestamp_ms'>): void {
-    const st = this.engine.getState();
-    const height = st.benchmark.liveChainHeight ?? st.sharedNodeDaemon.chainHeight ?? 0;
+    // Use side-effect-free height snapshot instead of engine.getState() so publishOperationalEvent()
+    // called from syncDynamicConfigIntoState() can NEVER trigger re-entrant recursion / duplicate event storms.
+    const height =
+      typeof (this.engine as { getActiveBlockHeightSnapshot?: () => number }).getActiveBlockHeightSnapshot === 'function'
+        ? (this.engine as { getActiveBlockHeightSnapshot: () => number }).getActiveBlockHeightSnapshot()
+        : 0;
     this.eventSeq += 1;
     const ev: PoolOpsSseEventV1 = {
       schema_version: 1,
-      event_id: `evt_${height}_${String(this.eventSeq).padStart(4, '0')}`,
+      // M22: Include boot-unique epoch prefix so event_id never collides across desktop restarts
+      event_id: `evt_${this.eventBootEpoch}_${height}_${String(this.eventSeq).padStart(4, '0')}`,
       timestamp_ms: Date.now(),
       ...partial,
     };
@@ -2763,6 +3349,7 @@ export class PoolOpsCompanionService {
     }
     this.prevStakingActive =
       st.liveDaemonWallet.stakingStatus === 'staking' && !st.liveDaemonWallet.walletLocked;
+    this.prevLastSyncedAt = st.liveDaemonWallet.lastSyncedAt ?? null;
     this.prevOperationalFlags = {
       clockDrift: Boolean(st.safeguards?.clockDrift?.alertActive),
       lowDiskBrake: Boolean(st.resourceGuard?.lowDiskBrake?.emergencyBrakeActive),
@@ -2929,7 +3516,11 @@ export class PoolOpsCompanionService {
           });
         }
 
-        if (p.blocksSigned > prev.blocksSigned) {
+        const isInitialLiveSyncHydration =
+          this.prevLastSyncedAt === null &&
+          Boolean(st.liveDaemonWallet.lastSyncedAt) &&
+          prev.blocksSigned === 0;
+        if (p.blocksSigned > prev.blocksSigned && !isInitialLiveSyncHydration) {
           const deltaBlocks = p.blocksSigned - prev.blocksSigned;
           this.lastBlockProducedHeight = liveTipHeight;
           this.lastBlockProducedAtMs = Date.now();
@@ -2958,6 +3549,7 @@ export class PoolOpsCompanionService {
         blocksSigned: p.blocksSigned,
       });
     }
+    this.prevLastSyncedAt = st.liveDaemonWallet.lastSyncedAt ?? this.prevLastSyncedAt;
 
     // Prune pool keys no longer present
     for (const key of Array.from(this.prevPoolSnapshot.keys())) {
@@ -3152,6 +3744,25 @@ export function registerPoolOpsCompanionRoutes(
       const baseUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : undefined;
       companion.generateOneTimePairCode();
       res.json(await companion.getPairingInfo(baseUrl));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/companion/tls/regenerate', async (req, res, next) => {
+    try {
+      const baseUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : undefined;
+      const regenRes = await companion.regenerateCompanionTlsCertificate();
+      const info = await companion.getPairingInfo(baseUrl);
+      if (!regenRes.ok) {
+        res.status(500).json({
+          ...info,
+          ok: false,
+          error: regenRes.error || 'Unable to regenerate Companion TLS certificate.',
+        });
+        return;
+      }
+      res.json({ ...info, regenerated: true });
     } catch (err) {
       next(err);
     }

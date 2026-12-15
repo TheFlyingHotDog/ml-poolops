@@ -22,7 +22,7 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
   // 1. Total Staked
   const totalStakedMl = activePools.reduce((sum, p) => sum + p.totalStakeMl, 0);
   const operatorOwnStakeMl = activePools.reduce(
-    (sum, p) => sum + p.pledgeMl + p.selfDelegation.stakedMl,
+    (sum, p) => sum + p.pledgeMl + (p.compoundedPledgeRewardsMl || 0) + p.selfDelegation.stakedMl,
     0
   );
 
@@ -55,9 +55,18 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
   );
   const liveWalletOpen = state.liveDaemonWallet.walletOpen;
   const liveWalletLocked = state.liveDaemonWallet.walletLocked;
-  const liveIbdActive = nodeHealth?.isInitialBlockDownload === true;
+  // M3: Fail closed when isInitialBlockDownload is null (unknown) — agree across all HUD views
+  const liveIbdActive = nodeHealth?.isInitialBlockDownload !== false;
+  const effectiveSyncPct =
+    dmStatus === 'syncing_node' &&
+    typeof dm?.syncProgressPct === 'number' &&
+    dm.syncProgressPct > 0
+      ? dm.syncProgressPct
+      : state.sharedNodeDaemon.syncProgressPct || 0;
   const nodeSynced =
-    liveNodeReachable && !liveIbdActive && state.sharedNodeDaemon.syncProgressPct >= 100;
+    liveNodeReachable &&
+    nodeHealth?.isInitialBlockDownload === false &&
+    effectiveSyncPct >= 100;
 
   const activePeers = state.safeguards.peerFirewall.activePeerCount;
   const lowPeers = state.safeguards.peerFirewall.peerWarningActive;
@@ -168,7 +177,7 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
                     : clockDriftAmber
                       ? `Clock Drift Warning (${clockDrift.driftMs >= 0 ? '+' : ''}${Math.round(clockDrift.driftMs)} ms)`
                       : !nodeSynced
-                        ? `Syncing Node (${state.sharedNodeDaemon.syncProgressPct.toFixed(0)}%) · ${activePeers} Peers`
+                        ? `Syncing Node (${effectiveSyncPct.toFixed(0)}%) · ${activePeers} Peers`
                         : !pcGuardHealthy
                           ? `Attention: High RAM or Low SSD · ${activePeers} Peers`
                           : `Clock Unchecked · ${activePeers} Peers`

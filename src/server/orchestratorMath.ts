@@ -178,16 +178,39 @@ for (let i = 0; i < BECH32_CHARSET.length; i += 1) {
   BECH32_CHARSET_MAP[BECH32_CHARSET[i]] = i;
 }
 
+function expandScientificDecimalString(raw: string): string | null {
+  const m = /^(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(raw);
+  if (!m) return null;
+  const intPart = m[1];
+  const fracPart = m[2] || '';
+  const exp = Number.parseInt(m[3], 10);
+  if (!Number.isInteger(exp) || exp > 100 || exp < -100) return null;
+  const digits = `${intPart}${fracPart}`;
+  const decimalPos = intPart.length + exp;
+  if (decimalPos <= 0) {
+    return `0.${'0'.repeat(-decimalPos)}${digits}`;
+  }
+  if (decimalPos >= digits.length) {
+    return `${digits}${'0'.repeat(decimalPos - digits.length)}`;
+  }
+  return `${digits.slice(0, decimalPos)}.${digits.slice(decimalPos)}`;
+}
+
 export function mlToAtomsFloor(raw: number | string | null | undefined): bigint {
   if (raw === null || raw === undefined) return 0n;
   if (typeof raw === 'number') {
     if (!Number.isFinite(raw) || raw <= 0) return 0n;
+    if (raw >= 1e20) {
+      const expanded = expandScientificDecimalString(raw.toExponential());
+      return expanded ? mlToAtomsFloor(expanded) : 0n;
+    }
     const fixed12 = raw.toFixed(12);
     return mlToAtomsFloor(fixed12.slice(0, -1));
   }
   const clean = raw.trim();
   if (!clean || clean.startsWith('-')) return 0n;
-  const m = /^(\d+)(?:\.(\d+))?$/.exec(clean);
+  const normalized = /[eE]/.test(clean) ? (expandScientificDecimalString(clean) ?? '') : clean;
+  const m = /^(\d+)(?:\.(\d+))?$/.exec(normalized);
   if (!m) {
     const n = Number(clean);
     return Number.isFinite(n) && n > 0 ? mlToAtomsFloor(n) : 0n;
@@ -298,17 +321,17 @@ export function extractScaleV1TransactionBodyFromPtx(
     if (destTag === 0x00) {
       return pos; // AnyoneCanSpend
     }
-    if (destTag === 0x01) {
-      // PublicKey (1-byte key kind + 33-byte compressed key)
+    if (destTag === 0x01 || destTag === 0x04) {
+      // PublicKeyHash (0x01) or ClassicMultisig (0x04): 20 bytes
+      return pos + 20 <= ptxBuf.length ? pos + 20 : null;
+    }
+    if (destTag === 0x02) {
+      // PublicKey (0x02): 1-byte key kind (0x00) + 33-byte compressed key
       if (pos + 34 > ptxBuf.length || ptxBuf[pos] !== 0x00) return null;
       return pos + 34;
     }
-    if (destTag === 0x02 || destTag === 0x04) {
-      // PublicKeyHash or ClassicMultisig (20 bytes)
-      return pos + 20 <= ptxBuf.length ? pos + 20 : null;
-    }
     if (destTag === 0x03) {
-      // ScriptHash (32 bytes)
+      // ScriptHash (0x03): 32 bytes
       return pos + 32 <= ptxBuf.length ? pos + 32 : null;
     }
     return null;

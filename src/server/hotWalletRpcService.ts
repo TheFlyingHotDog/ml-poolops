@@ -58,6 +58,10 @@ export interface HotWalletRpcHost {
   ) => void;
 }
 
+const ALREADY_UNLOCKED_ERR_RE = /\balready\s+unlocked\b/i;
+const ALREADY_LOCKED_ERR_RE = /\balready\s+locked\b/i;
+const WALLET_LOCKED_ERR_RE = /(?:\b(?:is\s+|wallet\s+|keys?\s+)?locked\b|decrypt|passphrase)/i;
+
 export class HotWalletRpcService {
   private readonly host: HotWalletRpcHost;
   private readonly lastWorkingRpcAuthHeader: Partial<
@@ -70,9 +74,47 @@ export class HotWalletRpcService {
   private walletRpcLastError: string | null = null;
   private walletRpcLastSuccessAt: string | null = null;
   private nodeRpcLastLatencyMs: number | null = null;
+  // In-memory salted scrypt verifier for the session unlock password (NEVER persisted to disk)
+  // so revealDaemonHotWalletSeed can re-verify identity without locking a live staking wallet.
+  private sessionPasswordVerifier: { salt: Buffer; hash: Buffer } | null = null;
 
   constructor(host: HotWalletRpcHost) {
     this.host = host;
+  }
+
+  private setSessionPasswordVerifier(password: string): void {
+    try {
+      const salt = crypto.randomBytes(16);
+      const hash = crypto.scryptSync(password, salt, 32, { N: 16384, r: 8, p: 1 });
+      this.sessionPasswordVerifier = { salt, hash };
+    } catch {
+      this.sessionPasswordVerifier = null;
+    }
+  }
+
+  private verifySessionPassword(password: string): boolean | null {
+    if (!this.sessionPasswordVerifier) return null;
+    try {
+      const candidate = crypto.scryptSync(password, this.sessionPasswordVerifier.salt, 32, {
+        N: 16384,
+        r: 8,
+        p: 1,
+      });
+      return (
+        candidate.length === this.sessionPasswordVerifier.hash.length &&
+        crypto.timingSafeEqual(candidate, this.sessionPasswordVerifier.hash)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  private clearSessionPasswordVerifier(): void {
+    if (this.sessionPasswordVerifier) {
+      this.sessionPasswordVerifier.salt.fill(0);
+      this.sessionPasswordVerifier.hash.fill(0);
+      this.sessionPasswordVerifier = null;
+    }
   }
 
   public getRpcTelemetry(): LocalRpcTelemetrySnapshot {
@@ -144,14 +186,21 @@ export class HotWalletRpcService {
       }
     }
 
-    const user =
-      target === 'wallet'
+    const user = (
+      (target === 'wallet'
         ? process.env.MINTLAYER_WALLET_RPC_USER
-        : process.env.MINTLAYER_NODE_RPC_USER;
-    const pass =
-      target === 'wallet'
-        ? process.env.MINTLAYER_WALLET_RPC_PASS
-        : process.env.MINTLAYER_NODE_RPC_PASS;
+        : process.env.MINTLAYER_NODE_RPC_USER) ||
+      process.env.MINTLAYER_RPC_USER ||
+      ''
+    ).trim();
+    const pass = (
+      (target === 'wallet'
+        ? process.env.MINTLAYER_WALLET_RPC_PASSWORD || process.env.MINTLAYER_WALLET_RPC_PASS
+        : process.env.MINTLAYER_NODE_RPC_PASSWORD || process.env.MINTLAYER_NODE_RPC_PASS) ||
+      process.env.MINTLAYER_RPC_PASSWORD ||
+      process.env.MINTLAYER_RPC_PASS ||
+      ''
+    ).trim();
     if (user && pass) {
       const hdr = `Basic ${Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')}`;
       if (!seenHeaders.has(hdr)) {
@@ -171,7 +220,7 @@ export class HotWalletRpcService {
     method: MintlayerRpcMethod,
     params: Record<string, unknown> | unknown[],
     timeoutOverrideMs?: number
-  ): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+  ): Promise<{ ok: boolean; result?: unknown; error?: string; rpcResponded?: boolean }> {
     const state = this.host.getState();
     const bindRaw =
       target === 'wallet'
@@ -240,7 +289,11 @@ export class HotWalletRpcService {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
     const callStartedMs = Date.now();
-    const recordRpcLatency = (ok: boolean, errorMsg?: string) => {
+    const recordRpcLatency = (
+      ok: boolean,
+      errorMsg?: string,
+      nodeReachableOverride?: boolean
+    ) => {
       const elapsedMs = Math.max(0, Date.now() - callStartedMs);
       if (target === 'wallet') {
         this.walletRpcTotalCalls += 1;
@@ -253,12 +306,23 @@ export class HotWalletRpcService {
           this.walletRpcLastSuccessAt = new Date().toISOString();
           this.walletRpcLastError = null;
         } else {
-          this.walletRpcErrorCount += 1;
-          this.walletRpcLastError = errorMsg || 'Local wallet-rpc-daemon error';
+          // Do not accumulate noisy RPC error counts while Phase 1 IBD intentionally defers wallet-rpc-daemon
+          const deferringWalletForPhase1Ibd =
+            !state.liveDaemonWallet.daemonReachable &&
+            (state.daemonManager?.status === 'syncing_node' ||
+              state.daemonManager?.status === 'starting_node' ||
+              state.daemonManager?.isInitialBlockDownload === true ||
+              state.dashboardTelemetry?.nodeHealth?.isInitialBlockDownload === true);
+          if (!deferringWalletForPhase1Ibd) {
+            this.walletRpcErrorCount += 1;
+            this.walletRpcLastError = errorMsg || 'Local wallet-rpc-daemon error';
+          }
         }
       } else {
         this.nodeRpcLastLatencyMs = elapsedMs;
-        this.host.setNodeDaemonReachable(ok);
+        this.host.setNodeDaemonReachable(
+          nodeReachableOverride !== undefined ? nodeReachableOverride : ok
+        );
       }
     };
     try {
@@ -312,7 +376,7 @@ export class HotWalletRpcService {
               ? ' Local daemon RPC rate limit reached (Core v1.5.x default: 512 burst / 128 req/s; v1.5.1 adds opt-in --rpc-local-scanner-catch-up true for 1024 / 512 req/s) — automatic retry backoff exhausted.'
               : '';
         const errMsg = `Local ${daemonName} at ${endpoint} returned HTTP ${status} for ${method}.${authHint}`;
-        recordRpcLatency(false, errMsg);
+        recordRpcLatency(false, errMsg, status === 429 ? true : false);
         return {
           ok: false,
           error: errMsg,
@@ -329,8 +393,11 @@ export class HotWalletRpcService {
       if (json?.error) {
         if (target === 'wallet') this.host.setLiveWalletRpcConnected(true);
         const rawErr = json.error.message || 'Unknown RPC error';
-        const isLockedErr = /locked|decrypt|passphrase/i.test(rawErr);
-        if (target === 'wallet' && isLockedErr) {
+        const isAlreadyUnlockedErr = ALREADY_UNLOCKED_ERR_RE.test(rawErr);
+        const isLockedErr = !isAlreadyUnlockedErr && WALLET_LOCKED_ERR_RE.test(rawErr);
+        if (target === 'wallet' && isAlreadyUnlockedErr) {
+          this.host.setWalletLockState('unlocked');
+        } else if (target === 'wallet' && isLockedErr) {
           this.host.setWalletLockState('locked');
           state.liveDaemonWallet.encryptionEnabled = true;
         }
@@ -341,10 +408,11 @@ export class HotWalletRpcService {
             ? ' No wallet file is currently loaded in wallet-rpc-daemon.'
             : '';
         const errMsg = `Local ${daemonName} rejected ${method}: ${rawErr}.${plainHint}`;
-        recordRpcLatency(false, errMsg);
+        recordRpcLatency(false, errMsg, true);
         return {
           ok: false,
           error: errMsg,
+          rpcResponded: true,
         };
       }
 
@@ -389,7 +457,11 @@ export class HotWalletRpcService {
     return out;
   }
 
-  public async fetchLiveDaemonHotAddresses(): Promise<Set<string>> {
+  public async fetchLiveDaemonHotAddressesWithStatus(): Promise<{
+    ok: boolean;
+    addresses: Set<string>;
+    error?: string;
+  }> {
     const out = this.getKnownDaemonHotAddresses();
     const showRpc = await this.callLocalMintlayerRpc('wallet', 'address_show', {
       account: 0,
@@ -407,8 +479,18 @@ export class HotWalletRpcService {
         for (const a of liveAddrs) merged.add(a);
         lw.accountAddresses = Array.from(merged);
       }
+      return { ok: true, addresses: out };
     }
-    return out;
+    return {
+      ok: false,
+      addresses: out,
+      error: showRpc.error || 'Local wallet-rpc-daemon address_show failed.',
+    };
+  }
+
+  public async fetchLiveDaemonHotAddresses(): Promise<Set<string>> {
+    const res = await this.fetchLiveDaemonHotAddressesWithStatus();
+    return res.addresses;
   }
 
   public async resolveActualMainnetTxFeeMl(
@@ -487,15 +569,16 @@ export class HotWalletRpcService {
         errLower.includes('no such transaction')) &&
       !errLower.includes('method not found');
 
-    // Cross-check Mainnet indexer before concluding a transaction was evicted
+    // Cross-check Mainnet indexer before concluding a transaction was evicted.
+    // CRITICAL (H2): Mintlayer public API v2 returns HTTP 404 for unconfirmed local mempool txs!
+    // NEVER treat public indexer 404 as 'not_found' unless local wallet-rpc-daemon ALSO explicitly
+    // confirmed the transaction does not exist (prevents double-staking on transient RPC timeouts).
     const idxRes = await probeMainnetTransactionIndexer(cleanTx);
     if (idxRes.status === 'confirmed') return 'confirmed';
     if (idxRes.status === 'mempool') return 'mempool';
     if (idxRes.status === 'not_found') {
-      return 'not_found';
+      return daemonExplicitlyNotFound ? 'not_found' : 'unknown';
     }
-    // If daemon explicitly confirmed transaction is absent from wallet/mempool AND indexer is offline,
-    // fail closed ('unknown') unless daemon explicitly returned abandoned/not-found for a real tx.
     return daemonExplicitlyNotFound ? 'not_found' : 'unknown';
   }
 
@@ -609,6 +692,7 @@ export class HotWalletRpcService {
         lower.includes('rejected wallet_info');
       lw.daemonReachable = daemonReachable;
       lw.walletOpen = false;
+      this.clearSessionPasswordVerifier();
       this.host.setWalletLockState('unknown');
       this.host.setConfirmedSpendableAtoms(0n);
       lw.walletId = null;
@@ -626,6 +710,7 @@ export class HotWalletRpcService {
     lw.walletId = String(infoObj.wallet_id || infoObj.walletId || 'loaded').trim() || 'loaded';
     lw.lastError = null;
     if (infoObj.locked === true || infoObj.is_locked === true) {
+      this.clearSessionPasswordVerifier();
       this.host.setWalletLockState('locked');
       lw.encryptionEnabled = true;
     }
@@ -653,8 +738,13 @@ export class HotWalletRpcService {
     }
     lw.accountAddresses = addrs;
     if (addrs.length > 0) {
-      lw.primaryDepositAddress = addrs[0];
-      lw.delegationOwnerAddress = addrs[0];
+      // Preserve an operator-selected newly generated deposit address if it is still part of Account 0
+      if (!lw.primaryDepositAddress || !addrs.includes(lw.primaryDepositAddress)) {
+        lw.primaryDepositAddress = addrs[0];
+      }
+      if (!lw.delegationOwnerAddress || !addrs.includes(lw.delegationOwnerAddress)) {
+        lw.delegationOwnerAddress = addrs[0];
+      }
     }
 
     if (balRpc.ok && balRpc.result && typeof balRpc.result === 'object') {
@@ -686,8 +776,7 @@ export class HotWalletRpcService {
         this.host.setWalletLockState('unlocked');
       }
     } else if (statusRpc.error) {
-      const lowerStatusErr = statusRpc.error.toLowerCase();
-      if (lowerStatusErr.includes('locked') || lowerStatusErr.includes('decrypt')) {
+      if (!ALREADY_UNLOCKED_ERR_RE.test(statusRpc.error) && WALLET_LOCKED_ERR_RE.test(statusRpc.error)) {
         this.host.setWalletLockState('locked');
         lw.encryptionEnabled = true;
       }
@@ -820,7 +909,15 @@ export class HotWalletRpcService {
     const unlockRpc = await this.callLocalMintlayerRpc('wallet', 'wallet_unlock_private_keys', {
       password: encPass,
     });
-    this.host.setWalletLockState(unlockRpc.ok ? 'unlocked' : 'locked');
+    // Mintlayer Core v1.5.x leaves a newly created/encrypted wallet already unlocked in memory
+    // and rejects wallet_unlock_private_keys with "The wallet is already unlocked".
+    if (unlockRpc.ok || ALREADY_UNLOCKED_ERR_RE.test(unlockRpc.error || '')) {
+      this.setSessionPasswordVerifier(encPass);
+      this.host.setWalletLockState('unlocked');
+    } else {
+      this.clearSessionPasswordVerifier();
+      this.host.setWalletLockState('locked');
+    }
 
     await this.probeLiveDaemonWallet();
     this.host.appendLog(
@@ -863,9 +960,17 @@ export class HotWalletRpcService {
       const unlockRpc = await this.callLocalMintlayerRpc('wallet', 'wallet_unlock_private_keys', {
         password: pass,
       });
-      this.host.setWalletLockState(unlockRpc.ok ? 'unlocked' : 'locked');
+      // Core v1.5.x wallet_open(password) opens already unlocked; treat "already unlocked" as unlocked.
+      if (unlockRpc.ok || ALREADY_UNLOCKED_ERR_RE.test(unlockRpc.error || '')) {
+        this.setSessionPasswordVerifier(pass);
+        this.host.setWalletLockState('unlocked');
+      } else {
+        this.clearSessionPasswordVerifier();
+        this.host.setWalletLockState('locked');
+      }
     } else {
       // Wallet opened without password: lock status remains 'unknown' until staking_status confirms active staking or user unlocks
+      this.clearSessionPasswordVerifier();
       this.host.setWalletLockState('unknown');
     }
     await this.probeLiveDaemonWallet();
@@ -889,21 +994,37 @@ export class HotWalletRpcService {
     const rpc = await this.callLocalMintlayerRpc('wallet', 'wallet_unlock_private_keys', {
       password: rawPass,
     });
-    if (!rpc.ok) {
+    const alreadyUnlocked = !rpc.ok && ALREADY_UNLOCKED_ERR_RE.test(rpc.error || '');
+    if (!rpc.ok && !alreadyUnlocked) {
       return { ok: false, error: rpc.error, state: this.host.getPublicState() };
     }
+    if (rpc.ok) {
+      this.setSessionPasswordVerifier(rawPass);
+    }
+    // Note: when Core replies "already unlocked", it did not verify rawPass — do NOT cache rawPass
+    // as the session verifier (Reveal Seed will still cryptographically verify via lock/unlock).
     this.host.setWalletLockState('unlocked');
     this.host.getState().liveDaemonWallet.encryptionEnabled = true;
     await this.probeLiveDaemonWallet();
-    this.host.appendLog('security', 'Unlocked wallet-rpc-daemon private keys for live staking', 'Hot staking and self-delegation harvesting are now authorized.', 'success', 'wallet_unlock_private_keys');
+    this.host.appendLog(
+      'security',
+      alreadyUnlocked
+        ? 'Confirmed wallet-rpc-daemon private keys are already unlocked'
+        : 'Unlocked wallet-rpc-daemon private keys for live staking',
+      'Hot staking and self-delegation harvesting are now authorized.',
+      'success',
+      'wallet_unlock_private_keys'
+    );
     return { ok: true, state: this.host.getPublicState() };
   }
 
   public async lockDaemonHotWallet(): Promise<{ ok: boolean; error?: string; state: OrchestratorState }> {
     const rpc = await this.callLocalMintlayerRpc('wallet', 'wallet_lock_private_keys', []);
-    if (!rpc.ok) {
+    const alreadyLocked = !rpc.ok && ALREADY_LOCKED_ERR_RE.test(rpc.error || '');
+    if (!rpc.ok && !alreadyLocked) {
       return { ok: false, error: rpc.error, state: this.host.getPublicState() };
     }
+    this.clearSessionPasswordVerifier();
     this.host.setWalletLockState('locked');
     this.host.getState().liveDaemonWallet.encryptionEnabled = true;
     await this.probeLiveDaemonWallet();
@@ -970,50 +1091,159 @@ export class HotWalletRpcService {
 
     return this.host.withMainnetTxLock(async () => {
       const state = this.host.getState();
-      const wasLocked =
-        this.host.getWalletLockState() === 'locked' || state.liveDaemonWallet.walletLocked;
+      const initialLockState = this.host.getWalletLockState();
+      const wasLocked = initialLockState === 'locked' || state.liveDaemonWallet.walletLocked;
+      const wasUnknownLockState = !wasLocked && initialLockState === 'unknown';
       const wasStaking = state.liveDaemonWallet.stakingStatus === 'staking';
       let unlockedForReveal = false;
+      let lockedDuringVerification = false;
 
       try {
-        // Always re-verify the password against wallet-rpc-daemon even if the hot wallet is currently unlocked:
-        // locking first forces wallet_unlock_private_keys to validate the user's password cryptographically.
-        if (!wasLocked) {
-          const preLockRpc = await this.callLocalMintlayerRpc('wallet', 'wallet_lock_private_keys', []);
-          if (!preLockRpc.ok) {
-            const lockErr = preLockRpc.error || 'Failed to verify hot wallet encryption state.';
+        if (!wasLocked && !wasUnknownLockState) {
+          // Wallet is already unlocked (possibly actively staking): NEVER call wallet_lock_private_keys
+          // BEFORE validating the password, or a single typo halts live block signing!
+          const sessionMatch = this.verifySessionPassword(pass);
+          if (sessionMatch === false) {
             return {
               ok: false,
-              error: `Password re-verification failed (${lockErr}). Ensure your hot wallet is encrypted before revealing the seed.`,
+              error:
+                'Wallet password did not match — seed reveal blocked without interrupting live staking.',
               state: this.host.getPublicState(),
             };
           }
-          this.host.setWalletLockState('locked');
+          if (sessionMatch === null) {
+            // H16 security invariant: wallet was unlocked externally or before ML-PoolOps restarted,
+            // so we have no local session password verifier. Mintlayer Core's wallet_unlock_private_keys
+            // can succeed as an idempotent no-op when already unlocked WITHOUT checking the password!
+            // - While live staking is active: fail closed and ask operator to pause or re-unlock via ML-PoolOps.
+            // - While not staking: lock first so wallet_unlock_private_keys cryptographically verifies the password.
+            if (wasStaking) {
+              return {
+                ok: false,
+                error:
+                  'Hot wallet was unlocked externally or prior to restart while live staking is active. Pause staking (or lock & re-unlock via ML-PoolOps) before revealing the seed so password verification never interrupts block signing.',
+                state: this.host.getPublicState(),
+              };
+            }
+            const preLockRpc = await this.callLocalMintlayerRpc(
+              'wallet',
+              'wallet_lock_private_keys',
+              []
+            );
+            if (!preLockRpc.ok && !/already\s+locked/i.test(preLockRpc.error || '')) {
+              const lockErr = preLockRpc.error || 'Failed to verify hot wallet encryption state.';
+              return {
+                ok: false,
+                error: `Password re-verification failed (${lockErr}). Ensure your hot wallet is encrypted before revealing the seed.`,
+                state: this.host.getPublicState(),
+              };
+            }
+            lockedDuringVerification = true;
+            this.host.setWalletLockState('locked');
+            state.liveDaemonWallet.encryptionEnabled = true;
+            const reUnlockRpc = await this.callLocalMintlayerRpc(
+              'wallet',
+              'wallet_unlock_private_keys',
+              { password: pass }
+            );
+            if (!reUnlockRpc.ok) {
+              this.host.recomputeDerivedState();
+              return {
+                ok: false,
+                error:
+                  reUnlockRpc.error || 'Wallet password rejected by local wallet-rpc-daemon.',
+                state: this.host.getPublicState(),
+              };
+            }
+            unlockedForReveal = true;
+            this.setSessionPasswordVerifier(pass);
+            this.host.setWalletLockState('unlocked');
+          }
+        } else {
+          // Wallet is locked or lock state is unknown:
+          // If lock state is unknown, ensure the wallet is actually locked first (unless staking,
+          // in which case fail closed) so an externally unlocked daemon cannot bypass password checking.
+          if (wasUnknownLockState) {
+            if (wasStaking) {
+              return {
+                ok: false,
+                error:
+                  'Hot wallet lock state is unverified while live staking is active. Pause staking or re-unlock via ML-PoolOps before revealing the seed.',
+                state: this.host.getPublicState(),
+              };
+            }
+            const preLockRpc = await this.callLocalMintlayerRpc(
+              'wallet',
+              'wallet_lock_private_keys',
+              []
+            );
+            if (!preLockRpc.ok && !ALREADY_LOCKED_ERR_RE.test(preLockRpc.error || '')) {
+              const lockErr = preLockRpc.error || 'Failed to verify hot wallet encryption state.';
+              return {
+                ok: false,
+                error: `Password re-verification failed (${lockErr}). Ensure your hot wallet is encrypted before revealing the seed.`,
+                state: this.host.getPublicState(),
+              };
+            }
+            lockedDuringVerification = true;
+          }
+          let unlockRpc = await this.callLocalMintlayerRpc(
+            'wallet',
+            'wallet_unlock_private_keys',
+            { password: pass }
+          );
+          if (!unlockRpc.ok && ALREADY_UNLOCKED_ERR_RE.test(unlockRpc.error || '')) {
+            // Daemon was actually unlocked despite cached locked state; force cryptographic
+            // password verification by locking first (when not staking) before unlocking.
+            if (wasStaking) {
+              return {
+                ok: false,
+                error:
+                  'Hot wallet is already unlocked while live staking is active. Pause staking or re-unlock via ML-PoolOps before revealing the seed.',
+                state: this.host.getPublicState(),
+              };
+            }
+            const forceLockRpc = await this.callLocalMintlayerRpc(
+              'wallet',
+              'wallet_lock_private_keys',
+              []
+            );
+            if (!forceLockRpc.ok && !ALREADY_LOCKED_ERR_RE.test(forceLockRpc.error || '')) {
+              return {
+                ok: false,
+                error: `Password re-verification failed (${forceLockRpc.error || 'lock error'}).`,
+                state: this.host.getPublicState(),
+              };
+            }
+            lockedDuringVerification = true;
+            unlockRpc = await this.callLocalMintlayerRpc(
+              'wallet',
+              'wallet_unlock_private_keys',
+              { password: pass }
+            );
+          }
+          if (!unlockRpc.ok) {
+            if (wasLocked || lockedDuringVerification) {
+              this.host.setWalletLockState('locked');
+              state.liveDaemonWallet.encryptionEnabled = true;
+              this.host.recomputeDerivedState();
+            }
+            return {
+              ok: false,
+              error: unlockRpc.error || 'Wallet password rejected by local wallet-rpc-daemon.',
+              state: this.host.getPublicState(),
+            };
+          }
+          unlockedForReveal = true;
+          this.setSessionPasswordVerifier(pass);
+          this.host.setWalletLockState('unlocked');
           state.liveDaemonWallet.encryptionEnabled = true;
         }
-
-        const unlockRpc = await this.callLocalMintlayerRpc('wallet', 'wallet_unlock_private_keys', {
-          password: pass,
-        });
-        if (!unlockRpc.ok) {
-          this.host.setWalletLockState('locked');
-          state.liveDaemonWallet.encryptionEnabled = true;
-          this.host.recomputeDerivedState();
-          return {
-            ok: false,
-            error: unlockRpc.error || 'Wallet password rejected by local wallet-rpc-daemon.',
-            state: this.host.getPublicState(),
-          };
-        }
-        unlockedForReveal = true;
-        this.host.setWalletLockState('unlocked');
-        state.liveDaemonWallet.encryptionEnabled = true;
 
         const rpc = await this.callLocalMintlayerRpc('wallet', 'wallet_show_seed_phrase', []);
         if (!rpc.ok) {
           const errMsg = rpc.error || 'Failed to read recovery seed from local wallet-rpc-daemon.';
-          const lower = errMsg.toLowerCase();
-          if (lower.includes('locked') || lower.includes('decrypt')) {
+          if (!ALREADY_UNLOCKED_ERR_RE.test(errMsg) && WALLET_LOCKED_ERR_RE.test(errMsg)) {
             this.host.setWalletLockState('locked');
             state.liveDaemonWallet.encryptionEnabled = true;
             return {
@@ -1080,13 +1310,28 @@ export class HotWalletRpcService {
           state: this.host.getPublicState(),
         };
       } finally {
-        if (wasLocked && unlockedForReveal) {
-          // Restore locked state immediately so revealing the seed never leaves a previously-locked wallet unlocked
+        if ((wasLocked || wasUnknownLockState) && unlockedForReveal) {
+          // Fail-closed: restore locked state immediately whenever wallet was previously locked OR lock state was unknown
           await this.callLocalMintlayerRpc('wallet', 'wallet_lock_private_keys', []);
+          this.clearSessionPasswordVerifier();
           this.host.setWalletLockState('locked');
           this.host.recomputeDerivedState();
-        } else if (!wasLocked && unlockedForReveal && wasStaking && !this.host.isOperatorPausedMainnetStaking()) {
-          await this.host.ensureMainnetStakingStarted();
+        } else if (
+          lockedDuringVerification &&
+          unlockedForReveal &&
+          wasStaking &&
+          !this.host.isOperatorPausedMainnetStaking()
+        ) {
+          const resumed = await this.host.ensureMainnetStakingStarted();
+          if (!resumed) {
+            this.host.appendLog(
+              'security',
+              'CRITICAL: Failed to resume live staking after seed reveal verification',
+              'wallet_unlock_private_keys succeeded, but staking_start did not confirm. Click Resume Staking in Overview immediately.',
+              'critical',
+              'staking_start'
+            );
+          }
           this.host.recomputeDerivedState();
         }
       }

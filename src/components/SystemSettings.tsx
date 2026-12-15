@@ -51,6 +51,7 @@ interface SystemSettingsProps {
   onInstallCore: (autoStart?: boolean) => Promise<void>;
   onStartCore: () => Promise<void>;
   onStopCore: () => Promise<void>;
+  onRestartCore: () => Promise<void>;
 }
 
 const TIER_META: Record<
@@ -90,6 +91,7 @@ export function SystemSettings({
   onInstallCore,
   onStartCore,
   onStopCore,
+  onRestartCore,
 }: SystemSettingsProps) {
   const cfg = state.watchdogConfig;
   const dm = state.daemonManager;
@@ -124,15 +126,21 @@ export function SystemSettings({
   const [clockRemediationCmd, setClockRemediationCmd] = useState<string | null>(
     cd.remediationCommand ?? null
   );
-  const [upsThresholdDraft, setUpsThresholdDraft] = useState<number>(
-    ups?.criticalPowerThresholdPct ?? 15
+  const [upsThresholdDraft, setUpsThresholdDraft] = useState<string>(
+    String(ups?.criticalPowerThresholdPct ?? 15)
   );
+  const [upsThresholdEditing, setUpsThresholdEditing] = useState(false);
+
+  // M26: Keep clockRemediationCmd synchronized with live backend clock-drift state after mount
+  useEffect(() => {
+    setClockRemediationCmd(cd.remediationCommand ?? null);
+  }, [cd.remediationCommand]);
 
   useEffect(() => {
-    if (typeof ups?.criticalPowerThresholdPct === 'number') {
-      setUpsThresholdDraft(ups.criticalPowerThresholdPct);
+    if (!upsThresholdEditing && typeof ups?.criticalPowerThresholdPct === 'number') {
+      setUpsThresholdDraft(String(ups.criticalPowerThresholdPct));
     }
-  }, [ups?.criticalPowerThresholdPct]);
+  }, [ups?.criticalPowerThresholdPct, upsThresholdEditing]);
 
   const refreshDesktopStatus = useCallback(async () => {
     if (!window.mlDesktop?.isElectron) return;
@@ -251,10 +259,16 @@ export function SystemSettings({
   const walletReachable = Boolean(
     nodeHealth?.walletDaemonReachable || state.liveDaemonWallet.daemonReachable || dm?.walletRunning
   );
+  const effectiveSyncPct =
+    dm?.status === 'syncing_node' &&
+    typeof dm.syncProgressPct === 'number' &&
+    dm.syncProgressPct > 0
+      ? dm.syncProgressPct
+      : state.sharedNodeDaemon.syncProgressPct || 0;
   const nodeSynced =
     nodeReachable &&
     nodeHealth?.isInitialBlockDownload === false &&
-    state.sharedNodeDaemon.syncProgressPct >= 100;
+    effectiveSyncPct >= 100;
   const activeChainHeight =
     state.benchmark.liveChainHeight ??
     configSync.indexer.liveChainHeight ??
@@ -272,10 +286,21 @@ export function SystemSettings({
     dm?.status === 'downloading'
       ? dm.downloadProgressPct
       : dm?.status === 'syncing_node'
-        ? Math.round(state.sharedNodeDaemon.syncProgressPct || dm.syncProgressPct || 0)
+        ? Math.round(effectiveSyncPct)
         : null;
 
-  const clockOk = !cd.alertActive && cd.status !== 'warning_drift_exceeded';
+  // L10: Distinguish critical, amber warning, unknown, and verified healthy clock states cleanly
+  const clockCritical = cd.alertActive || cd.status === 'warning_drift_exceeded';
+  const clockAmber = !clockCritical && cd.status === 'amber_drift_warning';
+  const clockUnknown = !clockCritical && !clockAmber && cd.status === 'unknown';
+  const clockOk = !clockCritical && !clockAmber && !clockUnknown;
+  const clockToneClass = clockCritical
+    ? 'text-rose-400'
+    : clockAmber
+      ? 'text-amber-300'
+      : clockUnknown
+        ? 'text-slate-400'
+        : 'text-emerald-400';
   const clockStatusLabel =
     cd.status === 'unknown'
       ? 'Not Checked Yet'
@@ -284,7 +309,9 @@ export function SystemSettings({
         }`;
   const peersOk = !pf.peerWarningActive && pf.activePeerCount >= pf.minHealthyPeers;
   const diskOk = !rg.lowDiskBrake.emergencyBrakeActive && !rg.lowDiskBrake.warningActive;
-  const loopbackOk = exposedSockets.length === 0 && !exposure?.probeError;
+  // H20: Fail-closed loopback audit — NEVER green/verified unless an audit actually succeeded with zero probe errors
+  const loopbackAudited = Boolean(exposure?.lastCheckedAt) && !exposure?.probeError;
+  const loopbackOk = loopbackAudited && exposedSockets.length === 0;
 
   return (
     <div className="space-y-6">
@@ -334,7 +361,14 @@ export function SystemSettings({
             </h2>
           </div>
           <span className="font-mono text-xs text-slate-400">
-            Block #{activeChainHeight.toLocaleString()} · Sync {state.sharedNodeDaemon.syncProgressPct.toFixed(0)}%
+            {state.sharedNodeDaemon.chainHeight > 0
+              ? `Local #${state.sharedNodeDaemon.chainHeight.toLocaleString()}${
+                  activeChainHeight > state.sharedNodeDaemon.chainHeight
+                    ? ` / Tip #${activeChainHeight.toLocaleString()}`
+                    : ''
+                }`
+              : `Tip #${activeChainHeight.toLocaleString()}`}{' '}
+            · Sync {effectiveSyncPct.toFixed(0)}%
           </span>
         </div>
 
@@ -396,6 +430,22 @@ export function SystemSettings({
                     </button>
                   )}
                 </>
+              )}
+
+              {dm?.status === 'syncing_node' && !dm.externalWatchdogDetected && dm.installed && (
+                <button
+                  type="button"
+                  disabled={busyKey !== null}
+                  onClick={() => void runAction('dm_restart', () => onRestartCore())}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold disabled:opacity-45 ${
+                    dm.ibdStallDetected
+                      ? 'bg-amber-600 text-white hover:bg-amber-500'
+                      : 'border border-sky-500/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                  }`}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Restart Node Safely</span>
+                </button>
               )}
 
               {dmBusy && dm?.status !== 'stopping' && (
@@ -479,7 +529,9 @@ export function SystemSettings({
               <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
                 <div
                   className={`h-full rounded-full transition-all duration-300 ${
-                    dm?.status === 'stopping' ? 'bg-amber-400' : 'bg-emerald-500'
+                    dm?.status === 'stopping' || dm?.ibdStallDetected
+                      ? 'bg-amber-400'
+                      : 'bg-emerald-500'
                   }`}
                   style={{
                     width:
@@ -496,6 +548,16 @@ export function SystemSettings({
                   {dmProgressPct !== null ? ` (${dmProgressPct}%)` : ''}
                 </div>
               )}
+            </div>
+          )}
+
+          {dm?.ibdStallDetected && (
+            <div className="rounded-lg border border-amber-500/40 bg-amber-950/35 px-3 py-2 text-xs text-amber-100">
+              Sync stalled at Block #
+              {(dm.ibdStalledAtHeight ?? state.sharedNodeDaemon.chainHeight).toLocaleString()} (
+              {dm.ibdStalledMinutes}m without progress — typical of wedged P2P peers in Core). Click{' '}
+              <strong>Restart Node Safely</strong> to issue a clean <code>node_shutdown</code> LMDB
+              flush and reconnect fresh peers without losing synced blocks.
             </div>
           )}
 
@@ -569,15 +631,7 @@ export function SystemSettings({
                 <Clock className="h-3.5 w-3.5 text-sky-400" />
                 <span>Clock Drift (&lt;1.5s)</span>
               </span>
-              <span
-                className={`font-mono font-semibold ${
-                  cd.status === 'unknown'
-                    ? 'text-slate-400'
-                    : clockOk
-                      ? 'text-emerald-400'
-                      : 'text-rose-400'
-                }`}
-              >
+              <span className={`font-mono font-semibold ${clockToneClass}`}>
                 {clockStatusLabel}
               </span>
             </div>
@@ -617,16 +671,20 @@ export function SystemSettings({
                 className={`font-mono font-semibold ${
                   exposedSockets.length > 0
                     ? 'text-rose-400'
-                    : loopbackOk
-                      ? 'text-emerald-400'
-                      : 'text-slate-300'
+                    : exposure?.probeError
+                      ? 'text-amber-300'
+                      : loopbackOk
+                        ? 'text-emerald-400'
+                        : 'text-slate-400'
                 }`}
               >
                 {exposedSockets.length > 0
                   ? `${exposedSockets.length} Exposed`
-                  : exposure?.lastCheckedAt
-                    ? '127.0.0.1 Only'
-                    : 'Not Audited'}
+                  : exposure?.probeError
+                    ? 'Audit Failed'
+                    : loopbackOk
+                      ? '127.0.0.1 Only'
+                      : 'Not Audited'}
               </span>
             </div>
           </div>
@@ -920,15 +978,28 @@ export function SystemSettings({
                   min={5}
                   max={50}
                   value={upsThresholdDraft}
-                  onChange={(e) => setUpsThresholdDraft(Number(e.target.value) || 15)}
-                  onBlur={() =>
+                  onFocus={() => setUpsThresholdEditing(true)}
+                  onChange={(e) => setUpsThresholdDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      (e.currentTarget as HTMLInputElement).blur();
+                    }
+                  }}
+                  onBlur={() => {
+                    setUpsThresholdEditing(false);
+                    const parsed = Number(upsThresholdDraft);
+                    const clamped = Number.isFinite(parsed)
+                      ? Math.min(50, Math.max(5, Math.round(parsed)))
+                      : (ups?.criticalPowerThresholdPct ?? 15);
+                    setUpsThresholdDraft(String(clamped));
+                    if (clamped === (ups?.criticalPowerThresholdPct ?? 15)) return;
                     void runAction('ups_cfg', async () => {
                       const next = await updateUpsPowerConfig({
-                        criticalPowerThresholdPct: Math.min(50, Math.max(5, Math.round(upsThresholdDraft))),
+                        criticalPowerThresholdPct: clamped,
                       });
                       onStateChange(next);
-                    })
-                  }
+                    });
+                  }}
                   className="w-16 rounded border border-slate-700 bg-[#111827] px-2 py-1 text-right font-mono text-xs text-white"
                 />
               </div>
@@ -946,7 +1017,7 @@ export function SystemSettings({
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-white">Clock Drift (SNTP / w32tm)</span>
-                    <span className={`font-mono font-semibold ${clockOk ? 'text-emerald-400' : 'text-rose-400'}`}>
+                    <span className={`font-mono font-semibold ${clockToneClass}`}>
                       {clockStatusLabel}
                     </span>
                   </div>
@@ -1021,10 +1092,33 @@ export function SystemSettings({
                     void runAction('fw_check', async () => {
                       const next = await api.verifyPeerFirewallNow();
                       onStateChange(next);
-                      setFeedback({
-                        type: 'ok',
-                        text: `Peer check complete: ${next.safeguards.peerFirewall.activePeerCount} active peers.`,
-                      });
+                      const nextPf = next.safeguards.peerFirewall;
+                      // L10: Surface block rules, 0 peers, and low-peer/unverified firewall results in red/amber, never emerald
+                      if (nextPf.firewallRuleStatus === 'block_rule_detected') {
+                        setFeedback({
+                          type: 'err',
+                          text: `Windows Firewall BLOCK rule detected on TCP ${nextPf.p2pListenPort} (${nextPf.activePeerCount} active peers).`,
+                        });
+                      } else if (nextPf.activePeerCount === 0) {
+                        setFeedback({
+                          type: 'err',
+                          text: `0 active peers connected — verify local node-daemon and Windows Firewall TCP ${nextPf.p2pListenPort}.`,
+                        });
+                      } else if (
+                        nextPf.peerWarningActive ||
+                        nextPf.firewallRuleStatus === 'needs_check' ||
+                        nextPf.firewallRuleStatus === 'unverified'
+                      ) {
+                        setFeedback({
+                          type: 'warn',
+                          text: `Peer check: ${nextPf.activePeerCount} active peers · firewall status: ${nextPf.firewallRuleStatus}.`,
+                        });
+                      } else {
+                        setFeedback({
+                          type: 'ok',
+                          text: `Peer & firewall check passed: ${nextPf.activePeerCount} active peers · rule verified.`,
+                        });
+                      }
                     })
                   }
                   className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-45"
@@ -1040,14 +1134,29 @@ export function SystemSettings({
                     <span className="font-semibold text-white">Loopback RPC Audit</span>
                     <span
                       className={`font-mono font-semibold ${
-                        exposedSockets.length > 0 ? 'text-rose-400' : 'text-emerald-400'
+                        exposedSockets.length > 0
+                          ? 'text-rose-400'
+                          : exposure?.probeError
+                            ? 'text-amber-300'
+                            : loopbackOk
+                              ? 'text-emerald-400'
+                              : 'text-slate-400'
                       }`}
                     >
-                      {exposedSockets.length > 0 ? `${exposedSockets.length} Exposed` : 'Clean'}
+                      {exposedSockets.length > 0
+                        ? `${exposedSockets.length} Exposed`
+                        : exposure?.probeError
+                          ? 'Audit Failed'
+                          : loopbackOk
+                            ? 'Clean'
+                            : 'Not Audited'}
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-400">
                     Profile: <span className="font-mono text-slate-200">{exposure?.activeNetworkProfile || 'Unknown'}</span>
+                    {exposure?.probeError ? (
+                      <span className="block mt-1 text-amber-300">{exposure.probeError}</span>
+                    ) : null}
                   </p>
                 </div>
                 <button
@@ -1057,13 +1166,23 @@ export function SystemSettings({
                     void runAction('exposure_audit', async () => {
                       const res = await api.runHostExposureAudit();
                       onStateChange(res.state);
-                      setFeedback({
-                        type: res.audit.exposedRpcSockets.length > 0 ? 'err' : 'ok',
-                        text:
-                          res.audit.exposedRpcSockets.length > 0
-                            ? `Detected ${res.audit.exposedRpcSockets.length} non-loopback RPC sockets.`
-                            : 'Verified: all Mintlayer RPC listeners are bound strictly to 127.0.0.1.',
-                      });
+                      // H20: Fail closed when res.ok is false or audit.probeError is set
+                      if (!res.ok || res.audit?.probeError) {
+                        setFeedback({
+                          type: 'err',
+                          text: `Loopback RPC exposure audit failed (${res.audit?.probeError || 'probe error'}) — listener binding remains unverified.`,
+                        });
+                      } else if (res.audit.exposedRpcSockets.length > 0) {
+                        setFeedback({
+                          type: 'err',
+                          text: `Detected ${res.audit.exposedRpcSockets.length} non-loopback RPC sockets.`,
+                        });
+                      } else {
+                        setFeedback({
+                          type: 'ok',
+                          text: 'Verified: all Mintlayer RPC listeners are bound strictly to 127.0.0.1.',
+                        });
+                      }
                     })
                   }
                   className="rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-300 hover:bg-sky-500/25 disabled:opacity-45"

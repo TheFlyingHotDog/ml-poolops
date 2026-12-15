@@ -17,6 +17,8 @@ import {
  */
 
 let browserSensitiveClipTimer: ReturnType<typeof setTimeout> | null = null;
+let lastSensitiveSha256: string | null = null;
+let lastSensitiveBrowserText: string | null = null;
 
 function cancelBrowserSensitiveClipTimer(): void {
   if (browserSensitiveClipTimer !== null) {
@@ -48,7 +50,7 @@ export async function readClipboardSafe(kind: SafePasteKind): Promise<SafePasteR
 
 export async function writeClipboardTextSafe(
   value: string,
-  opts?: { sensitive?: boolean; ttlMs?: number }
+  opts?: { sensitive?: boolean; ttlMs?: number; allowCloudSync?: boolean }
 ): Promise<{ ok: boolean; readBackSha256?: string }> {
   if (typeof window !== 'undefined' && typeof window.mlDesktop?.writeClipboardText === 'function') {
     try {
@@ -56,8 +58,12 @@ export async function writeClipboardTextSafe(
         text: value,
         sensitive: Boolean(opts?.sensitive),
         ttlMs: opts?.ttlMs,
+        allowCloudSync: Boolean(opts?.allowCloudSync),
       });
       if (res?.ok) {
+        if (opts?.sensitive && res.readBackSha256) {
+          lastSensitiveSha256 = res.readBackSha256;
+        }
         return { ok: true, readBackSha256: res.readBackSha256 };
       }
       return { ok: false };
@@ -71,10 +77,27 @@ export async function writeClipboardTextSafe(
       await navigator.clipboard.writeText(value);
       if (opts?.sensitive) {
         cancelBrowserSensitiveClipTimer();
+        lastSensitiveBrowserText = value;
         const boundedTtl = Math.min(Math.max(Math.floor(opts.ttlMs ?? 30_000), 5_000), 30_000);
         browserSensitiveClipTimer = setTimeout(() => {
           browserSensitiveClipTimer = null;
-          void navigator.clipboard?.writeText('').catch(() => {});
+          // M17: Conditional clear — only wipe browser clipboard if it still holds the copied secret
+          void (async () => {
+            try {
+              if (typeof navigator.clipboard?.readText === 'function') {
+                const current = await navigator.clipboard.readText();
+                if (lastSensitiveBrowserText !== null && current !== lastSensitiveBrowserText) {
+                  lastSensitiveBrowserText = null;
+                  return;
+                }
+              }
+              await navigator.clipboard?.writeText('');
+            } catch {
+              // Non-fatal
+            } finally {
+              lastSensitiveBrowserText = null;
+            }
+          })();
         }, boundedTtl);
       }
       return { ok: true };
@@ -86,11 +109,20 @@ export async function writeClipboardTextSafe(
   return { ok: false };
 }
 
-export async function clearClipboardSafe(): Promise<void> {
+export async function clearClipboardSafe(opts?: {
+  expectedSha256?: string;
+  force?: boolean;
+}): Promise<void> {
   cancelBrowserSensitiveClipTimer();
+  const targetSha = opts?.expectedSha256 ?? lastSensitiveSha256 ?? undefined;
+  lastSensitiveSha256 = null;
   if (typeof window !== 'undefined' && typeof window.mlDesktop?.clearClipboard === 'function') {
     try {
-      await window.mlDesktop.clearClipboard();
+      // M17: Hash-guarded conditional clear so auto-wipe timers never erase unrelated user clipboard content
+      await window.mlDesktop.clearClipboard({
+        ...(targetSha ? { expectedSha256: targetSha } : {}),
+        ...(opts?.force ? { force: true } : {}),
+      });
       return;
     } catch {
       // Fall through to browser clear
@@ -99,9 +131,18 @@ export async function clearClipboardSafe(): Promise<void> {
 
   if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
     try {
+      if (!opts?.force && lastSensitiveBrowserText !== null && typeof navigator.clipboard?.readText === 'function') {
+        const current = await navigator.clipboard.readText();
+        if (current !== lastSensitiveBrowserText) {
+          lastSensitiveBrowserText = null;
+          return;
+        }
+      }
       await navigator.clipboard.writeText('');
     } catch {
       // Non-fatal
+    } finally {
+      lastSensitiveBrowserText = null;
     }
   }
 }

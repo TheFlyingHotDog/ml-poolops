@@ -82,7 +82,7 @@ function buildRealisticScaleV1DecommTxHex(opts: {
     '01', // TxOutput::LockThenTransfer
     '00', // OutputValue::Coin
     encodeScaleCompactBigInt(opts.amountAtoms), // Compact<Amount>
-    '02', // Destination::PublicKeyHash
+    '01', // Destination::PublicKeyHash (Mintlayer Core SCALE discriminant 0x01)
     opts.destPkh20Hex, // 20-byte PKH
     '02', // OutputTimeLock::ForBlockCount
     encodeScaleCompactBigInt(opts.lockBlocks), // Compact<u64> (7200 blocks)
@@ -727,6 +727,23 @@ async function runWave1OrchestratorSuite(): Promise<void> {
           0,
           'wallet_show_seed_phrase must never run when password re-verification fails'
         );
+        // H16: A password typo on an already-unlocked live staking wallet must NEVER lock
+        // the wallet or halt block signing!
+        assert.equal(
+          engine.getWalletLockState(),
+          'unlocked',
+          'Password typo on unlocked staking wallet must NOT lock the hot wallet'
+        );
+        assert.equal(mockState.walletLocked, false, 'Daemon wallet must remain unlocked after typo');
+        assert.equal(
+          mockState.callLog.filter((c) => c.method === 'wallet_lock_private_keys').length,
+          0,
+          'Must not call wallet_lock_private_keys before verifying password'
+        );
+
+        // Now explicitly lock the wallet to test locked-wallet seed reveal + auto re-lock
+        const lockRes = await engine.lockDaemonHotWallet();
+        assert.equal(lockRes.ok, true, lockRes.error);
         assert.equal(engine.getWalletLockState(), 'locked');
 
         // Reveal seed while wallet is LOCKED with valid password -> succeeds AND re-locks immediately afterwards!

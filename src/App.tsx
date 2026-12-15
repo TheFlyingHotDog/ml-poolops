@@ -166,7 +166,8 @@ export default function App() {
             { persistent: true, severity: 'critical' }
           );
         }
-      } else if (!hasLoadedStateRef.current && connectFailCountRef.current >= 2) {
+      } else if (connectFailCountRef.current >= 2) {
+        // M26: Surface backend disconnect/error even after initial state has loaded so stale balances are never hidden silently
         setConnectError({ kind: 'unreachable', message });
       }
     }
@@ -417,6 +418,16 @@ export default function App() {
     pollEpochRef.current += 1;
     try {
       const next = await api.stopCoreDaemons();
+      applyMutationState(next);
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleRestartCore = async () => {
+    pollEpochRef.current += 1;
+    try {
+      const next = await api.restartCoreDaemons();
       applyMutationState(next);
     } catch (err) {
       showError(err);
@@ -888,6 +899,32 @@ export default function App() {
           </div>
         </header>
 
+        {/* M26: Surface live backend disconnection clearly after initial state load */}
+        {connectError?.kind === 'unreachable' && (
+          <div
+            role="alert"
+            className="border-b border-rose-500/50 bg-rose-950/60 px-5 py-2.5 text-xs text-rose-100"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+                <span>
+                  <strong className="text-white">Local Orchestrator Disconnected:</strong>{' '}
+                  {connectError.message} Displayed balances and staking status may be stale while reconnecting.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void fetchState()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-rose-500"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Retry Now</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Post-Reboot / Auto-Resume Encrypted Hot Wallet Unlock Notice */}
         {state.daemonManager?.walletNeedsUnlockNotice && (
           <div
@@ -1184,7 +1221,10 @@ export default function App() {
                 <Compass className="h-4 w-4 shrink-0 text-sky-400" />
                 <span>
                   <strong className="text-white">Fresh Install Ready:</strong>{' '}
-                  Enter your own <span className="font-mono text-sky-300">mtc1…</span> Main &amp; Cold addresses in Wallets &amp; Custody, and click Install &amp; Start Mintlayer Core below to get started.
+                  Enter your own <span className="font-mono text-sky-300">mtc1…</span> Main &amp; Cold addresses in Wallets &amp; Custody
+                  {state.daemonManager?.nodeRunning || state.daemonManager?.installed
+                    ? ' to finish configuring custody.'
+                    : ', and install/start Mintlayer Core in Overview to get started.'}
                 </span>
               </div>
               <div className="flex shrink-0 items-center gap-2">
@@ -1264,6 +1304,7 @@ export default function App() {
               onInstallCore={handleInstallCore}
               onStartCore={handleStartCore}
               onStopCore={handleStopCore}
+              onRestartCore={handleRestartCore}
               onNavigateTab={(tab) => setActiveTab(tab)}
             />
           )}
@@ -1282,7 +1323,9 @@ export default function App() {
               />
             )}
 
-            {activeTab === 'companion' && <MobileCompanion state={state} />}
+            {activeTab === 'companion' && (
+              <MobileCompanion state={state} onStateChange={setState} />
+            )}
 
             {activeTab === 'activity' && <AuditLogs state={state} />}
 
@@ -1298,6 +1341,7 @@ export default function App() {
                 onInstallCore={handleInstallCore}
                 onStartCore={handleStartCore}
                 onStopCore={handleStopCore}
+                onRestartCore={handleRestartCore}
               />
             )}
           </Suspense>

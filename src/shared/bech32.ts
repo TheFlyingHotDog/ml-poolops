@@ -51,6 +51,7 @@ function createChecksum(hrp: string, data: number[], spec: 'bech32' | 'bech32m')
 }
 
 export function encodeBech32m(hrp: string, bytes: Uint8Array): string {
+  const cleanHrp = hrp.toLowerCase();
   // Convert 8-bit bytes to 5-bit groups
   const words: number[] = [];
   let acc = 0;
@@ -66,9 +67,9 @@ export function encodeBech32m(hrp: string, bytes: Uint8Array): string {
   if (bits > 0) {
     words.push((acc << (5 - bits)) & 31);
   }
-  const checksum = createChecksum(hrp, words, 'bech32m');
+  const checksum = createChecksum(cleanHrp, words, 'bech32m');
   const combined = words.concat(checksum);
-  let out = `${hrp}1`;
+  let out = `${cleanHrp}1`;
   for (const d of combined) {
     out += CHARSET[d];
   }
@@ -107,7 +108,7 @@ export const MINTLAYER_HRP_BYTE_LENGTHS: Readonly<Record<string, readonly number
   mvrfpk: [33],
   tvrfpk: [33],
   mshc: [33],
-  mstc: [33],
+  mstc: [21, 33],
   mptc: [34, 35],
   mpkc: [34, 35],
 };
@@ -228,7 +229,8 @@ export function generateDeterministicMintlayerAddress(hrp: string, seedText: str
     ? MINTLAYER_HRP_BYTE_LENGTHS[lowerHrp][0]
     : 21;
   const bytes = new Uint8Array(payloadLen);
-  bytes[0] = lowerHrp === 'mtc' ? 0x00 : 0x01;
+  // Real Mintlayer Core mtc1.../tmt1... addresses encode Destination::PublicKeyHash (0x01 || 20B PKH).
+  bytes[0] = lowerHrp === 'mptc' ? 0x00 : 0x01;
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b9;
   for (let i = 0; i < seedText.length; i++) {

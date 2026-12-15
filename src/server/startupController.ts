@@ -41,6 +41,7 @@ type SyncEndpointsProvider = () => {
   liveWalletOpen?: boolean;
   liveStakingActive?: boolean;
   livePeerCount?: number | null;
+  actualSha256?: string | null;
   daemonManagerState?: DaemonManagerState | null;
 };
 
@@ -73,6 +74,8 @@ export class StartupController {
   private readonly log: LogCallback;
   private readonly getEndpoints: SyncEndpointsProvider;
   private readonly onChanged: StateChangedCallback;
+  private shutdownRecordedSummary: string | null = null;
+  private shutdownRecordedPhase = false;
 
   constructor(
     log: LogCallback,
@@ -233,7 +236,11 @@ export class StartupController {
       this.state.binaryInstaller.verificationStatus = 'verifying_hash';
     }
     this.state.binaryInstaller.expectedSha256 = ep.expectedSha256FromRelease || '';
-    this.state.binaryInstaller.actualSha256 = null;
+    if (typeof ep.actualSha256 === 'string' && ep.actualSha256.trim()) {
+      this.state.binaryInstaller.actualSha256 = ep.actualSha256.trim();
+    } else if (!diskVerified) {
+      this.state.binaryInstaller.actualSha256 = null;
+    }
     this.state.binaryInstaller.extractedBinaries = diskVerified
       ? ['node-daemon.exe', 'wallet-rpc-daemon.exe']
       : [];
@@ -260,7 +267,23 @@ export class StartupController {
       this.state.walletPhase.authMode
     );
 
-    if (dm?.status === 'stopping') {
+    if (
+      this.shutdownRecordedPhase &&
+      ((dm?.status &&
+        (dm.status === 'downloading' ||
+          dm.status === 'verifying' ||
+          dm.status === 'extracting' ||
+          dm.status === 'starting_node' ||
+          dm.status === 'syncing_node' ||
+          dm.status === 'starting_wallet' ||
+          dm.status === 'running')) ||
+        (liveNodeReachable && liveRpc && dm?.status !== 'stopping'))
+    ) {
+      this.shutdownRecordedPhase = false;
+      this.shutdownRecordedSummary = null;
+    }
+
+    if (this.shutdownRecordedPhase || dm?.status === 'stopping') {
       this.state.phase = 'shutting_down';
     } else if (dm?.status === 'downloading' || dm?.status === 'verifying' || dm?.status === 'extracting') {
       this.state.phase = 'verifying_binaries';
@@ -301,8 +324,9 @@ export class StartupController {
     const authLabel =
       this.state.walletPhase.authMode === 'cookie_file' ? 'Cookie Auth' : 'User/Pass Auth';
 
-    this.state.statusHeadline =
-      dm?.headline &&
+    this.state.statusHeadline = this.shutdownRecordedSummary
+      ? this.shutdownRecordedSummary
+      : dm?.headline &&
       (dm.status === 'downloading' ||
         dm.status === 'verifying' ||
         dm.status === 'extracting' ||
@@ -445,6 +469,8 @@ export class StartupController {
         : 'HUD closed cleanly; Mintlayer daemons were not running or not confirmed stopped via RPC';
     }
 
+    this.shutdownRecordedPhase = true;
+    this.shutdownRecordedSummary = summary;
     this.state.phase = 'shutting_down';
     if (daemonsActuallyStopped) {
       this.state.stakingPhase.stakingStatusResult = 'NotStaking';
@@ -466,8 +492,8 @@ export class StartupController {
       nodeShutdownViaRpc,
       summary,
     };
-    this.state.statusHeadline = summary;
     this.refreshDynamicPreviewsAndSteps();
+    this.state.phase = 'shutting_down';
     this.state.statusHeadline = summary;
 
     this.log(

@@ -90,6 +90,7 @@ export interface SelfDelegationSlot {
   pendingHarvestTxId?: string | null;
   preHarvestBalanceMl?: number | null;
   pendingHarvestAmountMl?: number | null;
+  pendingHarvestCountedAsSwept?: boolean | null;
 }
 
 export interface StakingPool {
@@ -165,6 +166,7 @@ export interface WatchdogStatus {
   desktopPowerBlockerActive?: boolean | null;
   desktopOpenAtLogin?: boolean | null;
   desktopTrayActive?: boolean | null;
+  desktopWebRtcHardened?: boolean | null;
 }
 
 export interface PreFlightCheckItem {
@@ -822,6 +824,10 @@ export interface DaemonManagerState {
   walletNeedsUnlockNotice: boolean;
   ibdShutdownInProgress: boolean;
   ibdShutdownElapsedSec: number;
+  ibdStallDetected: boolean;
+  ibdStalledMinutes: number;
+  ibdStalledAtHeight: number | null;
+  ibdStallAutoRestartCount: number;
   crashRetryCount: number;
   nextRetryAt: string | null;
   headline: string;

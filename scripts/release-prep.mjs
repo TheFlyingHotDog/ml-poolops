@@ -18,6 +18,7 @@ const VERIFICATION_SCRIPTS = [
   'scripts/verify-bug-audit.ts',
   'scripts/verify-streamlined-features.ts',
   'scripts/verify-daemon-manager.ts',
+  'scripts/verify-audit-fixes.ts',
 ];
 
 function runStep(label, command, args) {

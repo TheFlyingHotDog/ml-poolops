@@ -118,6 +118,8 @@ export class OrchestratorEngine {
   private readonly mainnetSyncService: MainnetSyncService;
   private readonly mainnetAutopilotService: MainnetAutopilotService;
   private state: OrchestratorState;
+  private allMainnetTaxLedger: TaxLedgerEvent[] = [];
+  private isHydratingBootState = true;
   private daemonDesiredRunning = false;
   private tickHandle: ReturnType<typeof setInterval> | null = null;
   private mainnetLoopHandle: ReturnType<typeof setInterval> | null = null;
@@ -138,11 +140,13 @@ export class OrchestratorEngine {
     powerBlockerActive: boolean | null;
     openAtLogin: boolean | null;
     trayActive: boolean | null;
+    webRtcHardened: boolean | null;
     updatedAt: string | null;
   } = {
     powerBlockerActive: null,
     openAtLogin: null,
     trayActive: null,
+    webRtcHardened: null,
     updatedAt: null,
   };
   private peerCountStaleFromRpc = false;
@@ -154,6 +158,7 @@ export class OrchestratorEngine {
     clockDrift: false,
     walletLockedAfterReboot: false,
     exposedRpcSocket: false,
+    ibdSyncStalled: false,
   };
   private operatorPausedMainnetStaking = false;
   private hasConfirmedMainnetTipHeight = false;
@@ -204,6 +209,8 @@ export class OrchestratorEngine {
       extractAddressList: (raw) => this.extractAddressList(raw),
       extractPoolIdSet: (raw) => this.extractPoolIdSet(raw),
       fetchLiveDaemonHotAddresses: () => this.fetchLiveDaemonHotAddresses(),
+      fetchLiveDaemonHotAddressesWithStatus: () =>
+        this.hotWalletRpcService.fetchLiveDaemonHotAddressesWithStatus(),
       resolveActualMainnetTxFeeMl: (rpcResult, txId) =>
         this.resolveActualMainnetTxFeeMl(rpcResult, txId),
       deleteIndexerCacheEntry: (poolAddress) => {
@@ -261,6 +268,13 @@ export class OrchestratorEngine {
         this.mainnetAutopilotService.deletePendingSelfDelegationTx(poolId);
       },
       clearPendingColdRequest: (poolId) => this.coldDecommissionService.clearPendingRequest(poolId),
+      getBroadcastColdDecommMeta: (poolId) =>
+        this.coldDecommissionService.getBroadcastDecommMeta(poolId),
+      clearBroadcastColdDecommOnEviction: (poolId) =>
+        this.coldDecommissionService.clearBroadcastAttemptOnEviction(poolId),
+      rollbackEvictedHarvestTaxEvent: (opts) => {
+        this.rollbackEvictedHarvestTaxEvent(opts);
+      },
       hasDeferredColdSweep: (poolId) => this.coldDecommissionService.hasDeferredSweep(poolId),
       executeDeferredSelfDelegationSweepForPool: (pool, reasonPrefix) =>
         this.executeDeferredSelfDelegationSweepForPool(pool, reasonPrefix),
@@ -284,6 +298,8 @@ export class OrchestratorEngine {
     this.mainnetAutopilotService = new MainnetAutopilotService({
       getState: () => this.state,
       getPublicState: () => this.getState(),
+      getUserDataDir: () => this.userDataStore.userDataDir,
+      isOutsideAppDir: () => this.userDataStore.isOutsideAppDir,
       getModeEpoch: () => this.modeEpoch,
       getWalletLockState: () => this.walletLockState,
       setWalletLockState: (next) => this.setWalletLockState(next),
@@ -357,6 +373,7 @@ export class OrchestratorEngine {
           livePeerCount: this.nodeDaemonReachable
             ? (this.state?.watchdogStatus?.peerCount ?? 0)
             : 0,
+          actualSha256: this.readInstalledArchiveSha256(),
           daemonManagerState: this.daemonManager ? this.daemonManager.getState() : null,
         };
       },
@@ -377,7 +394,11 @@ export class OrchestratorEngine {
           ? this.state.pools.filter((p) => p.state !== 'SWEPT_COMPLETE').length
           : 0;
         const isHeavySyncing = this.isInitialBlockDownload === true;
-        return { activePoolCount, isHeavySyncing };
+        const dmState = this.daemonManager ? this.daemonManager.getState() : null;
+        const managedDaemonPids = [dmState?.managedNodePid, dmState?.managedWalletPid].filter(
+          (pid): pid is number => typeof pid === 'number' && Number.isInteger(pid) && pid > 0
+        );
+        return { activePoolCount, isHeavySyncing, managedDaemonPids };
       },
       () => {
         if (this.state) {
@@ -421,8 +442,49 @@ export class OrchestratorEngine {
           (params as unknown[] | Record<string, unknown>) ?? [],
           timeoutMs
         ),
-      isLowDiskBrakeActiveFn: () =>
-        this.pcResourceGuard.getState().lowDiskBrake.emergencyBrakeActive,
+      isLowDiskBrakeActiveFn: () => {
+        this.pcResourceGuard.refreshDiskProbeSyncIfPending?.();
+        return this.pcResourceGuard.getState().lowDiskBrake.emergencyBrakeActive;
+      },
+      getNetworkTipHeight: () => {
+        const benchTip = this.state?.benchmark?.liveChainHeight ?? null;
+        if (benchTip !== null && benchTip > 0) return benchTip;
+        const idx = this.state?.configSync?.indexer;
+        if (
+          idx &&
+          idx.liveChainHeight !== null &&
+          idx.liveChainHeight > 0 &&
+          (idx.status !== 'failover_local_rpc' || this.isInitialBlockDownload === false)
+        ) {
+          return idx.liveChainHeight;
+        }
+        return null;
+      },
+      onNodeProbeTelemetry: ({ bestBlockHeight, isInitialBlockDownload }) => {
+        if (!this.state || this.state.mode !== 'mainnet') return;
+        this.nodeDaemonReachable = true;
+        if (typeof isInitialBlockDownload === 'boolean') {
+          this.isInitialBlockDownload = isInitialBlockDownload;
+        }
+        if (
+          typeof bestBlockHeight === 'number' &&
+          Number.isFinite(bestBlockHeight) &&
+          bestBlockHeight > 0
+        ) {
+          const roundedHeight = Math.round(bestBlockHeight);
+          this.state.sharedNodeDaemon.chainHeight = roundedHeight;
+          const prevTip =
+            typeof this.state.benchmark.liveChainHeight === 'number' &&
+            Number.isFinite(this.state.benchmark.liveChainHeight) &&
+            this.state.benchmark.liveChainHeight > 0
+              ? this.state.benchmark.liveChainHeight
+              : 0;
+          if (isInitialBlockDownload === false || (prevTip > 0 && roundedHeight > prevTip)) {
+            this.state.benchmark.liveChainHeight = Math.max(roundedHeight, prevTip);
+            this.hasConfirmedMainnetTipHeight = true;
+          }
+        }
+      },
       getEndpoints: () => {
         const cs = this.configUpdateEngine.getState();
         return {
@@ -500,7 +562,8 @@ export class OrchestratorEngine {
       ) {
         this.lastCriticalDiskQuiesceAtMs = Date.now();
         void this.executeGracefulDaemonStop(
-          `Critical low SSD space (${info.freeGb.toFixed(1)} GB < 2 GB on ${info.probePath})`
+          `Critical low SSD space (${info.freeGb.toFixed(1)} GB < 2 GB on ${info.probePath})`,
+          { clearDesiredRunning: true }
         );
       }
     });
@@ -514,10 +577,22 @@ export class OrchestratorEngine {
     persistedMainnetEvents.sort(
       (a, b) => Date.parse(b.timestamp || '') - Date.parse(a.timestamp || '')
     );
+    this.allMainnetTaxLedger = [...persistedMainnetEvents];
     const initialMainnetLedger = persistedMainnetEvents.slice(0, 500);
+    // M8: Exclude Hold-mode reward_harvest rows sent to PC Staging Wallet so Hold-mode
+    // rewards aren't double-counted alongside their later reward_sweep to Main Wallet.
+    const initialMainWalletLower = initialMainWallet.trim().toLowerCase();
     const initialMainnetSweptTotal = Number(
       persistedMainnetEvents
-        .filter((ev) => ev.eventType === 'reward_sweep' || ev.eventType === 'reward_harvest')
+        .filter((ev) => {
+          if (ev.eventType === 'reward_sweep') return true;
+          if (ev.eventType !== 'reward_harvest') return false;
+          if (/PC Staging Wallet/i.test(ev.notes || '')) return false;
+          if (initialMainWalletLower) {
+            return (ev.destinationAddress || '').trim().toLowerCase() === initialMainWalletLower;
+          }
+          return true;
+        })
         .reduce((sum, ev) => sum + (Number.isFinite(ev.mlAmount) ? ev.mlAmount : 0), 0)
         .toFixed(4)
     );
@@ -536,7 +611,7 @@ export class OrchestratorEngine {
         version: `mintlayer-core ${RECOMMENDED_CORE_VERSION} (RBB Lab Official)`,
         binarySha256: '',
         syncProgressPct: 0,
-        chainHeight: knownMainnetHeight,
+        chainHeight: 0,
         diskUsageGb: 0,
         diskSavedBySharedNodeGb: 0,
         rpcBindAddress: '127.0.0.1:3030',
@@ -809,7 +884,8 @@ export class OrchestratorEngine {
         );
       }
       if (savedProfile.launchBehavior) {
-        this.state.rewardStrategy.launchBehavior = savedProfile.launchBehavior;
+        // M11: Mainnet-only v1.6+ enforces manual_hold so Launch Ready Pool button is never hidden
+        this.state.rewardStrategy.launchBehavior = 'manual_hold';
       }
       if (typeof savedProfile.autoAdjustWithPrice === 'boolean') {
         this.state.rewardStrategy.autoAdjustWithPrice = savedProfile.autoAdjustWithPrice;
@@ -922,6 +998,7 @@ export class OrchestratorEngine {
     }
 
     this.hydratePendingColdDecommStore();
+    this.isHydratingBootState = false;
     this.recomputeDerivedState();
     this.appendLog(
       'lifecycle',
@@ -1141,6 +1218,7 @@ export class OrchestratorEngine {
     ws.desktopPowerBlockerActive = this.desktopRuntimeTelemetry.powerBlockerActive;
     ws.desktopOpenAtLogin = this.desktopRuntimeTelemetry.openAtLogin;
     ws.desktopTrayActive = this.desktopRuntimeTelemetry.trayActive;
+    ws.desktopWebRtcHardened = this.desktopRuntimeTelemetry.webRtcHardened;
 
     const wantsAutoResume = wcfg.autoResumeAfterReboot;
     const wantsKeepAwake = wcfg.keepPcAwakeWhileStaking;
@@ -1243,6 +1321,11 @@ export class OrchestratorEngine {
     return 0;
   }
 
+  /** Pure, side-effect-free block height snapshot safe to call from SSE/event publishers without re-entering recomputeDerivedState(). */
+  public getActiveBlockHeightSnapshot(): number {
+    return this.getActiveBlockHeight();
+  }
+
   private async resolveActualMainnetTxFeeMl(
     rpcResult: unknown,
     txId?: string | null
@@ -1280,9 +1363,71 @@ export class OrchestratorEngine {
       notes,
     };
     this.userDataStore.appendTaxLedgerEvents([entry as unknown as Record<string, unknown>]);
+    this.allMainnetTaxLedger.unshift(entry);
     this.state.taxLedger.unshift(entry);
     if (this.state.taxLedger.length > 500) {
       this.state.taxLedger.length = 500;
+    }
+  }
+
+  private rollbackEvictedHarvestTaxEvent(opts: {
+    txHash?: string | null;
+    poolLabel: string;
+    amountMl: number;
+    lastHarvestAt?: string | null;
+  }): void {
+    const cleanHash = (opts.txHash || '').trim().toLowerCase();
+    const hasValidHash = /^[0-9a-f]{64}$/.test(cleanHash);
+    this.userDataStore.removeEvictedHarvestTaxEvent(opts);
+    if (hasValidHash) {
+      const keepRow = (ev: TaxLedgerEvent) =>
+        !(
+          ev.eventType === 'reward_harvest' &&
+          (ev.txHash || '').trim().toLowerCase() === cleanHash
+        );
+      this.allMainnetTaxLedger = this.allMainnetTaxLedger.filter(keepRow);
+    } else if (
+      opts.poolLabel &&
+      typeof opts.amountMl === 'number' &&
+      Number.isFinite(opts.amountMl) &&
+      opts.amountMl > 0
+    ) {
+      const targetHarvestMs = opts.lastHarvestAt ? Date.parse(opts.lastHarvestAt) : NaN;
+      let removedOne = false;
+      this.allMainnetTaxLedger = this.allMainnetTaxLedger.filter((ev) => {
+        if (removedOne) return true;
+        if (
+          ev.eventType === 'reward_harvest' &&
+          (ev.txHash || '').trim() === '' &&
+          (ev.poolLabel || '').trim() === opts.poolLabel.trim() &&
+          Math.abs(ev.mlAmount - opts.amountMl) < 1e-5
+        ) {
+          const rowTsMs = Date.parse(ev.timestamp || '');
+          if (
+            !Number.isFinite(targetHarvestMs) ||
+            (Number.isFinite(rowTsMs) && Math.abs(rowTsMs - targetHarvestMs) <= 120_000)
+          ) {
+            removedOne = true;
+            return false;
+          }
+        }
+        return true;
+      });
+    }
+    this.state.taxLedger = this.allMainnetTaxLedger.slice(0, 500);
+  }
+
+  private readInstalledArchiveSha256(): string | null {
+    try {
+      const binDir = path.resolve(this.userDataStore.getManagedRootDir(), 'bin');
+      const metaPath = path.resolve(binDir, 'active-version.json');
+      if (!fs.existsSync(metaPath)) return null;
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as { archiveSha256?: unknown };
+      return typeof meta?.archiveSha256 === 'string' && /^[0-9a-f]{64}$/i.test(meta.archiveSha256)
+        ? meta.archiveSha256.toLowerCase()
+        : null;
+    } catch {
+      return null;
     }
   }
 
@@ -1363,7 +1508,7 @@ export class OrchestratorEngine {
     method: MintlayerRpcMethod,
     params: Record<string, unknown> | unknown[],
     timeoutOverrideMs?: number
-  ): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+  ): Promise<{ ok: boolean; result?: unknown; error?: string; rpcResponded?: boolean }> {
     return this.hotWalletRpcService.callLocalMintlayerRpc(target, method, params, timeoutOverrideMs);
   }
 
@@ -1473,11 +1618,69 @@ export class OrchestratorEngine {
       this.pcResourceGuard.setDataDirProbePath(activeDataDir);
     }
     const rg = this.pcResourceGuard.getState();
+
+    // Update benchmark.liveChainHeight monotonically FIRST so both sharedNodeDaemon and DaemonManager
+    // compute IBD progress against the exact same verified tip height (never downgraded by local IBD fallback).
+    const prevBenchmarkTip =
+      typeof this.state.benchmark.liveChainHeight === 'number' &&
+      Number.isFinite(this.state.benchmark.liveChainHeight) &&
+      this.state.benchmark.liveChainHeight > 0
+        ? this.state.benchmark.liveChainHeight
+        : 0;
+    const indexerTipTrusted =
+      cs.indexer.liveChainHeight !== null &&
+      cs.indexer.liveChainHeight > 0 &&
+      (cs.indexer.status !== 'failover_local_rpc' || this.isInitialBlockDownload === false);
+    if (indexerTipTrusted) {
+      this.state.benchmark.liveIndexerConnected = cs.indexer.status !== 'failover_local_rpc';
+      const syncedLocalH =
+        this.state.mode === 'mainnet' &&
+        this.nodeDaemonReachable &&
+        this.isInitialBlockDownload === false
+          ? this.state.sharedNodeDaemon.chainHeight
+          : 0;
+      const bestH = Math.max(prevBenchmarkTip, syncedLocalH, cs.indexer.liveChainHeight!);
+      this.state.benchmark.liveChainHeight = bestH;
+      this.state.benchmark.sourceLabel = `Live Mintlayer Mainnet API (${cs.indexer.activeApiVersion})`;
+      // M6: NEVER overwrite local sharedNodeDaemon.chainHeight with remote public indexer height!
+      if (this.state.mode === 'mainnet' && bestH > 0) {
+        this.hasConfirmedMainnetTipHeight = true;
+      }
+    }
+
+    const dmSnapshotBeforeSync = this.daemonManager.getState();
+    if (this.state.mode === 'mainnet') {
+      if (this.nodeDaemonReachable && this.isInitialBlockDownload === false) {
+        this.state.sharedNodeDaemon.syncProgressPct = 100;
+      } else if (this.nodeDaemonReachable && this.isInitialBlockDownload !== false) {
+        const localH = this.state.sharedNodeDaemon.chainHeight;
+        const trustedIndexerTip =
+          cs.indexer.status !== 'failover_local_rpc' ? cs.indexer.liveChainHeight : null;
+        const netTip = this.state.benchmark.liveChainHeight ?? trustedIndexerTip ?? 0;
+        const dmPct = dmSnapshotBeforeSync.syncProgressPct ?? 0;
+        const computedPct =
+          localH > 0 && netTip > 0
+            ? Math.max(1, Math.min(99, Math.round((localH / netTip) * 100)))
+            : dmPct > 0 && dmPct < 100
+              ? dmPct
+              : this.state.sharedNodeDaemon.syncProgressPct > 0 &&
+                  this.state.sharedNodeDaemon.syncProgressPct < 100
+                ? this.state.sharedNodeDaemon.syncProgressPct
+                : 1;
+        this.state.sharedNodeDaemon.syncProgressPct = computedPct;
+      } else {
+        this.state.sharedNodeDaemon.syncProgressPct = 0;
+      }
+    } else {
+      this.state.sharedNodeDaemon.syncProgressPct = sc.nodePhase.syncProgressPct;
+    }
+
     this.daemonManager.syncFromRuntimeTelemetry({
       nodeReachable: this.nodeDaemonReachable,
       walletReachable: this.liveWalletRpcConnected || Boolean(this.state.liveDaemonWallet.daemonReachable),
       isInitialBlockDownload: this.isInitialBlockDownload,
       syncProgressPct: this.state.sharedNodeDaemon.syncProgressPct,
+      bestBlockHeight: this.state.sharedNodeDaemon.chainHeight,
       availableVersion: cs.coreUpdater.latestVersion,
       updateAvailable:
         cs.coreUpdater.status === 'routine_available' ||
@@ -1489,7 +1692,12 @@ export class OrchestratorEngine {
     this.state.configSync = cs;
     this.state.startupController = sc;
     this.state.resourceGuard = rg;
-    this.safeguards.syncDerived(this.state.taxLedger);
+    // H17: Compute taxLedgerSummary over the complete untruncated Mainnet ledger (not the 500-row UI slice)
+    this.safeguards.syncDerived(
+      this.allMainnetTaxLedger.length >= this.state.taxLedger.length
+        ? this.allMainnetTaxLedger
+        : this.state.taxLedger
+    );
     this.state.safeguards = this.safeguards.getState();
     this.state.hostExposureAudit = this.state.safeguards.hostExposure;
     this.state.upsPower = this.pcResourceGuard.getUpsPowerStatus();
@@ -1505,10 +1713,13 @@ export class OrchestratorEngine {
       this.state.sharedNodeDaemon.diskUsageGb = 0;
     }
 
-    // Edge-triggered out-of-band alerting & Companion SSE for real host/runtime faults (never fires on synthetic drills)
+    // Edge-triggered out-of-band alerting & Companion SSE for real host/runtime faults (never fires on synthetic drills).
+    // IMPORTANT: Always latch prevAlertFlags BEFORE emitting so synchronous SSE publishers can never re-enter and storm duplicate events.
     const isRealDiskBrake =
       rg.lowDiskBrake.emergencyBrakeActive && rg.metrics.telemetrySource !== 'drill_override';
-    if (isRealDiskBrake && !this.prevAlertFlags.lowDiskBrake) {
+    const shouldEmitDiskBrake = isRealDiskBrake && !this.prevAlertFlags.lowDiskBrake;
+    this.prevAlertFlags.lowDiskBrake = isRealDiskBrake;
+    if (shouldEmitDiskBrake) {
       this.emitOperationalAlertAndSse({
         eventType: 'low_disk_brake',
         severity: 'CRITICAL',
@@ -1520,12 +1731,13 @@ export class OrchestratorEngine {
         newValue: rg.metrics.ssdFreeGb,
       });
     }
-    this.prevAlertFlags.lowDiskBrake = isRealDiskBrake;
 
     const cdNow = this.state.safeguards.clockDrift;
     const isRealClockDrift =
       cdNow.alertActive && !String(cdNow.timeSourceLabel || '').toLowerCase().includes('simulated');
-    if (isRealClockDrift && !this.prevAlertFlags.clockDrift) {
+    const shouldEmitClockDrift = isRealClockDrift && !this.prevAlertFlags.clockDrift;
+    this.prevAlertFlags.clockDrift = isRealClockDrift;
+    if (shouldEmitClockDrift) {
       this.emitOperationalAlertAndSse({
         eventType: 'clock_drift',
         severity: 'CRITICAL',
@@ -1535,13 +1747,14 @@ export class OrchestratorEngine {
         newValue: cdNow.driftMs,
       });
     }
-    this.prevAlertFlags.clockDrift = isRealClockDrift;
 
     const walletLockedNow =
       this.state.mode === 'mainnet' &&
       this.state.liveDaemonWallet.daemonReachable &&
       (this.state.liveDaemonWallet.walletLocked || this.walletLockState === 'locked');
-    if (walletLockedNow && !this.prevAlertFlags.walletLockedAfterReboot) {
+    const shouldEmitWalletLocked = walletLockedNow && !this.prevAlertFlags.walletLockedAfterReboot;
+    this.prevAlertFlags.walletLockedAfterReboot = walletLockedNow;
+    if (shouldEmitWalletLocked) {
       this.emitOperationalAlertAndSse({
         eventType: 'wallet_locked_after_reboot',
         severity: 'CRITICAL',
@@ -1553,11 +1766,12 @@ export class OrchestratorEngine {
         newValue: 1,
       });
     }
-    this.prevAlertFlags.walletLockedAfterReboot = walletLockedNow;
 
     const exposedCountNow = this.state.hostExposureAudit?.exposedRpcSockets?.length ?? 0;
     const exposedNow = exposedCountNow > 0;
-    if (exposedNow && !this.prevAlertFlags.exposedRpcSocket) {
+    const shouldEmitExposed = exposedNow && !this.prevAlertFlags.exposedRpcSocket;
+    this.prevAlertFlags.exposedRpcSocket = exposedNow;
+    if (shouldEmitExposed) {
       this.emitOperationalAlertAndSse({
         eventType: 'exposed_rpc_socket',
         severity: 'CRITICAL',
@@ -1569,49 +1783,32 @@ export class OrchestratorEngine {
         newValue: exposedCountNow,
       });
     }
-    this.prevAlertFlags.exposedRpcSocket = exposedNow;
+
+    const ibdStalledNow = Boolean(this.state.daemonManager?.ibdStallDetected);
+    const shouldEmitIbdStall = ibdStalledNow && !this.prevAlertFlags.ibdSyncStalled;
+    this.prevAlertFlags.ibdSyncStalled = ibdStalledNow;
+    if (shouldEmitIbdStall) {
+      const stallH =
+        this.state.daemonManager?.ibdStalledAtHeight ?? this.state.sharedNodeDaemon.chainHeight;
+      const stallM = this.state.daemonManager?.ibdStalledMinutes ?? 10;
+      this.emitOperationalAlertAndSse({
+        eventType: 'node_lag',
+        severity: 'HIGH',
+        title: `IBD Sync Stalled at Block #${stallH.toLocaleString()} (${stallM}m)`,
+        message:
+          'node-daemon has not advanced during Initial Block Download (typical of wedged P2P peers). ML-PoolOps will attempt graceful auto-recovery for managed nodes or you can click Restart Node Safely.',
+        urgent: false,
+        newValue: stallH,
+      });
+    }
     const cleanVer = cs.coreUpdater.installedVersion.replace(/^mintlayer-core\s+/i, '').trim();
     this.state.sharedNodeDaemon.version = `mintlayer-core ${cleanVer} (RBB Lab Official)`;
     this.state.sharedNodeDaemon.binarySha256 =
       this.state.mode === 'mainnet'
         ? cs.coreUpdater.expectedSha256FromRelease || ''
         : sc.binaryInstaller.expectedSha256;
-    if (this.state.mode === 'mainnet') {
-      if (this.nodeDaemonReachable && this.isInitialBlockDownload === false) {
-        this.state.sharedNodeDaemon.syncProgressPct = 100;
-      } else if (this.nodeDaemonReachable && this.isInitialBlockDownload === true) {
-        this.state.sharedNodeDaemon.syncProgressPct = Math.min(
-          99,
-          Math.max(
-            1,
-            this.state.sharedNodeDaemon.syncProgressPct >= 100
-              ? 50
-              : this.state.sharedNodeDaemon.syncProgressPct
-          )
-        );
-      } else {
-        this.state.sharedNodeDaemon.syncProgressPct = 0;
-      }
-    } else {
-      this.state.sharedNodeDaemon.syncProgressPct = sc.nodePhase.syncProgressPct;
-    }
     this.state.sharedNodeDaemon.rpcBindAddress = `${cs.nodeRpc.host}:${cs.nodeRpc.port}`;
     this.state.sharedNodeDaemon.walletRpcBindAddress = `${cs.walletRpc.host}:${cs.walletRpc.port}`;
-    if (cs.indexer.liveChainHeight !== null) {
-      this.state.benchmark.liveIndexerConnected = true;
-      const localH =
-        this.state.mode === 'mainnet' && this.nodeDaemonReachable
-          ? this.state.sharedNodeDaemon.chainHeight
-          : 0;
-      const bestH =
-        localH > 0 ? Math.max(localH, cs.indexer.liveChainHeight) : cs.indexer.liveChainHeight;
-      this.state.benchmark.liveChainHeight = bestH;
-      this.state.benchmark.sourceLabel = `Live Mintlayer Mainnet API (${cs.indexer.activeApiVersion})`;
-      if (this.state.mode === 'mainnet' && bestH > 0) {
-        this.state.sharedNodeDaemon.chainHeight = bestH;
-        this.hasConfirmedMainnetTipHeight = true;
-      }
-    }
   }
 
   private recomputeDerivedState(): void {
@@ -1691,6 +1888,10 @@ export class OrchestratorEngine {
         rs.autoFallbackReason,
         'success'
       );
+      // L7: Persist the auto-fallback strategy switch so it survives restarts
+      if (!this.isHydratingBootState) {
+        this.userDataStore.saveUserProfile(this.buildPersistedUserProfilePayload());
+      }
     }
 
     // Refresh key role list & Pool/Wallet Registry snapshot with latest cold address & pool balances
@@ -1991,24 +2192,26 @@ export class OrchestratorEngine {
 
   public async refreshMainnetIndexer(): Promise<void> {
     const probe = await probeMintlayerMainnetIndexer();
-    const prevLocalHeight =
-      this.state.mode === 'mainnet' && this.nodeDaemonReachable
+    const prevBenchmarkTip =
+      typeof this.state.benchmark.liveChainHeight === 'number' &&
+      Number.isFinite(this.state.benchmark.liveChainHeight) &&
+      this.state.benchmark.liveChainHeight > 0
+        ? this.state.benchmark.liveChainHeight
+        : 0;
+    const syncedLocalHeight =
+      this.state.mode === 'mainnet' &&
+      this.nodeDaemonReachable &&
+      this.isInitialBlockDownload === false
         ? this.state.sharedNodeDaemon.chainHeight
         : 0;
-    const effectiveHeight =
-      probe.chainHeight !== null
-        ? prevLocalHeight > 0
-          ? Math.max(prevLocalHeight, probe.chainHeight)
-          : probe.chainHeight
-        : prevLocalHeight > 0
-          ? prevLocalHeight
-          : null;
+    const bestTip = Math.max(prevBenchmarkTip, syncedLocalHeight, probe.chainHeight ?? 0);
+    const effectiveHeight = bestTip > 0 ? bestTip : null;
     this.state.benchmark = buildDefaultBenchmark({
       ...probe,
       chainHeight: effectiveHeight,
     });
+    // M6: Keep sharedNodeDaemon.chainHeight strictly bound to local node-daemon height
     if (effectiveHeight && effectiveHeight > 0 && this.state.mode === 'mainnet') {
-      this.state.sharedNodeDaemon.chainHeight = effectiveHeight;
       this.hasConfirmedMainnetTipHeight = true;
     }
     if (probe.chainHeight && probe.tipTimestamp) {
@@ -2074,7 +2277,10 @@ export class OrchestratorEngine {
    *   1. `staking_stop` -> `wallet_close` -> `shutdown` on local wallet-rpc-daemon (Account 0)
    *   2. `node_shutdown` on local node-daemon (fail-closed IBD-safe 180s LMDB flush; never force-kills mid-IBD)
    */
-  public async executeGracefulDaemonStop(reason: string): Promise<{
+  public async executeGracefulDaemonStop(
+    reason: string,
+    opts: { clearDesiredRunning?: boolean } = {}
+  ): Promise<{
     ok: boolean;
     stakingStoppedViaRpc: boolean;
     walletClosedViaRpc: boolean;
@@ -2091,8 +2297,10 @@ export class OrchestratorEngine {
       warnings.push('An in-flight Mainnet RPC transaction did not finish within 5s before quiesce.');
     }
 
+    // H8: Only clear daemonDesiredRunning when operator explicitly stops daemons (or autoResumeAfterReboot is OFF).
+    // OS shutdown & UPS battery quiesce pass clearDesiredRunning: false so Core auto-resumes after reboot!
     const stopRes = await this.daemonManager.stop({
-      clearDesiredRunning: true,
+      clearDesiredRunning: opts.clearDesiredRunning !== false,
       reason,
     });
     warnings.push(...stopRes.warnings);
@@ -2509,7 +2717,11 @@ export class OrchestratorEngine {
       }
     }
 
-    if (raw.referenceMlUsdPrice !== undefined) {
+    // M11: Only flip priceFeedStatus to 'manual' when the operator ACTUALLY changed referenceMlUsdPrice
+    if (
+      raw.referenceMlUsdPrice !== undefined &&
+      Math.abs(next.referenceMlUsdPrice - this.state.rewardStrategy.baseMlUsdPrice) > 1e-6
+    ) {
       this.state.rewardStrategy.baseMlUsdPrice = Number(
         Math.max(0.0001, next.referenceMlUsdPrice).toFixed(6)
       );
@@ -2600,9 +2812,16 @@ export class OrchestratorEngine {
     );
   }
 
-  public async refreshLiveMlPrice(logResult = false): Promise<void> {
-    const probe = await probeLiveMlUsdPrice();
+  public async refreshLiveMlPrice(
+    logResult = false,
+    opts?: { forceOverrideManual?: boolean }
+  ): Promise<void> {
     const rs = this.state.rewardStrategy;
+    // M11: Never clobber an operator's persisted manual ML/USD reference price on automatic boot/background refreshes
+    if (!logResult && !opts?.forceOverrideManual && rs.priceFeedStatus === 'manual') {
+      return;
+    }
+    const probe = await probeLiveMlUsdPrice();
     if (probe.connected && probe.priceUsd !== null) {
       rs.baseMlUsdPrice = probe.priceUsd;
       rs.priceFeedStatus = 'live';
@@ -2661,10 +2880,17 @@ export class OrchestratorEngine {
     const changedSummaryParts: string[] = [];
 
     // 1. Price & Auto-Adjust Controls FIRST so subsequent ML/USD conversions use the updated effective price
+    const MAX_REWARD_ML_BOUND = MAINNET_FINAL_SUPPLY_ML;
+    const MAX_REWARD_USD_BOUND = 1_000_000_000;
+    const parseStrictNumber = (val: unknown): number | null => {
+      if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+      return val;
+    };
+
     if (partial.baseMlUsdPrice !== undefined) {
-      const p = Number(partial.baseMlUsdPrice);
-      if (!Number.isFinite(p) || p < 0.0001) {
-        return { ok: false, error: 'baseMlUsdPrice must be a finite number >= 0.0001.' };
+      const p = parseStrictNumber(partial.baseMlUsdPrice);
+      if (p === null || p < 0.0001 || p > 1_000_000) {
+        return { ok: false, error: 'baseMlUsdPrice must be a finite number between 0.0001 and 1,000,000.' };
       }
       rs.baseMlUsdPrice = Number(p.toFixed(6));
       rs.priceFeedStatus = 'manual';
@@ -2686,9 +2912,9 @@ export class OrchestratorEngine {
 
     // 2. Pool Cap & Sweep Threshold
     if (partial.maxPoolCap !== undefined) {
-      const cap = Number(partial.maxPoolCap);
-      if (!Number.isFinite(cap)) {
-        return { ok: false, error: 'maxPoolCap must be finite.' };
+      const cap = parseStrictNumber(partial.maxPoolCap);
+      if (cap === null) {
+        return { ok: false, error: 'maxPoolCap must be a finite number.' };
       }
       rs.maxPoolCap = Math.max(
         1,
@@ -2697,15 +2923,18 @@ export class OrchestratorEngine {
       changedSummaryParts.push(`Cap: ${rs.maxPoolCap} pools`);
     }
     if (partial.sweepThresholdMl !== undefined) {
-      const sweepThr = Number(partial.sweepThresholdMl);
-      if (!Number.isFinite(sweepThr)) {
-        return { ok: false, error: 'sweepThresholdMl must be finite.' };
+      const sweepThr = parseStrictNumber(partial.sweepThresholdMl);
+      if (sweepThr === null || sweepThr < 0.5 || sweepThr > MAX_REWARD_ML_BOUND) {
+        return {
+          ok: false,
+          error: `sweepThresholdMl must be a finite number between 0.5 and ${MAX_REWARD_ML_BOUND.toLocaleString()} ML.`,
+        };
       }
-      rs.sweepThresholdMl = Math.max(0.5, sweepThr);
+      rs.sweepThresholdMl = sweepThr;
       changedSummaryParts.push(`Sweep threshold: ${rs.sweepThresholdMl} ${this.unitLabel()}`);
     }
 
-    // 3. Minimum Harvest Threshold (Preset or Coupled ML / USD with no arbitrary upper cap)
+    // 3. Minimum Harvest Threshold (Preset or Coupled ML / USD with finite bounds)
     if (partial.harvestPreset !== undefined && partial.harvestPreset !== 'custom') {
       rs.harvestPreset = partial.harvestPreset;
       rs.harvestCustomUsdAnchor = null;
@@ -2720,22 +2949,36 @@ export class OrchestratorEngine {
         `Harvest preset: ${rs.harvestThresholdMl.toLocaleString()} ${this.unitLabel()} (~$${(rs.harvestThresholdMl * effectivePrice).toFixed(0)})`
       );
     } else if (partial.harvestThresholdUsd !== undefined) {
-      const usdVal = Math.max(0.01, Number(partial.harvestThresholdUsd));
+      const rawUsd = parseStrictNumber(partial.harvestThresholdUsd);
+      if (rawUsd === null || rawUsd < 0.01 || rawUsd > MAX_REWARD_USD_BOUND) {
+        return {
+          ok: false,
+          error: `harvestThresholdUsd must be a finite number between 0.01 and ${MAX_REWARD_USD_BOUND.toLocaleString()} USD.`,
+        };
+      }
+      const usdVal = Math.max(0.01, rawUsd);
       rs.harvestPreset = 'custom';
       rs.harvestCustomUsdAnchor = Number(usdVal.toFixed(2));
-      rs.harvestThresholdMl = this.mlFromUsd(usdVal, effectivePrice, 1);
+      rs.harvestThresholdMl = Math.min(MAX_REWARD_ML_BOUND, this.mlFromUsd(usdVal, effectivePrice, 1));
       changedSummaryParts.push(
         `Harvest threshold: ${rs.harvestThresholdMl.toLocaleString()} ${this.unitLabel()} ($${usdVal.toLocaleString()})`
       );
     } else if (partial.harvestThresholdMl !== undefined) {
-      const mlVal = this.roundCleanMl(Number(partial.harvestThresholdMl), 1);
+      const rawMl = parseStrictNumber(partial.harvestThresholdMl);
+      if (rawMl === null || rawMl < 1 || rawMl > MAX_REWARD_ML_BOUND) {
+        return {
+          ok: false,
+          error: `harvestThresholdMl must be a finite number between 1 and ${MAX_REWARD_ML_BOUND.toLocaleString()} ML.`,
+        };
+      }
+      const mlVal = this.roundCleanMl(rawMl, 1);
       rs.harvestPreset = 'custom';
       rs.harvestCustomUsdAnchor = null;
       rs.harvestThresholdMl = mlVal;
       changedSummaryParts.push(`Harvest threshold: ${mlVal.toLocaleString()} ${this.unitLabel()}`);
     }
 
-    // 4. New Pool Launch Threshold (Fixed 40,000 ML pledge + fee buffer + scalable self-delegation, no upper cap)
+    // 4. New Pool Launch Threshold (Fixed 40,000 ML pledge + fee buffer + bounded self-delegation)
     if (partial.launchPreset !== undefined && partial.launchPreset !== 'custom') {
       rs.launchPreset = partial.launchPreset;
       rs.launchSelfCustomUsdAnchor = null;
@@ -2754,7 +2997,14 @@ export class OrchestratorEngine {
         `Launch preset: ${rs.customLaunchThresholdMl.toLocaleString()} ${this.unitLabel()}`
       );
     } else if (partial.launchSelfDelegationMl !== undefined) {
-      const selfMl = Math.max(0, this.roundCleanMl(Number(partial.launchSelfDelegationMl), 0));
+      const rawSelf = parseStrictNumber(partial.launchSelfDelegationMl);
+      if (rawSelf === null || rawSelf < 0 || rawSelf > MAX_REWARD_ML_BOUND - minFloor) {
+        return {
+          ok: false,
+          error: `launchSelfDelegationMl must be a finite number between 0 and ${(MAX_REWARD_ML_BOUND - minFloor).toLocaleString()} ML.`,
+        };
+      }
+      const selfMl = Math.max(0, this.roundCleanMl(rawSelf, 0));
       rs.launchPreset = 'custom';
       rs.launchSelfCustomUsdAnchor = null;
       rs.launchSelfDelegationMl = selfMl;
@@ -2764,8 +3014,18 @@ export class OrchestratorEngine {
         `Launch threshold: ${rs.customLaunchThresholdMl.toLocaleString()} ${this.unitLabel()} (${selfMl.toLocaleString()} self)`
       );
     } else if (partial.customLaunchThresholdUsd !== undefined) {
-      const targetUsd = Math.max(0.01, Number(partial.customLaunchThresholdUsd));
-      const requestedTotalMl = this.mlFromUsd(targetUsd, effectivePrice, minFloor);
+      const rawUsd = parseStrictNumber(partial.customLaunchThresholdUsd);
+      if (rawUsd === null || rawUsd < 0.01 || rawUsd > MAX_REWARD_USD_BOUND) {
+        return {
+          ok: false,
+          error: `customLaunchThresholdUsd must be a finite number between 0.01 and ${MAX_REWARD_USD_BOUND.toLocaleString()} USD.`,
+        };
+      }
+      const targetUsd = Math.max(0.01, rawUsd);
+      const requestedTotalMl = Math.min(
+        MAX_REWARD_ML_BOUND,
+        this.mlFromUsd(targetUsd, effectivePrice, minFloor)
+      );
       const selfMl = Math.max(0, Number((requestedTotalMl - minFloor).toFixed(2)));
       rs.launchPreset = 'custom';
       rs.launchSelfDelegationMl = selfMl;
@@ -2776,7 +3036,14 @@ export class OrchestratorEngine {
         `Launch threshold: ${rs.customLaunchThresholdMl.toLocaleString()} ${this.unitLabel()} ($${(rs.customLaunchThresholdMl * effectivePrice).toLocaleString(undefined, { maximumFractionDigits: 2 })})`
       );
     } else if (partial.customLaunchThresholdMl !== undefined) {
-      const totalMl = Math.max(minFloor, this.roundCleanMl(Number(partial.customLaunchThresholdMl), minFloor));
+      const rawTotal = parseStrictNumber(partial.customLaunchThresholdMl);
+      if (rawTotal === null || rawTotal < 0 || rawTotal > MAX_REWARD_ML_BOUND) {
+        return {
+          ok: false,
+          error: `customLaunchThresholdMl must be a finite number up to ${MAX_REWARD_ML_BOUND.toLocaleString()} ML.`,
+        };
+      }
+      const totalMl = Math.max(minFloor, this.roundCleanMl(rawTotal, minFloor));
       const selfMl = Math.max(0, Number((totalMl - minFloor).toFixed(2)));
       rs.launchPreset = 'custom';
       rs.launchSelfCustomUsdAnchor = null;
@@ -2905,6 +3172,33 @@ export class OrchestratorEngine {
             const deltaDecimal = atomsToFixedDecimal(deltaAtoms, 6);
             const deltaMl = Number(deltaDecimal);
             let delegationId = pool.selfDelegation.delegationId;
+            // H9: Query live delegation_list_ids BEFORE delegation_create/delegation_stake so we
+            // reuse any existing on-chain delegation slot AND capture real live balance (including rewards!)
+            // as baselineBalanceAtoms so pre-existing rewards are NEVER mistaken for a confirmed top-up.
+            let liveDelgAtoms = baselineAtoms + mlToAtomsFloor(pool.selfDelegation.pendingRewardsMl);
+            const liveDelgsRpc = await this.callLocalMintlayerRpc('wallet', 'delegation_list_ids', {
+              account: 0,
+            });
+            if (liveDelgsRpc.ok && Array.isArray(liveDelgsRpc.result)) {
+              for (const item of liveDelgsRpc.result) {
+                if (!item || typeof item !== 'object') continue;
+                const d = item as Record<string, unknown>;
+                const dPool = String(d.pool_id || d.poolId || '').trim();
+                const dId = String(d.delegation_id || d.delegationId || '').trim();
+                if (!delegationId && dPool === pool.poolAddress && validateMintlayerAddress(dId, ['mdelg']).valid) {
+                  delegationId = dId;
+                  pool.selfDelegation.delegationId = dId;
+                }
+                if (delegationId && dId === delegationId) {
+                  const balObj = d.balance as { decimal?: string } | undefined;
+                  const rawBal =
+                    balObj?.decimal ??
+                    (typeof d.balance === 'string' || typeof d.balance === 'number' ? d.balance : 0);
+                  liveDelgAtoms = mlToAtomsFloor(rawBal);
+                  break;
+                }
+              }
+            }
             if (!delegationId) {
               const ownerRes = await this.ensureDaemonDelegationOwnerAddress();
               if (!ownerRes.ok || !ownerRes.address) {
@@ -2934,6 +3228,7 @@ export class OrchestratorEngine {
               const existingIds = new Set(pool.allDelegationIds || []);
               existingIds.add(delegationId);
               pool.allDelegationIds = Array.from(existingIds);
+              liveDelgAtoms = 0n;
               this.userDataStore.saveMainnetPools(this.state.pools);
             } else if (!validateMintlayerAddress(delegationId, ['mdelg']).valid) {
               return {
@@ -2953,10 +3248,12 @@ export class OrchestratorEngine {
                 this.mainnetAutopilotService.setPendingSelfDelegationTx(pool.poolAddress, {
                   delegationId,
                   txId: null,
-                  baselineBalanceAtoms: baselineAtoms,
+                  baselineBalanceAtoms: liveDelgAtoms,
+                  basePrincipalAtoms: baselineAtoms,
                   targetAtoms: deltaAtoms,
                   dispatchedAtMs: Date.now(),
                   ambiguousTimeout: true,
+                  principalAlreadyCredited: false,
                 });
               }
               this.persistMainnetPoolsSafe();
@@ -2971,10 +3268,12 @@ export class OrchestratorEngine {
             this.mainnetAutopilotService.setPendingSelfDelegationTx(pool.poolAddress, {
               delegationId,
               txId: stakeTxId,
-              baselineBalanceAtoms: baselineAtoms,
+              baselineBalanceAtoms: liveDelgAtoms,
+              basePrincipalAtoms: baselineAtoms,
               targetAtoms: deltaAtoms,
               dispatchedAtMs: Date.now(),
               ambiguousTimeout: false,
+              principalAlreadyCredited: true,
             });
             pool.selfDelegation.delegationId = delegationId;
             pool.selfDelegation.enabled = true;
@@ -3115,9 +3414,24 @@ export class OrchestratorEngine {
           this.operatorPausedMainnetStaking = false;
           this.state.liveDaemonWallet.stakingStatus = 'staking';
           let resumedCount = 0;
+          const resumeNowMs = Date.now();
           for (const p of this.state.pools) {
             if (p.state === 'PAUSED_MAINTENANCE') {
-              p.state = 'STAKING_ACTIVE';
+              // M12: Preserve active OVERSATURATED_HOLD timer across pause_maintenance -> resume_staking
+              const hasActiveHoldTimer =
+                (p.oversaturatedSinceWallMs !== null || p.oversaturationDeadlineMs !== null) &&
+                p.saturationPct >= p.oversaturationThresholdPct;
+              if (hasActiveHoldTimer) {
+                p.state = 'OVERSATURATED_HOLD';
+                if (typeof p.oversaturationDeadlineMs === 'number') {
+                  p.holdRemainingSeconds = Math.max(
+                    0,
+                    Math.round((p.oversaturationDeadlineMs - resumeNowMs) / 1000)
+                  );
+                }
+              } else {
+                p.state = 'STAKING_ACTIVE';
+              }
               resumedCount += 1;
             }
           }
@@ -3244,6 +3558,7 @@ export class OrchestratorEngine {
             pool.selfDelegation.pendingHarvestTxId = pendingHarvestLockId;
             pool.selfDelegation.preHarvestBalanceMl = preBalMl;
             pool.selfDelegation.pendingHarvestAmountMl = amt;
+            pool.selfDelegation.pendingHarvestCountedAsSwept = true;
             this.mainnetSyncService.deleteIndexerCacheEntry(pool.poolAddress);
             this.recalcPoolMetrics(pool);
             this.userDataStore.saveMainnetPools(this.state.pools);
@@ -3582,8 +3897,14 @@ export class OrchestratorEngine {
     return this.coldDecommissionService.broadcastSignedTransaction(signedTxHex, opts);
   }
 
+  private getAllTaxLedgerEvents(): TaxLedgerEvent[] {
+    return this.allMainnetTaxLedger.length >= this.state.taxLedger.length
+      ? this.allMainnetTaxLedger
+      : this.state.taxLedger;
+  }
+
   public getTaxLedgerCsv(): string {
-    return buildTaxLedgerCsv(this.state.taxLedger);
+    return buildTaxLedgerCsv(this.getAllTaxLedgerEvents());
   }
 
   public getFilteredTaxLedgerExport(opts: {
@@ -3591,9 +3912,17 @@ export class OrchestratorEngine {
     from?: string;
     to?: string;
   }): { format: 'csv' | 'json'; content: string } {
-    const fromMs = opts.from ? Date.parse(opts.from) : NaN;
-    const toMs = opts.to ? Date.parse(opts.to) : NaN;
-    const filtered = this.state.taxLedger.filter((entry) => {
+    const parseDateBound = (raw: string | undefined, endOfDay: boolean): number => {
+      const trimmed = (raw || '').trim();
+      if (!trimmed) return NaN;
+      if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+        return Date.parse(endOfDay ? `${trimmed}T23:59:59.999Z` : `${trimmed}T00:00:00.000Z`);
+      }
+      return Date.parse(trimmed);
+    };
+    const fromMs = parseDateBound(opts.from, false);
+    const toMs = parseDateBound(opts.to, true);
+    const filtered = this.getAllTaxLedgerEvents().filter((entry) => {
       const ts = Date.parse(entry.timestamp);
       if (!Number.isFinite(ts)) return true;
       if (Number.isFinite(fromMs) && ts < fromMs) return false;
@@ -3698,11 +4027,22 @@ export class OrchestratorEngine {
     }
 
     if (rec.shouldQuiesce) {
-      this.lastUpsQuiesceAtMs = Date.now();
-      const stopRes = await this.executeGracefulDaemonStop(`OS power event (${payload.event})`);
-      actionTaken = stopRes.daemonsActuallyStopped
-        ? 'daemons_quiesced_cleanly'
-        : 'daemon_quiesce_attempted';
+      const nowMs = Date.now();
+      const isUrgentShutdown = payload.event === 'shutdown';
+      // L7: Enforce 60s UPS quiesce debounce so rapid battery-percent polls don't fire duplicate daemon stops
+      if (!isUrgentShutdown && nowMs - this.lastUpsQuiesceAtMs < 60_000) {
+        actionTaken = 'quiesce_debounced';
+      } else {
+        this.lastUpsQuiesceAtMs = nowMs;
+        // H8: Preserve daemonDesiredRunning when autoResumeAfterReboot is enabled so Core auto-resumes after power returns!
+        const preserveDesiredForReboot = Boolean(this.state.watchdogConfig.autoResumeAfterReboot);
+        const stopRes = await this.executeGracefulDaemonStop(`OS power event (${payload.event})`, {
+          clearDesiredRunning: !preserveDesiredForReboot,
+        });
+        actionTaken = stopRes.daemonsActuallyStopped
+          ? 'daemons_quiesced_cleanly'
+          : 'daemon_quiesce_attempted';
+      }
     } else if (payload.event === 'resume') {
       void this.checkClockDriftNow().catch(() => undefined);
       void this.verifyPeerFirewallNow().catch(() => undefined);
@@ -3734,6 +4074,7 @@ export class OrchestratorEngine {
     powerBlockerActive?: boolean | null;
     openAtLogin?: boolean | null;
     trayActive?: boolean | null;
+    webRtcHardened?: boolean | null;
   }): WatchdogStatus {
     if (typeof payload.powerBlockerActive === 'boolean' || payload.powerBlockerActive === null) {
       this.desktopRuntimeTelemetry.powerBlockerActive = payload.powerBlockerActive;
@@ -3743,6 +4084,9 @@ export class OrchestratorEngine {
     }
     if (typeof payload.trayActive === 'boolean' || payload.trayActive === null) {
       this.desktopRuntimeTelemetry.trayActive = payload.trayActive;
+    }
+    if (typeof payload.webRtcHardened === 'boolean' || payload.webRtcHardened === null) {
+      this.desktopRuntimeTelemetry.webRtcHardened = payload.webRtcHardened;
     }
     this.desktopRuntimeTelemetry.updatedAt = new Date().toISOString();
     this.recomputeDerivedState();

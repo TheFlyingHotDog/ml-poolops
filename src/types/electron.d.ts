@@ -60,14 +60,14 @@ export interface MlDesktopBridge {
     kind: 'address' | 'tx_hex'
   ) => Promise<{ ok: boolean; value: string; blockedSecret?: boolean; reason?: string }>;
   writeClipboardText?: (
-    payload: string | { text: string; sensitive?: boolean; ttlMs?: number }
+    payload: string | { text: string; sensitive?: boolean; ttlMs?: number; allowCloudSync?: boolean }
   ) => Promise<{
     ok: boolean;
     readBackSha256?: string;
     fallbackBlocked?: boolean;
     error?: string;
   }>;
-  clearClipboard?: () => Promise<{ ok: boolean }>;
+  clearClipboard?: (opts?: { expectedSha256?: string; force?: boolean }) => Promise<{ ok: boolean }>;
   quitSafely: (mode?: ShutdownMode) => Promise<SafeShutdownResult | void>;
   getPowerStatus?: () => Promise<DesktopPowerStatus>;
   onPowerEvent?: (listener: (payload: DesktopPowerEventPayload) => void) => () => void;

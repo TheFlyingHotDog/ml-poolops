@@ -200,11 +200,26 @@ export function decodeColdDecommissionTxHex(
   }
 
   const isUnsignedPtx = bytes[0] === 0x40 && bytes[1] === 0x01;
-  const txStart = isUnsignedPtx ? 1 : bytes[0] === 0x01 ? 0 : bytes[1] === 0x01 ? 1 : -1;
-  if (txStart < 0) {
+  // M16: Handle 0x01 framing ambiguity (e.g. signed tx starting with 0x0101 wrapper + V1 tag)
+  const candidateTxStarts: number[] = isUnsignedPtx
+    ? [1]
+    : bytes[0] === 0x01 && bytes[1] === 0x01
+      ? [0, 1]
+      : bytes[0] === 0x01
+        ? [0]
+        : bytes[1] === 0x01
+          ? [1]
+          : [];
+  if (candidateTxStarts.length === 0) {
     return emptyFail('Unrecognized Mintlayer transaction version tag (expected 0x01 or PTX 0x4001).');
   }
 
+  // C2: Official Mintlayer Core SCALE Destination enum discriminants & Mainnet HRPs:
+  //   0x00 = AnyoneCanSpend
+  //   0x01 = PublicKeyHash (20 bytes) -> mtc1... (payload byte[0] = 0x01)
+  //   0x02 = PublicKey (1-byte key kind 0x00 + 33-byte pubkey = 34 bytes) -> mptc1...
+  //   0x03 = ScriptHash (32 bytes) -> mtc1... (payload byte[0] = 0x03)
+  //   0x04 = ClassicMultisig (20 bytes) -> mstc1... (payload byte[0] = 0x04)
   const parseDestination = (
     start: number
   ): {
@@ -219,31 +234,31 @@ export function decodeColdDecommissionTxHex(
       return { address: 'AnyoneCanSpend', kind: 'AnyoneCanSpend', nextOffset: pos };
     }
     if (tag === 0x01) {
-      if (pos + 34 > bytes.length || bytes[pos] !== 0x00) return null;
-      const payload = bytes.slice(pos, pos + 34);
-      return { address: encodeBech32m('mpkc', payload), kind: 'PublicKey', nextOffset: pos + 34 };
-    }
-    if (tag === 0x02) {
       if (pos + 20 > bytes.length) return null;
       const payload = new Uint8Array(21);
-      payload[0] = 0x00;
+      payload[0] = 0x01;
       payload.set(bytes.slice(pos, pos + 20), 1);
       return { address: encodeBech32m('mtc', payload), kind: 'PublicKeyHash', nextOffset: pos + 20 };
+    }
+    if (tag === 0x02) {
+      if (pos + 34 > bytes.length || bytes[pos] !== 0x00) return null;
+      const payload = bytes.slice(pos, pos + 34);
+      return { address: encodeBech32m('mptc', payload), kind: 'PublicKey', nextOffset: pos + 34 };
     }
     if (tag === 0x03) {
       if (pos + 32 > bytes.length) return null;
       const payload = new Uint8Array(33);
-      payload[0] = 0x00;
+      payload[0] = 0x03;
       payload.set(bytes.slice(pos, pos + 32), 1);
-      return { address: encodeBech32m('mshc', payload), kind: 'ScriptHash', nextOffset: pos + 32 };
+      return { address: encodeBech32m('mtc', payload), kind: 'ScriptHash', nextOffset: pos + 32 };
     }
     if (tag === 0x04) {
       if (pos + 20 > bytes.length) return null;
       const payload = new Uint8Array(21);
-      payload[0] = 0x00;
+      payload[0] = 0x04;
       payload.set(bytes.slice(pos, pos + 20), 1);
       return {
-        address: encodeBech32m('mmtc', payload),
+        address: encodeBech32m('mstc', payload),
         kind: 'ClassicMultisig',
         nextOffset: pos + 20,
       };
@@ -284,16 +299,18 @@ export function decodeColdDecommissionTxHex(
   };
 
   const tryDecode = (
+    txStartOffset: number,
     flagsCompact: boolean,
     destBeforeTimelock: boolean,
     timelockCompact: boolean
   ): {
+    txStart: number;
     numInputs: number;
     outputs: DecodedColdDecommOutputInfo[];
     txEnd: number;
     hasNonEmptyWitness: boolean | null;
   } | null => {
-    let pos = txStart + 1;
+    let pos = txStartOffset + 1;
     if (flagsCompact) {
       const flags = readScaleCompactBytes(bytes, pos);
       if (!flags) return null;
@@ -406,7 +423,7 @@ export function decodeColdDecommissionTxHex(
       for (let k = 0; k < numInputs; k += 1) {
         if (bytes[witCount.nextOffset + k] !== 0x00) return null;
       }
-      return { numInputs, outputs, txEnd, hasNonEmptyWitness: false };
+      return { txStart: txStartOffset, numInputs, outputs, txEnd, hasNonEmptyWitness: false };
     }
 
     // Signed transaction: witness bytes follow Compact(numInputs)
@@ -414,7 +431,7 @@ export function decodeColdDecommissionTxHex(
     const isEmptyUnsignedWitness =
       witPayload.length === numInputs && witPayload.every((b) => b === 0x00);
     const hasNonEmptyWitness = witPayload.length > 2 && !isEmptyUnsignedWitness;
-    return { numInputs, outputs, txEnd, hasNonEmptyWitness };
+    return { txStart: txStartOffset, numInputs, outputs, txEnd, hasNonEmptyWitness };
   };
 
   const variants: Array<[boolean, boolean, boolean]> = [
@@ -427,8 +444,11 @@ export function decodeColdDecommissionTxHex(
   ];
 
   let decoded: ReturnType<typeof tryDecode> = null;
-  for (const [fc, dbt, tc] of variants) {
-    decoded = tryDecode(fc, dbt, tc);
+  for (const startCandidate of candidateTxStarts) {
+    for (const [fc, dbt, tc] of variants) {
+      decoded = tryDecode(startCandidate, fc, dbt, tc);
+      if (decoded) break;
+    }
     if (decoded) break;
   }
 
@@ -436,7 +456,7 @@ export function decodeColdDecommissionTxHex(
     return emptyFail('Could not parse SCALE Transaction::V1 outputs from this hex payload.');
   }
 
-  const txBodyHex = uint8ArrayToHex(bytes.subarray(txStart, decoded.txEnd));
+  const txBodyHex = uint8ArrayToHex(bytes.subarray(decoded.txStart, decoded.txEnd));
   const totalOutputAtoms = decoded.outputs.reduce((acc, o) => acc + o.amountAtoms, 0n);
   const primaryOutput = decoded.outputs[0] ?? null;
 
@@ -549,6 +569,44 @@ function formatPoolStatusLabel(status: PoolLifecycleState): {
   }
 }
 
+/**
+ * H14: Pure fail-closed safety predicate for the Cold Decommission Broadcast confirmation modal.
+ * Blocks broadcast unless SCALE decode succeeded, a non-empty Cold Vault witness is present,
+ * there is exactly 1 LockThenTransfer output with a valid ForBlockCount timelock (<= 14,400 blocks)
+ * matching the anchored Cold Vault address, matching the pending unsigned PTX body (when pending),
+ * and within the 10 ML implied-fee ceiling.
+ */
+export function isColdDecommissionBroadcastSafe(
+  decoded: ReturnType<typeof decodeColdDecommissionTxHex>,
+  hasPendingUnsignedRequest: boolean
+): boolean {
+  if (!decoded.ok) return false;
+  if (decoded.hasNonEmptyWitness !== true) return false;
+  if (decoded.numOutputs !== 1 || !decoded.primaryOutput) return false;
+  if (decoded.primaryOutput.outputType !== 'LockThenTransfer') return false;
+  if (
+    decoded.primaryOutput.timelockKind !== 'ForBlockCount' ||
+    decoded.primaryOutput.timelockValue === null ||
+    decoded.primaryOutput.timelockValue <= 0n ||
+    decoded.primaryOutput.timelockValue > MAX_SAFE_DECOMM_LOCK_BLOCKS
+  ) {
+    return false;
+  }
+  if (decoded.matchesExpectedDestination !== true) return false;
+  if (hasPendingUnsignedRequest) {
+    if (decoded.matchesPendingUnsignedBody !== true) return false;
+  } else if (decoded.matchesPendingUnsignedBody === false) {
+    return false;
+  }
+  if (
+    decoded.impliedFeeAtoms !== null &&
+    (decoded.impliedFeeAtoms < 0n || decoded.impliedFeeAtoms > MAX_SAFE_DECOMM_FEE_ATOMS)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
   const [mainAddr, setMainAddr] = useState(state.vault.mainWalletDepositAddress);
   const [coldAddr, setColdAddr] = useState(state.vault.coldDecommissionAddress);
@@ -597,6 +655,10 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
   const [daemonBusy, setDaemonBusy] = useState(false);
   const [daemonMsg, setDaemonMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [daemonPassword, setDaemonPassword] = useState('');
+  const [showDaemonPassword, setShowDaemonPassword] = useState(false);
+  const [highlightDaemonPassword, setHighlightDaemonPassword] = useState(false);
+  const [allowPhoneLinkSeedSync, setAllowPhoneLinkSeedSync] = useState(false);
+  const daemonPasswordInputRef = useRef<HTMLInputElement | null>(null);
   const [daemonRecoverSeed, setDaemonRecoverSeed] = useState('');
   const [showDaemonRecoverBox, setShowDaemonRecoverBox] = useState(false);
   const [oneTimeDaemonSeed, setOneTimeDaemonSeed] = useState<string | null>(null);
@@ -634,24 +696,42 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
     });
   };
 
+  // M16: Key synchronization strictly on pending request content fingerprint so 2s state polls
+  // never wipe error feedback (`decommMsg`) or overwrite the user's selected `decommPoolId`.
+  const pendingDecommFingerprint = pendingDecommList
+    .map((r) => `${r.poolId}:${r.createdAt}:${r.unsignedHex.slice(0, 16)}`)
+    .sort()
+    .join('|');
+
   useEffect(() => {
     if (pendingDecommList.length > 0) {
       hadPendingDecommRef.current = true;
-      const matching = pendingDecommList.find((r) => r.poolId === decommPoolId);
+      const currentSelected = decommPoolId.trim();
+      const matching = currentSelected
+        ? pendingDecommList.find((r) => r.poolId === currentSelected)
+        : null;
       const pending =
         matching ||
-        (state.pendingColdDecommissionRequest?.unsignedHex
-          ? state.pendingColdDecommissionRequest
-          : pendingDecommList[pendingDecommList.length - 1]);
+        (!currentSelected
+          ? state.pendingColdDecommissionRequest?.unsignedHex
+            ? state.pendingColdDecommissionRequest
+            : pendingDecommList[pendingDecommList.length - 1]
+          : null);
       if (pending && pending.unsignedHex) {
-        setDecommPoolId(pending.poolId);
+        if (!currentSelected) {
+          setDecommPoolId(pending.poolId);
+        }
         setUnsignedHex(pending.unsignedHex);
         setDecommDeepLinkUri(pending.deepLinkUri);
         setDecommQrDataUrl(pending.deepLinkQrDataUrl);
-        setDecommMsg({
-          type: 'ok',
-          text: `Cold Decommission request ready for ${pending.poolLabel} — scan the QR code with Mintlayer AIO Cold Decommission Vault to sign & broadcast.`,
-        });
+        setDecommMsg((prev) =>
+          prev?.type === 'err'
+            ? prev
+            : {
+                type: 'ok',
+                text: `Cold Decommission request ready for ${pending.poolLabel} — scan the QR code with Mintlayer AIO Cold Decommission Vault to sign & broadcast.`,
+              }
+        );
       }
     } else if (hadPendingDecommRef.current) {
       hadPendingDecommRef.current = false;
@@ -661,7 +741,7 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
       setSignedHex('');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.pendingColdDecommissionRequest, pendingDecommMap]);
+  }, [pendingDecommFingerprint]);
 
   useEffect(() => {
     setMainAddr(state.vault.mainWalletDepositAddress);
@@ -729,9 +809,17 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
         setDecommMsg({ type: 'err', text: 'Select or enter a Pool ID (mpool1...) first.' });
         return;
       }
-      const savedCold = (state.vault.coldDecommissionAddress || '').trim();
-      const savedColdCheck = validateMintlayerAddress(savedCold, ['mtc']);
-      if (!savedCold || !savedColdCheck.valid) {
+      // M16: Allow pools that already have a valid on-chain coldDecommissionAddress even if global savedCold is blank
+      const matchedPool = state.pools.find(
+        (p) => p.poolAddress === targetPool || p.id === targetPool
+      );
+      const effectiveCold = (
+        matchedPool?.coldDecommissionAddress ||
+        state.vault.coldDecommissionAddress ||
+        ''
+      ).trim();
+      const effectiveColdCheck = validateMintlayerAddress(effectiveCold, ['mtc']);
+      if (!effectiveCold || !effectiveColdCheck.valid) {
         setDecommMsg({
           type: 'err',
           text: 'Save a valid Mainnet Cold Decommission address (mtc1…) in External Destination Addresses before generating a cold decommission request.',
@@ -742,13 +830,14 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
       setDecommMsg(null);
       try {
         const res = await api.requestColdDecommissionHex(targetPool);
-        setDecommPoolId(targetPool);
+        setDecommPoolId(res.poolId || targetPool);
         setUnsignedHex(res.unsignedHex || '');
         setDecommDeepLinkUri(res.deepLinkUri || '');
         setDecommQrDataUrl(res.deepLinkQrDataUrl || null);
+        const resolvedDest = (res.outputAddress || effectiveCold).trim();
         setDecommMsg({
           type: 'ok',
-          text: `Unsigned decommission hex, Mintlayer AIO deep link & QR generated for ${formatAddressPreviewEnds(savedCold)}.`,
+          text: `Unsigned decommission hex, Mintlayer AIO deep link & QR generated for ${formatAddressPreviewEnds(resolvedDest)}.`,
         });
       } catch (err) {
         setDecommMsg({ type: 'err', text: err instanceof Error ? err.message : 'Failed to generate decommission request.' });
@@ -783,12 +872,13 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
   };
 
   const requestBroadcastConfirmation = () => {
-    const cleanHex = signedHex.trim();
+    // M16: Strip optional 0x prefix and match server minimum length (20 hex chars)
+    const cleanHex = signedHex.trim().replace(/^0x/i, '');
     if (!cleanHex) return;
-    if (!/^[0-9a-fA-F]+$/.test(cleanHex) || cleanHex.length < 16 || cleanHex.length % 2 !== 0) {
+    if (!/^[0-9a-fA-F]+$/.test(cleanHex) || cleanHex.length < 20 || cleanHex.length % 2 !== 0) {
       setDecommMsg({
         type: 'err',
-        text: 'Signed transaction must be valid even-length hexadecimal text.',
+        text: 'Signed transaction must be valid even-length hexadecimal text (at least 20 hex chars).',
       });
       return;
     }
@@ -805,13 +895,13 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
 
   const handleBroadcastSigned = (payload?: { signedHex: string; poolId: string }) =>
     runVaultMutation('broadcast_signed_tx', async () => {
-      const cleanHex = (payload?.signedHex ?? signedHex).trim();
+      const cleanHex = (payload?.signedHex ?? signedHex).trim().replace(/^0x/i, '');
       const targetPoolId = (payload?.poolId ?? decommPoolId).trim();
       if (!cleanHex) return;
       setDecommBusy(true);
       setDecommMsg(null);
       try {
-        await api.broadcastSignedTx(cleanHex, targetPoolId || undefined);
+        const res = await api.broadcastSignedTx(cleanHex, targetPoolId || undefined);
         setSignedHex('');
         setUnsignedHex('');
         setDecommDeepLinkUri('');
@@ -823,7 +913,10 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
         } catch {
           // Next poll syncs
         }
-        setDecommMsg({ type: 'ok', text: 'Signed transaction broadcasted to local wallet-rpc-daemon.' });
+        setDecommMsg({
+          type: 'ok',
+          text: `Signed Cold Decommission transaction broadcasted to local node-daemon mempool${res.txId ? ` (${res.txId.slice(0, 14)}…)` : ''}. Pool transitioned to DECOMMISSIONING awaiting block confirmation.`,
+        });
       } catch (err) {
         setConfirmBroadcastTx(null);
         setDecommMsg({ type: 'err', text: err instanceof Error ? err.message : 'Broadcast failed.' });
@@ -885,6 +978,7 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
     setOneTimeDaemonSeedChecksum(null);
     setOneTimeSeedSecondsLeft(0);
     setConfirmPurgeDaemonSeed(false);
+    setAllowPhoneLinkSeedSync(false);
   };
 
   const clearDaemonSeedClipboard = () => {
@@ -1157,6 +1251,7 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
     const writeRes = await writeClipboardTextSafe(oneTimeDaemonSeed, {
       sensitive: true,
       ttlMs: 30_000,
+      allowCloudSync: allowPhoneLinkSeedSync,
     });
     if (!writeRes.ok || (writeRes.readBackSha256 && writeRes.readBackSha256 !== computed)) {
       await clearClipboardSafe();
@@ -1188,7 +1283,9 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
     }, 1000);
     setDaemonMsg({
       type: 'ok',
-      text: `Hot wallet seed copied with SHA-256 check (${computed.slice(0, 12).toUpperCase()}). Clipboard auto-clears in 30s.`,
+      text: allowPhoneLinkSeedSync
+        ? `Hot wallet seed copied with SHA-256 check (${computed.slice(0, 12).toUpperCase()}) · Phone Link sync ON · auto-clears in 30s.`
+        : `Hot wallet seed copied with SHA-256 check (${computed.slice(0, 12).toUpperCase()}). Clipboard auto-clears in 30s.`,
     });
   };
 
@@ -1289,6 +1386,13 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
       });
       return;
     }
+    if (coldMatchesHotDaemon) {
+      setAddrMsg({
+        type: 'err',
+        text: 'Custody separation blocked: Cold Decommission address cannot match an address controlled by your PC Hot Staking wallet-rpc-daemon.',
+      });
+      return;
+    }
     const savedMain = (state.vault.mainWalletDepositAddress || '').trim();
     const savedCold = (state.vault.coldDecommissionAddress || '').trim();
     const addressesChanged = mainTrimmed !== savedMain || coldTrimmed !== savedCold;
@@ -1307,8 +1411,23 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
   const coldTrimmed = coldAddr.trim();
   const mainValidation = validateMintlayerAddress(mainAddr, ['mtc']);
   const coldValidation = validateMintlayerAddress(coldAddr, ['mtc']);
+  const mainIsTestnet = !mainValidation.valid && mainTrimmed.toLowerCase().startsWith('tmt1');
+  const coldIsTestnet = !coldValidation.valid && coldTrimmed.toLowerCase().startsWith('tmt1');
   const mainEqualsCold = Boolean(
     mainTrimmed && coldTrimmed && mainTrimmed.toLowerCase() === coldTrimmed.toLowerCase()
+  );
+  // L10: Client-side parity with OnboardingModal — prevent binding Cold Decommission to any PC Hot Daemon address
+  const hotDaemonAddrsLower = new Set(
+    [
+      state.liveDaemonWallet.primaryDepositAddress,
+      state.liveDaemonWallet.delegationOwnerAddress,
+      ...(state.liveDaemonWallet.accountAddresses || []),
+    ]
+      .filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+      .map((a) => a.trim().toLowerCase())
+  );
+  const coldMatchesHotDaemon = Boolean(
+    coldTrimmed && hotDaemonAddrsLower.has(coldTrimmed.toLowerCase())
   );
   const isLiveRpc = state.poolWalletRegistry.executionMode === 'live_wallet_rpc';
   const shortfall = Math.max(0, state.vault.requiredFundingMl - state.vault.stagingVaultBalanceMl);
@@ -1478,15 +1597,48 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
 
           <div className="space-y-3 rounded-lg border border-slate-800 bg-[#0b1120] p-4 lg:col-span-5">
             <div className="text-xs font-semibold text-white">Wallet Lifecycle &amp; Unlock Controls</div>
-            <input
-              type="password"
-              autoComplete="off"
-              spellCheck={false}
-              value={daemonPassword}
-              onChange={(e) => setDaemonPassword(e.target.value)}
-              placeholder="Optional encryption / unlock password (min 8 chars)"
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-white focus:border-emerald-500 focus:outline-none"
-            />
+            <div className="space-y-1">
+              <label
+                htmlFor="daemon-wallet-password-input"
+                className="block text-[11px] font-medium text-slate-300"
+              >
+                {state.liveDaemonWallet.walletOpen
+                  ? 'Hot Wallet Unlock Password'
+                  : 'Hot Wallet Encryption Password (recommended, min 8 chars)'}
+              </label>
+              <div className="relative">
+                <input
+                  id="daemon-wallet-password-input"
+                  ref={daemonPasswordInputRef}
+                  type={showDaemonPassword ? 'text' : 'password'}
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={daemonPassword}
+                  onChange={(e) => {
+                    setDaemonPassword(e.target.value);
+                    if (highlightDaemonPassword) setHighlightDaemonPassword(false);
+                  }}
+                  placeholder={
+                    state.liveDaemonWallet.walletOpen
+                      ? 'Enter hot wallet password to unlock or reveal seed'
+                      : 'Enter a password (min 8 chars) or leave blank for unencrypted'
+                  }
+                  className={`w-full rounded-lg border bg-slate-950 py-1.5 pl-3 pr-9 font-mono text-xs text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none ${
+                    highlightDaemonPassword
+                      ? 'border-amber-400 ring-2 ring-amber-400/50'
+                      : 'border-slate-600'
+                  }`}
+                />
+                <button
+                  type="button"
+                  aria-label={showDaemonPassword ? 'Hide password' : 'Show password'}
+                  onClick={() => setShowDaemonPassword((v) => !v)}
+                  className="absolute inset-y-0 right-1.5 inline-flex items-center px-1.5 text-slate-400 hover:text-slate-200"
+                >
+                  {showDaemonPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+            </div>
             <div className="flex flex-wrap gap-2">
               {!state.liveDaemonWallet.walletOpen ? (
                 <>
@@ -1627,6 +1779,15 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
                 <Copy className="h-3.5 w-3.5" />
                 Copy Seed (SHA-256 Verified · 30s Auto-Clear)
               </button>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-100">
+                <input
+                  type="checkbox"
+                  checked={allowPhoneLinkSeedSync}
+                  onChange={(e) => setAllowPhoneLinkSeedSync(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-amber-500/50 bg-slate-950 accent-amber-500"
+                />
+                <span>Allow Phone Link sync</span>
+              </label>
               <button
                 type="button"
                 onClick={() => void handleDownloadDaemonRecoveryTxt()}
@@ -1736,19 +1897,19 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
                     !mainTrimmed
                       ? 'text-amber-400'
                       : mainValidation.valid
-                        ? mainValidation.hrp === 'tmt'
+                        ? 'text-emerald-400'
+                        : mainIsTestnet
                           ? 'text-amber-300'
-                          : 'text-emerald-400'
-                        : 'text-rose-400'
+                          : 'text-rose-400'
                   }`}
                 >
                   {!mainTrimmed
                     ? 'Blank — Enter Yours for Mainnet'
                     : mainValidation.valid
-                      ? mainValidation.hrp === 'tmt'
+                      ? `Valid ${mainValidation.encoding?.toUpperCase()} (${mainValidation.hrp}1)`
+                      : mainIsTestnet
                         ? 'Testnet (tmt1) — Mainnet requires mtc1…'
-                        : `Valid ${mainValidation.encoding?.toUpperCase()} (${mainValidation.hrp}1)`
-                      : 'Invalid Checksum'}
+                        : 'Invalid Checksum'}
                 </span>
               </label>
               <div className="flex items-center gap-2">
@@ -1812,19 +1973,19 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
                     !coldTrimmed
                       ? 'text-amber-400'
                       : coldValidation.valid
-                        ? coldValidation.hrp === 'tmt'
+                        ? 'text-emerald-400'
+                        : coldIsTestnet
                           ? 'text-amber-300'
-                          : 'text-emerald-400'
-                        : 'text-rose-400'
+                          : 'text-rose-400'
                   }`}
                 >
                   {!coldTrimmed
                     ? 'Blank — Enter Yours for Mainnet'
                     : coldValidation.valid
-                      ? coldValidation.hrp === 'tmt'
+                      ? `Valid ${coldValidation.encoding?.toUpperCase()} (${coldValidation.hrp}1)`
+                      : coldIsTestnet
                         ? 'Testnet (tmt1) — Mainnet requires mtc1…'
-                        : `Valid ${coldValidation.encoding?.toUpperCase()} (${coldValidation.hrp}1)`
-                      : 'Invalid Checksum'}
+                        : 'Invalid Checksum'}
                 </span>
               </label>
               <div className="flex items-center gap-2">
@@ -1883,6 +2044,11 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
                   Blocked: Main Wallet and Cold Decommission addresses must be distinct.
                 </p>
               )}
+              {coldMatchesHotDaemon && (
+                <p className="mt-1.5 rounded-md border border-rose-500/45 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300">
+                  Blocked: Cold Decommission address cannot be one of your PC Hot Wallet addresses. Use a separate offline/hardware Cold Vault address.
+                </p>
+              )}
             </div>
 
             {addrMsg && (
@@ -1903,7 +2069,14 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
               </span>
               <button
                 type="button"
-                disabled={savingAddrs || anyVaultMutationBusy || !mainValidation.valid || !coldValidation.valid || mainEqualsCold}
+                disabled={
+                  savingAddrs ||
+                  anyVaultMutationBusy ||
+                  !mainValidation.valid ||
+                  !coldValidation.valid ||
+                  mainEqualsCold ||
+                  coldMatchesHotDaemon
+                }
                 onClick={() => void handleSaveAddresses()}
                 className="rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white whitespace-nowrap hover:bg-sky-500 disabled:opacity-40"
               >
@@ -2505,8 +2678,14 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
                 disabled={
                   decommBusy ||
                   anyVaultMutationBusy ||
-                  confirmBroadcastTx.decoded.matchesExpectedDestination === false ||
-                  confirmBroadcastTx.decoded.matchesPendingUnsignedBody === false
+                  !isColdDecommissionBroadcastSafe(
+                    confirmBroadcastTx.decoded,
+                    Boolean(
+                      (confirmBroadcastTx.poolId &&
+                        pendingDecommMap[confirmBroadcastTx.poolId]?.unsignedHex) ||
+                        unsignedHex.trim()
+                    )
+                  )
                 }
                 onClick={() => void handleBroadcastSigned(confirmBroadcastTx)}
                 className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
@@ -2577,7 +2756,17 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
               <button
                 type="button"
                 disabled={daemonBusy}
-                onClick={() => setConfirmUnencryptedWallet(null)}
+                onClick={() => {
+                  setConfirmUnencryptedWallet(null);
+                  setHighlightDaemonPassword(true);
+                  window.setTimeout(() => {
+                    daemonPasswordInputRef.current?.focus();
+                    daemonPasswordInputRef.current?.scrollIntoView({
+                      behavior: 'smooth',
+                      block: 'center',
+                    });
+                  }, 30);
+                }}
                 className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
               >
                 Cancel &amp; Set Password

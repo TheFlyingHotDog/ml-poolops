@@ -71,3 +71,6 @@ jobs:
 
       - name: Run in-app DaemonManager & simulation removal suite
         run: npx tsx scripts/verify-daemon-manager.ts
+
+      - name: Run v1.6.1 bug audit & live Mainnet regression suite
+        run: npx tsx scripts/verify-audit-fixes.ts

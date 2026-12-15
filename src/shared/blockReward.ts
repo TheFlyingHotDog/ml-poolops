@@ -29,21 +29,25 @@ export function getBlockRewardMl(blockHeight: number): number {
  * splitting precisely at any 262,800-block emission reduction boundary.
  */
 export function getAverageBlockRewardOverSpan(startHeight: number, blockCount: number): number {
+  if (!Number.isFinite(startHeight)) {
+    return startHeight === Infinity ? 0 : getBlockRewardMl(startHeight);
+  }
   if (!Number.isFinite(blockCount) || blockCount <= 0) {
     return getBlockRewardMl(startHeight);
   }
-  let remaining = Math.floor(blockCount);
-  if (remaining <= 0) return getBlockRewardMl(startHeight);
+  const totalBlocks = Math.floor(blockCount);
+  if (totalBlocks <= 0) return getBlockRewardMl(startHeight);
 
+  let remaining = totalBlocks;
   let cursor = Math.max(0, Math.floor(startHeight));
   let totalMl = 0;
 
   while (remaining > 0) {
     const yearIndex = Math.floor(cursor / BLOCKS_PER_EMISSION_YEAR);
-    const reward =
-      yearIndex < MINTLAYER_EMISSION_SCHEDULE_ML.length
-        ? MINTLAYER_EMISSION_SCHEDULE_ML[yearIndex]
-        : 0;
+    if (yearIndex >= MINTLAYER_EMISSION_SCHEDULE_ML.length) {
+      break;
+    }
+    const reward = MINTLAYER_EMISSION_SCHEDULE_ML[yearIndex];
     const nextBoundary = (yearIndex + 1) * BLOCKS_PER_EMISSION_YEAR;
     const blocksInTier = Math.min(remaining, nextBoundary - cursor);
     totalMl += blocksInTier * reward;
@@ -51,5 +55,5 @@ export function getAverageBlockRewardOverSpan(startHeight: number, blockCount: n
     remaining -= blocksInTier;
   }
 
-  return totalMl / Math.floor(blockCount);
+  return totalMl / totalBlocks;
 }

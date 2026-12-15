@@ -1,6 +1,7 @@
 import { execFile, execFileSync } from 'child_process';
 import crypto from 'crypto';
 import dgram from 'dgram';
+import dns from 'dns';
 import path from 'path';
 import type {
   AuditLogEntry,
@@ -36,6 +37,57 @@ export const FIREWALL_RULE_NAME = 'ML-PoolOps - Mintlayer node-daemon (P2P In)';
 export const NTP_EPOCH_OFFSET_SECONDS = 2_208_988_800; // Seconds from 1900-01-01 to 1970-01-01
 export const WINDOWS_TIME_RESYNC_REMEDIATION =
   "Start-Process w32tm -Verb RunAs -ArgumentList '/resync','/force'";
+
+/**
+ * H21: Shared PowerShell snippet that determines the effective Windows host network profile
+ * (`Private` / `DomainAuthenticated` / `Public` / `Unknown`) across multi-NIC hosts without
+ * being fooled by WSL2, Hyper-V, Docker, Loopback, or VPN virtual adapters.
+ *
+ * Security invariant (fail closed):
+ * - Excludes virtual/VPN/loopback adapters (`Virtual -eq $true`, `HardwareInterface -eq $false`,
+ *   or matching virtual adapter names/descriptions) when active physical adapters exist.
+ * - If ANY active physical adapter is on the `Public` network profile, reports `Public`
+ *   (preventing Public Wi-Fi exposure bypass when another adapter is `Private`).
+ * - Prefers active physical adapters carrying a default route (`0.0.0.0/0` or `::/0`).
+ *
+ * Sets `$activeCat` (`string`) and `$activeAlias` (`string | $null`).
+ */
+export const WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET = [
+  '$ProgressPreference = "SilentlyContinue"',
+  '$profiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue)',
+  '$adaptersByIdx = @{}',
+  'foreach ($a in @(Get-NetAdapter -ErrorAction SilentlyContinue)) {',
+  '  $adaptersByIdx[[int]$a.ifIndex] = $a',
+  '}',
+  '$defaultRouteIdxs = @{}',
+  'foreach ($rt in @(Get-NetRoute -DestinationPrefix "0.0.0.0/0","::/0" -ErrorAction SilentlyContinue)) {',
+  '  if ($rt.InterfaceIndex) { $defaultRouteIdxs[[int]$rt.InterfaceIndex] = $true }',
+  '}',
+  '$virtualPattern = "(?i)(vEthernet|WSL|Hyper-V|Docker|Loopback|Tailscale|WireGuard|ZeroTier|OpenVPN|TAP-Windows|Wintun|VMware|VirtualBox|Npcap|Bluetooth|Pseudo|Tunnel|Fortinet|Cisco AnyConnect|GlobalProtect|NordLynx|ProtonVPN)"',
+  '$physicalProfiles = @()',
+  'foreach ($p in $profiles) {',
+  '  $idx = [int]$p.InterfaceIndex',
+  '  $ad = if ($adaptersByIdx.ContainsKey($idx)) { $adaptersByIdx[$idx] } else { $null }',
+  '  $aliasStr = [string]$p.InterfaceAlias',
+  '  $descStr = if ($ad) { [string]$ad.InterfaceDescription } else { "" }',
+  '  $isVirtual = ($aliasStr -match $virtualPattern) -or ($descStr -match $virtualPattern)',
+  '  if ($ad) {',
+  '    if ($ad.Virtual -eq $true -or $ad.HardwareInterface -eq $false) { $isVirtual = $true }',
+  '    if ($ad.Status -and [string]$ad.Status -ne "Up") { continue }',
+  '  }',
+  '  if (-not $isVirtual) { $physicalProfiles += $p }',
+  '}',
+  '$candidates = if ($physicalProfiles.Count -gt 0) { $physicalProfiles } else { $profiles }',
+  '$publicCand = $candidates | Where-Object { [string]$_.NetworkCategory -eq "Public" } | Select-Object -First 1',
+  'if ($publicCand) {',
+  '  $chosenProf = $publicCand',
+  '} else {',
+  '  $routedCand = $candidates | Where-Object { $defaultRouteIdxs.ContainsKey([int]$_.InterfaceIndex) } | Select-Object -First 1',
+  '  $chosenProf = if ($routedCand) { $routedCand } else { $candidates | Select-Object -First 1 }',
+  '}',
+  '$activeCat = if ($chosenProf) { [string]$chosenProf.NetworkCategory } else { "Unknown" }',
+  '$activeAlias = if ($chosenProf) { [string]$chosenProf.InterfaceAlias } else { $null }',
+].join('\n');
 
 const SNTP_POOL_HOSTS = [
   'time.cloudflare.com',
@@ -379,6 +431,22 @@ function profilesCoverPublic(profiles: string[]): boolean {
   });
 }
 
+function profilesCoverActiveProfile(
+  profiles: string[],
+  activeNetworkProfile: HostNetworkProfile
+): boolean {
+  // When active profile is Unknown or rule specifies no profile list, fail closed (assume it applies)
+  if (activeNetworkProfile === 'Unknown' || profiles.length === 0) return true;
+  const target =
+    activeNetworkProfile === 'DomainAuthenticated'
+      ? 'domain'
+      : activeNetworkProfile.toLowerCase();
+  return profiles.some((p) => {
+    const low = p.toLowerCase();
+    return low === 'any' || low === target || (target === 'domain' && low === 'domainauthenticated');
+  });
+}
+
 /**
  * Pure locale-safe parser for PowerShell `Get-NetFirewallRule` + PortFilter + ApplicationFilter +
  * `Get-NetConnectionProfile` JSON output.
@@ -441,8 +509,14 @@ export function parseFirewallAuditJson(
   });
 
   // Check enabled Block rules FIRST — an enabled Block rule overrides Allow rules in Windows Firewall!
+  // M25: Ignore UDP/ICMP-only rules and rules whose Profile does not apply to the active Windows profile
+  // (e.g. a Public-only or UDP-only block rule does not block Private-LAN TCP 3031).
   const blockingRule = relevantEnabledRules.find((r) => {
     if (normalizeFirewallAction(r.Action) !== 'block') return false;
+    const proto = String(r.Protocol ?? 'Any').trim().toLowerCase();
+    if (proto && proto !== 'tcp' && proto !== '6' && proto !== 'any') return false;
+    const ruleProfiles = parseFirewallProfiles(r.Profile);
+    if (!profilesCoverActiveProfile(ruleProfiles, activeNetworkProfile)) return false;
     const portMatch = ruleMatchesPort(r.LocalPort, expectedPort);
     const progMatch = ruleMatchesNodeProgram(r.Program);
     const nameMatch = String(r.DisplayName || '').trim().toLowerCase() === expectedLower;
@@ -575,6 +649,11 @@ export function escapeSafeCsvCell(raw: string | number | null | undefined): stri
   return neutralized;
 }
 
+function safeCsvFixed(value: unknown, digits: number): string {
+  const num = typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  return num.toFixed(digits);
+}
+
 export function buildTaxLedgerCsv(events: TaxLedgerEvent[]): string {
   const headers = [
     'Timestamp (UTC)',
@@ -591,20 +670,21 @@ export function buildTaxLedgerCsv(events: TaxLedgerEvent[]): string {
     'Accounting Notes',
   ];
 
+  // M14: Defensively coerce numeric/string fields so a malformed row never crashes CSV generation
   const rows = events.map((ev) =>
     [
-      ev.timestamp,
-      ev.eventType,
-      ev.poolLabel,
-      ev.mlAmount.toFixed(6),
-      ev.unit,
-      ev.usdPriceAtEvent.toFixed(4),
-      ev.usdValueAtEvent.toFixed(2),
-      ev.feeMl.toFixed(6),
-      ev.destinationAddress,
-      ev.blockHeight,
-      ev.txHash,
-      ev.notes,
+      typeof ev.timestamp === 'string' ? ev.timestamp : '',
+      typeof ev.eventType === 'string' ? ev.eventType : '',
+      typeof ev.poolLabel === 'string' ? ev.poolLabel : '',
+      safeCsvFixed(ev.mlAmount, 6),
+      typeof ev.unit === 'string' ? ev.unit : 'ML',
+      safeCsvFixed(ev.usdPriceAtEvent, 4),
+      safeCsvFixed(ev.usdValueAtEvent, 2),
+      safeCsvFixed(ev.feeMl, 6),
+      typeof ev.destinationAddress === 'string' ? ev.destinationAddress : '',
+      typeof ev.blockHeight === 'number' && Number.isFinite(ev.blockHeight) ? ev.blockHeight : 0,
+      typeof ev.txHash === 'string' ? ev.txHash : '',
+      typeof ev.notes === 'string' ? ev.notes : '',
     ]
       .map(escapeSafeCsvCell)
       .join(',')
@@ -638,31 +718,39 @@ function querySingleSntpHost(
     const timer = setTimeout(() => finish(null), timeoutMs);
     timer.unref?.();
 
-    try {
-      sock = dgram.createSocket('udp4');
-      const t1SendMs = Date.now();
-      const reqPacket = buildSntpRequestPacket(t1SendMs);
-      const expectedOriginate = Buffer.from(reqPacket.subarray(40, 48));
+    // M25: Resolve DNS BEFORE capturing t1SendMs so async DNS latency does not inject -D/2 clock skew
+    dns.lookup(host, { family: 4 }, (dnsErr, ipAddress) => {
+      if (settled) return;
+      if (dnsErr || !ipAddress) {
+        finish(null);
+        return;
+      }
+      try {
+        sock = dgram.createSocket('udp4');
+        const t1SendMs = Date.now();
+        const reqPacket = buildSntpRequestPacket(t1SendMs);
+        const expectedOriginate = Buffer.from(reqPacket.subarray(40, 48));
 
-      sock.once('error', () => finish(null));
-      sock.on('message', (msg) => {
-        const t4RecvMs = Date.now();
-        const parsed = parseSntpResponsePacket(msg, t1SendMs, t4RecvMs, expectedOriginate);
-        if (parsed) {
-          finish({
-            driftMs: parsed.driftMs,
-            roundTripDelayMs: parsed.roundTripDelayMs,
-            host,
-          });
-        }
-      });
+        sock.once('error', () => finish(null));
+        sock.on('message', (msg) => {
+          const t4RecvMs = Date.now();
+          const parsed = parseSntpResponsePacket(msg, t1SendMs, t4RecvMs, expectedOriginate);
+          if (parsed) {
+            finish({
+              driftMs: parsed.driftMs,
+              roundTripDelayMs: parsed.roundTripDelayMs,
+              host,
+            });
+          }
+        });
 
-      sock.send(reqPacket, 0, reqPacket.length, 123, host, (err) => {
-        if (err) finish(null);
-      });
-    } catch {
-      finish(null);
-    }
+        sock.send(reqPacket, 0, reqPacket.length, 123, ipAddress, (err) => {
+          if (err) finish(null);
+        });
+      } catch {
+        finish(null);
+      }
+    });
   });
 }
 
@@ -907,8 +995,12 @@ export class StakingSafeguardsManager {
     for (const ev of modeScopedLedger) {
       if (ev.eventType === 'reward_harvest') {
         harvestCount += 1;
-        totalTaxableRewardsMl += ev.mlAmount;
-        totalTaxableRewardsUsd += ev.usdValueAtEvent;
+        totalTaxableRewardsMl +=
+          typeof ev.mlAmount === 'number' && Number.isFinite(ev.mlAmount) ? ev.mlAmount : 0;
+        totalTaxableRewardsUsd +=
+          typeof ev.usdValueAtEvent === 'number' && Number.isFinite(ev.usdValueAtEvent)
+            ? ev.usdValueAtEvent
+            : 0;
       } else if (ev.eventType === 'reward_sweep') {
         sweepCount += 1;
       } else if (ev.eventType === 'pool_creation') {
@@ -996,8 +1088,7 @@ export class StakingSafeguardsManager {
       '    Program = if ($af) { [string]$af.Program } else { "" }',
       '  }',
       '}',
-      '$prof = Get-NetConnectionProfile -ErrorAction SilentlyContinue | Select-Object -First 1',
-      '$activeCat = if ($prof) { [string]$prof.NetworkCategory } else { "Unknown" }',
+      WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET,
       '[PSCustomObject]@{ rules = $matching; activeProfile = $activeCat } | ConvertTo-Json -Depth 4 -Compress',
     ].join('\n');
 
@@ -1061,6 +1152,25 @@ export class StakingSafeguardsManager {
               return;
             }
             const hasName = stdout.includes(FIREWALL_RULE_NAME);
+            const hasEnglishHeaders = /\b(Enabled|Action|Direction):/i.test(stdout);
+            // M25: Non-English Windows locales localize netsh field labels — fail closed to 'unverified'
+            // instead of falsely reporting 'needs_check'.
+            if (hasName && !hasEnglishHeaders) {
+              resolve({
+                firewallRuleStatus: 'unverified',
+                installerFirewallIncluded: false,
+                verificationMethod: 'unverified',
+                actionVerified: false,
+                programVerified: /node-daemon\.exe/i.test(stdout),
+                portVerified: /3031/.test(stdout),
+                profiles: [],
+                activeNetworkProfile: 'Unknown',
+                publicProfileWarning: false,
+                summary:
+                  'Windows Firewall rule found, but localized netsh output could not be parsed reliably (PowerShell NetSecurity required for locale-safe verification).',
+              });
+              return;
+            }
             const isEnabled = /Enabled:\s*Yes/i.test(stdout);
             const isBlock = /Action:\s*Block/i.test(stdout);
             const isAllow = /Action:\s*Allow/i.test(stdout);
@@ -1113,6 +1223,10 @@ export class StakingSafeguardsManager {
       }
     });
 
+    if (this.disposed) {
+      return netshResult;
+    }
+
     this.applyFirewallAuditResult(netshResult, nowIso);
     return netshResult;
   }
@@ -1146,6 +1260,7 @@ export class StakingSafeguardsManager {
     if (probeFn) {
       try {
         const res = await probeFn();
+        if (this.disposed) return { ...pf };
         if (res.ok && typeof res.peerCount === 'number' && Number.isFinite(res.peerCount)) {
           pf.activePeerCount = Math.max(0, Math.round(res.peerCount));
           pf.peerCountStale = false;
@@ -1267,9 +1382,7 @@ export class StakingSafeguardsManager {
       '    [PSCustomObject]@{ ProcessName = $pname; OwningProcess = $_.OwningProcess; LocalAddress = $_.LocalAddress; LocalPort = $_.LocalPort }',
       '  }',
       '})',
-      '$prof = Get-NetConnectionProfile -ErrorAction SilentlyContinue | Select-Object -First 1',
-      '$activeCat = if ($prof) { [string]$prof.NetworkCategory } else { "Unknown" }',
-      '$activeAlias = if ($prof) { [string]$prof.InterfaceAlias } else { $null }',
+      WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET,
       '[PSCustomObject]@{ sockets = $listenSockets; activeProfile = $activeCat; activeAdapter = $activeAlias } | ConvertTo-Json -Depth 4 -Compress',
     ].join('\n');
 
@@ -1300,6 +1413,18 @@ export class StakingSafeguardsManager {
         });
       }
     });
+
+    if (this.disposed) {
+      return this.state.hostExposure
+        ? { ...this.state.hostExposure }
+        : {
+            exposedRpcSockets: [],
+            activeNetworkProfile: 'Unknown',
+            activeNetworkAdapterName: null,
+            lastCheckedAt: nowIso,
+            probeError: 'Safeguards manager disposed.',
+          };
+    }
 
     if (!probe.ok) {
       const audit: HostExposureAudit = {
@@ -1386,7 +1511,10 @@ export class StakingSafeguardsManager {
           const remoteMs = Date.parse(dateHeader);
           if (Number.isFinite(remoteMs)) {
             const halfRtt = Math.round((t1 - t0) / 2);
-            const estimatedNow = remoteMs + halfRtt;
+            // M25: HTTP Date headers truncate sub-second precision to whole seconds
+            // (mean offset +500 ms). Compensate midpoint so synced clocks do not suffer
+            // a systematic +500 ms bias triggering false amber drift warnings.
+            const estimatedNow = remoteMs + 500 + halfRtt;
             // Honest unshrunk HTTP Date delta (no artificial 0.15x shrinkage)
             const driftMs = Math.round(t1 - estimatedNow);
             const sourceLabel = url.includes('mintlayer.org')
@@ -1540,6 +1668,10 @@ export class StakingSafeguardsManager {
     let requiresElevation = false;
     let windowsResyncError: string | null = null;
 
+    if (this.disposed) {
+      return { ok: false, message: 'Safeguards manager disposed.', requiresElevation: false, remediationCommand: null };
+    }
+
     if (process.platform === 'win32') {
       const w32tmExe = resolveSystem32Binary('w32tm.exe');
       const resyncRes = await new Promise<{
@@ -1578,9 +1710,14 @@ export class StakingSafeguardsManager {
         }
       });
 
+      if (this.disposed) {
+        return { ok: false, message: 'Safeguards manager disposed.', requiresElevation: false, remediationCommand: null };
+      }
+
       if (!resyncRes.ok) {
         windowsResyncFailed = true;
-        requiresElevation = resyncRes.accessDenied || true;
+        // M25: Report elevation requirement honestly from actual access-denied detection (do not force `|| true`).
+        requiresElevation = resyncRes.accessDenied;
         windowsResyncError = resyncRes.errorText;
       }
     }
@@ -1589,6 +1726,9 @@ export class StakingSafeguardsManager {
       this.measureNetworkClockDrift(),
       queryW32TimeServiceStatusAsync(),
     ]);
+    if (this.disposed) {
+      return { ok: false, message: 'Safeguards manager disposed.', requiresElevation, remediationCommand: null };
+    }
     cd.w32TimeServiceStatus = w32TimeStatus;
 
     const nowIso = new Date().toISOString();
@@ -1623,7 +1763,9 @@ export class StakingSafeguardsManager {
     const signedMs = `${cd.driftMs >= 0 ? '+' : ''}${cd.driftMs} ms`;
     let msg: string;
     if (windowsResyncFailed) {
-      msg = `Windows Time resync failed (Administrator elevation required under standard user session): ${windowsResyncError || 'Access Denied'}. Run elevated PowerShell: ${WINDOWS_TIME_RESYNC_REMEDIATION}${probe ? ` (current measured drift: ${signedMs})` : ' (clock drift currently unverified offline)'}.`;
+      msg = requiresElevation
+        ? `Windows Time resync failed (Administrator elevation required under standard user session): ${windowsResyncError || 'Access Denied'}. Run elevated PowerShell: ${WINDOWS_TIME_RESYNC_REMEDIATION}${probe ? ` (current measured drift: ${signedMs})` : ' (clock drift currently unverified offline)'}.`
+        : `Windows Time resync failed: ${windowsResyncError || 'w32tm /resync /force error'}. Verify Windows Time (W32Time) service and network NTP reachability, or run elevated PowerShell: ${WINDOWS_TIME_RESYNC_REMEDIATION}${probe ? ` (current measured drift: ${signedMs})` : ' (clock drift currently unverified offline)'}.`;
     } else if (!probe) {
       msg =
         process.platform === 'win32'
@@ -1643,7 +1785,9 @@ export class StakingSafeguardsManager {
       ok
         ? `System Clock Drift Guard synced & re-measured (${signedMs})`
         : windowsResyncFailed
-          ? 'Windows Time sync requires Administrator elevation'
+          ? requiresElevation
+            ? 'Windows Time sync requires Administrator elevation'
+            : 'Windows Time sync failed'
           : !probe
             ? 'Clock sync could not be verified offline'
             : `Clock drift still exceeds PoS limit (${signedMs})`,

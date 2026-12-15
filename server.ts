@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import crypto from 'crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'fs';
 import http from 'http';
 import net from 'net';
 import path from 'path';
@@ -99,12 +100,29 @@ function createRouteRateLimiter(opts: {
   label: string;
 }): (req: Request, res: Response, next: NextFunction) => void {
   const buckets = new Map<string, { count: number; resetAtMs: number }>();
+  const MAX_BUCKETS = 256;
   return (req: Request, res: Response, next: NextFunction): void => {
-    const key = `${req.socket.remoteAddress || 'local'}:${opts.label}:${req.path}`;
+    // H19: Normalize route path to lowercase and collapse parameterized pool IDs so Express 4's
+    // case-insensitive router and per-ID paths cannot bypass rate limits or exhaust memory.
+    const rawRoutePath =
+      req.route && typeof req.route.path === 'string'
+        ? `${req.baseUrl || ''}${req.route.path}`
+        : `${req.baseUrl || ''}${req.path || '/'}`;
+    const normalizedPath = rawRoutePath
+      .toLowerCase()
+      .replace(/\/+$/, '')
+      .replace(/\/api\/pools\/[^/]+\/(action|policy)$/, '/api/pools/:poolid/$1');
+    const key = `${req.socket.remoteAddress || 'local'}:${opts.label}:${normalizedPath || '/'}`;
     const now = Date.now();
-    if (buckets.size > 256) {
+    if (buckets.size >= MAX_BUCKETS) {
       for (const [k, b] of buckets) {
         if (now >= b.resetAtMs) buckets.delete(k);
+      }
+      // Hard LRU/FIFO eviction even if all buckets are still unexpired
+      while (buckets.size >= MAX_BUCKETS) {
+        const oldestKey = buckets.keys().next().value;
+        if (oldestKey === undefined) break;
+        buckets.delete(oldestKey);
       }
     }
     const bucket = buckets.get(key);
@@ -348,6 +366,9 @@ async function startServer() {
       });
       return;
     }
+    // M24: Perform synchronous live disk probe before checking emergency brake so a full SSD
+    // cannot slip past an 8-second post-boot hysteresis window.
+    engine.pcResourceGuard.refreshDiskProbeSyncIfPending();
     if (engine.pcResourceGuard.getState().lowDiskBrake.emergencyBrakeActive) {
       res.status(409).json({
         error:
@@ -371,6 +392,58 @@ async function startServer() {
   app.post('/api/daemons/stop', (_req, res) => {
     void engine.daemonManager
       .stop({ clearDesiredRunning: true, reason: 'Operator clicked Stop Node' })
+      .catch(() => undefined);
+    res.json(engine.getState());
+  });
+
+  app.post('/api/daemons/restart', (_req, res) => {
+    const dmState = engine.daemonManager.getState();
+    if (
+      dmState.status === 'downloading' ||
+      dmState.status === 'verifying' ||
+      dmState.status === 'extracting' ||
+      dmState.status === 'stopping'
+    ) {
+      res.status(409).json({
+        error: 'Wait for the current Mintlayer Core install or shutdown operation to finish first.',
+        state: engine.getState(),
+      });
+      return;
+    }
+    if (!dmState.installed) {
+      res.status(409).json({
+        error: 'Mintlayer Core is not installed yet.',
+        state: engine.getState(),
+      });
+      return;
+    }
+    if (dmState.externalWatchdogDetected) {
+      res.status(409).json({
+        error:
+          'External PowerShell watchdog is active. Stop the external watchdog before restarting daemons in-app.',
+        state: engine.getState(),
+      });
+      return;
+    }
+    engine.pcResourceGuard.refreshDiskProbeSyncIfPending();
+    if (engine.pcResourceGuard.getState().lowDiskBrake.emergencyBrakeActive) {
+      res.status(409).json({
+        error:
+          'Cannot restart Mintlayer Node: less than 5 GB SSD free space (Low-Disk Emergency Brake active).',
+        state: engine.getState(),
+      });
+      return;
+    }
+    if (engine.startupController.getAuthMode() === 'user_pass') {
+      res.status(409).json({
+        error:
+          'In-app managed daemons require cookie_file RPC auth. Switch Wallet RPC Auth to cookie_file in Advanced settings.',
+        state: engine.getState(),
+      });
+      return;
+    }
+    void engine.daemonManager
+      .restart({ reason: 'Operator clicked Restart Node Safely' })
       .catch(() => undefined);
     res.json(engine.getState());
   });
@@ -646,7 +719,25 @@ async function startServer() {
 
   // 4b. Reward Strategy Mode Switcher (Sweep to Main Wallet vs Hold & Accumulate Auto-Grow)
   app.post('/api/reward-strategy', (req, res) => {
-    const body = req.body || {};
+    const body = req.body;
+    // M13: Strictly reject non-objects / arrays and enforce finite upper bounds on all numeric thresholds
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ error: 'Reward strategy payload must be a JSON object.' });
+      return;
+    }
+    const parseStrictNumeric = (raw: unknown): number | null => {
+      if (
+        raw === null ||
+        raw === '' ||
+        typeof raw === 'boolean' ||
+        Array.isArray(raw) ||
+        typeof raw === 'object'
+      ) {
+        return null;
+      }
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : null;
+    };
     const partial: {
       mode?: 'sweep_to_wallet' | 'hold_and_accumulate';
       maxPoolCap?: number;
@@ -674,8 +765,8 @@ async function startServer() {
     }
 
     if (body.maxPoolCap !== undefined) {
-      const cap = Number(body.maxPoolCap);
-      if (!Number.isFinite(cap) || cap < 1 || cap > MAX_GLOBAL_FLEET_POOLS) {
+      const cap = parseStrictNumeric(body.maxPoolCap);
+      if (cap === null || cap < 1 || cap > MAX_GLOBAL_FLEET_POOLS) {
         res
           .status(400)
           .json({ error: `maxPoolCap must be a number between 1 and ${MAX_GLOBAL_FLEET_POOLS}.` });
@@ -685,9 +776,9 @@ async function startServer() {
     }
 
     if (body.sweepThresholdMl !== undefined) {
-      const thr = Number(body.sweepThresholdMl);
-      if (!Number.isFinite(thr) || thr < 0.5) {
-        res.status(400).json({ error: 'sweepThresholdMl must be a finite number >= 0.5 ML.' });
+      const thr = parseStrictNumeric(body.sweepThresholdMl);
+      if (thr === null || thr < 0.5 || thr > 10_000_000) {
+        res.status(400).json({ error: 'sweepThresholdMl must be between 0.5 and 10,000,000 ML.' });
         return;
       }
       partial.sweepThresholdMl = thr;
@@ -708,18 +799,18 @@ async function startServer() {
     }
 
     if (body.harvestThresholdMl !== undefined) {
-      const hthr = Number(body.harvestThresholdMl);
-      if (!Number.isFinite(hthr) || hthr < 1) {
-        res.status(400).json({ error: 'harvestThresholdMl must be at least 1 ML.' });
+      const hthr = parseStrictNumeric(body.harvestThresholdMl);
+      if (hthr === null || hthr < 1 || hthr > 10_000_000) {
+        res.status(400).json({ error: 'harvestThresholdMl must be between 1 and 10,000,000 ML.' });
         return;
       }
       partial.harvestThresholdMl = hthr;
     }
 
     if (body.harvestThresholdUsd !== undefined) {
-      const husd = Number(body.harvestThresholdUsd);
-      if (!Number.isFinite(husd) || husd <= 0) {
-        res.status(400).json({ error: 'harvestThresholdUsd must be greater than $0.' });
+      const husd = parseStrictNumeric(body.harvestThresholdUsd);
+      if (husd === null || husd <= 0 || husd > 10_000_000) {
+        res.status(400).json({ error: 'harvestThresholdUsd must be between $0.01 and $10,000,000.' });
         return;
       }
       partial.harvestThresholdUsd = husd;
@@ -740,10 +831,11 @@ async function startServer() {
     }
 
     if (body.customLaunchThresholdMl !== undefined) {
-      const lthr = Number(body.customLaunchThresholdMl);
-      if (!Number.isFinite(lthr) || lthr < 40_000) {
+      const lthr = parseStrictNumeric(body.customLaunchThresholdMl);
+      if (lthr === null || lthr < 40_000 || lthr > 100_000_000) {
         res.status(400).json({
-          error: 'customLaunchThresholdMl must be at least Mintlayer’s 40,000 ML protocol pledge floor.',
+          error:
+            'customLaunchThresholdMl must be between 40,000 ML (Mintlayer pledge floor) and 100,000,000 ML.',
         });
         return;
       }
@@ -751,18 +843,18 @@ async function startServer() {
     }
 
     if (body.customLaunchThresholdUsd !== undefined) {
-      const lusd = Number(body.customLaunchThresholdUsd);
-      if (!Number.isFinite(lusd) || lusd <= 0) {
-        res.status(400).json({ error: 'customLaunchThresholdUsd must be greater than $0.' });
+      const lusd = parseStrictNumeric(body.customLaunchThresholdUsd);
+      if (lusd === null || lusd <= 0 || lusd > 100_000_000) {
+        res.status(400).json({ error: 'customLaunchThresholdUsd must be between $0.01 and $100,000,000.' });
         return;
       }
       partial.customLaunchThresholdUsd = lusd;
     }
 
     if (body.launchSelfDelegationMl !== undefined) {
-      const selfMl = Number(body.launchSelfDelegationMl);
-      if (!Number.isFinite(selfMl) || selfMl < 0) {
-        res.status(400).json({ error: 'launchSelfDelegationMl must be 0 ML or higher.' });
+      const selfMl = parseStrictNumeric(body.launchSelfDelegationMl);
+      if (selfMl === null || selfMl < 0 || selfMl > 100_000_000) {
+        res.status(400).json({ error: 'launchSelfDelegationMl must be between 0 and 100,000,000 ML.' });
         return;
       }
       partial.launchSelfDelegationMl = selfMl;
@@ -783,8 +875,8 @@ async function startServer() {
     }
 
     if (body.baseMlUsdPrice !== undefined) {
-      const p = Number(body.baseMlUsdPrice);
-      if (!Number.isFinite(p) || p < 0.0001 || p > 100_000) {
+      const p = parseStrictNumeric(body.baseMlUsdPrice);
+      if (p === null || p < 0.0001 || p > 100_000) {
         res.status(400).json({ error: 'baseMlUsdPrice must be a valid positive USD price.' });
         return;
       }
@@ -1152,15 +1244,19 @@ async function startServer() {
         return;
       }
 
-      const resolvedCallbackUrl = result.callbackUrl || callbackUrl;
-      const deepLinkUri = buildColdDecommissionDeepLink({
-        scheme: 'mintlayeraio',
-        poolId: result.poolId || cleanPoolId,
-        outputAddress: result.outputAddress || '',
-        unsignedHex: result.unsignedHex || '',
-        callbackUrl: resolvedCallbackUrl,
-        broadcastNonce: result.broadcastNonce,
-      });
+      // H15: NEVER fall back to an untrusted/rejected caller `callbackUrl` when engine rejected it,
+      // and reuse the single QR + deep link + pending store write already produced by requestColdDecommissionHex.
+      const resolvedCallbackUrl = result.callbackUrl;
+      const deepLinkUri =
+        result.deepLinkUri ||
+        buildColdDecommissionDeepLink({
+          scheme: 'mintlayeraio',
+          poolId: result.poolId || cleanPoolId,
+          outputAddress: result.outputAddress || '',
+          unsignedHex: result.unsignedHex || '',
+          callbackUrl: resolvedCallbackUrl,
+          broadcastNonce: result.broadcastNonce,
+        });
       const legacyDeepLinkUri = buildColdDecommissionDeepLink({
         scheme: 'mlsurveillance',
         poolId: result.poolId || cleanPoolId,
@@ -1169,10 +1265,10 @@ async function startServer() {
         callbackUrl: resolvedCallbackUrl,
         broadcastNonce: result.broadcastNonce,
       });
-      const deepLinkQrDataUrl = await renderQrDataUrlSafe(deepLinkUri);
-      if (result.poolId && resolvedCallbackUrl) {
-        await engine.setPendingColdDecommissionCallback(result.poolId, resolvedCallbackUrl);
-      }
+      const deepLinkQrDataUrl =
+        result.deepLinkQrDataUrl !== undefined
+          ? result.deepLinkQrDataUrl
+          : await renderQrDataUrlSafe(deepLinkUri);
       res.json({
         ...result,
         callbackUrl: resolvedCallbackUrl,
@@ -1408,17 +1504,43 @@ async function startServer() {
         });
         return;
       }
+      // H26: Strictly reject out-of-range batteryPercent (<0 or >100) or negative runtime
+      if (body.batteryPercent !== undefined && body.batteryPercent !== null) {
+        if (
+          typeof body.batteryPercent !== 'number' ||
+          !Number.isFinite(body.batteryPercent) ||
+          body.batteryPercent < 0 ||
+          body.batteryPercent > 100
+        ) {
+          res.status(400).json({
+            ok: false,
+            error: 'batteryPercent must be null or a finite number between 0 and 100.',
+          });
+          return;
+        }
+      }
+      if (body.estimatedRuntimeMinutes !== undefined && body.estimatedRuntimeMinutes !== null) {
+        if (
+          typeof body.estimatedRuntimeMinutes !== 'number' ||
+          !Number.isFinite(body.estimatedRuntimeMinutes) ||
+          body.estimatedRuntimeMinutes < 0 ||
+          body.estimatedRuntimeMinutes > 10_080
+        ) {
+          res.status(400).json({
+            ok: false,
+            error: 'estimatedRuntimeMinutes must be null or a finite number between 0 and 10080.',
+          });
+          return;
+        }
+      }
       const payload: DesktopPowerEventPayload = {
         event: body.event as DesktopPowerEventType,
         ...(typeof body.timestampIso === 'string' ? { timestampIso: body.timestampIso } : {}),
         ...(typeof body.onBattery === 'boolean' ? { onBattery: body.onBattery } : {}),
-        ...(body.batteryPercent === null ||
-        (typeof body.batteryPercent === 'number' && Number.isFinite(body.batteryPercent))
+        ...(body.batteryPercent === null || typeof body.batteryPercent === 'number'
           ? { batteryPercent: body.batteryPercent }
           : {}),
-        ...(body.estimatedRuntimeMinutes === null ||
-        (typeof body.estimatedRuntimeMinutes === 'number' &&
-          Number.isFinite(body.estimatedRuntimeMinutes))
+        ...(body.estimatedRuntimeMinutes === null || typeof body.estimatedRuntimeMinutes === 'number'
           ? { estimatedRuntimeMinutes: body.estimatedRuntimeMinutes }
           : {}),
       };
@@ -1437,8 +1559,9 @@ async function startServer() {
       powerBlockerActive?: boolean | null;
       openAtLogin?: boolean | null;
       trayActive?: boolean | null;
+      webRtcHardened?: boolean | null;
     } = {};
-    for (const key of ['powerBlockerActive', 'openAtLogin', 'trayActive'] as const) {
+    for (const key of ['powerBlockerActive', 'openAtLogin', 'trayActive', 'webRtcHardened'] as const) {
       if (body[key] !== undefined) {
         if (typeof body[key] !== 'boolean' && body[key] !== null) {
           res.status(400).json({ ok: false, error: `${key} must be a boolean or null.` });
@@ -1602,6 +1725,9 @@ async function startServer() {
 
   let server: http.Server | null = null;
   let shutdownInitiated = false;
+  let activeGracefulShutdownInFlight = false;
+  let activeGracefulShutdownPromise: Promise<import('./src/shared/types.ts').SafeShutdownResult> | null = null;
+  let ibdFlushProtectedActive = false;
 
   const finalizeServerShutdown = () => {
     if (shutdownInitiated) return;
@@ -1618,7 +1744,7 @@ async function startServer() {
     }
     if (server) {
       const srv = server;
-      const forceExitTimer = setTimeout(() => process.exit(0), 5_000);
+      const forceExitTimer = setTimeout(() => process.exit(0), 2_500);
       forceExitTimer.unref?.();
       try {
         srv.closeAllConnections?.();
@@ -1634,7 +1760,7 @@ async function startServer() {
     }
   };
 
-  // 11. Windows 11 Electron Desktop Honest Safe Shutdown Hook (C2, M16)
+  // 11. Windows 11 Electron Desktop Honest Safe Shutdown Hook (C2, M16, H7)
   app.post(
     '/api/desktop/graceful-shutdown',
     asyncHandler(async (req, res) => {
@@ -1652,21 +1778,41 @@ async function startServer() {
       }
       const mode: ShutdownMode =
         rawMode === 'stop_staking_and_daemons' ? 'stop_staking_and_daemons' : 'hud_only';
-      const shutdownResult = await engine.executeGracefulShutdown(mode);
-      if (shutdownResult.ibdFlushStillInProgress) {
-        // Keep embedded server & Mobile Companion alive so Electron can abort quit and monitor LMDB flush
-        res.json(shutdownResult);
+
+      // H7: Coalesce concurrent graceful-shutdown requests & guard against SIGINT/SIGTERM mid-IBD flush
+      if (activeGracefulShutdownInFlight && activeGracefulShutdownPromise) {
+        const sharedResult = await activeGracefulShutdownPromise;
+        res.json(sharedResult);
         return;
       }
+
+      activeGracefulShutdownInFlight = true;
+      ibdFlushProtectedActive = false;
+      const runPromise = engine.executeGracefulShutdown(mode);
+      activeGracefulShutdownPromise = runPromise;
       try {
-        companionService.dispose();
-      } catch {
-        // Non-fatal
+        const shutdownResult = await runPromise;
+        if (shutdownResult.ibdFlushStillInProgress) {
+          ibdFlushProtectedActive = true;
+          // Keep embedded server & Mobile Companion alive so Electron can abort quit and monitor LMDB flush
+          res.json(shutdownResult);
+          return;
+        }
+        try {
+          companionService.dispose();
+        } catch {
+          // Non-fatal
+        }
+        res.once('finish', () => {
+          setTimeout(() => finalizeServerShutdown(), 150).unref?.();
+        });
+        res.json(shutdownResult);
+      } finally {
+        activeGracefulShutdownInFlight = false;
+        if (activeGracefulShutdownPromise === runPromise) {
+          activeGracefulShutdownPromise = null;
+        }
       }
-      res.once('finish', () => {
-        setTimeout(() => finalizeServerShutdown(), 150).unref?.();
-      });
-      res.json(shutdownResult);
     })
   );
 
@@ -1677,9 +1823,14 @@ async function startServer() {
 
   // Mount Vite dev middleware or serve static build (used by Electron packaged desktop app)
   if (process.env.NODE_ENV === 'production') {
+    // L2: Compiled standalone server lives in dist-server/server.cjs while Vite builds to ../dist
+    const candidateLocalDist = path.resolve(__dirname, 'dist');
+    const candidateParentDist = path.resolve(__dirname, '..', 'dist');
     const distPath = process.env.ML_DESKTOP_DIST_DIR
       ? path.resolve(process.env.ML_DESKTOP_DIST_DIR)
-      : path.resolve(__dirname, 'dist');
+      : fs.existsSync(path.join(candidateLocalDist, 'index.html'))
+        ? candidateLocalDist
+        : candidateParentDist;
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
@@ -1719,14 +1870,36 @@ async function startServer() {
 
   const handleSignalShutdown = () => {
     if (shutdownInitiated) return;
+    if (activeGracefulShutdownInFlight && activeGracefulShutdownPromise) {
+      // H7: Wait for in-flight HTTP graceful shutdown (including up to 180s IBD LMDB flush)
+      // instead of abruptly running hud_only + process.exit(0) mid-flush.
+      void activeGracefulShutdownPromise.finally(() => {
+        const ibdStillActive = Boolean(engine.getState().daemonManager?.ibdShutdownInProgress);
+        if (!shutdownInitiated && !ibdFlushProtectedActive && !ibdStillActive) {
+          finalizeServerShutdown();
+        }
+      });
+      return;
+    }
+    // H7: Refuse abrupt signal exit while node-daemon is still actively flushing LMDB during IBD
+    if (engine.getState().daemonManager?.ibdShutdownInProgress) {
+      console.warn(
+        '[ML-PoolOps] Ignoring SIGINT/SIGTERM while node-daemon.exe is actively flushing LMDB during IBD.'
+      );
+      return;
+    }
+    shutdownInitiated = true;
     void engine
       .executeGracefulShutdown('hud_only')
       .catch(() => undefined)
-      .finally(() => finalizeServerShutdown());
+      .finally(() => {
+        shutdownInitiated = false;
+        finalizeServerShutdown();
+      });
   };
 
-  process.once('SIGINT', handleSignalShutdown);
-  process.once('SIGTERM', handleSignalShutdown);
+  process.on('SIGINT', handleSignalShutdown);
+  process.on('SIGTERM', handleSignalShutdown);
 }
 
 startServer().catch((err) => {

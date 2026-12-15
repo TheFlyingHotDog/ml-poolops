@@ -17,24 +17,39 @@ import type { OrchestratorState } from '../shared/types';
 
 interface MobileCompanionProps {
   state: OrchestratorState;
+  onStateChange?: (next: OrchestratorState) => void;
 }
 
-export function MobileCompanion({ state }: MobileCompanionProps) {
+export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) {
   const [companionBaseUrl, setCompanionBaseUrl] = useState('');
   const [pairing, setPairing] = useState<CompanionPairingInfo | null>(null);
   const [fallbackQrUrl, setFallbackQrUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [allowPhoneLinkClipboardSync, setAllowPhoneLinkClipboardSync] = useState(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-  const loadPairing = async (baseOverride?: string) => {
+  const isCleartextHttpUrl = (raw: string): boolean => /^http:\/\//i.test(raw.trim());
+
+  const loadPairing = async (baseOverride?: string, refreshNetworkProfile = false) => {
     setBusy(true);
     try {
-      const targetUrl = (baseOverride ?? companionBaseUrl).trim();
-      const info = await api.getCompanionPairing(targetUrl || undefined);
+      const rawTarget = (baseOverride ?? companionBaseUrl).trim();
+      const targetUrl =
+        baseOverride === undefined && isCleartextHttpUrl(rawTarget) ? '' : rawTarget;
+      const [info, auditRes] = await Promise.all([
+        api.getCompanionPairing(targetUrl || undefined),
+        refreshNetworkProfile ? api.runHostExposureAudit().catch(() => null) : Promise.resolve(null),
+      ]);
       setPairing(info);
-      if (!targetUrl && info.defaultBaseUrl) {
+      if (auditRes?.state && onStateChange) {
+        onStateChange(auditRes.state);
+      }
+      if (
+        info.defaultBaseUrl &&
+        (!targetUrl || (isCleartextHttpUrl(companionBaseUrl) && /^https:\/\//i.test(info.defaultBaseUrl)))
+      ) {
         setCompanionBaseUrl(info.defaultBaseUrl);
       }
     } catch (err) {
@@ -53,6 +68,7 @@ export function MobileCompanion({ state }: MobileCompanionProps) {
   }, []);
 
   useEffect(() => {
+    setNowMs(Date.now());
     if (!pairing?.pairCodeExpiresAtMs) return;
     const t = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(t);
@@ -81,12 +97,17 @@ export function MobileCompanion({ state }: MobileCompanionProps) {
     };
   }, [pairing?.pairingQrDataUrl, pairing?.pairingUri]);
 
-  const copyText = async (key: string, value: string, sensitive = false) => {
+  const copyText = async (
+    key: string,
+    value: string,
+    sensitive = false,
+    allowCloudSync = false
+  ) => {
     const trimmed = value.trim();
     if (!trimmed) return;
     const res = await writeClipboardTextSafe(
       trimmed,
-      sensitive ? { sensitive: true, ttlMs: 30_000 } : undefined
+      sensitive ? { sensitive: true, ttlMs: 30_000, allowCloudSync } : undefined
     );
     if (!res.ok) {
       setMsg({
@@ -100,21 +121,41 @@ export function MobileCompanion({ state }: MobileCompanionProps) {
   };
 
   const handleToggleListener = async () => {
-    const nextVal = !(pairing?.allowMobileLanAccess ?? false);
+    const nextVal = !(pairing?.listenerRunning ?? false);
     setBusy(true);
     setMsg(null);
     try {
-      const info = await api.setCompanionNetworkAccess(nextVal, companionBaseUrl.trim() || undefined);
+      const sanitizedOverride =
+        nextVal && isCleartextHttpUrl(companionBaseUrl)
+          ? undefined
+          : companionBaseUrl.trim() || undefined;
+      const [info, auditRes] = await Promise.all([
+        api.setCompanionNetworkAccess(nextVal, sanitizedOverride),
+        nextVal ? api.runHostExposureAudit().catch(() => null) : Promise.resolve(null),
+      ]);
       setPairing(info);
+      if (auditRes?.state && onStateChange) {
+        onStateChange(auditRes.state);
+      }
       if (info.defaultBaseUrl) {
         setCompanionBaseUrl(info.defaultBaseUrl);
       }
-      setMsg({
-        type: 'ok',
-        text: nextVal
-          ? `Mobile Companion is live on port ${info.listenPort}. Scan the QR code or enter the 6-digit code in Mintlayer AIO.`
-          : 'Mobile Companion listener stopped. Desktop HUD & wallet controls remain strictly on 127.0.0.1.',
-      });
+      // M21a: Only report green "live" banner when the dedicated HTTPS listener actually bound
+      if (nextVal && !info.listenerRunning) {
+        setMsg({
+          type: 'err',
+          text:
+            info.listenerError ||
+            'Mobile Companion HTTPS listener could not start. Check your Windows network profile (must be Private) or port availability.',
+        });
+      } else {
+        setMsg({
+          type: 'ok',
+          text: nextVal
+            ? `Mobile Companion is live on HTTPS port ${info.listenPort}. Scan the QR code or enter the 6-digit code in Mintlayer AIO.`
+            : 'Mobile Companion listener stopped. Desktop HUD & wallet controls remain strictly on 127.0.0.1.',
+        });
+      }
     } catch (err) {
       setMsg({
         type: 'err',
@@ -129,8 +170,14 @@ export function MobileCompanion({ state }: MobileCompanionProps) {
     setBusy(true);
     setMsg(null);
     try {
-      const info = await api.generateCompanionPairCode(companionBaseUrl.trim() || undefined);
+      const override = isCleartextHttpUrl(companionBaseUrl)
+        ? undefined
+        : companionBaseUrl.trim() || undefined;
+      const info = await api.generateCompanionPairCode(override);
       setPairing(info);
+      if (info.defaultBaseUrl && isCleartextHttpUrl(companionBaseUrl)) {
+        setCompanionBaseUrl(info.defaultBaseUrl);
+      }
     } catch (err) {
       setMsg({
         type: 'err',
@@ -181,6 +228,26 @@ export function MobileCompanion({ state }: MobileCompanionProps) {
     }
   };
 
+  const handleRegenerateTlsCert = async () => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const info = await api.regenerateCompanionTls(companionBaseUrl.trim() || undefined);
+      setPairing(info);
+      setMsg({
+        type: 'ok',
+        text: 'Refreshed Companion TLS certificate with current LAN IP SANs. Re-scan the QR code in Mintlayer AIO to update the certificate pin.',
+      });
+    } catch (err) {
+      setMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'TLS certificate refresh failed.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const remainingSec = pairing?.pairCodeExpiresAtMs
     ? Math.max(0, Math.ceil((pairing.pairCodeExpiresAtMs - nowMs) / 1000))
     : 0;
@@ -188,8 +255,17 @@ export function MobileCompanion({ state }: MobileCompanionProps) {
     pairing?.pairCode && remainingSec > 0
       ? `${pairing.pairCode.slice(0, 3)} ${pairing.pairCode.slice(3)}`
       : null;
-  const qrImageSrc = pairing?.pairingQrDataUrl || fallbackQrUrl;
+  const hasLiveHttpsQr =
+    Boolean(pairing?.listenerRunning) &&
+    remainingSec > 0 &&
+    Boolean(pairing?.pairingUri) &&
+    !isCleartextHttpUrl(pairing?.defaultBaseUrl || '');
+  const qrImageSrc = hasLiveHttpsQr ? pairing?.pairingQrDataUrl || fallbackQrUrl : null;
   const pairedCount = pairing?.pairedDeviceCount ?? 0;
+  const hostNetworkProfile =
+    state.hostExposureAudit?.activeNetworkProfile ??
+    state.safeguards.hostExposure?.activeNetworkProfile ??
+    'Unknown';
 
   return (
     <div className="space-y-6">
@@ -228,23 +304,27 @@ export function MobileCompanion({ state }: MobileCompanionProps) {
             disabled={busy}
             onClick={() => void handleToggleListener()}
             className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold text-white transition-colors disabled:opacity-45 ${
-              pairing?.allowMobileLanAccess
+              pairing?.listenerRunning
                 ? 'bg-emerald-600 hover:bg-emerald-500'
-                : 'bg-sky-600 hover:bg-sky-500'
+                : pairing?.allowMobileLanAccess
+                  ? 'bg-amber-600 hover:bg-amber-500'
+                  : 'bg-sky-600 hover:bg-sky-500'
             }`}
           >
             <Smartphone className="h-4 w-4" />
             <span>
-              {pairing?.allowMobileLanAccess
+              {pairing?.listenerRunning
                 ? 'Mobile Companion: ON'
-                : 'Enable Mobile Companion'}
+                : pairing?.allowMobileLanAccess
+                  ? 'Retry Mobile Companion'
+                  : 'Enable Mobile Companion'}
             </span>
           </button>
 
           <button
             type="button"
             disabled={busy}
-            onClick={() => void loadPairing()}
+            onClick={() => void loadPairing(undefined, true)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#111827] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-45"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
@@ -262,6 +342,21 @@ export function MobileCompanion({ state }: MobileCompanionProps) {
           }`}
         >
           {msg.text}
+        </div>
+      )}
+
+      {hostNetworkProfile === 'Public' && (
+        <div
+          role="status"
+          className="flex items-start gap-2.5 rounded-xl border border-amber-500/45 bg-amber-950/35 px-4 py-3 text-xs text-amber-100"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+          <div>
+            <div className="font-semibold text-white">Windows Network Profile is Set to Public</div>
+            <div className="mt-0.5 text-amber-200/90">
+              Auto-start of LAN Companion access is blocked on Public Wi-Fi networks to prevent untrusted LAN exposure. Switch your home network to <strong>Private</strong> in Windows Settings for local phone pairing.
+            </div>
+          </div>
         </div>
       )}
 
@@ -352,7 +447,15 @@ export function MobileCompanion({ state }: MobileCompanionProps) {
             <div className="flex h-52 w-52 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-700 p-4 text-center text-xs text-slate-400">
               <QrCode className="h-8 w-8 text-slate-500" />
               <span>
-                Click <strong>New 6-Digit Code</strong> or enable Mobile Companion to generate a pairing QR code.
+                {!pairing?.listenerRunning ? (
+                  <>
+                    Enable <strong>Mobile Companion</strong> above to generate an HTTPS pairing QR code.
+                  </>
+                ) : (
+                  <>
+                    Pairing QR expired. Click <strong>New 6-Digit Code</strong> to generate a fresh 3-minute HTTPS QR code.
+                  </>
+                )}
               </span>
             </div>
           )}
@@ -457,10 +560,12 @@ export function MobileCompanion({ state }: MobileCompanionProps) {
               >
                 Update QR
               </button>
-              {pairing?.pairingUri && (
+              {hasLiveHttpsQr && pairing?.pairingUri && (
                 <button
                   type="button"
-                  onClick={() => void copyText('pair-uri', pairing.pairingUri || '', true)}
+                  onClick={() =>
+                    void copyText('pair-uri', pairing.pairingUri || '', true, allowPhoneLinkClipboardSync)
+                  }
                   className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-2 text-xs font-semibold text-white hover:bg-sky-500"
                 >
                   {copiedKey === 'pair-uri' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
@@ -469,19 +574,44 @@ export function MobileCompanion({ state }: MobileCompanionProps) {
               )}
             </div>
 
+            {hasLiveHttpsQr && pairing?.pairingUri && (
+              <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={allowPhoneLinkClipboardSync}
+                  onChange={(e) => setAllowPhoneLinkClipboardSync(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 accent-amber-500"
+                />
+                <span>
+                  Allow <strong>Windows Phone Link</strong> cross-device clipboard sync when copying Pairing URI{' '}
+                  <span className="text-slate-400">(still auto-clears in 30s)</span>
+                </span>
+              </label>
+            )}
+
             {pairing?.certFingerprintSha256 && (
               <div className="rounded-lg border border-sky-500/30 bg-sky-950/20 px-3 py-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[11px] font-semibold uppercase tracking-wide text-sky-300">
                     TLS Certificate SHA-256 Pin
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => void copyText('cert-fp', pairing.certFingerprintSha256 || '', false)}
-                    className="rounded border border-sky-500/40 bg-sky-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25"
-                  >
-                    {copiedKey === 'cert-fp' ? 'TLS Pin Copied!' : 'Copy TLS Pin'}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleRegenerateTlsCert()}
+                      className="rounded border border-slate-600 bg-slate-800/80 px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-45"
+                    >
+                      Refresh TLS Cert
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void copyText('cert-fp', pairing.certFingerprintSha256 || '', false)}
+                      className="rounded border border-sky-500/40 bg-sky-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25"
+                    >
+                      {copiedKey === 'cert-fp' ? 'TLS Pin Copied!' : 'Copy TLS Pin'}
+                    </button>
+                  </div>
                 </div>
                 <div className="mt-1 break-all font-mono text-[11px] text-slate-200 select-all">
                   {pairing.certFingerprintSha256}

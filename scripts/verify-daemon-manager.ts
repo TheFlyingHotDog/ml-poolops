@@ -210,6 +210,14 @@ function createTestHarness(tmpRoot: string, overrides: Partial<DaemonManagerDeps
       managedRec = null;
     },
     isPidAliveFn: (pid) => alivePids.has(pid),
+    gracefulStopPidFn: (pid) => {
+      if (managedRec?.walletPid === pid) {
+        alivePids.delete(pid);
+        walletReachable = false;
+        return true;
+      }
+      return false;
+    },
     forceKillPidFn: (pid) => {
       forceKilledPids.push(pid);
       alivePids.delete(pid);
@@ -265,21 +273,32 @@ function createTestHarness(tmpRoot: string, overrides: Partial<DaemonManagerDeps
       }
       if (!walletReachable) return { ok: false, error: 'connection refused' };
       if (method === 'wallet_info') {
-        return { ok: true, result: { wallet_open: walletOpen } };
+        // C1: Match real Mintlayer Core wallet-rpc-daemon JSON-RPC behavior when no wallet is opened
+        if (!walletOpen) {
+          return {
+            ok: false,
+            rpcResponded: true,
+            error: 'Local wallet-rpc-daemon rejected wallet_info: No wallet opened',
+          };
+        }
+        return {
+          ok: true,
+          rpcResponded: true,
+          result: { wallet_id: 'default', account_names: ['default'] },
+        };
       }
       if (method === 'staking_stop') {
-        return { ok: true, result: null };
+        return { ok: true, rpcResponded: true, result: null };
       }
       if (method === 'wallet_close') {
         walletOpen = false;
-        return { ok: true, result: null };
+        return { ok: true, rpcResponded: true, result: null };
       }
+      // M1: wallet-rpc-daemon does NOT implement a `shutdown` RPC method
       if (method === 'shutdown') {
-        walletReachable = false;
-        if (managedRec?.walletPid) alivePids.delete(managedRec.walletPid);
-        return { ok: true, result: null };
+        return { ok: false, rpcResponded: true, error: 'Method not found' };
       }
-      return { ok: true, result: {} };
+      return { ok: true, rpcResponded: true, result: {} };
     },
     onStateChanged: () => {},
     onConfigResync: async () => {},

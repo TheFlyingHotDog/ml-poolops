@@ -95,6 +95,7 @@ interface CommandCenterProps {
   onInstallCore: (autoStart?: boolean) => Promise<void>;
   onStartCore: () => Promise<void>;
   onStopCore: () => Promise<void>;
+  onRestartCore: () => Promise<void>;
   onNavigateTab: (tab: HudTabId) => void;
 }
 
@@ -180,6 +181,7 @@ export function CommandCenter({
   onInstallCore,
   onStartCore,
   onStopCore,
+  onRestartCore,
   onNavigateTab,
 }: CommandCenterProps) {
   const rs = state.rewardStrategy;
@@ -208,22 +210,21 @@ export function CommandCenter({
 
   // Advanced Reward Strategy drafts
   const focusedFieldRef = useRef<string | null>(null);
+  const capDraggingRef = useRef<boolean>(false);
+  const calcDirtyRef = useRef<boolean>(false);
+  const oversatDirtyRef = useRef<boolean>(false);
   const [capDraft, setCapDraft] = useState<number>(rs.maxPoolCap);
   const [launchTotalMlText, setLaunchTotalMlText] = useState<string>(String(rs.customLaunchThresholdMl));
-  const [launchTotalUsdText, setLaunchTotalUsdText] = useState<string>((rs.customLaunchThresholdMl * price).toFixed(2));
-  const [launchSelfMlText, setLaunchSelfMlText] = useState<string>(String(rs.launchSelfDelegationMl));
   const [harvestMlText, setHarvestMlText] = useState<string>(String(rs.harvestThresholdMl));
-  const [harvestUsdText, setHarvestUsdText] = useState<string>((rs.harvestThresholdMl * price).toFixed(2));
   const [basePriceText, setBasePriceText] = useState<string>(String(rs.baseMlUsdPrice));
-  const [sweepThresholdDraft, setSweepThresholdDraft] = useState<number>(rs.sweepThresholdMl);
   const [refreshingPrice, setRefreshingPrice] = useState(false);
 
   // Advanced Yield & Fee Calculator drafts (migrated from ProfitOptimizer)
   const [calcPoolCount, setCalcPoolCount] = useState(Math.max(1, cfg.targetPoolCount));
-  const [calcPledgeMl, setCalcPledgeMl] = useState(cfg.defaultPledgeMl);
-  const [calcSelfDelgMl, setCalcSelfDelgMl] = useState(cfg.defaultSelfDelegationMl);
-  const [calcCostPerBlockMl, setCalcCostPerBlockMl] = useState(cfg.defaultCostPerBlockMl);
-  const [calcMarginRatioPct, setCalcMarginRatioPct] = useState(cfg.defaultMarginRatioPct);
+  const [calcPledgeText, setCalcPledgeText] = useState(String(cfg.defaultPledgeMl));
+  const [calcSelfDelgText, setCalcSelfDelgText] = useState(String(cfg.defaultSelfDelegationMl));
+  const [calcCostText, setCalcCostText] = useState(String(cfg.defaultCostPerBlockMl));
+  const [calcMarginText, setCalcMarginText] = useState(String(cfg.defaultMarginRatioPct));
   const [calcExternalMl, setCalcExternalMl] = useState(390_000);
   const [calcRefPrice, setCalcRefPrice] = useState(cfg.referenceMlUsdPrice);
   const [calcTargetMonthlyMl, setCalcTargetMonthlyMl] = useState(cfg.targetMonthlyProfitMl);
@@ -231,37 +232,53 @@ export function CommandCenter({
   const [probingIndexer, setProbingIndexer] = useState(false);
   const [calcBanner, setCalcBanner] = useState<string | null>(null);
 
+  const parsedCalcPledge = Number(calcPledgeText);
+  const calcPledgeMl =
+    calcPledgeText.trim() !== '' && Number.isFinite(parsedCalcPledge) && parsedCalcPledge >= 40_000
+      ? parsedCalcPledge
+      : Math.max(40_000, cfg.defaultPledgeMl);
+  const parsedCalcSelf = Number(calcSelfDelgText);
+  const calcSelfDelgMl =
+    calcSelfDelgText.trim() !== '' && Number.isFinite(parsedCalcSelf) && parsedCalcSelf >= 0
+      ? parsedCalcSelf
+      : 0;
+  const parsedCalcCost = Number(calcCostText);
+  const calcCostPerBlockMl =
+    calcCostText.trim() !== '' && Number.isFinite(parsedCalcCost) && parsedCalcCost >= 0
+      ? Math.min(100, parsedCalcCost)
+      : 0;
+  const parsedCalcMargin = Number(calcMarginText);
+  const calcMarginRatioPct =
+    calcMarginText.trim() !== '' && Number.isFinite(parsedCalcMargin) && parsedCalcMargin >= 0
+      ? Math.min(100, parsedCalcMargin)
+      : 0;
+
   // Advanced Oversaturation Rules drafts (migrated from OversaturationRules)
+  const cfgHoldType = cfg.defaultHoldPolicy.type;
+  const cfgHoldDays = cfg.defaultHoldPolicy.type === 'days' ? cfg.defaultHoldPolicy.days : 7;
   const [globalThreshold, setGlobalThreshold] = useState(cfg.defaultOversaturationThresholdPct);
-  const [globalHoldMode, setGlobalHoldMode] = useState<'days' | 'indefinite'>(cfg.defaultHoldPolicy.type);
-  const [globalHoldDays, setGlobalHoldDays] = useState(
-    cfg.defaultHoldPolicy.type === 'days' ? cfg.defaultHoldPolicy.days : 7
-  );
+  const [globalHoldMode, setGlobalHoldMode] = useState<'days' | 'indefinite'>(cfgHoldType);
+  const [globalHoldDays, setGlobalHoldDays] = useState(cfgHoldDays);
   const [applyingOversatAll, setApplyingOversatAll] = useState(false);
   const [oversatBanner, setOversatBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   useEffect(() => {
-    setCapDraft(rs.maxPoolCap);
+    if (!capDraggingRef.current) {
+      setCapDraft(rs.maxPoolCap);
+    }
   }, [rs.maxPoolCap]);
 
   useEffect(() => {
-    if (
-      focusedFieldRef.current !== 'launchTotalMl' &&
-      focusedFieldRef.current !== 'launchTotalUsd' &&
-      focusedFieldRef.current !== 'launchSelfMl'
-    ) {
+    if (focusedFieldRef.current !== 'launchTotalMl') {
       setLaunchTotalMlText(String(rs.customLaunchThresholdMl));
-      setLaunchTotalUsdText((rs.customLaunchThresholdMl * price).toFixed(2));
-      setLaunchSelfMlText(String(rs.launchSelfDelegationMl));
     }
-  }, [rs.customLaunchThresholdMl, rs.launchSelfDelegationMl, price]);
+  }, [rs.customLaunchThresholdMl]);
 
   useEffect(() => {
-    if (focusedFieldRef.current !== 'harvestMl' && focusedFieldRef.current !== 'harvestUsd') {
+    if (focusedFieldRef.current !== 'harvestMl') {
       setHarvestMlText(String(rs.harvestThresholdMl));
-      setHarvestUsdText((rs.harvestThresholdMl * price).toFixed(2));
     }
-  }, [rs.harvestThresholdMl, price]);
+  }, [rs.harvestThresholdMl]);
 
   useEffect(() => {
     if (focusedFieldRef.current !== 'basePrice') {
@@ -269,25 +286,17 @@ export function CommandCenter({
     }
   }, [rs.baseMlUsdPrice]);
 
+  // H18: Depend strictly on primitive config values and respect dirty edits so 2s state polling
+  // never wipes unsaved Yield Calculator or Oversaturation Hold rule drafts.
   useEffect(() => {
-    if (focusedFieldRef.current !== 'sweepThreshold') {
-      setSweepThresholdDraft(rs.sweepThresholdMl);
-    }
-  }, [rs.sweepThresholdMl]);
-
-  useEffect(() => {
+    if (calcDirtyRef.current) return;
     setCalcPoolCount(Math.max(1, cfg.targetPoolCount));
-    setCalcPledgeMl(cfg.defaultPledgeMl);
-    setCalcSelfDelgMl(cfg.defaultSelfDelegationMl);
-    setCalcCostPerBlockMl(cfg.defaultCostPerBlockMl);
-    setCalcMarginRatioPct(cfg.defaultMarginRatioPct);
+    setCalcPledgeText(String(cfg.defaultPledgeMl));
+    setCalcSelfDelgText(String(cfg.defaultSelfDelegationMl));
+    setCalcCostText(String(cfg.defaultCostPerBlockMl));
+    setCalcMarginText(String(cfg.defaultMarginRatioPct));
     setCalcRefPrice(cfg.referenceMlUsdPrice);
     setCalcTargetMonthlyMl(cfg.targetMonthlyProfitMl);
-    setGlobalThreshold(cfg.defaultOversaturationThresholdPct);
-    setGlobalHoldMode(cfg.defaultHoldPolicy.type);
-    if (cfg.defaultHoldPolicy.type === 'days') {
-      setGlobalHoldDays(cfg.defaultHoldPolicy.days);
-    }
   }, [
     cfg.targetPoolCount,
     cfg.defaultPledgeMl,
@@ -296,9 +305,16 @@ export function CommandCenter({
     cfg.defaultMarginRatioPct,
     cfg.referenceMlUsdPrice,
     cfg.targetMonthlyProfitMl,
-    cfg.defaultOversaturationThresholdPct,
-    cfg.defaultHoldPolicy,
   ]);
+
+  useEffect(() => {
+    if (oversatDirtyRef.current) return;
+    setGlobalThreshold(cfg.defaultOversaturationThresholdPct);
+    setGlobalHoldMode(cfgHoldType);
+    if (cfgHoldType === 'days') {
+      setGlobalHoldDays(cfgHoldDays);
+    }
+  }, [cfg.defaultOversaturationThresholdPct, cfgHoldType, cfgHoldDays]);
 
   const hasMainAddr = state.vault.mainWalletDepositAddress.trim().length > 0;
   const shortMainAddr = hasMainAddr
@@ -464,17 +480,30 @@ export function CommandCenter({
   const handleSaveCalcConfig = async () => {
     setCalcSaving(true);
     try {
+      const normalizedPledge = Math.max(40_000, calcPledgeMl);
+      const normalizedSelf = calcSelfDelgMl > 0 ? Math.max(1, calcSelfDelgMl) : 0;
+      const normalizedCost = Math.max(0, Math.min(100, calcCostPerBlockMl));
+      const normalizedMargin = Math.max(0, Math.min(100, calcMarginRatioPct));
+      setCalcPledgeText(String(normalizedPledge));
+      setCalcSelfDelgText(String(normalizedSelf));
+      setCalcCostText(String(normalizedCost));
+      setCalcMarginText(String(normalizedMargin));
       const payload: Partial<OrchestratorState['globalConfig']> = {
-        defaultPledgeMl: Math.max(40_000, calcPledgeMl),
-        defaultSelfDelegationMl: calcSelfDelgMl > 0 ? Math.max(1, calcSelfDelgMl) : 0,
-        defaultCostPerBlockMl: calcCostPerBlockMl,
-        defaultMarginRatioPct: calcMarginRatioPct,
-        referenceMlUsdPrice: calcRefPrice,
+        defaultPledgeMl: normalizedPledge,
+        defaultSelfDelegationMl: normalizedSelf,
+        defaultCostPerBlockMl: normalizedCost,
+        defaultMarginRatioPct: normalizedMargin,
+        // M11: Only send referenceMlUsdPrice when the user actually changed it so saving
+        // calculator defaults does not spuriously flip priceFeedStatus from live to manual
+        ...(Math.abs(calcRefPrice - cfg.referenceMlUsdPrice) > 1e-8
+          ? { referenceMlUsdPrice: calcRefPrice }
+          : {}),
         targetMonthlyProfitMl: calcTargetMonthlyMl,
         targetMonthlyProfitUsd: Number((calcTargetMonthlyMl * calcRefPrice).toFixed(2)),
       };
       const ok = await onUpdateGlobalConfig(payload);
       if (ok !== false) {
+        calcDirtyRef.current = false;
         setCalcBanner('Default Mainnet pool parameters saved (no pools were deployed).');
         window.setTimeout(() => setCalcBanner(null), 3500);
       }
@@ -505,6 +534,9 @@ export function CommandCenter({
           });
           if (ok === false) failed += 1;
         }
+      }
+      if (failed === 0) {
+        oversatDirtyRef.current = false;
       }
       setOversatBanner(
         failed === 0
@@ -634,6 +666,22 @@ export function CommandCenter({
                 </button>
               )}
 
+              {dm.status === 'syncing_node' && !dm.externalWatchdogDetected && dm.installed && (
+                <button
+                  type="button"
+                  disabled={coreActionBusy}
+                  onClick={() => void runCoreAction(() => onRestartCore())}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold whitespace-nowrap disabled:opacity-50 ${
+                    dm.ibdStallDetected
+                      ? 'bg-amber-600 text-white hover:bg-amber-500'
+                      : 'border border-sky-500/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                  }`}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Restart Node Safely</span>
+                </button>
+              )}
+
               {dmBusyStatus && dm.status !== 'stopping' && (
                 <button
                   type="button"
@@ -657,40 +705,69 @@ export function CommandCenter({
             </div>
           </div>
 
-          {(dm.status === 'downloading' || dm.status === 'syncing_node') && (
-            <div className="mt-3 space-y-1">
-              <div className="flex items-center justify-between font-mono text-[11px] text-sky-200">
-                <span>
-                  {dm.status === 'downloading'
-                    ? `Downloading official Mintlayer Core${dm.availableVersion ? ` v${dm.availableVersion}` : ''}…`
-                    : `Syncing Mainnet blockchain (Block #${state.sharedNodeDaemon.chainHeight.toLocaleString()})…`}
-                </span>
-                <span>
-                  {(dm.status === 'downloading'
-                    ? dm.downloadProgressPct ?? 0
-                    : dm.syncProgressPct || state.sharedNodeDaemon.syncProgressPct
-                  ).toFixed(1)}
-                  %
-                </span>
+          {(dm.status === 'downloading' || dm.status === 'syncing_node') && (() => {
+            const effectiveSyncPct =
+              dm.status === 'syncing_node' &&
+              typeof dm.syncProgressPct === 'number' &&
+              dm.syncProgressPct > 0
+                ? dm.syncProgressPct
+                : state.sharedNodeDaemon.syncProgressPct || 0;
+            const cleanAvailVer = dm.availableVersion
+              ? `v${dm.availableVersion.replace(/^v+/i, '')}`
+              : '';
+            const networkTip = state.benchmark.liveChainHeight;
+            return (
+              <div className="mt-3 space-y-1">
+                <div className="flex items-center justify-between font-mono text-[11px] text-sky-200">
+                  <span>
+                    {dm.status === 'downloading'
+                      ? `Downloading official Mintlayer Core${cleanAvailVer ? ` ${cleanAvailVer}` : ''}…`
+                      : `Syncing Mainnet blockchain (Local Block #${state.sharedNodeDaemon.chainHeight.toLocaleString()}${
+                          networkTip && networkTip > state.sharedNodeDaemon.chainHeight
+                            ? ` / Tip #${networkTip.toLocaleString()}`
+                            : ''
+                        })…`}
+                  </span>
+                  <span>
+                    {(dm.status === 'downloading'
+                      ? dm.downloadProgressPct ?? 0
+                      : effectiveSyncPct
+                    ).toFixed(1)}
+                    %
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className={`h-full rounded-full transition-all duration-300 ${
+                      dm.ibdStallDetected ? 'bg-amber-400' : 'bg-sky-500'
+                    }`}
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.max(
+                          3,
+                          dm.status === 'downloading'
+                            ? dm.downloadProgressPct ?? 3
+                            : effectiveSyncPct
+                        )
+                      )}%`,
+                    }}
+                  />
+                </div>
+                {dm.ibdStallDetected && (
+                  <div className="mt-2 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/35 px-3 py-2 text-xs text-amber-100">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                    <span>
+                      Sync appears stalled at Block #
+                      {(dm.ibdStalledAtHeight ?? state.sharedNodeDaemon.chainHeight).toLocaleString()}{' '}
+                      ({dm.ibdStalledMinutes}m without new blocks — typical of wedged P2P peers in Core).
+                      Click <strong>Restart Node Safely</strong> to flush LMDB cleanly and reconnect fresh peers without losing synced blocks.
+                    </span>
+                  </div>
+                )}
               </div>
-              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
-                <div
-                  className="h-full rounded-full bg-sky-500 transition-all duration-300"
-                  style={{
-                    width: `${Math.min(
-                      100,
-                      Math.max(
-                        3,
-                        dm.status === 'downloading'
-                          ? dm.downloadProgressPct ?? 3
-                          : dm.syncProgressPct || state.sharedNodeDaemon.syncProgressPct
-                      )
-                    )}%`,
-                  }}
-                />
-              </div>
-            </div>
-          )}
+            );
+          })()}
         </section>
       )}
 
@@ -850,9 +927,8 @@ export function CommandCenter({
           )}
 
           <div className="flex shrink-0 flex-wrap items-center gap-2">
-            {rs.mode === 'hold_and_accumulate' &&
-              rs.readyToLaunchPool &&
-              rs.launchBehavior === 'manual_hold' && (
+            {/* M11: Never hide Launch Ready Pool behind legacy launchBehavior */}
+            {rs.mode === 'hold_and_accumulate' && rs.readyToLaunchPool && (
                 <button
                   type="button"
                   disabled={launchingPool}
@@ -1122,12 +1198,36 @@ export function CommandCenter({
                   min={1}
                   max={MAX_GLOBAL_FLEET_POOLS}
                   value={capDraft}
+                  onPointerDown={() => {
+                    capDraggingRef.current = true;
+                  }}
                   onChange={(e) => setCapDraft(Number(e.target.value))}
-                  onMouseUp={(e) =>
-                    void onUpdateRewardStrategy({
-                      maxPoolCap: Number((e.currentTarget as HTMLInputElement).value),
-                    })
-                  }
+                  onPointerUp={(e) => {
+                    capDraggingRef.current = false;
+                    const nextCap = Number((e.currentTarget as HTMLInputElement).value);
+                    if (nextCap !== rs.maxPoolCap) {
+                      void onUpdateRewardStrategy({ maxPoolCap: nextCap }).then((ok) => {
+                        if (ok === false) setCapDraft(rs.maxPoolCap);
+                      });
+                    }
+                  }}
+                  onKeyUp={(e) => {
+                    const nextCap = Number((e.currentTarget as HTMLInputElement).value);
+                    if (nextCap !== rs.maxPoolCap) {
+                      void onUpdateRewardStrategy({ maxPoolCap: nextCap }).then((ok) => {
+                        if (ok === false) setCapDraft(rs.maxPoolCap);
+                      });
+                    }
+                  }}
+                  onBlur={(e) => {
+                    capDraggingRef.current = false;
+                    const nextCap = Number((e.currentTarget as HTMLInputElement).value);
+                    if (nextCap !== rs.maxPoolCap) {
+                      void onUpdateRewardStrategy({ maxPoolCap: nextCap }).then((ok) => {
+                        if (ok === false) setCapDraft(rs.maxPoolCap);
+                      });
+                    }
+                  }}
                   className="w-full"
                 />
               </div>
@@ -1152,7 +1252,7 @@ export function CommandCenter({
                   className="w-full rounded border border-slate-700 bg-[#111827] px-2.5 py-1.5 font-mono text-xs text-white"
                 />
                 <div className="font-mono text-[10px] text-slate-400">
-                  ≈ {formatUsd((Number(launchTotalMlText) || rs.customLaunchThresholdMl) * price)} (Self-Delg: {launchSelfMlText} {unit})
+                  ≈ {formatUsd((Number(launchTotalMlText) || rs.customLaunchThresholdMl) * price)} (Self-Delg: {rs.launchSelfDelegationMl} {unit})
                 </div>
               </div>
 
@@ -1176,7 +1276,7 @@ export function CommandCenter({
                   className="w-full rounded border border-slate-700 bg-[#111827] px-2.5 py-1.5 font-mono text-xs text-white"
                 />
                 <div className="font-mono text-[10px] text-slate-400">
-                  ≈ {formatUsd((Number(harvestMlText) || rs.harvestThresholdMl) * price)} · Sweep &gt;= {sweepThresholdDraft} {unit}
+                  ≈ {formatUsd((Number(harvestMlText) || rs.harvestThresholdMl) * price)} · Sweep &gt;= {rs.sweepThresholdMl} {unit}
                 </div>
               </div>
 
@@ -1281,7 +1381,10 @@ export function CommandCenter({
                       min={1}
                       max={maxPoolSlider}
                       value={effectiveCalcPools}
-                      onChange={(e) => setCalcPoolCount(Number(e.target.value))}
+                      onChange={(e) => {
+                        calcDirtyRef.current = true;
+                        setCalcPoolCount(Number(e.target.value));
+                      }}
                       className="w-full"
                     />
                   </div>
@@ -1306,8 +1409,17 @@ export function CommandCenter({
                       type="number"
                       min={40000}
                       step={5000}
-                      value={calcPledgeMl}
-                      onChange={(e) => setCalcPledgeMl(Math.max(40000, Number(e.target.value) || 40000))}
+                      value={calcPledgeText}
+                      onChange={(e) => {
+                        calcDirtyRef.current = true;
+                        setCalcPledgeText(e.target.value);
+                      }}
+                      onBlur={() => {
+                        const n = Number(calcPledgeText);
+                        setCalcPledgeText(
+                          String(Number.isFinite(n) ? Math.max(40_000, n) : Math.max(40_000, cfg.defaultPledgeMl))
+                        );
+                      }}
                       className="w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 py-1.5 font-mono text-xs text-white"
                     />
                   </div>
@@ -1317,8 +1429,15 @@ export function CommandCenter({
                       type="number"
                       min={0}
                       step={10}
-                      value={calcSelfDelgMl}
-                      onChange={(e) => setCalcSelfDelgMl(Math.max(0, Number(e.target.value) || 0))}
+                      value={calcSelfDelgText}
+                      onChange={(e) => {
+                        calcDirtyRef.current = true;
+                        setCalcSelfDelgText(e.target.value);
+                      }}
+                      onBlur={() => {
+                        const n = Number(calcSelfDelgText);
+                        setCalcSelfDelgText(String(Number.isFinite(n) ? Math.max(0, n) : 0));
+                      }}
                       className="w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 py-1.5 font-mono text-xs text-white"
                     />
                   </div>
@@ -1329,8 +1448,15 @@ export function CommandCenter({
                       min={0}
                       max={100}
                       step={0.5}
-                      value={calcCostPerBlockMl}
-                      onChange={(e) => setCalcCostPerBlockMl(Math.max(0, Number(e.target.value) || 0))}
+                      value={calcCostText}
+                      onChange={(e) => {
+                        calcDirtyRef.current = true;
+                        setCalcCostText(e.target.value);
+                      }}
+                      onBlur={() => {
+                        const n = Number(calcCostText);
+                        setCalcCostText(String(Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 0));
+                      }}
                       className="w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 py-1.5 font-mono text-xs text-white"
                     />
                   </div>
@@ -1341,10 +1467,15 @@ export function CommandCenter({
                       min={0}
                       max={100}
                       step={0.5}
-                      value={calcMarginRatioPct}
-                      onChange={(e) =>
-                        setCalcMarginRatioPct(Math.max(0, Math.min(100, Number(e.target.value) || 0)))
-                      }
+                      value={calcMarginText}
+                      onChange={(e) => {
+                        calcDirtyRef.current = true;
+                        setCalcMarginText(e.target.value);
+                      }}
+                      onBlur={() => {
+                        const n = Number(calcMarginText);
+                        setCalcMarginText(String(Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 0));
+                      }}
                       className="w-full rounded-lg border border-slate-700 bg-[#0b1120] px-3 py-1.5 font-mono text-xs text-white"
                     />
                   </div>
@@ -1479,7 +1610,10 @@ export function CommandCenter({
                     <button
                       key={pct}
                       type="button"
-                      onClick={() => setGlobalThreshold(pct)}
+                      onClick={() => {
+                        oversatDirtyRef.current = true;
+                        setGlobalThreshold(pct);
+                      }}
                       className={`rounded border px-2.5 py-1 font-mono text-xs ${
                         globalThreshold === pct
                           ? 'border-amber-500 bg-amber-500/20 text-amber-200'
@@ -1505,6 +1639,7 @@ export function CommandCenter({
                       key={days}
                       type="button"
                       onClick={() => {
+                        oversatDirtyRef.current = true;
                         setGlobalHoldMode('days');
                         setGlobalHoldDays(days);
                       }}
@@ -1519,7 +1654,10 @@ export function CommandCenter({
                   ))}
                   <button
                     type="button"
-                    onClick={() => setGlobalHoldMode('indefinite')}
+                    onClick={() => {
+                      oversatDirtyRef.current = true;
+                      setGlobalHoldMode('indefinite');
+                    }}
                     className={`inline-flex items-center gap-1 rounded border px-2.5 py-1 text-xs ${
                       globalHoldMode === 'indefinite'
                         ? 'border-sky-500 bg-sky-500/20 text-sky-200'
@@ -1562,11 +1700,15 @@ export function CommandCenter({
                           }
                           className="rounded border border-slate-700 bg-[#111827] px-2 py-1 font-mono text-xs text-white"
                         >
-                          {[100, 105, 110, 115, 125, 150].map((t) => (
-                            <option key={t} value={t}>
-                              {t}%
-                            </option>
-                          ))}
+                          {Array.from(
+                            new Set([100, 105, 110, 115, 125, 150, pool.oversaturationThresholdPct])
+                          )
+                            .sort((a, b) => a - b)
+                            .map((t) => (
+                              <option key={t} value={t}>
+                                {t}%
+                              </option>
+                            ))}
                         </select>
 
                         <select
@@ -1588,11 +1730,22 @@ export function CommandCenter({
                           }}
                           className="rounded border border-slate-700 bg-[#111827] px-2 py-1 font-mono text-xs text-white"
                         >
-                          {[1, 3, 7, 14, 30].map((d) => (
-                            <option key={d} value={String(d)}>
-                              {d}d
-                            </option>
-                          ))}
+                          {Array.from(
+                            new Set([
+                              1,
+                              3,
+                              7,
+                              14,
+                              30,
+                              ...(pool.holdPolicy.type === 'days' ? [pool.holdPolicy.days] : []),
+                            ])
+                          )
+                            .sort((a, b) => a - b)
+                            .map((d) => (
+                              <option key={d} value={String(d)}>
+                                {d}d
+                              </option>
+                            ))}
                           <option value="indefinite">Indefinite</option>
                         </select>
 

@@ -315,9 +315,12 @@ function sampleLiveDiskGb(customDataDir?: string | null): {
     }
     const totalGb = Math.max(1, totalBytes / 1024 ** 3);
     const freeGb = Math.max(0, freeBytes / 1024 ** 3);
+    // Floor to 2 decimal places (never round up) so 1.96 GB cannot round to 2.0 GB
+    // and escape the < 2 GB critical LMDB floor or < 5 GB emergency brake (L7).
+    const flooredFreeGb = Math.floor(freeGb * 100) / 100;
     return {
       totalGb: round1(totalGb),
-      freeGb: round1(freeGb),
+      freeGb: flooredFreeGb,
       probeFailed: false,
       probePath: targetPath,
     };
@@ -498,6 +501,7 @@ export class PcResourceGuard {
   private watchdogManagesPriority = false;
   private lastAppliedPriority: 'Normal' | 'BelowNormal' | null = null;
   private lastEnforcedPids: number[] = [];
+  private lastEnforcedPidsKey = '';
   private lastEnforcementMode: ResourceGuardEnforcementMode = 'reported_only';
 
   // 3-sample hysteresis states for alert/log anti-flapping
@@ -616,6 +620,10 @@ export class PcResourceGuard {
     };
 
     this.refreshLiveOsTelemetry();
+    // M24: Fail closed at boot — if the host is already below disk safety thresholds
+    // when ML-PoolOps starts, activate low-disk/critical hysteresis immediately instead
+    // of leaving an 8-second post-boot window where daemons can launch onto a full SSD.
+    this.seedInitialDiskHysteresisFromCurrentSample();
     this.sampleAndEvaluate(false, false);
 
     // Compute a real short CPU delta after 250ms instead of showing a fabricated 16% initial value
@@ -649,6 +657,42 @@ export class PcResourceGuard {
     void this.measureChainDataDirGb(nextPath ?? undefined, true).catch(() => null);
   }
 
+  private seedInitialDiskHysteresisFromCurrentSample(): void {
+    const failed = this.cachedDisk.probeFailed;
+    const freeGb = this.cachedDisk.freeGb;
+    if (failed || freeGb < SSD_WARNING_GB) {
+      this.lowDiskWarningHysteresis = createHysteresisState(DEFAULT_HYSTERESIS_SAMPLES, true);
+    }
+    if (failed || freeGb < SSD_EMERGENCY_GB) {
+      this.lowDiskBrakeHysteresis = createHysteresisState(DEFAULT_HYSTERESIS_SAMPLES, true);
+    }
+    if (!failed && freeGb < SSD_CRITICAL_GB) {
+      this.criticalDiskHysteresis = createHysteresisState(DEFAULT_HYSTERESIS_SAMPLES, true);
+    }
+  }
+
+  /**
+   * M24: Synchronous live disk check invoked immediately before daemon startup / scaling.
+   * Ensures a full SSD or probe failure activates the brake immediately without waiting
+   * for the 3-sample (8-second) background hysteresis window.
+   */
+  public refreshDiskProbeSyncIfPending(): void {
+    if (this.drillOverride !== 'normal') return;
+    this.cachedDisk = sampleLiveDiskGb(this.customDataDirProbePath);
+    this.lastOsSampleMs = Date.now();
+    this.cachedSampledAt = new Date(this.lastOsSampleMs).toISOString();
+    const failed = this.cachedDisk.probeFailed;
+    const freeGb = this.cachedDisk.freeGb;
+    if (failed || freeGb < SSD_EMERGENCY_GB) {
+      this.lowDiskBrakeHysteresis = createHysteresisState(DEFAULT_HYSTERESIS_SAMPLES, true);
+      this.lowDiskWarningHysteresis = createHysteresisState(DEFAULT_HYSTERESIS_SAMPLES, true);
+    }
+    if (!failed && freeGb < SSD_CRITICAL_GB) {
+      this.criticalDiskHysteresis = createHysteresisState(DEFAULT_HYSTERESIS_SAMPLES, true);
+    }
+    this.sampleAndEvaluate(false, false);
+  }
+
   public setManagedDaemonPids(pids: number[]): void {
     const clean = Array.from(
       new Set(
@@ -659,6 +703,7 @@ export class PcResourceGuard {
     );
     this.managedDaemonPids = clean;
     this.lastAppliedPriority = null;
+    this.lastEnforcedPidsKey = '';
     this.sampleAndEvaluate(false, false);
   }
 
@@ -1044,8 +1089,7 @@ export class PcResourceGuard {
     const rawRamPressure = ramUsedPct >= limitCalc.liveRamPressureBrakePct;
     const rawCpuHigh = cpuLoadPct >= CPU_HIGH_PCT;
     const rawDiskWarning = ssdProbeFailed || ssdFreeGb < SSD_WARNING_GB;
-    const rawDiskBrake =
-      this.state.config.lowDiskBrakeEnabled && (ssdProbeFailed || ssdFreeGb < SSD_EMERGENCY_GB);
+    const rawDiskBrake = ssdProbeFailed || ssdFreeGb < SSD_EMERGENCY_GB;
     const rawDiskCritical = !ssdProbeFailed && ssdFreeGb < SSD_CRITICAL_GB;
 
     // Advance 3-sample hysteresis only on real OS samples (never on passive getState() reads or drills)
@@ -1064,7 +1108,7 @@ export class PcResourceGuard {
       liveRamPressureBlocked = rawRamPressure;
       cpuHighActive = rawCpuHigh;
       warningActive = rawDiskWarning;
-      emergencyBrakeActive = rawDiskBrake;
+      emergencyBrakeActive = this.state.config.lowDiskBrakeEnabled && rawDiskBrake;
       criticalDiskActionPending = rawDiskCritical;
       hysteresisSampleCount = emergencyBrakeActive ? DEFAULT_HYSTERESIS_SAMPLES : 0;
     } else {
@@ -1119,13 +1163,26 @@ export class PcResourceGuard {
     const daemonPriority: 'Normal' | 'BelowNormal' =
       syncHeavyActive && this.state.config.belowNormalDuringSync ? 'BelowNormal' : 'Normal';
 
-    const effectivePids =
+    const rawPids =
       ctx.managedDaemonPids && ctx.managedDaemonPids.length > 0
         ? ctx.managedDaemonPids
         : this.managedDaemonPids;
+    const effectivePids = Array.from(
+      new Set(
+        rawPids.filter(
+          (pid) => typeof pid === 'number' && Number.isInteger(pid) && pid > 0 && pid !== process.pid
+        )
+      )
+    ).sort((a, b) => a - b);
+    const pidsKey = effectivePids.join(',');
     const watchdogActive = Boolean(ctx.watchdogManagesPriority || this.watchdogManagesPriority);
 
-    if (effectivePids.length > 0 && daemonPriority !== this.lastAppliedPriority) {
+    // H25: Re-enforce priority whenever either the target priority OR the set of managed PIDs changes
+    // (e.g. after a managed node-daemon / wallet-rpc-daemon crash-restart spawns a new PID).
+    if (
+      effectivePids.length > 0 &&
+      (daemonPriority !== this.lastAppliedPriority || pidsKey !== this.lastEnforcedPidsKey)
+    ) {
       const applied = this.tryApplyProcessPriority(effectivePids, daemonPriority);
       this.lastEnforcementMode =
         applied.enforcementMode === 'enforced'
@@ -1135,8 +1192,11 @@ export class PcResourceGuard {
             : 'reported_only';
       this.lastEnforcedPids = applied.enforcedPids;
       this.lastAppliedPriority = daemonPriority;
+      this.lastEnforcedPidsKey = pidsKey;
     } else if (effectivePids.length === 0) {
       this.lastEnforcedPids = [];
+      this.lastEnforcedPidsKey = '';
+      this.lastAppliedPriority = null;
       this.lastEnforcementMode = watchdogActive ? 'ps_script_only' : 'reported_only';
     }
 
@@ -1215,7 +1275,11 @@ export class PcResourceGuard {
           ? `PC Resource Guard: Daemon priority target set to BelowNormal (${enforcementMode})`
           : `PC Resource Guard: Daemon priority target restored to Normal (${enforcementMode})`,
         windowsPriorityNote,
-        daemonPriority === 'BelowNormal' ? 'warning' : 'success'
+        daemonPriority === 'BelowNormal'
+          ? enforcementMode === 'enforced'
+            ? 'info'
+            : 'warning'
+          : 'success'
       );
     }
 
@@ -1311,7 +1375,7 @@ export class PcResourceGuard {
       );
     } else if (ramWarningActive) {
       warnings.push(
-        `RAM memory usage is ${ramUsedPct}% (above 85%). Close unused browser tabs or keep 3D Eco Mode enabled.`
+        `RAM memory usage is ${ramUsedPct}% (above 85%). Close unused browser tabs or background apps to preserve headroom.`
       );
     }
     if (!limitCalc.meetsMinimumRam && this.state.config.scalingTier !== 'unrestricted') {
@@ -1446,8 +1510,19 @@ export class PcResourceGuard {
 
   public updateConfig(partial: Partial<PcResourceGuardState['config']>): void {
     const prevTier = this.state.config.scalingTier;
+    const prevAutoQuiesce = Boolean(this.state.config.autoQuiesceOnCriticalDisk);
     const { unrestrictedBrakeLockEnforced } = this.applyConfigPartial(partial);
-    this.sampleAndEvaluate(false, false);
+    const enabledAutoQuiesceWhileCritical = Boolean(
+      !prevAutoQuiesce &&
+        this.state.config.autoQuiesceOnCriticalDisk &&
+        this.state.lowDiskBrake.criticalDiskActionPending
+    );
+    if (enabledAutoQuiesceWhileCritical) {
+      // M24: Clear the latch so toggling autoQuiesceOnCriticalDisk ON while already < 2 GB
+      // immediately invokes the criticalDiskCallback.
+      this.lastCriticalDiskLogged = false;
+    }
+    this.sampleAndEvaluate(enabledAutoQuiesceWhileCritical, false);
     const tierSpec = SCALING_TIER_SPECS[this.state.config.scalingTier];
     const tierChanged = this.state.config.scalingTier !== prevTier;
     const capSummary =
@@ -1548,11 +1623,11 @@ export class PcResourceGuard {
       const tierLabel = SCALING_TIER_SPECS[activeTier].label;
       const upgradeHint =
         activeTier === 'conservative'
-          ? ' Switch to Balanced or High Capacity in PC & VPN Protection to scale higher safely.'
+          ? ' Switch to Balanced or High Capacity in System → Resource Guard to scale higher safely.'
           : activeTier === 'balanced'
-            ? ' Switch to High Capacity in PC & VPN Protection to scale higher on your shared daemon.'
+            ? ' Switch to High Capacity in System → Resource Guard to scale higher on your shared daemon.'
             : activeTier === 'high_capacity'
-              ? ' Raise the tier to Unrestricted Override in PC & VPN Protection if you want a custom cap up to 250.'
+              ? ' Raise the tier to Unrestricted Override in System → Resource Guard if you want a custom cap up to 250.'
               : '';
       return {
         allowed: false,
@@ -1633,15 +1708,34 @@ export class PcResourceGuard {
       nextPowerSource = 'ac';
     }
 
-    const nextBatteryPercent =
-      typeof payload.batteryPercent === 'number' && Number.isFinite(payload.batteryPercent)
-        ? Math.max(0, Math.min(100, Math.round(payload.batteryPercent)))
+    // H26: Only accept strictly in-range telemetry (reject/ignore negative or >100% inputs
+    // instead of clamping -5 -> 0 and triggering a false emergency quiesce).
+    const hasValidBatteryPercent =
+      typeof payload.batteryPercent === 'number' &&
+      Number.isFinite(payload.batteryPercent) &&
+      payload.batteryPercent >= 0 &&
+      payload.batteryPercent <= 100;
+    const hasValidRuntimeMinutes =
+      typeof payload.estimatedRuntimeMinutes === 'number' &&
+      Number.isFinite(payload.estimatedRuntimeMinutes) &&
+      payload.estimatedRuntimeMinutes >= 0;
+
+    // H26: Clear stale low-battery readings when returning to AC or entering a fresh battery/UPS
+    // discharge episode without an accompanying telemetry sample.
+    const transitioningToAc = nextPowerSource === 'ac';
+    const enteringNewBatteryEpisode = prevSource === 'ac' && nextPowerSource !== 'ac';
+    const shouldResetStaleTelemetry = transitioningToAc || enteringNewBatteryEpisode;
+
+    const nextBatteryPercent = hasValidBatteryPercent
+      ? Math.round(payload.batteryPercent as number)
+      : shouldResetStaleTelemetry
+        ? null
         : this.upsPowerStatus.batteryPercent;
 
-    const nextRuntimeMinutes =
-      typeof payload.estimatedRuntimeMinutes === 'number' &&
-      Number.isFinite(payload.estimatedRuntimeMinutes)
-        ? Math.max(0, Math.round(payload.estimatedRuntimeMinutes))
+    const nextRuntimeMinutes = hasValidRuntimeMinutes
+      ? Math.round(payload.estimatedRuntimeMinutes as number)
+      : shouldResetStaleTelemetry
+        ? null
         : this.upsPowerStatus.estimatedRuntimeMinutes;
 
     const thresholdEval = evaluateUpsPowerThreshold({
