@@ -1146,15 +1146,25 @@ async function runAuditFixesSuite(): Promise<void> {
         }
 
         // M4: Local-node chainstate_info failover sends params: [] (array), NOT {}
+        // Intercept public mintlayer.org indexer URLs so online CI runners also exercise local RPC failover.
         const prevIdxForM4 = process.env.MINTLAYER_INDEXER_URL;
+        const origFetchForM4 = globalThis.fetch;
         process.env.MINTLAYER_INDEXER_URL = 'http://127.0.0.1:1';
         process.env.MINTLAYER_NODE_RPC_URL = goodNode.url;
+        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (/api-server[^/]*\.mintlayer\.org/i.test(urlStr)) {
+            return new Response(JSON.stringify({ error: 'simulated offline indexer' }), { status: 503 });
+          }
+          return origFetchForM4(input, init);
+        }) as typeof fetch;
         const cueGood = new ConfigUpdateEngine(() => {}, () => {}, path.join(tmpRoot, 'cfg-m4'));
         try {
           await cueGood.runFullRedetectAndSync(true);
           assert.ok(seenNodeParams.length >= 1, 'M4: chainstate_info must be called');
           assert.equal(Array.isArray(seenNodeParams[0]), true, 'M4: chainstate_info params must be an array []');
         } finally {
+          globalThis.fetch = origFetchForM4;
           cueGood.dispose();
           if (prevIdxForM4 === undefined) delete process.env.MINTLAYER_INDEXER_URL;
           else process.env.MINTLAYER_INDEXER_URL = prevIdxForM4;
