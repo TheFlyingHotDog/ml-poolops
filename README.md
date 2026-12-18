@@ -11,12 +11,12 @@
 Ready-to-run Windows installers are published on the [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases) page.
 
 1. Open the latest release under [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases).
-2. Download `ML-PoolOps-Setup-<version>-x64.exe` (e.g., `ML-PoolOps-Setup-1.6.2-x64.exe`) and `SHA256SUMS.txt`.
+2. Download `ML-PoolOps-Setup-<version>-x64.exe` (e.g., `ML-PoolOps-Setup-1.6.3-x64.exe`) and `SHA256SUMS.txt`.
 3. Verify the installer checksum in PowerShell before running:
    ```powershell
    Get-FileHash .\ML-PoolOps-Setup-<version>-x64.exe -Algorithm SHA256
    ```
-4. Run the installer and approve the Windows UAC prompt so the installer can register least-privilege `Private/Domain` Windows Firewall rules (`TCP 3031` for `%LOCALAPPDATA%\ML-PoolOps\bin\node-daemon.exe`, plus `remoteip`-scoped `TCP 3001` HTTPS and `UDP 41235` LAN discovery for Mobile Companion; all rules and HKCU sign-in auto-start entries are removed cleanly on uninstall). The `ML-PoolOps.exe` app itself always runs unprivileged (`asInvoker`) and preserves `%LOCALAPPDATA%\ML-PoolOps\user-data\` across upgrades. *(Note: Because community open-source builds are not commercially Authenticode-signed, Windows SmartScreen may show an "Unknown publisher" notice. Always verify the SHA-256 hash above—or build directly from source—before proceeding.)*
+4. Run the installer and approve the Windows UAC prompt so the installer can register least-privilege `Private/Domain` Windows Firewall rules (`TCP 3031` for `%LOCALAPPDATA%\ML-PoolOps\bin\node-daemon.exe`, plus `remoteip`-scoped `TCP 3001-3029` HTTPS and `UDP 41235` LAN discovery for Mobile Companion; all rules and HKCU sign-in auto-start entries are removed cleanly on uninstall). The `ML-PoolOps.exe` app itself always runs unprivileged (`asInvoker`) and preserves `%LOCALAPPDATA%\ML-PoolOps\user-data\` across upgrades. *(Note: Because community open-source builds are not commercially Authenticode-signed, Windows SmartScreen may show an "Unknown publisher" notice. Always verify the SHA-256 hash above—or build directly from source—before proceeding.)*
 
 ---
 
@@ -72,7 +72,7 @@ npm install
 npm run lint
 
 # Run the full automated verification suite:
-# tsc --noEmit + build:electron + all 12 verification scripts (including verify-app-update-notice.ts)
+# tsc --noEmit + build:electron + all 13 verification scripts (including verify-app-update-notice.ts & verify-clock-drift-guard.ts)
 npm test
 
 # Run locally in browser development mode or Electron dev shell
@@ -86,7 +86,7 @@ npm run build:desktop
 npm run dist:win
 
 # Full release preparation pipeline:
-# typecheck -> desktop bundles -> all 10 verification scripts -> NSIS installer -> release\SHA256SUMS.txt
+# typecheck -> desktop bundles -> all 13 verification scripts -> NSIS installer -> release\SHA256SUMS.txt
 npm run release:prep
 ```
 

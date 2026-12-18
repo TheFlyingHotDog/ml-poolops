@@ -152,6 +152,45 @@ interface GitHubReleasePayload {
   assets?: GitHubReleaseAsset[];
 }
 
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
+
+export function resolveStagingArchivePath(
+  stagingDir: string,
+  rawAssetName: string,
+  nowMs: number = Date.now()
+): string {
+  const raw = String(rawAssetName || '').trim();
+  if (
+    !raw ||
+    raw.length > 180 ||
+    raw.includes('/') ||
+    raw.includes('\\') ||
+    raw.includes(':') ||
+    raw.includes('..') ||
+    raw.includes('\0')
+  ) {
+    throw new Error(`Invalid Mintlayer Core release asset filename: "${rawAssetName}".`);
+  }
+  const baseName = path.basename(raw);
+  const safeBaseName = baseName.replace(/[^a-zA-Z0-9._-]/g, '_');
+  if (
+    !safeBaseName ||
+    safeBaseName === '.' ||
+    safeBaseName === '..' ||
+    safeBaseName.startsWith('.') ||
+    WINDOWS_RESERVED_DEVICE_RE.test(safeBaseName)
+  ) {
+    throw new Error(`Invalid Mintlayer Core release asset filename: "${rawAssetName}".`);
+  }
+  const stamp = Math.trunc(Number.isFinite(nowMs) && nowMs >= 0 ? nowMs : Date.now());
+  const resolvedStaging = path.resolve(stagingDir);
+  const candidate = path.resolve(resolvedStaging, `${safeBaseName}.${stamp}.tmp`);
+  if (!isPathInside(candidate, resolvedStaging)) {
+    throw new Error('Refused staging download path outside managed staging directory.');
+  }
+  return candidate;
+}
+
 function defaultIsPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -1255,7 +1294,7 @@ export class DaemonManager {
           `Downloading Mintlayer Core ${rel.version} (${rel.assetName})…`,
           null
         );
-        tmpZipPath = path.resolve(stagingDir, `${rel.assetName}.${Date.now()}.tmp`);
+        tmpZipPath = resolveStagingArchivePath(stagingDir, rel.assetName);
         const actualSha256 = await this.downloadAllowlistedArchive(
           rel.downloadUrl,
           tmpZipPath,

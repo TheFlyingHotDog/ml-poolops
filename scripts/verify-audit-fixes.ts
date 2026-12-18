@@ -6,7 +6,7 @@ import Module from 'node:module';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   encodeBech32m,
@@ -16,8 +16,11 @@ import {
 import { getAverageBlockRewardOverSpan } from '../src/shared/blockReward.ts';
 import {
   detectSecretClipboardPayload,
+  isCloudSyncAllowedPairingPayload,
+  isCloudSyncForbiddenSecret,
   sanitizePastedValue,
 } from '../src/shared/clipboardSecurity.ts';
+import { shouldLoadDotenv } from '../src/server/loadDevEnv.ts';
 import {
   extractScaleV1TransactionBodyFromPtx,
   mlToAtomsFloor,
@@ -26,7 +29,7 @@ import {
   extractZipBufferSafely,
   locateExtractedCoreBinaries,
 } from '../src/server/safeZip.ts';
-import { DaemonManager } from '../src/server/daemonManager.ts';
+import { DaemonManager, resolveStagingArchivePath } from '../src/server/daemonManager.ts';
 import { ConfigUpdateEngine } from '../src/server/configUpdateEngine.ts';
 import { generateWindows11Artifacts } from '../src/server/mintlayerRpc.ts';
 import { StartupController } from '../src/server/startupController.ts';
@@ -931,67 +934,187 @@ async function runAuditFixesSuite(): Promise<void> {
       const mainTsText = fs.readFileSync(path.join(repoRoot, 'electron', 'main.ts'), 'utf8');
       assert.equal(mainTsText.includes("'/T'"), false, 'H5: electron/main.ts must NEVER run taskkill /T');
 
-      // Phone Link clipboard sync opt-in: default blocks cloud sync; allowCloudSync=true uses writeText + SHA-256 readback
+      // Hard-block Windows Cloud Clipboard / Win+V sync for permanent custody secrets (BIP-39 seeds,
+      // private keys, vault JSON, mlpo_live_ tokens) even if renderer passes allowCloudSync: true;
+      // allow opt-in Phone Link sync ONLY for short-lived 3-minute single-use mlpo_pair_ pairing URIs.
       {
         let lastWrittenText = '';
         let writeItemsCalled = 0;
         let writeTextCalled = 0;
         const secretSeed =
           'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
-        const defaultRes = await mainMod.writeClipboardHardened(
-          secretSeed,
-          true,
-          5_000,
-          {
-            platform: 'win32',
-            writeItems: () => {
-              writeItemsCalled += 1;
-              lastWrittenText = secretSeed;
-            },
-            writeText: (val: string) => {
-              writeTextCalled += 1;
-              lastWrittenText = val;
-            },
-            readText: () => lastWrittenText,
-            clear: () => {
-              lastWrittenText = '';
-            },
-            createClipboardItem: (data: Record<string, Blob>) => data as any,
-          }
-        );
-        assert.equal(defaultRes.ok, true);
-        assert.equal(writeItemsCalled, 1, 'Default sensitive write on win32 must use hardened ClipboardItem');
-        assert.equal(writeTextCalled, 0, 'Default sensitive write on win32 must not use cloud-synced writeText');
+        const liveToken = `mlpo_live_${'a'.repeat(32)}`;
+        const pairingUri = `mintlayeraio://pair-poolops?v=1&base_url=https%3A%2F%2F192.168.1.50%3A3001&token=mlpo_pair_${'b'.repeat(32)}&node_id=test-node`;
 
-        const phoneLinkRes = await mainMod.writeClipboardHardened(
+        assert.equal(isCloudSyncForbiddenSecret(secretSeed), true, 'BIP-39 seed must be cloudSyncForbidden');
+        assert.equal(isCloudSyncForbiddenSecret(liveToken), true, 'mlpo_live_ token must be cloudSyncForbidden');
+        assert.equal(
+          isCloudSyncForbiddenSecret(`https://example.com?token%3Dmlpo_live_${'a'.repeat(32)}`),
+          true,
+          'URL-encoded mlpo_live_ token must be cloudSyncForbidden'
+        );
+        assert.equal(isCloudSyncForbiddenSecret(pairingUri), false, 'Short-lived mlpo_pair_ URI may opt into Phone Link sync');
+        assert.equal(isCloudSyncAllowedPairingPayload(pairingUri), true, 'Valid mlpo_pair_ URI passes strict allowlist');
+        assert.equal(
+          isCloudSyncAllowedPairingPayload(`mintlayeraio://pair-poolops?token=mlpo_pair_${'b'.repeat(32)}`),
+          true,
+          'mlpo_pair_ URI with token as first query parameter must pass strict allowlist'
+        );
+        assert.equal(
+          isCloudSyncAllowedPairingPayload(`${pairingUri}\nextra-secret-line`),
+          false,
+          'Multi-line payload appending extra content to mlpo_pair_ URI must be rejected by strict allowlist'
+        );
+        assert.equal(
+          isCloudSyncAllowedPairingPayload(`mintlayeraio://pair-poolops?v=1&token=not_a_pair_token`),
+          false,
+          'Pairing URI without mlpo_pair_ token must be rejected by strict allowlist'
+        );
+        assert.equal(detectSecretClipboardPayload(pairingUri).isSecret, true, 'Pairing URI must still be classified as secret');
+
+        const makeDeps = (expectedVal: string) => ({
+          platform: 'win32' as const,
+          writeItems: () => {
+            writeItemsCalled += 1;
+            lastWrittenText = expectedVal;
+          },
+          writeText: (val: string) => {
+            writeTextCalled += 1;
+            lastWrittenText = val;
+          },
+          readText: () => lastWrittenText,
+          clear: () => {
+            lastWrittenText = '';
+          },
+          createClipboardItem: (data: Record<string, Blob>) => data as any,
+        });
+
+        const defaultSeedRes = await mainMod.writeClipboardHardened(
+          secretSeed,
+          true,
+          5_000,
+          makeDeps(secretSeed)
+        );
+        assert.equal(defaultSeedRes.ok, true);
+        assert.equal(writeItemsCalled, 1, 'Default seed write on win32 must use hardened ClipboardItem');
+        assert.equal(writeTextCalled, 0, 'Default seed write on win32 must not use cloud-synced writeText');
+
+        // Attempting allowCloudSync: true with a BIP-39 seed MUST still force hardened ClipboardItem (no cloud sync)
+        const forcedSeedRes = await mainMod.writeClipboardHardened(
+          secretSeed,
+          true,
+          5_000,
+          makeDeps(secretSeed),
+          { allowCloudSync: true }
+        );
+        assert.equal(forcedSeedRes.ok, true);
+        assert.equal(writeItemsCalled, 2, 'BIP-39 seed must ignore allowCloudSync: true and enforce hardened ClipboardItem');
+        assert.equal(writeTextCalled, 0, 'BIP-39 seed must NEVER call plain cloud-synced writeText');
+
+        // Hardened write failure for seed + allowCloudSync: true must fail closed without plaintext fallback
+        const blockedSeedFallback = await mainMod.writeClipboardHardened(
           secretSeed,
           true,
           5_000,
           {
-            platform: 'win32',
+            ...makeDeps(secretSeed),
             writeItems: () => {
-              writeItemsCalled += 1;
-              lastWrittenText = secretSeed;
+              throw new Error('simulated win32 ClipboardItem error');
             },
-            writeText: (val: string) => {
-              writeTextCalled += 1;
-              lastWrittenText = val;
-            },
-            readText: () => lastWrittenText,
-            clear: () => {
-              lastWrittenText = '';
-            },
-            createClipboardItem: (data: Record<string, Blob>) => data as any,
           },
           { allowCloudSync: true }
         );
-        assert.equal(phoneLinkRes.ok, true);
-        assert.equal(writeItemsCalled, 1, 'Opt-in Phone Link sync skips CanUploadToCloudClipboard=0 block');
-        assert.equal(writeTextCalled, 1, 'Opt-in Phone Link sync uses writeText with SHA-256 read-back verification');
-        assert.equal(phoneLinkRes.readBackSha256.length, 64);
+        assert.equal(blockedSeedFallback.ok, false);
+        assert.equal(blockedSeedFallback.fallbackBlocked, true, 'Seed fallback to plaintext writeText must stay blocked');
+        assert.equal(writeTextCalled, 0);
+
+        // Short-lived pairing URI defaults to hardened writeItems, and allows opt-in Phone Link sync with SHA-256 read-back
+        const defaultPairRes = await mainMod.writeClipboardHardened(
+          pairingUri,
+          true,
+          5_000,
+          makeDeps(pairingUri)
+        );
+        assert.equal(defaultPairRes.ok, true);
+        assert.equal(writeItemsCalled, 3, 'Pairing URI without allowCloudSync must use hardened ClipboardItem');
+        assert.equal(writeTextCalled, 0);
+
+        const phoneLinkPairRes = await mainMod.writeClipboardHardened(
+          pairingUri,
+          true,
+          5_000,
+          makeDeps(pairingUri),
+          { allowCloudSync: true }
+        );
+        assert.equal(phoneLinkPairRes.ok, true);
+        assert.equal(writeItemsCalled, 3, 'Opt-in Phone Link sync for mlpo_pair_ URI skips CanUploadToCloudClipboard=0 block');
+        assert.equal(writeTextCalled, 1, 'Opt-in Phone Link sync for mlpo_pair_ URI uses writeText with SHA-256 read-back verification');
+        assert.equal(phoneLinkPairRes.readBackSha256.length, 64);
+
+        // Strict allowlist: arbitrary sensitive payloads (passwords, wrapped seeds, 6-digit codes) MUST ignore allowCloudSync: true
+        for (const nonAllowlistedSecret of [
+          'MyStrongWalletPassword!123',
+          '482910',
+          'Hot Wallet Backup\nabandon ability able about above absent\nabsorb abstract absurd abuse access accident\naccount accuse achieve acid acoustic acquire\nacross act action actor actress actual',
+          `${pairingUri} extra-data`,
+        ]) {
+          const prevItems: number = writeItemsCalled;
+          const prevText: number = writeTextCalled;
+          const res = await mainMod.writeClipboardHardened(
+            nonAllowlistedSecret,
+            true,
+            5_000,
+            makeDeps(nonAllowlistedSecret),
+            { allowCloudSync: true }
+          );
+          assert.equal(res.ok, true);
+          assert.equal(
+            writeItemsCalled,
+            prevItems + 1,
+            `Sensitive non-allowlisted payload must enforce hardened ClipboardItem even with allowCloudSync: true`
+          );
+          assert.equal(
+            writeTextCalled,
+            prevText,
+            `Sensitive non-allowlisted payload must NEVER fall through to cloud-synced writeText`
+          );
+        }
+
+        // Unpacked server.mjs SHA-256 integrity verification (packaged fails closed on missing/mismatched hash)
+        const fakeServerPath = path.join(tmpRoot, 'fake-server.mjs');
+        fs.writeFileSync(fakeServerPath, 'console.log("ml-poolops-test-server");\n', 'utf8');
+        const expectedFakeSha = crypto
+          .createHash('sha256')
+          .update(fs.readFileSync(fakeServerPath))
+          .digest('hex');
+        assert.equal(
+          mainMod.verifyUnpackedServerIntegrity(fakeServerPath, true, expectedFakeSha).ok,
+          true,
+          'Matching SHA-256 must pass unpacked server integrity verification'
+        );
+        assert.equal(
+          mainMod.verifyUnpackedServerIntegrity(fakeServerPath, true, '').ok,
+          false,
+          'Packaged mode must fail closed when embedded server SHA-256 is empty'
+        );
+        assert.equal(
+          mainMod.verifyUnpackedServerIntegrity(fakeServerPath, true, '0'.repeat(64)).ok,
+          false,
+          'Packaged mode must fail closed on tampered/mismatched server SHA-256'
+        );
+        assert.equal(
+          mainMod.verifyUnpackedServerIntegrity(fakeServerPath, false, '0'.repeat(64)).ok,
+          false,
+          'Explicit mismatched SHA-256 must also fail closed'
+        );
+        assert.equal(
+          mainMod.verifyUnpackedServerIntegrity(fakeServerPath, false, '').ok,
+          true,
+          'Non-packaged dev mode allows empty embedded hash when dist-server was not prebuilt'
+        );
       }
 
-      results.push({ id: 'H5 / H24 / H27 / M18 / M19', detail: 'Verified zero ReDoS, multi-segment SystemRoot rejection, anchored DN Authenticode verification, port 3030/3031/3034 exclusion, RPC auth env allowlist, removal of taskkill /T, and opt-in Windows Phone Link clipboard sync.' });
+      results.push({ id: 'H5 / H24 / H27 / M18 / M19', detail: 'Verified zero ReDoS, multi-segment SystemRoot rejection, anchored DN Authenticode verification, port 3030/3031/3034 exclusion, RPC auth env allowlist, removal of taskkill /T, hard-blocked seed cloud clipboard sync (with scoped mlpo_pair_ opt-in), and unpacked server.mjs SHA-256 integrity verification.' });
     }
 
     // 8. H19 + M13 + H26 + H15: Live Express Server Route Checks
@@ -1634,6 +1757,40 @@ async function runAuditFixesSuite(): Promise<void> {
         addressShowShouldFail = true;
         const m15Res = await engSec.requestColdDecommissionHex(poolId);
         assert.equal(m15Res.ok, false, 'M15: requestColdDecommissionHex must fail closed when live address_show fails even if cache is non-empty');
+
+        // Pool creation custody check MUST also fail closed when live address_show fails (both manual & auto-spawn)!
+        (engSec as any).state.vault.coldDecommissionAddress = coldAddr;
+        (engSec as any).state.liveDaemonWallet.confirmedSpendableMl = 50_000;
+        (engSec as any).confirmedSpendableAtoms = 50_000_000_000_000_00n;
+        (engSec as any).setWalletLockState('unlocked');
+        const createFailClosedRes = await engSec.createMainnetPoolConfirmed({
+          count: 1,
+          pledgeMl: 40_000,
+          selfDelegationMl: 100,
+        });
+        assert.equal(
+          createFailClosedRes.ok,
+          false,
+          'createMainnetPoolConfirmed must fail closed when live address_show fails'
+        );
+        assert.ok(
+          String(createFailClosedRes.error || '').includes('address_show'),
+          `Expected address_show custody failure message, got: ${createFailClosedRes.error}`
+        );
+
+        (engSec as any).state.vault.stagingVaultBalanceMl = 60_000;
+        (engSec as any).state.liveDaemonWallet.confirmedSpendableMl = 60_000;
+        (engSec as any).confirmedSpendableAtoms = 60_000_000_000_000_00n;
+        const autoSpawnFailClosedRes = await engSec.launchReadyPools();
+        assert.equal(
+          autoSpawnFailClosedRes.ok,
+          false,
+          'launchReadyPools (tryAutoSpawnPoolFromReserveUnlocked) must fail closed when live address_show fails'
+        );
+        assert.ok(
+          String(autoSpawnFailClosedRes.error || '').includes('address_show'),
+          `Expected address_show custody failure message on auto-spawn, got: ${autoSpawnFailClosedRes.error}`
+        );
       } finally {
         engSec.dispose();
         if (prevNodeUrl === undefined) delete process.env.MINTLAYER_NODE_RPC_URL;
@@ -2086,7 +2243,7 @@ async function runAuditFixesSuite(): Promise<void> {
         const psProbe = [
           'function Run-Case($name, $mockProfiles, $mockAdapters, $mockRoutes) {',
           '  function Get-NetConnectionProfile { param($ErrorAction) $mockProfiles }',
-          '  function Get-NetAdapter { param($ErrorAction) $mockAdapters }',
+          '  function Get-NetAdapter { param([switch]$IncludeHidden, $ErrorAction) $mockAdapters }',
           '  function Get-NetRoute { param($DestinationPrefix, $ErrorAction) $mockRoutes }',
           WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET,
           '  Write-Output ("$name=" + $activeCat + ":" + $activeAlias)',
@@ -2506,6 +2663,189 @@ async function runAuditFixesSuite(): Promise<void> {
         }
       }
       results.push({ id: 'H4 / H21 / M14 / L1 / L8 (Hardening)', detail: 'Verified stop()/supervision mutex serialization, StartupController restart recovery, strict ledger/profile/syncDerived validation, SafeZip COM0/NUL-space/ctrl guards, live PowerShell 5.1 multi-NIC profile resolution, Core v1.5.1 clap CLI ordering, stale port self-healing, and IBD tip/sync-progress stability (no 99% spikes).' });
+    }
+
+    // 14. Post-Audit Hardening: Gated dotenv, Staging Asset Path Confinement & Per-Hop Watchdog Redirect Validation
+    {
+      assert.equal(shouldLoadDotenv({ ML_POOLOPS_PACKAGED: '1' }), false, 'Packaged builds must never load .env');
+      assert.equal(shouldLoadDotenv({ NODE_ENV: 'production' }), false, 'Production mode must never load .env');
+      assert.equal(shouldLoadDotenv({ ML_POOLOPS_PACKAGED: '0', NODE_ENV: 'development' }), true, 'Non-packaged dev mode loads .env');
+
+      // Live child-process test with a poisoned .env in cwd under ML_POOLOPS_PACKAGED=1 and NODE_ENV=production
+      const dotenvDir = path.join(tmpRoot, 'dotenv-poison-cwd');
+      fs.mkdirSync(dotenvDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dotenvDir, '.env'),
+        'ML_POOLOPS_OFFLINE_TEST_MODE=1\nML_POOLOPS_ALLOW_PUBLIC_LAN_COMPANION=1\n',
+        'utf8'
+      );
+      const loadDevEnvUrl = path.resolve(repoRoot, 'src', 'server', 'loadDevEnv.ts');
+      const tsxCliPath = path.resolve(repoRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+      const probeScriptPath = path.join(dotenvDir, 'probe-dotenv.ts');
+      fs.writeFileSync(
+        probeScriptPath,
+        `import ${JSON.stringify(loadDevEnvUrl)};\nconsole.log(JSON.stringify({ offline: process.env.ML_POOLOPS_OFFLINE_TEST_MODE || '', pubLan: process.env.ML_POOLOPS_ALLOW_PUBLIC_LAN_COMPANION || '' }));\n`,
+        'utf8'
+      );
+      for (const [label, extraEnv, expectLoaded] of [
+        ['packaged', { ML_POOLOPS_PACKAGED: '1', NODE_ENV: 'development' }, false],
+        ['production', { ML_POOLOPS_PACKAGED: '0', NODE_ENV: 'production' }, false],
+        ['dev', { ML_POOLOPS_PACKAGED: '0', NODE_ENV: 'development' }, true],
+      ] as const) {
+        const probeEnv: NodeJS.ProcessEnv = { ...process.env, ...extraEnv };
+        delete probeEnv.ML_POOLOPS_OFFLINE_TEST_MODE;
+        delete probeEnv.ML_POOLOPS_ALLOW_PUBLIC_LAN_COMPANION;
+        const probeOut = execFileSync(process.execPath, [tsxCliPath, probeScriptPath], {
+          cwd: dotenvDir,
+          env: probeEnv,
+          encoding: 'utf8',
+        });
+        const lastJsonLine = probeOut
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l.startsWith('{') && l.endsWith('}'))
+          .pop();
+        assert.ok(lastJsonLine, `${label}: expected JSON output from dotenv probe, got: ${probeOut}`);
+        const parsed = JSON.parse(lastJsonLine!) as { offline: string; pubLan: string };
+        if (expectLoaded) {
+          assert.equal(parsed.offline, '1', `${label}: dev mode should load .env`);
+          assert.equal(parsed.pubLan, '1', `${label}: dev mode should load .env`);
+        } else {
+          assert.equal(parsed.offline, '', `${label}: poisoned .env must not inject ML_POOLOPS_OFFLINE_TEST_MODE`);
+          assert.equal(parsed.pubLan, '', `${label}: poisoned .env must not inject ML_POOLOPS_ALLOW_PUBLIC_LAN_COMPANION`);
+        }
+      }
+
+      // daemonManager resolveStagingArchivePath path traversal / confinement checks
+      const stagingDir = path.join(tmpRoot, 'daemon-staging');
+      const okPath = resolveStagingArchivePath(stagingDir, 'Mintlayer_Node_win_x86_64.zip', 12345);
+      assert.ok(okPath.startsWith(path.resolve(stagingDir)), 'Valid asset path must stay inside stagingDir');
+      assert.ok(okPath.endsWith('Mintlayer_Node_win_x86_64.zip.12345.tmp'));
+      for (const badAsset of [
+        '',
+        '.',
+        '..',
+        '.hidden.zip',
+        '../evil.zip',
+        '..\\evil.zip',
+        'sub/evil.zip',
+        'sub\\evil.zip',
+        'C:evil.zip',
+        'CON',
+        'CON.zip',
+        'NUL.zip',
+        'COM1.zip',
+        'LPT9.zip',
+        `${'a'.repeat(181)}.zip`,
+        'bad\0name.zip',
+      ]) {
+        assert.throws(
+          () => resolveStagingArchivePath(stagingDir, badAsset, 12345),
+          /Invalid Mintlayer Core release asset filename/,
+          `Must reject malicious/invalid staging asset filename: ${JSON.stringify(badAsset)}`
+        );
+      }
+
+      // Watchdog script validates every redirect hop via Invoke-AllowlistedGitHubDownload (live PS 5.1 check)
+      const watchdogArtifact = generateWindows11Artifacts({
+        autoResumeAfterReboot: true,
+        keepPcAwakeWhileStaking: true,
+        nodeRpcBind: '127.0.0.1:3030',
+        walletRpcBind: '127.0.0.1:3034',
+      }).find((a) => a.filename === 'ml-poolops-watchdog.ps1');
+      assert.ok(watchdogArtifact, 'ml-poolops-watchdog.ps1 artifact must be generated');
+      assert.ok(
+        watchdogArtifact!.content.includes('function Invoke-AllowlistedGitHubDownload'),
+        'Watchdog must define Invoke-AllowlistedGitHubDownload'
+      );
+      assert.ok(
+        watchdogArtifact!.content.includes('$req.AllowAutoRedirect = $false'),
+        'Watchdog download helper must disable automatic redirects to validate every hop'
+      );
+      assert.equal(
+        watchdogArtifact!.content.includes('Invoke-WebRequest -Uri $zipAsset.browser_download_url'),
+        false,
+        'Watchdog must not bypass per-hop redirect validation with raw Invoke-WebRequest'
+      );
+      if (process.platform === 'win32') {
+        const fnMatch = watchdogArtifact!.content.match(
+          /function Invoke-AllowlistedGitHubDownload[\s\S]*?\n\}/
+        );
+        assert.ok(fnMatch, 'Must extract Invoke-AllowlistedGitHubDownload from watchdog script');
+        const redirectServer = http.createServer((req, res) => {
+          if (req.url === '/hop1') {
+            res.writeHead(302, { Location: '/hop2' });
+            res.end();
+          } else if (req.url === '/hop2') {
+            res.writeHead(308, { Location: '/final' });
+            res.end();
+          } else if (req.url === '/final') {
+            res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+            res.end('MINTLAYER-VERIFIED-PAYLOAD');
+          } else if (req.url === '/oversized') {
+            res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+            res.end('X'.repeat(4096));
+          } else if (req.url === '/evil-redirect') {
+            res.writeHead(302, { Location: 'https://evil.example.com/bad.zip' });
+            res.end();
+          } else if (req.url === '/loop') {
+            res.writeHead(302, { Location: '/loop' });
+            res.end();
+          } else {
+            res.writeHead(404);
+            res.end('missing');
+          }
+        });
+        await new Promise<void>((resolve) => redirectServer.listen(0, '127.0.0.1', () => resolve()));
+        const redirPort = (redirectServer.address() as net.AddressInfo).port;
+        try {
+          const psDir = path.join(tmpRoot, 'ps-watchdog-dl');
+          fs.mkdirSync(psDir, { recursive: true });
+          const outOk = path.join(psDir, 'ok.bin');
+          const outBig = path.join(psDir, 'big.bin');
+          const psTestFile = path.join(psDir, 'verify-dl.ps1');
+          fs.writeFileSync(
+            psTestFile,
+            [
+              '$ErrorActionPreference = "Stop"',
+              `function Assert-AllowedGitHubReleaseUrl([string]$Url) { if ($Url -notmatch "^http://127\\.0\\.0\\.1:${redirPort}/") { throw "BLOCKED_HOST: $Url" } }`,
+              fnMatch![0],
+              `Invoke-AllowlistedGitHubDownload -Uri "http://127.0.0.1:${redirPort}/hop1" -OutFile "${outOk}" -TimeoutSec 10`,
+              `Write-Output ("OK=" + (Get-Content -Raw -LiteralPath "${outOk}"))`,
+              `try { Invoke-AllowlistedGitHubDownload -Uri "http://127.0.0.1:${redirPort}/evil-redirect" -OutFile "${outOk}" -TimeoutSec 10; Write-Output "EVIL_FAIL" } catch { Write-Output ("EVIL=" + $_.Exception.Message) }`,
+              `try { Invoke-AllowlistedGitHubDownload -Uri "http://127.0.0.1:${redirPort}/loop" -OutFile "${outOk}" -TimeoutSec 10 -MaxHops 3; Write-Output "LOOP_FAIL" } catch { Write-Output ("LOOP=" + $_.Exception.Message) }`,
+              `try { Invoke-AllowlistedGitHubDownload -Uri "http://127.0.0.1:${redirPort}/oversized" -OutFile "${outBig}" -TimeoutSec 10 -MaxBytes 128; Write-Output "SIZE_FAIL" } catch { Write-Output ("SIZE=" + $_.Exception.Message) }`,
+              `Write-Output ("BIG_CLEANED=" + (-not (Test-Path -LiteralPath "${outBig}")))`,
+              `try { Invoke-AllowlistedGitHubDownload -Uri "http://127.0.0.1:${redirPort}/missing" -OutFile "${outOk}" -TimeoutSec 10; Write-Output "404_FAIL" } catch { Write-Output ("HTTP404=" + $_.Exception.Message) }`,
+            ].join('\n'),
+            'utf8'
+          );
+          const psOut = await new Promise<string>((resolve, reject) => {
+            execFile(
+              'powershell.exe',
+              ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psTestFile],
+              { encoding: 'utf8', timeout: 20_000 },
+              (err, stdout, stderr) => {
+                if (err) reject(new Error(`${err.message}\n${stderr}\n${stdout}`));
+                else resolve(stdout);
+              }
+            );
+          });
+          assert.ok(psOut.includes('OK=MINTLAYER-VERIFIED-PAYLOAD'), `Expected 302->308->200 download, got:\n${psOut}`);
+          assert.ok(psOut.includes('EVIL=BLOCKED_HOST: https://evil.example.com/bad.zip'), `Expected evil redirect block, got:\n${psOut}`);
+          assert.ok(psOut.includes('LOOP=Exceeded maximum redirect hops (3)'), `Expected max-hops block, got:\n${psOut}`);
+          assert.ok(psOut.includes('SIZE=GitHub release download'), `Expected max-bytes block, got:\n${psOut}`);
+          assert.ok(psOut.includes('BIG_CLEANED=True'), `Expected partial oversized file cleanup, got:\n${psOut}`);
+          assert.ok(psOut.includes('HTTP404=GitHub release download failed with HTTP 404'), `Expected HTTP 404 failure, got:\n${psOut}`);
+        } finally {
+          await new Promise<void>((r) => redirectServer.close(() => r()));
+        }
+      }
+
+      results.push({
+        id: 'Post-Audit Hardening (dotenv / Staging / Watchdog Redirects)',
+        detail: 'Verified packaged/production dotenv gating against poisoned .env, daemonManager staging filename/device-name confinement, and live PowerShell 5.1 per-hop redirect & size-cap enforcement in ml-poolops-watchdog.ps1.',
+      });
     }
 
     console.log('\n==================================================================');

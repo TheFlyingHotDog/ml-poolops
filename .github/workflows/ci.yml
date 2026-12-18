@@ -22,10 +22,10 @@ jobs:
         run: git config --global core.autocrlf false
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -33,47 +33,23 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: TypeScript type-check
-        run: npm run lint
+      - name: Audit runtime dependencies for High/Critical advisories
+        run: npm audit --omit=dev --audit-level=high
 
-      - name: Build icons, server & Electron bundles
+      - name: Build icons, server & Electron bundles (with embedded server SHA-256)
         run: npm run predist:win
 
       - name: Build Vite frontend bundle
         run: npm run build
 
-      - name: Run Mintlayer Core v1.5.x (v1.5.1) compatibility suite
-        run: npx tsx scripts/verify-core-v150-compat.ts
+      - name: Verify npm test contract includes verify-clock-drift-guard.ts
+        run: node -e "const pkg = require('./package.json'); if (!String(pkg.scripts?.test || '').includes('scripts/verify-clock-drift-guard.ts')) { throw new Error('npm test must execute scripts/verify-clock-drift-guard.ts'); }"
 
-      - name: Run Wave 1 companion & server security suite
-        run: npx tsx scripts/verify-wave1-companion-security.ts
+      - name: Run TypeScript type-check & full 13-suite security/regression test pipeline
+        run: npm test
 
-      - name: Run Wave 1 orchestrator regression suite
-        run: npx tsx scripts/verify-wave1-orchestrator.ts
+      - name: Build unpacked Windows Electron app
+        run: npx electron-builder --win --dir --config electron-builder.yml
 
-      - name: Run Wave 2 Electron hardening suite
-        run: npx tsx scripts/verify-wave2-electron-hardening.ts
-
-      - name: Run Wave 3 server hardening suite
-        run: npx tsx scripts/verify-wave3-hardening.ts
-
-      - name: Run Wave 3 UI & Electron hardening suite
-        run: npx tsx scripts/verify-wave3-ui-electron.ts
-
-      - name: Run security audit penetration suite
-        run: npx tsx scripts/verify-security-audit.ts
-
-      - name: Run functional & protocol bug-audit suite
-        run: npx tsx scripts/verify-bug-audit.ts
-
-      - name: Run streamlined features & R1-R4 acceptance suite
-        run: npx tsx scripts/verify-streamlined-features.ts
-
-      - name: Run in-app DaemonManager & simulation removal suite
-        run: npx tsx scripts/verify-daemon-manager.ts
-
-      - name: Run v1.6.1 bug audit & live Mainnet regression suite
-        run: npx tsx scripts/verify-audit-fixes.ts
-
-      - name: Run read-only ML-PoolOps app update notice suite
-        run: npx tsx scripts/verify-app-update-notice.ts
+      - name: Verify packaged 6 @electron/fuses & ASAR-embedded server SHA-256
+        run: node scripts/verify-packaged-fuses.mjs release/win-unpacked

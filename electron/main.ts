@@ -22,6 +22,7 @@ import {
 } from 'electron';
 import {
   detectSecretClipboardPayload,
+  isCloudSyncAllowedPairingPayload,
   sanitizePastedValue,
   type SafePasteKind,
 } from '../src/shared/clipboardSecurity';
@@ -52,6 +53,68 @@ import { fileURLToPath } from 'url';
  *  - Windows 11 System Tray integration (close-to-tray guard, live actions, safe shutdown)
  *  - Native Windows sleep guard (`powerSaveBlocker`) and boot auto-resume (`setLoginItemSettings`)
  */
+
+declare const __ML_EXPECTED_SERVER_SHA256__: string | undefined;
+
+export const EMBEDDED_SERVER_SHA256: string =
+  typeof __ML_EXPECTED_SERVER_SHA256__ === 'string'
+    ? __ML_EXPECTED_SERVER_SHA256__.trim().toLowerCase()
+    : '';
+
+export interface UnpackedServerIntegrityResult {
+  ok: boolean;
+  actualSha256: string;
+  expectedSha256: string;
+  error?: string;
+}
+
+let backendIntegrityFailed = false;
+
+export function verifyUnpackedServerIntegrity(
+  serverEntry: string,
+  isPackagedRuntime: boolean,
+  expectedSha256: string = EMBEDDED_SERVER_SHA256
+): UnpackedServerIntegrityResult {
+  const expected = String(expectedSha256 || '').trim().toLowerCase();
+  let actual = '';
+  try {
+    const buf = fs.readFileSync(serverEntry);
+    actual = crypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
+  } catch (err) {
+    return {
+      ok: false,
+      actualSha256: '',
+      expectedSha256: expected,
+      error: `Unable to read unpacked server entry "${serverEntry}": ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (!/^[0-9a-f]{64}$/.test(expected)) {
+    if (isPackagedRuntime) {
+      return {
+        ok: false,
+        actualSha256: actual,
+        expectedSha256: expected,
+        error:
+          'Packaged build is missing an embedded SHA-256 digest for dist-server/server.mjs. Refusing to start embedded backend.',
+      };
+    }
+    return { ok: true, actualSha256: actual, expectedSha256: expected };
+  }
+
+  const matches =
+    actual.length === expected.length &&
+    crypto.timingSafeEqual(Buffer.from(actual, 'utf8'), Buffer.from(expected, 'utf8'));
+  if (!matches) {
+    return {
+      ok: false,
+      actualSha256: actual,
+      expectedSha256: expected,
+      error: `Integrity check failed for unpacked backend "${serverEntry}" (expected SHA-256 ${expected.slice(0, 16)}…, got ${actual.slice(0, 16)}…). Refusing to execute tampered server bundle.`,
+    };
+  }
+  return { ok: true, actualSha256: actual, expectedSha256: expected };
+}
 
 const ALLOWED_EXTERNAL_HOSTS = new Set([
   'github.com',
@@ -1238,6 +1301,24 @@ async function startEmbeddedBackendServer(): Promise<string | null> {
     return null;
   }
 
+  const integrity = verifyUnpackedServerIntegrity(serverEntry, app.isPackaged);
+  if (!integrity.ok) {
+    backendIntegrityFailed = true;
+    console.error('[ML-PoolOps] CRITICAL backend integrity check failed:', integrity.error);
+    if (app.isPackaged) {
+      if (app.isReady()) {
+        dialog.showErrorBox(
+          'ML-PoolOps Integrity Check Failed',
+          `${integrity.error || 'The unpacked backend bundle failed SHA-256 verification.'}\n\nPlease reinstall ML-PoolOps from an official verified release.`
+        );
+      }
+      isQuitting = true;
+      teardownCompleted = true;
+      app.exit(1);
+    }
+    return null;
+  }
+
   try {
     localPort = await findFreeLoopbackPort(3000);
   } catch (err) {
@@ -1376,7 +1457,7 @@ function notifyBackendRecoveryFailure(detail?: string): void {
 }
 
 async function scheduleBoundedBackendRestart(): Promise<void> {
-  if (isQuitting || teardownCompleted || serverRestartInProgress) return;
+  if (isQuitting || teardownCompleted || serverRestartInProgress || backendIntegrityFailed) return;
   const now = Date.now();
   if (now - serverRestartWindowStart > SERVER_RESTART_WINDOW_MS) {
     serverRestartWindowStart = now;
@@ -1408,6 +1489,9 @@ async function scheduleBoundedBackendRestart(): Promise<void> {
         console.error('[ML-PoolOps] Failed reloading mainWindow after backend recovery:', err);
       });
     } else if (!restartedUrl) {
+      if (backendIntegrityFailed) {
+        return;
+      }
       console.error(
         `[ML-PoolOps] Embedded server recovery attempt ${serverRestartAttempts}/${MAX_SERVER_RESTARTS} failed to start backend.`
       );
@@ -2017,8 +2101,14 @@ export async function writeClipboardHardened(
   const clearClip = deps?.clear ?? (() => clipboard.clear());
   const createItem =
     deps?.createClipboardItem ?? ((data: Record<string, Blob>) => new ClipboardItem(data));
-  const isSensitivePayload = sensitive || detectSecretClipboardPayload(text).isSecret;
-  const allowCloudSync = Boolean(opts?.allowCloudSync);
+  const secretCheck = detectSecretClipboardPayload(text);
+  const isSensitivePayload = sensitive || secretCheck.isSecret;
+  // Strict allowlist: whenever a payload is sensitive (either caller-flagged or secret-detected),
+  // Windows Cloud Clipboard / Win+V sync is unconditionally hard-blocked UNLESS the payload is
+  // strictly a standalone 3-minute single-use mlpo_pair_ pairing URI/token (never seeds, passwords,
+  // private keys, vault JSON, 6-digit codes, or mlpo_live_ Bearer tokens).
+  const allowCloudSync =
+    Boolean(opts?.allowCloudSync) && (!isSensitivePayload || isCloudSyncAllowedPairingPayload(text));
 
   try {
     if (isSensitivePayload && !allowCloudSync && effectivePlatform === 'win32') {
@@ -3207,6 +3297,9 @@ if (!gotSingleInstanceLock) {
 
     try {
       const serverUrl = await startEmbeddedBackendServer();
+      if (backendIntegrityFailed) {
+        return;
+      }
       createSystemTray();
       createMainWindow(serverUrl);
       if (serverUrl) {

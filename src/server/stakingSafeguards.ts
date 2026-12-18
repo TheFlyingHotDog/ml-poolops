@@ -56,14 +56,14 @@ export const WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET = [
   '$ProgressPreference = "SilentlyContinue"',
   '$profiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue)',
   '$adaptersByIdx = @{}',
-  'foreach ($a in @(Get-NetAdapter -ErrorAction SilentlyContinue)) {',
-  '  $adaptersByIdx[[int]$a.ifIndex] = $a',
+  'foreach ($a in @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue)) {',
+  '  if ($null -ne $a -and $null -ne $a.ifIndex) { $adaptersByIdx[[int]$a.ifIndex] = $a }',
   '}',
   '$defaultRouteIdxs = @{}',
   'foreach ($rt in @(Get-NetRoute -DestinationPrefix "0.0.0.0/0","::/0" -ErrorAction SilentlyContinue)) {',
   '  if ($rt.InterfaceIndex) { $defaultRouteIdxs[[int]$rt.InterfaceIndex] = $true }',
   '}',
-  '$virtualPattern = "(?i)(vEthernet|WSL|Hyper-V|Docker|Loopback|Tailscale|WireGuard|ZeroTier|OpenVPN|TAP-Windows|Wintun|VMware|VirtualBox|Npcap|Bluetooth|Pseudo|Tunnel|Fortinet|Cisco AnyConnect|GlobalProtect|NordLynx|ProtonVPN)"',
+  '$virtualPattern = "(?i)(vEthernet|WSL|Hyper-V|Docker|Loopback|Tailscale|WireGuard|ZeroTier|OpenVPN|TAP-Windows|Wintun|VMware|VirtualBox|Npcap|Bluetooth|Pseudo|Tunnel|Fortinet|Cisco AnyConnect|GlobalProtect|NordLynx|ProtonVPN|ExpressVPN|Mullvad|Surfshark|CyberGhost|Windscribe|CloudflareWARP|Cloudflare WARP|Private Internet Access|IVPN)"',
   '$physicalProfiles = @()',
   'foreach ($p in $profiles) {',
   '  $idx = [int]$p.InterfaceIndex',
@@ -95,11 +95,16 @@ const SNTP_POOL_HOSTS = [
   'pool.ntp.org',
 ] as const;
 
-// Strict HTTPS fallback allowlist for reference time check (only used if SNTP & w32tm stripchart fail)
-const ALLOWED_TIME_CHECK_URLS = [
+// Strict uncached HTTPS fallback allowlist for reference time check (only used if SNTP & w32tm stripchart fail).
+// Never include CDN-cached endpoints such as https://api.github.com/ (Cache-Control: public, max-age=60, s-maxage=60),
+// whose stale Date headers cause multi-second false-positive PoS critical clock drift alerts.
+export const ALLOWED_TIME_CHECK_URLS = Object.freeze([
   'https://api-server.mintlayer.org/api/v2/chain/tip',
-  'https://api.github.com/',
-] as const;
+  'https://www.google.com/generate_204',
+] as const);
+
+// Tightened so worst-case HTTP Date uncertainty ±(500 + rtt/2) = ±1,250 ms stays safely inside the 1,500 ms PoS limit.
+export const MAX_HTTPS_DATE_PROBE_RTT_MS = 1_500;
 
 const DEFAULT_RPC_PORTS = [3030, 3034] as const;
 
@@ -166,6 +171,7 @@ export interface ClockProbeMeasurement {
   sourceLabel: string;
   measurementMethod: ClockMeasurementMethod;
   measuredSampleCount: number;
+  probeUrl?: string;
 }
 
 function normalizeJsonArray<T>(raw: unknown): T[] {
@@ -299,6 +305,416 @@ export function parseW32TimeQueryStatus(stdout: string, exitCode: number): W32Ti
     return 'running';
   }
   return 'unknown';
+}
+
+const STRICT_IMF_FIXDATE_RE =
+  /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
+
+const IMF_MONTH_INDEX: Readonly<Record<string, number>> = {
+  Jan: 0,
+  Feb: 1,
+  Mar: 2,
+  Apr: 3,
+  May: 4,
+  Jun: 5,
+  Jul: 6,
+  Aug: 7,
+  Sep: 8,
+  Oct: 9,
+  Nov: 10,
+  Dec: 11,
+};
+
+const IMF_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+
+const X_CACHE_STALE_OR_HIT_RE =
+  /(?:^|[^a-z])(?:hit|stale|updating|revalidated|expired|refresh[_-]?unmodified)(?:$|[^a-z])|(?:^|[^a-z])(?:refresh|mem|disk|ram|tcp|udp|cache|ims|negative|offline|cf|edge|proxy|cdn)hit(?:$|[^a-z])/i;
+
+function splitHeaderRespectingQuotes(
+  raw: string,
+  delimiter: ',' | ';'
+): { parts: string[]; hasUnclosedQuote: boolean } {
+  const parts: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (escaped) {
+      // Preserve backslash-escape pairs so nested splits (e.g. RFC 9211 ',' then ';') keep quote parity intact
+      current += `\\${ch}`;
+      escaped = false;
+      continue;
+    }
+    if (inQuotes && ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      current += ch;
+      continue;
+    }
+    if (ch === delimiter && !inQuotes) {
+      parts.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (current.length > 0 || parts.length > 0) {
+    parts.push(current);
+  }
+  return { parts, hasUnclosedQuote: inQuotes || escaped };
+}
+
+function parseCacheControlDirectives(raw: string): {
+  directives: Array<{ name: string; value: string | null }>;
+  malformed: boolean;
+} {
+  const directives: Array<{ name: string; value: string | null }> = [];
+  const len = raw.length;
+  let i = 0;
+  const isSep = (ch: string): boolean => ch === ',' || /\s/.test(ch);
+
+  while (i < len) {
+    while (i < len && isSep(raw[i])) i += 1;
+    if (i >= len) break;
+
+    const nameStart = i;
+    while (i < len && !isSep(raw[i]) && raw[i] !== '=' && raw[i] !== '"') {
+      i += 1;
+    }
+    const name = raw.slice(nameStart, i).toLowerCase();
+    if (!name) {
+      return { directives, malformed: true };
+    }
+
+    while (i < len && /\s/.test(raw[i])) i += 1;
+    if (i >= len || raw[i] !== '=') {
+      directives.push({ name, value: null });
+      continue;
+    }
+
+    i += 1;
+    while (i < len && /\s/.test(raw[i])) i += 1;
+    if (i >= len || raw[i] === ',') {
+      directives.push({ name, value: '' });
+      continue;
+    }
+
+    if (raw[i] === '"') {
+      i += 1;
+      let val = '';
+      let closed = false;
+      while (i < len) {
+        const ch = raw[i];
+        if (ch === '\\') {
+          i += 1;
+          if (i >= len) {
+            return { directives, malformed: true };
+          }
+          val += raw[i];
+          i += 1;
+          continue;
+        }
+        if (ch === '"') {
+          closed = true;
+          i += 1;
+          break;
+        }
+        val += ch;
+        i += 1;
+      }
+      if (!closed) {
+        return { directives, malformed: true };
+      }
+      if (i < len && !isSep(raw[i])) {
+        return { directives, malformed: true };
+      }
+      directives.push({ name, value: val.trim() });
+    } else {
+      const valStart = i;
+      while (i < len && !isSep(raw[i])) {
+        if (raw[i] === '"') {
+          return { directives, malformed: true };
+        }
+        i += 1;
+      }
+      directives.push({ name, value: raw.slice(valStart, i) });
+    }
+  }
+
+  return { directives, malformed: false };
+}
+
+function isPositiveOrMalformedDeltaSeconds(rawVal: string | null): boolean {
+  if (rawVal === null || !/^\d+$/.test(rawVal)) return true;
+  return /[1-9]/.test(rawVal);
+}
+
+function parseZeroOnlyNumericCsvHeader(headerValue: string): boolean {
+  const entries = headerValue.split(',');
+  for (const entry of entries) {
+    const trimmed = entry.trim();
+    if (!trimmed || !/^0+(?:\.0+)?$/.test(trimmed)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const STRICT_QUOTED_STRING_RE = /^"(?:\\.|[^"\\])*"$/;
+const STRICT_RFC7234_WARNING_ENTRY_RE =
+  /^\s*(\d{3})\s+\S+\s+"(?:\\.|[^"\\])*"(?:\s+"(?:\\.|[^"\\])*")?\s*$/;
+
+function hasRfc9211CacheStatusHit(headerValue: string): boolean {
+  const itemSplit = splitHeaderRespectingQuotes(headerValue, ',');
+  if (itemSplit.hasUnclosedQuote) return true;
+  for (const rawItem of itemSplit.parts) {
+    const trimmedItem = rawItem.trim();
+    if (!trimmedItem) continue;
+    const segSplit = splitHeaderRespectingQuotes(trimmedItem, ';');
+    if (segSplit.hasUnclosedQuote) return true;
+    // Segment 0 is the cache identifier (token or quoted-string); malformed quotes fail closed
+    const cacheId = segSplit.parts[0].trim();
+    if (!cacheId || (cacheId.includes('"') && !STRICT_QUOTED_STRING_RE.test(cacheId))) {
+      return true;
+    }
+    // Parameters start at segment 1
+    for (let i = 1; i < segSplit.parts.length; i += 1) {
+      const param = segSplit.parts[i].trim();
+      if (!param) continue;
+      const eqIdx = param.indexOf('=');
+      const key = (eqIdx === -1 ? param : param.slice(0, eqIdx)).trim().toLowerCase();
+      const rawVal = eqIdx === -1 ? null : param.slice(eqIdx + 1).trim();
+      if (!key || key.includes('"')) {
+        return true;
+      }
+      if (rawVal !== null && rawVal.includes('"') && !STRICT_QUOTED_STRING_RE.test(rawVal)) {
+        return true;
+      }
+      const val = rawVal === null ? null : rawVal.toLowerCase();
+      if (key === 'hit' && val !== '?0') {
+        return true;
+      }
+      if (key === 'fwd' && val === 'stale') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasRfc7234StaleCacheWarning(headerValue: string): boolean {
+  const split = splitHeaderRespectingQuotes(headerValue, ',');
+  if (split.hasUnclosedQuote) return true;
+  for (const rawEntry of split.parts) {
+    const trimmed = rawEntry.trim();
+    if (!trimmed) continue;
+    const match = STRICT_RFC7234_WARNING_ENTRY_RE.exec(trimmed);
+    if (!match) {
+      // Malformed Warning syntax (e.g. quote-parity spoofing or truncated entry) fails closed
+      return true;
+    }
+    const code = Number.parseInt(match[1], 10);
+    if (code >= 110 && code <= 113) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseStrictImfFixdateMs(rawDate: string): number | null {
+  const trimmed = rawDate.trim();
+  const match = STRICT_IMF_FIXDATE_RE.exec(trimmed);
+  if (!match) return null;
+  const [, dayName, dayStr, monthStr, yearStr, hourStr, minStr, secStr] = match;
+  const day = Number.parseInt(dayStr, 10);
+  const monthIdx = IMF_MONTH_INDEX[monthStr];
+  const year = Number.parseInt(yearStr, 10);
+  const hour = Number.parseInt(hourStr, 10);
+  const minute = Number.parseInt(minStr, 10);
+  const second = Number.parseInt(secStr, 10);
+  if (
+    monthIdx === undefined ||
+    year < 1970 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return null;
+  }
+  const utcMs = Date.UTC(year, monthIdx, day, hour, minute, second);
+  if (!Number.isFinite(utcMs)) return null;
+  const check = new Date(utcMs);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== monthIdx ||
+    check.getUTCDate() !== day ||
+    IMF_WEEKDAYS[check.getUTCDay()] !== dayName
+  ) {
+    return null;
+  }
+  return utcMs;
+}
+
+/**
+ * Pure parser & cache-staleness validator for HTTPS HEAD `Date` fallback responses.
+ * Rejects non-2xx statuses (including 304 Not Modified), any CDN/proxy-cached or stale response
+ * (`Age`, `CF-Cache-Status`, `X-Cache`, `X-Proxy-Cache`, RFC 9211 `Cache-Status`, `X-Cache-Hits`,
+ * RFC 7234 `Warning` 110..113, RFC 9111 `Cache-Control`, `CDN-Cache-Control`,
+ * `Cloudflare-CDN-Cache-Control`, `Surrogate-Control`), non-IMF-fixdate `Date` headers,
+ * or high-RTT responses (> 1,500 ms) that cannot reliably verify the 1,500 ms PoS block-slot limit.
+ */
+export function parseHttpsDateProbeResponse(
+  res: { status: number; headers: Pick<Headers, 'get'> },
+  t0Ms: number,
+  t1Ms: number,
+  url: string,
+  rttMsOverride?: number
+): ClockProbeMeasurement | null {
+  if (!Number.isInteger(res.status) || res.status < 200 || res.status >= 300) {
+    return null;
+  }
+  if (!Number.isFinite(t1Ms)) {
+    return null;
+  }
+  const rttMs = rttMsOverride !== undefined ? rttMsOverride : t1Ms - t0Ms;
+  if (!Number.isFinite(rttMs) || rttMs < 0 || rttMs > MAX_HTTPS_DATE_PROBE_RTT_MS) {
+    return null;
+  }
+
+  const ageHeader = res.headers.get('age');
+  if (ageHeader !== null && !parseZeroOnlyNumericCsvHeader(ageHeader)) {
+    return null;
+  }
+
+  const cfCacheStatus = res.headers.get('cf-cache-status');
+  if (cfCacheStatus) {
+    for (const token of cfCacheStatus.split(',')) {
+      if (/^(?:hit|stale|updating|revalidated|expired)$/i.test(token.trim())) {
+        return null;
+      }
+    }
+  }
+
+  for (const cacheHeaderName of ['x-cache', 'x-proxy-cache'] as const) {
+    const val = (res.headers.get(cacheHeaderName) || '').trim();
+    if (val && X_CACHE_STALE_OR_HIT_RE.test(val)) {
+      return null;
+    }
+  }
+
+  const cacheStatusHeader = res.headers.get('cache-status');
+  if (cacheStatusHeader && hasRfc9211CacheStatusHit(cacheStatusHeader)) {
+    return null;
+  }
+
+  const xCacheHits = res.headers.get('x-cache-hits');
+  if (xCacheHits !== null && !parseZeroOnlyNumericCsvHeader(xCacheHits)) {
+    return null;
+  }
+
+  const warningHeader = res.headers.get('warning');
+  if (warningHeader && hasRfc7234StaleCacheWarning(warningHeader)) {
+    return null;
+  }
+
+  const cacheControl = (res.headers.get('cache-control') || '').trim();
+  if (cacheControl) {
+    const parsedCc = parseCacheControlDirectives(cacheControl);
+    if (parsedCc.malformed) {
+      return null;
+    }
+    const { directives } = parsedCc;
+    const hasPublic = directives.some((d) => d.name === 'public');
+    const hasPrivateOrNoStoreOrNoCache = directives.some(
+      (d) =>
+        ((d.name === 'no-store' || d.name === 'no-cache') && d.value === null) ||
+        (d.name === 'private' && d.value === null && !hasPublic)
+    );
+    for (const d of directives) {
+      if (
+        d.name === 's-maxage' ||
+        d.name === 'stale-while-revalidate' ||
+        d.name === 'stale-if-error'
+      ) {
+        if (isPositiveOrMalformedDeltaSeconds(d.value)) {
+          return null;
+        }
+      } else if (d.name === 'max-age') {
+        if (!hasPrivateOrNoStoreOrNoCache && isPositiveOrMalformedDeltaSeconds(d.value)) {
+          return null;
+        }
+      }
+    }
+  }
+
+  for (const cdnHeader of [
+    'cdn-cache-control',
+    'cloudflare-cdn-cache-control',
+    'surrogate-control',
+  ] as const) {
+    const rawCdnCc = (res.headers.get(cdnHeader) || '').trim();
+    if (!rawCdnCc) continue;
+    const parsedCdnCc = parseCacheControlDirectives(rawCdnCc);
+    if (parsedCdnCc.malformed) {
+      return null;
+    }
+    for (const d of parsedCdnCc.directives) {
+      if (
+        d.name === 'max-age' ||
+        d.name === 's-maxage' ||
+        d.name === 'stale-while-revalidate' ||
+        d.name === 'stale-if-error'
+      ) {
+        if (isPositiveOrMalformedDeltaSeconds(d.value)) {
+          return null;
+        }
+      }
+    }
+  }
+
+  const dateHeader = res.headers.get('date');
+  if (!dateHeader) {
+    return null;
+  }
+  const remoteMs = parseStrictImfFixdateMs(dateHeader);
+  if (remoteMs === null) {
+    return null;
+  }
+
+  const halfRtt = Math.round(rttMs / 2);
+  // M25: HTTP Date headers truncate sub-second precision to whole seconds
+  // (mean offset +500 ms). Compensate midpoint so synced clocks do not suffer
+  // a systematic +500 ms bias triggering false amber drift warnings.
+  const estimatedNow = remoteMs + 500 + halfRtt;
+  // Honest unshrunk HTTP Date delta (no artificial 0.15x shrinkage)
+  const driftMs = Math.round(t1Ms - estimatedNow);
+
+  let hostname = '';
+  try {
+    hostname = new URL(url).hostname.toLowerCase();
+  } catch {
+    hostname = '';
+  }
+  const sourceLabel =
+    hostname === 'mintlayer.org' || hostname.endsWith('.mintlayer.org')
+      ? 'Mintlayer HTTPS Date Fallback (1s resolution)'
+      : hostname === 'google.com' || hostname.endsWith('.google.com')
+        ? 'Google HTTPS Date Fallback (1s resolution)'
+        : 'HTTPS Date Fallback (1s resolution)';
+
+  return {
+    driftMs,
+    sourceLabel,
+    measurementMethod: 'https_date',
+    measuredSampleCount: 1,
+    probeUrl: url,
+  };
 }
 
 export function normalizeHostNetworkProfile(rawCategory: unknown): HostNetworkProfile {
@@ -828,9 +1244,18 @@ export class StakingSafeguardsManager {
   private readonly log: LogCallback;
   private readonly getContext: ContextProvider;
   private peerProbeCallback: LivePeerProbeCallback | null = null;
+  private readonly clockProbeOverride:
+    | ((opts?: { excludeHttpsUrl?: string; allowHttpsFallback?: boolean }) => Promise<ClockProbeMeasurement | null>)
+    | null = null;
+  private readonly w32TimeStatusOverride: (() => Promise<W32TimeServiceStatus>) | null = null;
+  private readonly w32tmResyncOverride:
+    | (() => Promise<{ ok: boolean; accessDenied: boolean; errorText: string | null }>)
+    | null = null;
   private clockTimer: ReturnType<typeof setInterval> | null = null;
+  private clockOpChain: Promise<void> = Promise.resolve();
+  private pendingOrRunningSyncCount = 0;
+  private readonly activeAbortControllers = new Set<AbortController>();
   private disposed = false;
-  private lastRealClockMeasurement: ClockProbeMeasurement | null = null;
 
   constructor(
     log: LogCallback,
@@ -838,11 +1263,24 @@ export class StakingSafeguardsManager {
     opts?: {
       peerProbeCallback?: LivePeerProbeCallback;
       disableAutoStartupProbes?: boolean;
+      clockProbeOverride?: (opts?: {
+        excludeHttpsUrl?: string;
+        allowHttpsFallback?: boolean;
+      }) => Promise<ClockProbeMeasurement | null>;
+      w32TimeStatusOverride?: () => Promise<W32TimeServiceStatus>;
+      w32tmResyncOverride?: () => Promise<{
+        ok: boolean;
+        accessDenied: boolean;
+        errorText: string | null;
+      }>;
     }
   ) {
     this.log = log;
     this.getContext = getContext;
     this.peerProbeCallback = opts?.peerProbeCallback ?? null;
+    this.clockProbeOverride = opts?.clockProbeOverride ?? null;
+    this.w32TimeStatusOverride = opts?.w32TimeStatusOverride ?? null;
+    this.w32tmResyncOverride = opts?.w32tmResyncOverride ?? null;
 
     const nowIso = new Date().toISOString();
     const nextCheckIso = new Date(Date.now() + CLOCK_CHECK_INTERVAL_MS).toISOString();
@@ -932,6 +1370,14 @@ export class StakingSafeguardsManager {
       clearInterval(this.clockTimer);
       this.clockTimer = null;
     }
+    for (const controller of this.activeAbortControllers) {
+      try {
+        controller.abort();
+      } catch {
+        // ignore
+      }
+    }
+    this.activeAbortControllers.clear();
   }
 
   public getState(): StakingSafeguardsState {
@@ -1493,110 +1939,351 @@ export class StakingSafeguardsManager {
     }
   }
 
-  private async measureHttpsDateFallback(): Promise<ClockProbeMeasurement | null> {
-    for (const url of ALLOWED_TIME_CHECK_URLS) {
+  private async measureHttpsDateFallback(excludeUrl?: string): Promise<ClockProbeMeasurement | null> {
+    const candidateUrls =
+      excludeUrl && ALLOWED_TIME_CHECK_URLS.length > 1
+        ? ALLOWED_TIME_CHECK_URLS.filter((u) => u !== excludeUrl)
+        : [...ALLOWED_TIME_CHECK_URLS];
+
+    for (const url of candidateUrls) {
+      if (this.disposed) {
+        return null;
+      }
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 3500);
+      this.activeAbortControllers.add(controller);
+      const timeout = setTimeout(() => controller.abort(), MAX_HTTPS_DATE_PROBE_RTT_MS);
       try {
-        const t0 = Date.now();
+        const perfStart = performance.now();
         const res = await fetch(url, {
           method: 'HEAD',
+          cache: 'no-store',
           redirect: 'error',
           signal: controller.signal,
-          headers: { 'User-Agent': 'ML-PoolOps-ClockGuard' },
+          headers: {
+            'User-Agent': 'ML-PoolOps-ClockGuard',
+            'Cache-Control': 'no-cache, no-store',
+            Pragma: 'no-cache',
+          },
         });
-        const t1 = Date.now();
-        const dateHeader = res.headers.get('date');
-        if (dateHeader) {
-          const remoteMs = Date.parse(dateHeader);
-          if (Number.isFinite(remoteMs)) {
-            const halfRtt = Math.round((t1 - t0) / 2);
-            // M25: HTTP Date headers truncate sub-second precision to whole seconds
-            // (mean offset +500 ms). Compensate midpoint so synced clocks do not suffer
-            // a systematic +500 ms bias triggering false amber drift warnings.
-            const estimatedNow = remoteMs + 500 + halfRtt;
-            // Honest unshrunk HTTP Date delta (no artificial 0.15x shrinkage)
-            const driftMs = Math.round(t1 - estimatedNow);
-            const sourceLabel = url.includes('mintlayer.org')
-              ? 'Mintlayer HTTPS Date Fallback (1s resolution)'
-              : 'GitHub HTTPS Date Fallback (1s resolution)';
-            return {
-              driftMs,
-              sourceLabel,
-              measurementMethod: 'https_date',
-              measuredSampleCount: 1,
-            };
-          }
+        const perfEnd = performance.now();
+        if (this.disposed) {
+          return null;
+        }
+        const wallEnd = Date.now();
+        const rttMs = perfEnd - perfStart;
+        const parsed = parseHttpsDateProbeResponse(res, wallEnd - rttMs, wallEnd, url, rttMs);
+        if (parsed) {
+          return parsed;
         }
       } catch {
         // Try next allowlisted HTTPS reference endpoint
       } finally {
         clearTimeout(timeout);
+        this.activeAbortControllers.delete(controller);
       }
     }
     return null;
   }
 
-  private async measureNetworkClockDrift(): Promise<ClockProbeMeasurement | null> {
+  private async measureNetworkClockDrift(opts?: {
+    excludeHttpsUrl?: string;
+    allowHttpsFallback?: boolean;
+  }): Promise<ClockProbeMeasurement | null> {
+    if (this.disposed) return null;
+    if (this.clockProbeOverride) {
+      return this.clockProbeOverride(opts);
+    }
+
     // 1. Primary: RFC 4330 SNTP UDP/123 millisecond median across 3 independent pools
     const sntp = await querySntpPools();
+    if (this.disposed) return null;
     if (sntp) return sntp;
 
     // 2. Secondary (Windows): unprivileged w32tm /stripchart millisecond probe
     const stripchart = await queryW32tmStripchartAsync();
+    if (this.disposed) return null;
     if (stripchart) return stripchart;
 
-    // 3. Tertiary: allowlisted HTTPS Date fallback (redirect: 'error', zero artificial shrinkage)
-    return this.measureHttpsDateFallback();
+    // 3. Tertiary: allowlisted uncached HTTPS Date fallback (redirect: 'error', cache headers rejected)
+    if (opts?.allowHttpsFallback === false) {
+      return null;
+    }
+    return this.measureHttpsDateFallback(opts?.excludeHttpsUrl);
+  }
+
+  private queryW32TimeStatus(): Promise<W32TimeServiceStatus> {
+    if (this.w32TimeStatusOverride) {
+      return this.w32TimeStatusOverride();
+    }
+    return queryW32TimeServiceStatusAsync();
+  }
+
+  private static probePrecisionRank(method: ClockMeasurementMethod): number {
+    if (method === 'sntp') return 3;
+    if (method === 'w32tm_stripchart') return 2;
+    if (method === 'https_date') return 1;
+    return 0;
+  }
+
+  private static isMillisecondNtpMethod(method: ClockMeasurementMethod): boolean {
+    return method === 'sntp' || method === 'w32tm_stripchart';
+  }
+
+  private enqueueClockOp<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.clockOpChain;
+    let release!: () => void;
+    this.clockOpChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return prev
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          return await fn();
+        } finally {
+          release();
+        }
+      });
+  }
+
+  /**
+   * Shared clock-drift measurement + confirmation re-probe guard used by both
+   * `checkClockDrift()` and `triggerWindowsTimeSync()`.
+   *
+   * Security & reliability invariants:
+   * - Any critical drift reading (`> maxAllowedDriftMs`) or coarse `https_date` amber reading
+   *   (`> amberWarningThresholdMs`) requires one confirmation re-probe.
+   * - Coarse 1s `https_date` confirmation probes can NEVER downgrade/suppress a millisecond
+   *   `sntp` or `w32tm_stripchart` critical reading (while millisecond `w32tm_stripchart` CAN
+   *   contradict a transient `sntp` spike).
+   * - Opposite-sign critical (or coarse HTTPS amber) contradictions fail closed to `unknown`.
+   * - Re-probing after an `https_date` reading excludes the initial HTTPS URL so a single
+   *   skewed/cached origin cannot self-confirm.
+   * - When `confirmProbe === null`, fail closed to `unknown` for `https_date` and single-sample
+   *   NTP (`measuredSampleCount < 2`); only multi-sample NTP (`measuredSampleCount >= 2`) retains
+   *   unconfirmed critical escalation.
+   */
+  private async measureConfirmedClockDrift(defaultUnknownReason: string): Promise<{
+    probe: ClockProbeMeasurement | null;
+    unknownReason: string;
+  }> {
+    const cd = this.state.clockDrift;
+    const amberThreshold = cd.amberWarningThresholdMs ?? AMBER_WARNING_DRIFT_MS;
+    const initialProbe = await this.measureNetworkClockDrift();
+    if (this.disposed || !initialProbe) {
+      return { probe: null, unknownReason: defaultUnknownReason };
+    }
+
+    const initialRounded = Math.round(initialProbe.driftMs);
+    const initialAbs = Math.abs(initialRounded);
+    const initialIsCritical = initialAbs > cd.maxAllowedDriftMs;
+    const initialIsHttpsAmber =
+      !initialIsCritical &&
+      initialProbe.measurementMethod === 'https_date' &&
+      initialAbs > amberThreshold;
+
+    if (!initialIsCritical && !initialIsHttpsAmber) {
+      return { probe: initialProbe, unknownReason: defaultUnknownReason };
+    }
+
+    const initialIsNtp = StakingSafeguardsManager.isMillisecondNtpMethod(
+      initialProbe.measurementMethod
+    );
+    const initialIsMultiSampleNtp = initialIsNtp && initialProbe.measuredSampleCount >= 2;
+
+    const excludeHttpsUrl =
+      initialProbe.measurementMethod === 'https_date' ? initialProbe.probeUrl : undefined;
+    const confirmOpts: { excludeHttpsUrl?: string; allowHttpsFallback?: boolean } = {};
+    if (excludeHttpsUrl) {
+      confirmOpts.excludeHttpsUrl = excludeHttpsUrl;
+    }
+    if (initialIsCritical && initialIsMultiSampleNtp) {
+      // HIGH-1: Coarse 1s https_date can never downgrade or suppress a multi-sample millisecond NTP critical reading
+      confirmOpts.allowHttpsFallback = false;
+    }
+    const confirmProbe = await this.measureNetworkClockDrift(
+      Object.keys(confirmOpts).length > 0 ? confirmOpts : undefined
+    );
+    if (this.disposed) {
+      return { probe: null, unknownReason: defaultUnknownReason };
+    }
+
+    if (initialIsCritical) {
+      // HIGH-1: Neither a missing probe nor a coarse 1s https_date fallback (healthy, amber, or opposite-sign)
+      // may downgrade or suppress a multi-sample millisecond NTP critical reading.
+      if (
+        initialIsMultiSampleNtp &&
+        (!confirmProbe || confirmProbe.measurementMethod === 'https_date')
+      ) {
+        return { probe: initialProbe, unknownReason: defaultUnknownReason };
+      }
+
+      if (!confirmProbe) {
+        return {
+          probe: null,
+          unknownReason:
+            initialProbe.measurementMethod === 'https_date'
+              ? 'NTP time pools unreachable and fallback HTTPS Date reading could not be confirmed (clock drift unverified).'
+              : 'Single-sample NTP drift reading could not be confirmed on re-probe (clock drift unverified).',
+        };
+      }
+
+      const confirmRounded = Math.round(confirmProbe.driftMs);
+      const confirmAbs = Math.abs(confirmRounded);
+
+      if (confirmAbs > cd.maxAllowedDriftMs) {
+        // Both probes exceeded critical limit — fail closed if signs contradict each other
+        if (Math.sign(initialRounded) !== Math.sign(confirmRounded)) {
+          return {
+            probe: null,
+            unknownReason:
+              'Contradictory opposite-sign clock drift measurements detected across probes (clock drift unverified).',
+          };
+        }
+        const initialRank = StakingSafeguardsManager.probePrecisionRank(
+          initialProbe.measurementMethod
+        );
+        const confirmRank = StakingSafeguardsManager.probePrecisionRank(
+          confirmProbe.measurementMethod
+        );
+        const chosen =
+          confirmRank > initialRank ||
+          (confirmRank === initialRank &&
+            confirmProbe.measuredSampleCount >= initialProbe.measuredSampleCount)
+            ? confirmProbe
+            : initialProbe;
+        return { probe: chosen, unknownReason: defaultUnknownReason };
+      }
+
+      // Confirmation probe is within critical threshold:
+      // HIGH-1: Coarse 1s https_date must NEVER downgrade a single-sample millisecond NTP critical reading to healthy/amber.
+      if (initialIsNtp && confirmProbe.measurementMethod === 'https_date') {
+        return {
+          probe: null,
+          unknownReason:
+            'Single-sample NTP drift reading could not be confirmed by millisecond NTP (clock drift unverified).',
+        };
+      }
+
+      // MEDIUM-2 / MEDIUM-3: An opposite-sign coarse https_date amber reading after an initial https_date
+      // critical reading is contradictory and unconfirmed — fail closed to unknown.
+      if (
+        initialProbe.measurementMethod === 'https_date' &&
+        confirmProbe.measurementMethod === 'https_date' &&
+        confirmAbs > amberThreshold &&
+        Math.sign(initialRounded) !== Math.sign(confirmRounded)
+      ) {
+        return {
+          probe: null,
+          unknownReason:
+            'Contradictory opposite-sign HTTPS Date drift measurements detected across probes (clock drift unverified).',
+        };
+      }
+
+      return { probe: confirmProbe, unknownReason: defaultUnknownReason };
+    }
+
+    // initialIsHttpsAmber: require confirmation to prevent false Amber Warnings from cold DNS+TCP+TLS handshakes
+    if (!confirmProbe) {
+      return {
+        probe: null,
+        unknownReason:
+          'NTP time pools unreachable and fallback HTTPS Date amber reading could not be confirmed (clock drift unverified).',
+      };
+    }
+
+    const confirmRounded = Math.round(confirmProbe.driftMs);
+    const confirmAbs = Math.abs(confirmRounded);
+
+    if (confirmAbs <= amberThreshold) {
+      return { probe: confirmProbe, unknownReason: defaultUnknownReason };
+    }
+
+    if (confirmAbs <= cd.maxAllowedDriftMs) {
+      if (
+        confirmProbe.measurementMethod === 'https_date' &&
+        Math.sign(initialRounded) !== Math.sign(confirmRounded)
+      ) {
+        return {
+          probe: null,
+          unknownReason:
+            'Contradictory opposite-sign HTTPS Date drift measurements detected across probes (clock drift unverified).',
+        };
+      }
+      return { probe: confirmProbe, unknownReason: defaultUnknownReason };
+    }
+
+    // Confirmation jumped to critical while initial was only amber
+    if (Math.sign(initialRounded) !== Math.sign(confirmRounded)) {
+      return {
+        probe: null,
+        unknownReason:
+          'Contradictory opposite-sign clock drift measurements detected across probes (clock drift unverified).',
+      };
+    }
+    if (
+      StakingSafeguardsManager.isMillisecondNtpMethod(confirmProbe.measurementMethod) &&
+      confirmProbe.measuredSampleCount >= 2
+    ) {
+      return { probe: confirmProbe, unknownReason: defaultUnknownReason };
+    }
+    return {
+      probe: null,
+      unknownReason:
+        'Unconfirmed critical clock drift jump on fallback re-probe (clock drift unverified).',
+    };
   }
 
   public async checkClockDrift(userInitiated = true): Promise<void> {
     if (this.disposed) return;
-    const cd = this.state.clockDrift;
 
-    const [probe, w32TimeStatus] = await Promise.all([
-      this.measureNetworkClockDrift(),
-      queryW32TimeServiceStatusAsync(),
-    ]);
-    if (this.disposed) return;
+    const shouldAutoSync = await this.enqueueClockOp(async () => {
+      if (this.disposed) return false;
+      const cd = this.state.clockDrift;
 
-    cd.w32TimeServiceStatus = w32TimeStatus;
-    const nowIso = new Date().toISOString();
-    const nextCheckIso = new Date(Date.now() + CLOCK_CHECK_INTERVAL_MS).toISOString();
+      const [measured, w32TimeStatus] = await Promise.all([
+        this.measureConfirmedClockDrift(
+          'Unable to reach SNTP UDP/123, w32tm stripchart, or HTTPS time references (clock drift unverified offline).'
+        ),
+        this.queryW32TimeStatus(),
+      ]);
+      if (this.disposed) return false;
 
-    if (probe) {
-      this.lastRealClockMeasurement = probe;
-      this.applyClockDriftMeasurement(probe, nowIso, nextCheckIso);
-    } else {
-      // Fail closed when offline/all probes fail — NEVER preserve stale fake 'healthy' +14 ms!
-      this.applyUnknownClockState(
-        nowIso,
-        nextCheckIso,
-        'Unable to reach SNTP UDP/123, w32tm stripchart, or HTTPS time references (clock drift unverified offline).'
-      );
-    }
+      cd.w32TimeServiceStatus = w32TimeStatus;
+      const nowIso = new Date().toISOString();
+      const nextCheckIso = new Date(Date.now() + CLOCK_CHECK_INTERVAL_MS).toISOString();
 
-    if (userInitiated || cd.alertActive || cd.status === 'amber_drift_warning') {
-      const severity: AuditLogEntry['severity'] =
-        cd.alertActive
-          ? 'critical'
-          : cd.status === 'amber_drift_warning' || cd.status === 'unknown'
-            ? 'warning'
-            : 'success';
-      const title =
-        cd.status === 'unknown'
-          ? 'System Clock Drift Unverified (Offline / Probes Failed)'
-          : cd.alertActive
-            ? `System Clock Drift Critical: ${cd.driftMs >= 0 ? '+' : ''}${(cd.driftMs / 1000).toFixed(2)}s (> ${(cd.maxAllowedDriftMs / 1000).toFixed(2)}s PoS limit)`
-            : cd.status === 'amber_drift_warning'
-              ? `System Clock Drift Amber Warning: ${cd.driftMs >= 0 ? '+' : ''}${cd.driftMs} ms (> ${AMBER_WARNING_DRIFT_MS} ms)`
-              : `System Clock Accuracy Verified (${cd.driftMs >= 0 ? '+' : ''}${cd.driftMs} ms via ${cd.measurementMethod})`;
-      this.log('watchdog', title, cd.plainEnglishSummary, severity);
-    }
+      if (measured.probe) {
+        this.applyClockDriftMeasurement(measured.probe, nowIso, nextCheckIso);
+      } else {
+        // Fail closed when offline/all probes fail — NEVER preserve stale fake 'healthy' +14 ms!
+        this.applyUnknownClockState(nowIso, nextCheckIso, measured.unknownReason);
+      }
 
-    // Auto-trigger Windows Time sync if critical drift exceeds 1,500 ms and auto-sync is enabled
-    if (cd.alertActive && cd.autoSyncEnabled && process.platform === 'win32') {
-      await this.triggerWindowsTimeSync();
+      if (userInitiated || cd.alertActive || cd.status === 'amber_drift_warning') {
+        const severity: AuditLogEntry['severity'] =
+          cd.alertActive
+            ? 'critical'
+            : cd.status === 'amber_drift_warning' || cd.status === 'unknown'
+              ? 'warning'
+              : 'success';
+        const title =
+          cd.status === 'unknown'
+            ? 'System Clock Drift Unverified (Offline / Probes Failed)'
+            : cd.alertActive
+              ? `System Clock Drift Critical: ${cd.driftMs >= 0 ? '+' : ''}${(cd.driftMs / 1000).toFixed(2)}s (> ${(cd.maxAllowedDriftMs / 1000).toFixed(2)}s PoS limit)`
+              : cd.status === 'amber_drift_warning'
+                ? `System Clock Drift Amber Warning: ${cd.driftMs >= 0 ? '+' : ''}${cd.driftMs} ms (> ${cd.amberWarningThresholdMs ?? AMBER_WARNING_DRIFT_MS} ms)`
+                : `System Clock Accuracy Verified (${cd.driftMs >= 0 ? '+' : ''}${cd.driftMs} ms via ${cd.measurementMethod})`;
+        this.log('watchdog', title, cd.plainEnglishSummary, severity);
+      }
+
+      return Boolean(cd.alertActive && cd.autoSyncEnabled && process.platform === 'win32');
+    });
+
+    // Auto-trigger Windows Time sync outside the clock-op lock so triggerWindowsTimeSync() never deadlocks
+    if (shouldAutoSync && !this.disposed && this.pendingOrRunningSyncCount === 0) {
+      await this.triggerWindowsTimeSync({ autoTriggered: true });
     }
   }
 
@@ -1644,6 +2331,12 @@ export class StakingSafeguardsManager {
         ? 'amber_drift_warning'
         : 'healthy';
 
+    if (!exceededCritical && !exceededAmber) {
+      cd.requiresElevationForResync = false;
+      cd.remediationCommand = null;
+      cd.lastResyncError = null;
+    }
+
     const signedMs = `${rounded >= 0 ? '+' : ''}${rounded} ms`;
     const signedSec = `${rounded >= 0 ? '+' : ''}${(rounded / 1000).toFixed(2)} seconds`;
     if (exceededCritical) {
@@ -1655,151 +2348,207 @@ export class StakingSafeguardsManager {
     }
   }
 
-  public async triggerWindowsTimeSync(): Promise<{
+  private executeW32tmResyncAsync(): Promise<{
+    ok: boolean;
+    accessDenied: boolean;
+    errorText: string | null;
+  }> {
+    const w32tmExe = resolveSystem32Binary('w32tm.exe');
+    return new Promise((resolve) => {
+      try {
+        execFile(
+          w32tmExe,
+          ['/resync', '/force'],
+          { encoding: 'utf8', timeout: 6000, windowsHide: true },
+          (err, stdout, stderr) => {
+            const combined = `${stdout || ''} ${stderr || ''} ${err?.message || ''}`.trim();
+            if (!err) {
+              resolve({ ok: true, accessDenied: false, errorText: null });
+              return;
+            }
+            const accessDenied =
+              /0x80070005|access is denied|requires elevation|privilege|administrator/i.test(
+                combined
+              );
+            resolve({
+              ok: false,
+              accessDenied,
+              errorText: combined.slice(0, 220) || 'w32tm /resync /force failed',
+            });
+          }
+        );
+      } catch (err) {
+        resolve({
+          ok: false,
+          accessDenied: false,
+          errorText: err instanceof Error ? err.message : 'Unable to execute w32tm.exe',
+        });
+      }
+    });
+  }
+
+  public async triggerWindowsTimeSync(opts?: { autoTriggered?: boolean }): Promise<{
     ok: boolean;
     message: string;
     requiresElevation?: boolean;
     remediationCommand?: string | null;
   }> {
-    const cd = this.state.clockDrift;
-    cd.status = 'syncing';
-
-    let windowsResyncFailed = false;
-    let requiresElevation = false;
-    let windowsResyncError: string | null = null;
-
     if (this.disposed) {
-      return { ok: false, message: 'Safeguards manager disposed.', requiresElevation: false, remediationCommand: null };
+      return {
+        ok: false,
+        message: 'Safeguards manager disposed.',
+        requiresElevation: false,
+        remediationCommand: null,
+      };
     }
 
-    if (process.platform === 'win32') {
-      const w32tmExe = resolveSystem32Binary('w32tm.exe');
-      const resyncRes = await new Promise<{
-        ok: boolean;
-        accessDenied: boolean;
-        errorText: string | null;
-      }>((resolve) => {
-        try {
-          execFile(
-            w32tmExe,
-            ['/resync', '/force'],
-            { encoding: 'utf8', timeout: 6000, windowsHide: true },
-            (err, stdout, stderr) => {
-              const combined = `${stdout || ''} ${stderr || ''} ${err?.message || ''}`.trim();
-              if (!err) {
-                resolve({ ok: true, accessDenied: false, errorText: null });
-                return;
-              }
-              const accessDenied =
-                /0x80070005|access is denied|requires elevation|privilege|administrator/i.test(
-                  combined
-                );
-              resolve({
-                ok: false,
-                accessDenied,
-                errorText: combined.slice(0, 220) || 'w32tm /resync /force failed',
-              });
-            }
-          );
-        } catch (err) {
-          resolve({
+    this.pendingOrRunningSyncCount += 1;
+    try {
+      return await this.enqueueClockOp(async () => {
+        if (this.disposed) {
+          return {
             ok: false,
-            accessDenied: false,
-            errorText: err instanceof Error ? err.message : 'Unable to execute w32tm.exe',
-          });
+            message: 'Safeguards manager disposed.',
+            requiresElevation: false,
+            remediationCommand: null,
+          };
+        }
+
+        const cd = this.state.clockDrift;
+        if (opts?.autoTriggered && (!cd.alertActive || !cd.autoSyncEnabled)) {
+          return {
+            ok: true,
+            message: 'Auto clock sync skipped — clock drift is no longer above critical threshold.',
+            requiresElevation: false,
+            remediationCommand: null,
+          };
+        }
+
+        cd.status = 'syncing';
+        try {
+          let windowsResyncFailed = false;
+          let requiresElevation = false;
+          let windowsResyncError: string | null = null;
+
+          if (process.platform === 'win32' || this.w32tmResyncOverride) {
+            const resyncRes = this.w32tmResyncOverride
+              ? await this.w32tmResyncOverride()
+              : await this.executeW32tmResyncAsync();
+
+            if (this.disposed) {
+              return {
+                ok: false,
+                message: 'Safeguards manager disposed.',
+                requiresElevation: false,
+                remediationCommand: null,
+              };
+            }
+
+            if (!resyncRes.ok) {
+              windowsResyncFailed = true;
+              // M25: Report elevation requirement honestly from actual access-denied detection (do not force `|| true`).
+              requiresElevation = resyncRes.accessDenied;
+              windowsResyncError = resyncRes.errorText;
+            }
+          }
+
+          const [measured, w32TimeStatus] = await Promise.all([
+            this.measureConfirmedClockDrift(
+              'Post-sync clock verification unavailable offline (SNTP/w32tm/HTTPS probes failed).'
+            ),
+            this.queryW32TimeStatus(),
+          ]);
+          if (this.disposed) {
+            return {
+              ok: false,
+              message: 'Safeguards manager disposed.',
+              requiresElevation,
+              remediationCommand: null,
+            };
+          }
+          cd.w32TimeServiceStatus = w32TimeStatus;
+
+          const nowIso = new Date().toISOString();
+          const nextIso = new Date(Date.now() + CLOCK_CHECK_INTERVAL_MS).toISOString();
+          const probe = measured.probe;
+
+          if (probe) {
+            this.applyClockDriftMeasurement(probe, nowIso, nextIso);
+          } else {
+            this.applyUnknownClockState(nowIso, nextIso, measured.unknownReason);
+          }
+
+          const remediationCommand =
+            windowsResyncFailed && (process.platform === 'win32' || Boolean(this.w32tmResyncOverride))
+              ? WINDOWS_TIME_RESYNC_REMEDIATION
+              : null;
+          cd.requiresElevationForResync = requiresElevation;
+          cd.lastResyncError = windowsResyncError;
+          cd.remediationCommand = remediationCommand;
+
+          // Never return ok: true when Windows resync failed or when offline/unconfirmed re-measurement failed!
+          const ok = !windowsResyncFailed && probe !== null && !cd.alertActive;
+          cd.lastSyncSucceeded = ok;
+          if (ok) {
+            cd.lastSyncedAt = nowIso;
+          }
+
+          const signedMs = `${cd.driftMs >= 0 ? '+' : ''}${cd.driftMs} ms`;
+          let msg: string;
+          if (windowsResyncFailed) {
+            msg = requiresElevation
+              ? `Windows Time resync failed (Administrator elevation required under standard user session): ${windowsResyncError || 'Access Denied'}. Run elevated PowerShell: ${WINDOWS_TIME_RESYNC_REMEDIATION}${probe ? ` (current measured drift: ${signedMs})` : ' (clock drift currently unverified offline)'}.`
+              : `Windows Time resync failed: ${windowsResyncError || 'w32tm /resync /force error'}. Verify Windows Time (W32Time) service and network NTP reachability, or run elevated PowerShell: ${WINDOWS_TIME_RESYNC_REMEDIATION}${probe ? ` (current measured drift: ${signedMs})` : ' (clock drift currently unverified offline)'}.`;
+          } else if (!probe) {
+            msg =
+              process.platform === 'win32'
+                ? 'Windows Time resync command ran, but live SNTP/reference re-measurement failed offline — clock accuracy remains unverified (unknown).'
+                : 'Live SNTP/HTTPS clock re-measurement failed offline — clock accuracy remains unverified (unknown).';
+          } else if (cd.alertActive) {
+            msg = `Post-sync clock check still measures ${signedMs} (exceeds ${cd.maxAllowedDriftMs.toLocaleString()} ms PoS limit). Sync OS NTP time and re-check.`;
+          } else {
+            msg =
+              process.platform === 'win32'
+                ? `Windows Time Service synchronized (w32tm /resync /force) — post-sync drift verified at ${signedMs} via ${probe.measurementMethod}.`
+                : `Clock accuracy re-verified at ${signedMs} via ${probe.measurementMethod} (within ${cd.maxAllowedDriftMs.toLocaleString()} ms PoS limit).`;
+          }
+
+          this.log(
+            'watchdog',
+            ok
+              ? `System Clock Drift Guard synced & re-measured (${signedMs})`
+              : windowsResyncFailed
+                ? requiresElevation
+                  ? 'Windows Time sync requires Administrator elevation'
+                  : 'Windows Time sync failed'
+                : !probe
+                  ? 'Clock sync could not be verified offline'
+                  : `Clock drift still exceeds PoS limit (${signedMs})`,
+            msg,
+            ok ? 'success' : 'warning'
+          );
+
+          return {
+            ok,
+            message: msg,
+            requiresElevation,
+            remediationCommand,
+          };
+        } catch (err) {
+          if (cd.status === 'syncing') {
+            const nowIso = new Date().toISOString();
+            const nextIso = new Date(Date.now() + CLOCK_CHECK_INTERVAL_MS).toISOString();
+            this.applyUnknownClockState(
+              nowIso,
+              nextIso,
+              'Clock sync verification failed unexpectedly (clock drift unverified).'
+            );
+          }
+          throw err;
         }
       });
-
-      if (this.disposed) {
-        return { ok: false, message: 'Safeguards manager disposed.', requiresElevation: false, remediationCommand: null };
-      }
-
-      if (!resyncRes.ok) {
-        windowsResyncFailed = true;
-        // M25: Report elevation requirement honestly from actual access-denied detection (do not force `|| true`).
-        requiresElevation = resyncRes.accessDenied;
-        windowsResyncError = resyncRes.errorText;
-      }
+    } finally {
+      this.pendingOrRunningSyncCount = Math.max(0, this.pendingOrRunningSyncCount - 1);
     }
-
-    const [probe, w32TimeStatus] = await Promise.all([
-      this.measureNetworkClockDrift(),
-      queryW32TimeServiceStatusAsync(),
-    ]);
-    if (this.disposed) {
-      return { ok: false, message: 'Safeguards manager disposed.', requiresElevation, remediationCommand: null };
-    }
-    cd.w32TimeServiceStatus = w32TimeStatus;
-
-    const nowIso = new Date().toISOString();
-    const nextIso = new Date(Date.now() + CLOCK_CHECK_INTERVAL_MS).toISOString();
-
-    if (probe) {
-      this.lastRealClockMeasurement = probe;
-      this.applyClockDriftMeasurement(probe, nowIso, nextIso);
-    } else {
-      this.applyUnknownClockState(
-        nowIso,
-        nextIso,
-        'Post-sync clock verification unavailable offline (SNTP/w32tm/HTTPS probes failed).'
-      );
-    }
-
-    const remediationCommand =
-      windowsResyncFailed && process.platform === 'win32'
-        ? WINDOWS_TIME_RESYNC_REMEDIATION
-        : null;
-    cd.requiresElevationForResync = requiresElevation;
-    cd.lastResyncError = windowsResyncError;
-    cd.remediationCommand = remediationCommand;
-
-    // Never return ok: true when Windows resync failed or when offline re-measurement failed!
-    const ok = !windowsResyncFailed && probe !== null && !cd.alertActive;
-    cd.lastSyncSucceeded = ok;
-    if (ok) {
-      cd.lastSyncedAt = nowIso;
-    }
-
-    const signedMs = `${cd.driftMs >= 0 ? '+' : ''}${cd.driftMs} ms`;
-    let msg: string;
-    if (windowsResyncFailed) {
-      msg = requiresElevation
-        ? `Windows Time resync failed (Administrator elevation required under standard user session): ${windowsResyncError || 'Access Denied'}. Run elevated PowerShell: ${WINDOWS_TIME_RESYNC_REMEDIATION}${probe ? ` (current measured drift: ${signedMs})` : ' (clock drift currently unverified offline)'}.`
-        : `Windows Time resync failed: ${windowsResyncError || 'w32tm /resync /force error'}. Verify Windows Time (W32Time) service and network NTP reachability, or run elevated PowerShell: ${WINDOWS_TIME_RESYNC_REMEDIATION}${probe ? ` (current measured drift: ${signedMs})` : ' (clock drift currently unverified offline)'}.`;
-    } else if (!probe) {
-      msg =
-        process.platform === 'win32'
-          ? 'Windows Time resync command ran, but live SNTP/reference re-measurement failed offline — clock accuracy remains unverified (unknown).'
-          : 'Live SNTP/HTTPS clock re-measurement failed offline — clock accuracy remains unverified (unknown).';
-    } else if (cd.alertActive) {
-      msg = `Post-sync clock check still measures ${signedMs} (exceeds ${cd.maxAllowedDriftMs.toLocaleString()} ms PoS limit). Sync OS NTP time and re-check.`;
-    } else {
-      msg =
-        process.platform === 'win32'
-          ? `Windows Time Service synchronized (w32tm /resync /force) — post-sync drift verified at ${signedMs} via ${probe.measurementMethod}.`
-          : `Clock accuracy re-verified at ${signedMs} via ${probe.measurementMethod} (within ${cd.maxAllowedDriftMs.toLocaleString()} ms PoS limit).`;
-    }
-
-    this.log(
-      'watchdog',
-      ok
-        ? `System Clock Drift Guard synced & re-measured (${signedMs})`
-        : windowsResyncFailed
-          ? requiresElevation
-            ? 'Windows Time sync requires Administrator elevation'
-            : 'Windows Time sync failed'
-          : !probe
-            ? 'Clock sync could not be verified offline'
-            : `Clock drift still exceeds PoS limit (${signedMs})`,
-      msg,
-      ok ? 'success' : 'warning'
-    );
-
-    return {
-      ok,
-      message: msg,
-      requiresElevation,
-      remediationCommand,
-    };
   }
 }

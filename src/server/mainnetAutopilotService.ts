@@ -62,6 +62,11 @@ export interface MainnetAutopilotHost {
     error?: string;
   }>;
   fetchLiveDaemonHotAddresses: () => Promise<Set<string>>;
+  fetchLiveDaemonHotAddressesWithStatus?: () => Promise<{
+    ok: boolean;
+    addresses: Set<string>;
+    error?: string;
+  }>;
   extractPoolIdSet: (raw: unknown) => Set<string>;
   resolveNewPoolIdAfterCreate: (
     rpcResult: unknown,
@@ -566,11 +571,19 @@ export class MainnetAutopilotService {
           error: `Refused Live Mainnet staking_create_pool: hot wallet lock state is "${lockState}". Explicitly unlock wallet-rpc-daemon first.`,
         };
       }
-      const daemonHotAddrs = await this.host.fetchLiveDaemonHotAddresses();
+      const hotAddrCheck = this.host.fetchLiveDaemonHotAddressesWithStatus
+        ? await this.host.fetchLiveDaemonHotAddressesWithStatus()
+        : { ok: true, addresses: await this.host.fetchLiveDaemonHotAddresses() };
       if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) {
         return { ok: false, error: 'Mode changed during Mainnet pre-launch verification.' };
       }
-      if (daemonHotAddrs.has(coldAddr.toLowerCase())) {
+      if (!hotAddrCheck.ok) {
+        return {
+          ok: false,
+          error: `Refused Live Mainnet staking_create_pool: unable to verify hot-wallet custody separation via live wallet-rpc-daemon address_show (${hotAddrCheck.error || 'RPC error'}).`,
+        };
+      }
+      if (hotAddrCheck.addresses.has(coldAddr.toLowerCase())) {
         return {
           ok: false,
           error:
@@ -912,7 +925,9 @@ export class MainnetAutopilotService {
         };
       }
 
-      const daemonHotAddrs = await this.host.fetchLiveDaemonHotAddresses();
+      const hotAddrCheck = this.host.fetchLiveDaemonHotAddressesWithStatus
+        ? await this.host.fetchLiveDaemonHotAddressesWithStatus()
+        : { ok: true, addresses: await this.host.fetchLiveDaemonHotAddresses() };
       if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) {
         return {
           ok: false,
@@ -921,7 +936,15 @@ export class MainnetAutopilotService {
           state: this.host.getPublicState(),
         };
       }
-      if (daemonHotAddrs.has(coldAddr.toLowerCase())) {
+      if (!hotAddrCheck.ok) {
+        return {
+          ok: false,
+          createdCount: 0,
+          error: `Refused Live Mainnet pool creation: unable to verify hot-wallet custody separation via live wallet-rpc-daemon address_show (${hotAddrCheck.error || 'RPC error'}).`,
+          state: this.host.getPublicState(),
+        };
+      }
+      if (hotAddrCheck.addresses.has(coldAddr.toLowerCase())) {
         return {
           ok: false,
           createdCount: 0,

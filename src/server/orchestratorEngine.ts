@@ -311,6 +311,8 @@ export class OrchestratorEngine {
         this.callLocalMintlayerRpc(target, method, params, timeoutOverrideMs),
       probeLiveDaemonWallet: () => this.probeLiveDaemonWallet(),
       fetchLiveDaemonHotAddresses: () => this.fetchLiveDaemonHotAddresses(),
+      fetchLiveDaemonHotAddressesWithStatus: () =>
+        this.hotWalletRpcService.fetchLiveDaemonHotAddressesWithStatus(),
       extractPoolIdSet: (raw) => this.extractPoolIdSet(raw),
       resolveNewPoolIdAfterCreate: (rpcResult, existingPoolIds) =>
         this.resolveNewPoolIdAfterCreate(rpcResult, existingPoolIds),

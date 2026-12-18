@@ -657,7 +657,6 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
   const [daemonPassword, setDaemonPassword] = useState('');
   const [showDaemonPassword, setShowDaemonPassword] = useState(false);
   const [highlightDaemonPassword, setHighlightDaemonPassword] = useState(false);
-  const [allowPhoneLinkSeedSync, setAllowPhoneLinkSeedSync] = useState(false);
   const daemonPasswordInputRef = useRef<HTMLInputElement | null>(null);
   const [daemonRecoverSeed, setDaemonRecoverSeed] = useState('');
   const [showDaemonRecoverBox, setShowDaemonRecoverBox] = useState(false);
@@ -1017,7 +1016,6 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
     setOneTimeDaemonSeedChecksum(null);
     setOneTimeSeedSecondsLeft(0);
     setConfirmPurgeDaemonSeed(false);
-    setAllowPhoneLinkSeedSync(false);
   };
 
   const clearDaemonSeedClipboard = () => {
@@ -1290,7 +1288,6 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
     const writeRes = await writeClipboardTextSafe(oneTimeDaemonSeed, {
       sensitive: true,
       ttlMs: 30_000,
-      allowCloudSync: allowPhoneLinkSeedSync,
     });
     if (!writeRes.ok || (writeRes.readBackSha256 && writeRes.readBackSha256 !== computed)) {
       await clearClipboardSafe();
@@ -1322,9 +1319,7 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
     }, 1000);
     setDaemonMsg({
       type: 'ok',
-      text: allowPhoneLinkSeedSync
-        ? `Hot wallet seed copied with SHA-256 check (${computed.slice(0, 12).toUpperCase()}) · Phone Link sync ON · auto-clears in 30s.`
-        : `Hot wallet seed copied with SHA-256 check (${computed.slice(0, 12).toUpperCase()}). Clipboard auto-clears in 30s.`,
+      text: `Hot wallet seed copied with SHA-256 check (${computed.slice(0, 12).toUpperCase()}). Windows Cloud Clipboard / Win+V history blocked · auto-clears in 30s.`,
     });
   };
 
@@ -1748,6 +1743,9 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
         {showDaemonRecoverBox && !state.liveDaemonWallet.walletOpen && (
           <div className="space-y-2 rounded-lg border border-amber-500/35 bg-[#0b1120] p-3.5 text-xs">
             <div className="font-semibold text-amber-300">Recover Existing Mintlayer Core Hot Staking Seed (12 or 24 words)</div>
+            <div className="rounded-md border border-amber-500/35 bg-amber-950/35 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-200">
+              <strong>Screen-Capture Notice:</strong> Desktop screen-capture protection is off for Windows Phone Link convenience — pause screen sharing, screen recording, and Windows Recall while entering your recovery seed.
+            </div>
             <textarea
               rows={2}
               data-allow-secret-paste="true"
@@ -1793,6 +1791,10 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
               </button>
             </div>
 
+            <div className="rounded-md border border-amber-500/40 bg-amber-950/40 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-200">
+              <strong>Screen-Capture Notice:</strong> Desktop screen-capture protection is intentionally disabled for Windows Phone Link / remote-operator convenience. Pause screen sharing, screen recording, RDP mirroring, and Windows Recall while your recovery seed is visible. Seed clipboard copy remains hard-blocked from Windows Cloud Clipboard &amp; Win+V history.
+            </div>
+
             <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 lg:grid-cols-6">
               {oneTimeDaemonSeed
                 .trim()
@@ -1816,17 +1818,8 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
               >
                 <Copy className="h-3.5 w-3.5" />
-                Copy Seed (SHA-256 Verified · 30s Auto-Clear)
+                Copy Seed (SHA-256 Verified · Local Only · 30s Auto-Clear)
               </button>
-              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-100">
-                <input
-                  type="checkbox"
-                  checked={allowPhoneLinkSeedSync}
-                  onChange={(e) => setAllowPhoneLinkSeedSync(e.target.checked)}
-                  className="h-3.5 w-3.5 rounded border-amber-500/50 bg-slate-950 accent-amber-500"
-                />
-                <span>Allow Phone Link sync</span>
-              </label>
               <button
                 type="button"
                 onClick={() => void handleDownloadDaemonRecoveryTxt()}

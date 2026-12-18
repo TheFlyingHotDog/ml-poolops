@@ -50,7 +50,7 @@ export const BABBAGE_TESTNET_DATADIR_NOTE =
  * (forwarded by Electron main for packaged builds) before reading `package.json` or fallback.
  */
 export function readPoolOpsPackageVersion(): string {
-  const fallback = '1.6.2';
+  const fallback = '1.6.3';
   const envVer = (process.env.ML_POOLOPS_APP_VERSION || '').trim().replace(/^v/i, '');
   if (/^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?$/.test(envVer)) {
     return envVer;
@@ -1952,7 +1952,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 try {
-  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+  $tlsProtocols = [Net.SecurityProtocolType]::Tls12
+  try { $tlsProtocols = $tlsProtocols -bor [Net.SecurityProtocolType]12288 } catch { }
+  [Net.ServicePointManager]::SecurityProtocol = $tlsProtocols
 } catch { }
 $ManagedRoot = "$env:LOCALAPPDATA\\ML-PoolOps"
 $DataDir = "$ManagedRoot\\mainnet-ssd"
@@ -2148,6 +2150,75 @@ function Assert-AllowedGitHubReleaseUrl([string]$Url) {
   if (-not $allowed) {
     throw "Blocked unapproved release download host/path: $($uri.AbsoluteUri)"
   }
+}
+
+function Invoke-AllowlistedGitHubDownload([string]$Uri, [string]$OutFile, [int]$TimeoutSec = 60, [int]$MaxHops = 5, [long]$MaxBytes = 536870912) {
+  $currentUri = $Uri
+  for ($hop = 0; $hop -le $MaxHops; $hop++) {
+    Assert-AllowedGitHubReleaseUrl $currentUri
+    $req = [System.Net.HttpWebRequest]::Create($currentUri)
+    $req.Method = "GET"
+    $req.AllowAutoRedirect = $false
+    $req.Timeout = $TimeoutSec * 1000
+    $req.ReadWriteTimeout = $TimeoutSec * 1000
+    $req.UserAgent = "ML-PoolOps-Watchdog"
+    $resp = $null
+    try {
+      $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+    } catch [System.Net.WebException] {
+      if ($_.Exception.Response -is [System.Net.HttpWebResponse]) {
+        $resp = [System.Net.HttpWebResponse]$_.Exception.Response
+      } else {
+        throw
+      }
+    }
+    try {
+      $code = [int]$resp.StatusCode
+      if ($code -in @(301, 302, 303, 307, 308)) {
+        $loc = $resp.Headers["Location"]
+        if ([string]::IsNullOrWhiteSpace($loc)) {
+          throw "Redirect response ($code) missing Location header for $currentUri"
+        }
+        $nextUri = [System.Uri]::new([System.Uri]$currentUri, $loc).AbsoluteUri
+        Assert-AllowedGitHubReleaseUrl $nextUri
+        $currentUri = $nextUri
+        continue
+      }
+      if ($code -lt 200 -or $code -ge 300) {
+        throw "GitHub release download failed with HTTP $code for $currentUri"
+      }
+      if (($resp.ContentLength -gt 0) -and ($resp.ContentLength -gt $MaxBytes)) {
+        throw "GitHub release download exceeded maximum allowed size ($MaxBytes bytes) for $currentUri"
+      }
+      $inStream = $null
+      $outStream = $null
+      $writeSucceeded = $false
+      try {
+        $inStream = $resp.GetResponseStream()
+        $outStream = [System.IO.File]::Open($OutFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $buffer = New-Object byte[] 65536
+        [long]$totalRead = 0
+        while (($bytesRead = $inStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+          $totalRead += $bytesRead
+          if ($totalRead -gt $MaxBytes) {
+            throw "GitHub release download stream exceeded maximum allowed size ($MaxBytes bytes) for $currentUri"
+          }
+          $outStream.Write($buffer, 0, $bytesRead)
+        }
+        $writeSucceeded = $true
+      } finally {
+        if ($outStream) { $outStream.Dispose() }
+        if ($inStream) { $inStream.Dispose() }
+        if (-not $writeSucceeded) {
+          Remove-Item -Force -LiteralPath $OutFile -ErrorAction SilentlyContinue
+        }
+      }
+      return
+    } finally {
+      if ($resp) { $resp.Dispose() }
+    }
+  }
+  throw "Exceeded maximum redirect hops ($MaxHops) downloading release asset from $Uri"
 }
 
 function Assert-SafeZipArchive([string]$ZipPath, [string]$DestDir) {
@@ -2473,7 +2544,7 @@ function Install-VerifiedMintlayerBinaries {
     throw "Invalid release asset filename returned by GitHub API."
   }
   $zipPath = Join-Path $binDir $zipName
-  Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $zipPath -UseBasicParsing -TimeoutSec 60
+  Invoke-AllowlistedGitHubDownload -Uri ([string]$zipAsset.browser_download_url) -OutFile $zipPath -TimeoutSec 60
 
   $expectedHash = ""
   if ($sumAsset) {
@@ -2481,7 +2552,7 @@ function Install-VerifiedMintlayerBinaries {
     $sumName = [System.IO.Path]::GetFileName([string]$sumAsset.name)
     if ($sumName) {
       $sumPath = Join-Path $binDir $sumName
-      Invoke-WebRequest -Uri $sumAsset.browser_download_url -OutFile $sumPath -UseBasicParsing -TimeoutSec 60
+      Invoke-AllowlistedGitHubDownload -Uri ([string]$sumAsset.browser_download_url) -OutFile $sumPath -TimeoutSec 60
       $expectedHash = Resolve-ExpectedSha256 -ChecksumPath $sumPath -TargetFileName $zipName
     }
   }

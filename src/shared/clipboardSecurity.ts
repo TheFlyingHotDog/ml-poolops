@@ -2,6 +2,7 @@ export type SafePasteKind = 'address' | 'tx_hex';
 
 export interface SecretClipboardCheck {
   isSecret: boolean;
+  cloudSyncForbidden?: boolean;
   reason?: string;
 }
 
@@ -20,8 +21,13 @@ const WIF_PRIVATE_KEY_TOKEN_RE =
 const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i;
 const VAULT_SECRET_JSON_RE =
   /"(encryptedAtRestEnvelope|ciphertextBase64|cipherTextBase64|ciphertextHex|dpapiProtectedKeyBase64|dpapiProtectedTokenBase64|mnemonic|hotSigningKeyHex|privateKeyHex)"\s*:|"schema"\s*:\s*"ml-poolops\.(?:mlvault\.v1|local-vault\.v2)"/i;
-const COMPANION_SECRET_TOKEN_RE =
-  /\bmlpo_(?:live|pair)_[0-9a-f]{20,}\b|(?:mintlayeraio|mlsurveillance):\/\/pair-poolops\?[^\s]*\btoken=/i;
+const COMPANION_LIVE_TOKEN_RE =
+  /mlpo_live_[0-9a-f]{20,}|(?:mintlayeraio|mlsurveillance):\/\/pair-poolops\?[^\s]*\btoken=mlpo_live_/i;
+const COMPANION_PAIRING_TOKEN_RE =
+  /mlpo_pair_[0-9a-f]{20,}|(?:mintlayeraio|mlsurveillance):\/\/pair-poolops\?[^\s]*\btoken=/i;
+const STRICT_CLOUD_SYNC_PAIRING_URI_RE =
+  /^(?:mintlayeraio|mlsurveillance):\/\/pair-poolops\?(?=(?:[^\s]*&)?token=mlpo_pair_[0-9a-f]{20,}(?:&|$))[^\s]+$/i;
+const STRICT_CLOUD_SYNC_PAIRING_TOKEN_RE = /^mlpo_pair_[0-9a-f]{20,}$/i;
 
 function containsWifPrivateKey(trimmed: string): boolean {
   WIF_PRIVATE_KEY_TOKEN_RE.lastIndex = 0;
@@ -78,33 +84,66 @@ function extractCandidateSeedWords(trimmed: string): string[] | null {
 }
 
 export function detectSecretClipboardPayload(raw: string): SecretClipboardCheck {
-  if (typeof raw !== 'string') return { isSecret: false };
+  if (typeof raw !== 'string') return { isSecret: false, cloudSyncForbidden: false };
   const trimmed = raw.replace(CONTROL_CHARS_RE, '').trim();
-  if (!trimmed) return { isSecret: false };
+  if (!trimmed) return { isSecret: false, cloudSyncForbidden: false };
 
   if (
     PRIVATE_KEY_PREFIX_RE.test(trimmed) ||
     containsWifPrivateKey(trimmed) ||
     PEM_PRIVATE_KEY_RE.test(trimmed) ||
     VAULT_SECRET_JSON_RE.test(trimmed) ||
-    COMPANION_SECRET_TOKEN_RE.test(trimmed)
+    COMPANION_LIVE_TOKEN_RE.test(trimmed)
   ) {
     return {
       isSecret: true,
+      cloudSyncForbidden: true,
       reason:
-        'Paste blocked for your safety: clipboard contains private key, companion token, or .mlvault secret material. Never paste secrets into public fields.',
+        'Paste blocked for your safety: clipboard contains private key, live companion token, or .mlvault secret material. Never paste secrets into public fields.',
     };
   }
 
-  if (extractCandidateSeedWords(trimmed) !== null) {
+  if (
+    extractCandidateSeedWords(trimmed) !== null ||
+    trimmed.split(/\r?\n/).some((line) => extractCandidateSeedWords(line) !== null)
+  ) {
     return {
       isSecret: true,
+      cloudSyncForbidden: true,
       reason:
         'Paste blocked for your safety: clipboard contains a 12–24 word recovery seed phrase. Never paste recovery phrases into public fields.',
     };
   }
 
-  return { isSecret: false };
+  if (COMPANION_PAIRING_TOKEN_RE.test(trimmed)) {
+    const allowedPairingOnly =
+      STRICT_CLOUD_SYNC_PAIRING_URI_RE.test(trimmed) ||
+      STRICT_CLOUD_SYNC_PAIRING_TOKEN_RE.test(trimmed);
+    return {
+      isSecret: true,
+      cloudSyncForbidden: !allowedPairingOnly,
+      reason:
+        'Paste blocked for your safety: clipboard contains a Mobile Companion pairing token/URI. Never paste pairing secrets into public fields.',
+    };
+  }
+
+  return { isSecret: false, cloudSyncForbidden: false };
+}
+
+export function isCloudSyncAllowedPairingPayload(raw: string): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.replace(CONTROL_CHARS_RE, '').trim();
+  if (!trimmed || /[\r\n\s]/.test(trimmed)) return false;
+  const check = detectSecretClipboardPayload(trimmed);
+  if (check.cloudSyncForbidden) return false;
+  return (
+    STRICT_CLOUD_SYNC_PAIRING_URI_RE.test(trimmed) ||
+    STRICT_CLOUD_SYNC_PAIRING_TOKEN_RE.test(trimmed)
+  );
+}
+
+export function isCloudSyncForbiddenSecret(raw: string): boolean {
+  return Boolean(detectSecretClipboardPayload(raw).cloudSyncForbidden);
 }
 
 export function sanitizePastedValue(raw: string, kind: SafePasteKind): SafePasteResult {

@@ -612,6 +612,9 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
               CA-Signed HTTPS · No Self-Signed Pin Required
             </div>
           )}
+          <div className="mt-2 rounded-lg border border-amber-500/30 bg-amber-950/25 px-2.5 py-1.5 text-center text-[10px] leading-relaxed text-amber-200/90">
+            Screen capture is enabled for Phone Link convenience — avoid screen sharing or recording while an active QR or 6-digit pairing code is displayed.
+          </div>
         </div>
 
         {/* Option 2: 6-Digit Code + Network URL Selector */}
@@ -731,7 +734,7 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
                 />
                 <span>
                   Allow <strong>Windows Phone Link</strong> cross-device clipboard sync when copying Pairing URI{' '}
-                  <span className="text-slate-400">(still auto-clears in 30s)</span>
+                  <span className="text-slate-400">(3-minute single-use pairing URI only; never enabled for recovery seeds · auto-clears in 30s)</span>
                 </span>
               </label>
             )}
@@ -903,7 +906,12 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
                 <span className="font-mono">Host $http_host</span>)
               </strong>{' '}
               so Mintlayer AIO verifies your proxy&apos;s CA certificate cleanly. Never disable token
-              auth or expose Mintlayer daemon ports (3030/3034).
+              auth or expose Mintlayer daemon ports (3030/3034). For public-facing tunnels, place an
+              edge access control (e.g., Cloudflare Access or mTLS) in front of{' '}
+              <span className="font-mono">/api/poolops/v1/pair/exchange</span> so unauthenticated
+              internet probes cannot exhaust the 5-attempt pairing-code limiter over shared{' '}
+              <span className="font-mono">127.0.0.1</span> (already-paired Bearer telemetry routes
+              remain isolated).
             </p>
 
             <div className="space-y-1.5 rounded-lg border border-slate-800 bg-[#111827] p-3">

@@ -20,6 +20,7 @@ const VERIFICATION_SCRIPTS = [
   'scripts/verify-daemon-manager.ts',
   'scripts/verify-audit-fixes.ts',
   'scripts/verify-app-update-notice.ts',
+  'scripts/verify-clock-drift-guard.ts',
 ];
 
 function runStep(label, command, args) {
@@ -70,6 +71,11 @@ async function main() {
     '--win',
     '--config',
     'electron-builder.yml',
+  ]);
+
+  runStep('Verify Packaged 6 @electron/fuses & ASAR-Embedded Server SHA-256', 'node', [
+    'scripts/verify-packaged-fuses.mjs',
+    'release/win-unpacked',
   ]);
 
   const installerName = `ML-PoolOps-Setup-${version}-x64.exe`;

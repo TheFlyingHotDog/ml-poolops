@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import './src/server/loadDevEnv.ts';
 import crypto from 'crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';

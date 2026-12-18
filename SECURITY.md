@@ -2,7 +2,7 @@
 
 > **Independent Project Notice:** ML-PoolOps is an independent, community-built open-source Windows desktop application. It is not affiliated with, sponsored by, or officially endorsed by Mintlayer or RBB S.r.l.
 
-This document describes ML-PoolOps's **v1.6.2** security architecture, threat model, defense-in-depth controls, explicit operational boundaries, and automated verification suite.
+This document describes ML-PoolOps's **v1.6.3** security architecture, threat model, defense-in-depth controls, explicit operational boundaries, and automated verification suite.
 
 ---
 
@@ -25,7 +25,7 @@ This document describes ML-PoolOps's **v1.6.2** security architecture, threat mo
 
 ### What ML-PoolOps Actively Defends Against
 - **Remote network & browser attacks:** Loopback-only HUD/RPC binding (`127.0.0.1`), anti-DNS-rebinding, `Host`/`Origin` enforcement, per-boot session tokens, narrow dynamic CSP, and Companion source-IP + TLS 1.3 + hashed Bearer authentication.
-- **Local unprivileged runtime abuse & clipboard leakage:** `@electron/fuses`, `utilityProcess.fork()`, Electron sandbox/contextIsolation, `setContentProtection(true)` on sensitive views, secret-paste blocking, and Windows clipboard anti-fallback + anti-clipper verification.
+- **Local unprivileged runtime abuse & clipboard leakage:** `@electron/fuses`, `utilityProcess.fork()`, Electron sandbox/contextIsolation, build-time SHA-256 verification of unpacked `dist-server/server.mjs`, packaged-mode `.env` gating, secret-paste blocking, and Windows clipboard anti-fallback + anti-clipper verification (permanent custody secrets hard-blocked from cloud sync).
 - **Supply-chain & daemon lifecycle hazards:** Unsigned auto-update fail-closed gating, Mintlayer Core `>=1.5.0 <1.6.0` archive SHA-256 verification and Pure-Node Zip-Slip/symlink-hardened extraction (`src/server/safeZip.ts`), atomic binary promotion, and IBD-safe shutdown (`src/server/daemonManager.ts`, refusing to force-kill `node-daemon` during Initial Block Download).
 - **VPN-agnostic operation:** ML-PoolOps works transparently with any Windows VPN or no VPN without probing vendor CLIs or conflicting with system routing.
 
@@ -33,6 +33,8 @@ This document describes ML-PoolOps's **v1.6.2** security architecture, threat mo
 - **Same-user / Administrator host compromise:** `ML-PoolOps.exe` runs unprivileged (`asInvoker`) as your normal Windows user. Malware running with equal user privileges or Administrator/kernel access can still inspect process memory or attempt direct local RPC calls. Keep cold decommission keys strictly offline and protect the host OS.
 - **Unsigned community installers:** Because ML-PoolOps does not use a paid commercial Authenticode certificate, the embedded Electron auto-updater intentionally **fails closed** and never silently installs unsigned binaries. Operators must download releases from GitHub and verify `SHA256SUMS.txt` before installing.
 - **Elevation-dependent Windows operations:** Certain Windows actions—such as `w32tm /resync /force` clock resync or modifying Windows Firewall rules—require Administrator privileges. When running unprivileged, ML-PoolOps reports status honestly rather than fabricating a green check.
+- **Screen-capture policy (Windows Phone Link convenience):** Desktop window capture protection (`setContentProtection`) is intentionally **not** enabled so operators can manage their node over Windows Phone Link or remote desktop workflows. Sensitive panels (hot-wallet seed reveal and Mobile Companion QR/code pairing) display explicit screen-capture warnings and auto-hide timers; operators must avoid screen sharing, recording, or Windows Recall while viewing secrets.
+- **Optional plaintext hot-wallet `.txt` export:** The hot-wallet seed reveal panel retains an operator-initiated "Download Recovery .txt" convenience action that saves a plaintext backup into the user's browser/Electron `Downloads` directory. Operators who use it must promptly move the file to offline/encrypted media and delete it from `Downloads` (or back up on paper instead).
 
 ---
 
@@ -47,26 +49,27 @@ This document describes ML-PoolOps's **v1.6.2** security architecture, threat mo
 - **Renderer Isolation:** `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, `webSecurity: true`, origin-checked IPC handlers, `requestSingleInstanceLock()`, strict external navigation allowlist, and `webRTCIPHandlingPolicy: 'disable_non_proxied_udp'`.
 - **Dynamic Origin-Locked CSP:** `buildStrictCspHeader()` locks `connect-src` strictly to `'self'` plus the single bound `http://127.0.0.1:<port>` and `ws://127.0.0.1:<port>` origin (no wildcard loopback ports).
 - **Packaged Electron Fuses (`afterPack`):** Before NSIS packaging, `scripts/apply-electron-fuses.mjs` flips six `@electron/fuses` V1 invariants on `ML-PoolOps.exe`:
-  - `RunAsNode: false` — blocks local processes from launching `ML-PoolOps.exe` with `ELECTRON_RUN_AS_NODE=1` to inherit its Windows Firewall allow rules (`TCP 3001` / `UDP 41235`).
+  - `RunAsNode: false` — blocks local processes from launching `ML-PoolOps.exe` with `ELECTRON_RUN_AS_NODE=1` to inherit its Windows Firewall allow rules (`TCP 3001-3029` / `UDP 41235`).
   - `EnableNodeOptionsEnvironmentVariable: false` — blocks `NODE_OPTIONS` preload/flag injection.
   - `EnableNodeCliInspectArguments: false` — blocks `--inspect` / `--inspect-brk` debugger attachment.
   - `OnlyLoadAppFromAsar: true` — prevents loading loose code outside `app.asar`.
   - `EnableEmbeddedAsarIntegrityValidation: true` — verifies the `app.asar` header hash embedded in PE resources.
   - `EnableCookieEncryption: true` — encrypts Chromium's cookie store with the OS keystore.
-- **`utilityProcess.fork()` Embedded Backend:** Because `RunAsNode` is fused off, the packaged desktop shell spawns the unpacked Express server (`dist-server/server.mjs`) using Electron's `utilityProcess.fork()` with an allowlisted environment.
+- **`utilityProcess.fork()` Embedded Backend with SHA-256 Verification & `.env` Gating:** Because `RunAsNode` is fused off, the packaged desktop shell spawns the unpacked Express server (`dist-server/server.mjs`) using Electron's `utilityProcess.fork()` with an allowlisted environment. Before forking, `electron/main.ts` verifies the on-disk SHA-256 of `dist-server/server.mjs` against a build-time digest embedded inside ASAR-verified `dist-electron/main.cjs` (failing closed on mismatch or missing digest in packaged builds), and `src/server/loadDevEnv.ts` disables `.env` loading whenever `ML_POOLOPS_PACKAGED=1` or `NODE_ENV=production`.
 
 ### Clipboard Anti-Fallback & Secret-Paste Hardening
-- **No Plaintext Fallback on Windows (`writeClipboardHardened`):** Sensitive payloads are written via `ClipboardItem` tagged with Windows `0x00000000` DWORD markers (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`, `CanUploadToCloudClipboard`). If the hardened clipboard write fails, ML-PoolOps **refuses to fall back to plain `clipboard.writeText()`**, preventing secrets from leaking into Windows Clipboard History (`Win+V`) or Cloud Sync.
+- **Strict Allowlist Cloud-Sync Blocking & No Plaintext Fallback (`writeClipboardHardened`):** All sensitive payloads—including BIP-39 12/24-word recovery phrases, passwords/passphrases, private keys, `.mlvault` JSON, 6-digit codes, and long-lived `mlpo_live_` Bearer tokens—are unconditionally written on Windows via `ClipboardItem` tagged with `0x00000000` DWORD markers (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`, `CanUploadToCloudClipboard`), ignoring any renderer `allowCloudSync: true` flag via a strict main-process allowlist. If the hardened clipboard write fails, ML-PoolOps **refuses to fall back to plain `clipboard.writeText()`**, preventing custody secrets from leaking into Windows Clipboard History (`Win+V`) or Microsoft Cloud Clipboard.
+- **Scoped Opt-In Phone Link Sync for Pairing URIs Only:** The Mobile Companion pairing screen offers an explicit opt-in checkbox (`allowCloudSync: true`) strictly allowlisted for a standalone short-lived (3-minute, single-use) `mlpo_pair_` pairing URI/token; it still enforces SHA-256 read-back verification and 30-second local auto-clear and can never be activated for recovery seeds, passwords, or private keys.
 - **Anti-Clipper Verification & Auto-Wipe:** Every write performs SHA-256 read-back verification (clearing immediately on tampering) and schedules a bounded auto-wipe TTL (`5–30 s`) for sensitive payloads.
 - **Secret-Paste Prevention:** Capture-phase `paste` and context-menu guards block accidental pasting of 12/24-word mnemonics, `xprv`/`mprv` extended private keys, and PEM private keys into HUD inputs.
 
 ### Mobile Companion Hardening (`src/server/companionInterop.ts`)
-- **Opt-In Dedicated TLS 1.3 Listener:** Disabled by default (`allowMobileLanAccess: false`). When enabled, serves **only** `/api/poolops/v1/*` routes over TLS 1.3 (`TCP 3001`)—desktop HUD and wallet endpoints are never mounted on this listener.
+- **Opt-In Dedicated TLS 1.3 Listener:** Disabled by default (`allowMobileLanAccess: false`). When enabled, serves **only** `/api/poolops/v1/*` routes over TLS 1.3 (`TCP 3001`, with fallback port range `TCP 3001-3029` excluding Mintlayer Core ports `3030/3031/3034`)—desktop HUD and wallet endpoints are never mounted on this listener.
 - **Defense-in-Depth Source-IP Allowlist (`isAllowedCompanionRemoteAddress`):** Rejects public internet client IPs (`403`) at the socket layer (`req.socket.remoteAddress`) regardless of the `Host` header, permitting only loopback, RFC 1918 LAN, Tailscale/CGNAT (`100.64.0.0/10`), and IPv6 ULA/link-local addresses. Paired with `Host` header validation and `remoteip`-scoped `Private/Domain` firewall rules in `build/installer.nsh`.
 - **Hashed Device Tokens & Lockout:** Paired Bearer tokens are persisted strictly as SHA-256 hashes (zero plaintext tokens on disk), compared with `crypto.timingSafeEqual`, and protected by 5-failure lockout and short-lived one-time pairing codes.
 - **Scoped UDP LAN Discovery (`UDP 41235`) & Hostname Hashing:** Replies only to loopback and the host's own physical LAN interface subnets (`isAllowedUdpDiscoverySource`), enforces per-IP and global rate limits, and hashes `node_id` (`computeUdpDiscoveryNodeId` -> `ml-node-<12-hex>`) so raw Windows `os.hostname()` is never broadcast.
 - **Single-Use Cold Decommission Broadcast Nonces:** Offline Cold Vault signed transaction broadcasts require a verified single-use broadcast nonce and strict SCALE payload validation against the pending decommission request.
-- **Opt-In Custom HTTPS Tunnel / Reverse Proxy (`POST /api/companion/tunnel-url`):** Disabled by default (`customTunnelUrl: null`). Operators who monitor remotely while keeping a commercial mobile VPN active may configure a single CA-signed `https://` public DNS origin (e.g., Cloudflare Tunnel, Caddy, Nginx, or Tailscale Serve) pointing at localhost — targeting the dedicated Companion-only TLS port `3001` is strongly recommended. Reverse proxies (especially proxies running on a separate LAN router, NAS, or single-board computer) **must preserve the original public `Host` header (`Host $http_host`)** so Mintlayer AIO verifies the proxy's CA certificate cleanly. ML-PoolOps enforces strict `https://` FQDN validation (blocking cleartext HTTP, IPs, paths, credentials, `.onion`, leading-zero ports, invisible Unicode format characters, and private suffixes), accepts the configured `Host` header **only** on `/api/poolops/v1/*` from allowed local/private sockets, rejects reverse-proxy forwarding headers (`CF-Ray`, `X-Forwarded-*`, `Forwarded`) with HTTP `403` on all desktop HUD routes (and on loopback-`Host` companion routes whenever the tunnel is disabled or cleartext `proto=http` is signaled), isolates authenticated paired-token rate limits from unauthenticated tunnel floods, closes active tunnel SSE streams and rotates/invalidates pairing codes when the tunnel changes or is disabled, omits self-signed `fp` pins for CA-signed tunnel origins so Android system trust roots verify the proxy TLS chain, and fails closed on tampered disk config.
+- **Opt-In Custom HTTPS Tunnel / Reverse Proxy (`POST /api/companion/tunnel-url`):** Disabled by default (`customTunnelUrl: null`). Operators who monitor remotely while keeping a commercial mobile VPN active may configure a single CA-signed `https://` public DNS origin (e.g., Cloudflare Tunnel, Caddy, Nginx, or Tailscale Serve) pointing at localhost — targeting the dedicated Companion-only TLS port `3001` is strongly recommended. Reverse proxies (especially proxies running on a separate LAN router, NAS, or single-board computer) **must preserve the original public `Host` header (`Host $http_host`)** so Mintlayer AIO verifies the proxy's CA certificate cleanly. ML-PoolOps enforces strict `https://` FQDN validation (blocking cleartext HTTP, IPs, paths, credentials, `.onion`, leading-zero ports, invisible Unicode format characters, and private suffixes), accepts the configured `Host` header **only** on `/api/poolops/v1/*` from allowed local/private sockets, rejects reverse-proxy forwarding headers (`CF-Ray`, `X-Forwarded-*`, `Forwarded`) with HTTP `403` on all desktop HUD routes (and on loopback-`Host` companion routes whenever the tunnel is disabled or cleartext `proto=http` is signaled), isolates authenticated paired-token rate limits from unauthenticated tunnel floods, closes active tunnel SSE streams and rotates/invalidates pairing codes when the tunnel changes or is disabled, omits self-signed `fp` pins for CA-signed tunnel origins so Android system trust roots verify the proxy TLS chain, and fails closed on tampered disk config. **Edge-Auth Recommendation for Public Tunnels:** Because tunneled traffic arrives from shared loopback (`127.0.0.1`), 5 unauthenticated probes to `/api/poolops/v1/pair/exchange` can invalidate active pairing codes and temporarily rate-limit `127.0.0.1` pairing attempts (already-paired Bearer telemetry/broadcast routes remain unaffected because Bearer auth runs before rate limiting). Place an edge gate (such as Cloudflare Access or mTLS) in front of public-facing tunnels.
 
 ### Host Resilience & Clock / Exposure Safeguards
 - **SNTP Millisecond Clock-Drift Guard:** Pure-Node RFC 4330 SNTP checks (startup, every 20 minutes, post-resume) with `>500 ms` amber / `>1,500 ms` critical thresholds and fail-closed `unknown` status when offline.
@@ -76,7 +79,7 @@ This document describes ML-PoolOps's **v1.6.2** security architecture, threat mo
 
 ## 4. Automated Security & Regression Verification Suite
 
-Run the complete verification pipeline locally via `npm test` (which executes `tsc --noEmit`, `npm run build:electron`, and all 12 isolated verification scripts with zero mutations to host Windows settings):
+Run the complete verification pipeline locally via `npm test` (which executes `tsc --noEmit`, `npm run build:electron`, and all 13 isolated verification scripts with zero mutations to host Windows settings):
 
 | Script | Coverage |
 |---|---|
@@ -92,6 +95,7 @@ Run the complete verification pipeline locally via `npm test` (which executes `t
 | `scripts/verify-daemon-manager.ts` | Pure-Node `SafeZip` security checks, SHA-256 binary promotion, Phase 1->IBD->Phase 2 launch, crash supervision, fail-closed IBD shutdown, and Electron 195s reversible quit |
 | `scripts/verify-audit-fixes.ts` | Regression coverage for all 66 v1.6.1 audit findings + live Mainnet IBD stall recovery, Core v1.5.1 already-unlocked wallet handling, and Companion SSE recursion-storm prevention |
 | `scripts/verify-app-update-notice.ts` | Read-only `TheFlyingHotDog/ml-poolops` GitHub Releases watcher, `.exe` download/redirect blocking, `SHA256SUMS.txt` + digest cross-verification, dismiss persistence, and UI command/SHA sanitization |
+| `scripts/verify-clock-drift-guard.ts` | SNTP/w32tm/HTTPS clock-drift confirmation guard, RFC 9110/9111/9211/7234 cache-header rejection, concurrency serialization, stale resync error cleanup, and Windows multi-NIC/VPN profile detection (`-IncludeHidden`) |
 
 ---
 
@@ -100,10 +104,10 @@ Run the complete verification pipeline locally via `npm test` (which executes `t
 Always download Windows installers from the [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases) section of this GitHub repository and verify the SHA-256 hash against the `SHA256SUMS.txt` attached to the release before running it:
 
 ```powershell
-Get-FileHash .\ML-PoolOps-Setup-1.6.2-x64.exe -Algorithm SHA256
+Get-FileHash .\ML-PoolOps-Setup-1.6.3-x64.exe -Algorithm SHA256
 ```
 
-*(Replace `1.6.2` with the exact release version you downloaded.)*
+*(Replace `1.6.3` with the exact release version you downloaded.)*
 
 ---
 
