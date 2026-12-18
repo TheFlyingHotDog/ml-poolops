@@ -1778,6 +1778,13 @@ async function runAuditFixesSuite(): Promise<void> {
           `Expected address_show custody failure message, got: ${createFailClosedRes.error}`
         );
 
+        // Disable live ML/USD price auto-adjustment so CI tests stay deterministic regardless of live CoinGecko spot price
+        engSec.updateRewardStrategy({
+          autoAdjustWithPrice: false,
+          launchPreset: 'custom',
+          customLaunchThresholdMl: 45_000,
+          launchSelfDelegationMl: 100,
+        });
         (engSec as any).state.vault.stagingVaultBalanceMl = 60_000;
         (engSec as any).state.liveDaemonWallet.confirmedSpendableMl = 60_000;
         (engSec as any).confirmedSpendableAtoms = 60_000_000_000_000_00n;
