@@ -218,7 +218,16 @@ export default function App() {
           });
           void fetchState();
           break;
+        case 'lock-screen':
+          // P-3: Broadcast secret-scrub signal to all mounted views when Windows workstation locks
+          window.dispatchEvent(
+            new CustomEvent('ml-poolops:scrub-secrets', { detail: { reason: 'lock-screen' } })
+          );
+          break;
         case 'suspend':
+          window.dispatchEvent(
+            new CustomEvent('ml-poolops:scrub-secrets', { detail: { reason: 'suspend' } })
+          );
           setPowerNotice({
             event: 'suspend',
             severity: 'warning',
@@ -238,6 +247,9 @@ export default function App() {
           void fetchState();
           break;
         case 'shutdown':
+          window.dispatchEvent(
+            new CustomEvent('ml-poolops:scrub-secrets', { detail: { reason: 'shutdown' } })
+          );
           setPowerNotice({
             event: 'shutdown',
             severity: 'critical',
@@ -340,18 +352,35 @@ export default function App() {
     const handleGlobalPasteGuard = (event: ClipboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (!target) return;
-      const isPasswordInput =
-        target instanceof HTMLInputElement && target.type.toLowerCase() === 'password';
+      const isSecretPasswordField =
+        (target instanceof HTMLInputElement && target.type.toLowerCase() === 'password') ||
+        Boolean(target.closest('[data-secret-input="password"]'));
       const allowsSecretPaste = Boolean(target.closest('[data-allow-secret-paste="true"]'));
       const isEditableTarget =
         target instanceof HTMLInputElement ||
         target instanceof HTMLTextAreaElement ||
         target.isContentEditable;
-      if (!isEditableTarget || isPasswordInput || allowsSecretPaste) return;
+      if (!isEditableTarget || allowsSecretPaste) return;
 
       const text = event.clipboardData?.getData('text/plain') || '';
       if (!text) return;
       const check = detectSecretClipboardPayload(text);
+      if (isSecretPasswordField) {
+        // P-5: Inside password/passphrase inputs, allow normal passwords (even when visibility toggle
+        // flips type="password" to type="text"), but block pasting 12–24 word recovery seeds,
+        // private keys, .mlvault JSON, or live bearer tokens into password fields.
+        if (check.isSecret && check.cloudSyncForbidden) {
+          event.preventDefault();
+          event.stopPropagation();
+          showError(
+            new Error(
+              'Paste blocked for your safety: do not paste a recovery seed phrase or private key into a password or passphrase field.'
+            ),
+            { persistent: true, severity: 'critical' }
+          );
+        }
+        return;
+      }
       if (check.isSecret) {
         event.preventDefault();
         event.stopPropagation();

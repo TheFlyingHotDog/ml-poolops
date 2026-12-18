@@ -154,6 +154,7 @@ export const MIN_CLIPBOARD_TTL_MS = 5_000;
 export const MAX_CLIPBOARD_TTL_MS = 30_000;
 export const DEFAULT_CLIPBOARD_TTL_MS = 30_000;
 export const MAX_CLIPBOARD_TEXT_LEN = 262_144;
+export const MAX_RECOVERY_TXT_LEN = 65_536;
 export const MAX_NOTIFY_TITLE_LEN = 120;
 export const MAX_NOTIFY_BODY_LEN = 500;
 export const AUTO_UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
@@ -225,6 +226,16 @@ export function sanitizeClipboardTtlMs(raw: unknown): number {
     return DEFAULT_CLIPBOARD_TTL_MS;
   }
   return Math.min(Math.max(Math.floor(raw), MIN_CLIPBOARD_TTL_MS), MAX_CLIPBOARD_TTL_MS);
+}
+
+export function sanitizeRecoveryExportFilename(raw?: unknown): string {
+  const fallback = `ml-poolops-hot-wallet-recovery-${new Date().toISOString().slice(0, 10)}.txt`;
+  if (typeof raw !== 'string') return fallback;
+  const base = path.basename(raw.trim());
+  if (/^ml-poolops-hot-wallet-recovery-[0-9]{4}-[0-9]{2}-[0-9]{2}\.txt$/i.test(base)) {
+    return base;
+  }
+  return fallback;
 }
 
 export function sanitizeNotificationPayload(
@@ -2012,6 +2023,126 @@ export function isAllowedExternalUrl(rawUrl: string): boolean {
 
 let activeSensitiveClipSha256: string | null = null;
 let sensitiveClipTimer: ReturnType<typeof setTimeout> | null = null;
+let downloadGuardAttached = false;
+
+export interface PersistedClipboardGuard {
+  sha256: string;
+  expiresAtMs: number;
+}
+
+function getClipGuardPath(): string {
+  return path.join(resolveIsolatedUserDataDir(), 'clip-guard.json');
+}
+
+function persistClipGuardState(
+  sha256: string,
+  expiresAtMs: number,
+  filePath: string = getClipGuardPath()
+): void {
+  let tmpPath: string | null = null;
+  try {
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+    tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    // P-10: Persist ONLY SHA-256 hash + expiry timestamp (never plaintext secret) so a crash/force-kill
+    // leaves a deterministic marker that is swept on the very next launch.
+    fs.writeFileSync(
+      tmpPath,
+      JSON.stringify({ sha256, expiresAtMs }, null, 2),
+      { encoding: 'utf8', mode: 0o600 }
+    );
+    fs.renameSync(tmpPath, filePath);
+    tmpPath = null;
+  } catch {
+    if (tmpPath) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Non-fatal
+      }
+    }
+  }
+}
+
+function readPersistedClipGuardState(
+  filePath: string = getClipGuardPath()
+): PersistedClipboardGuard | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as {
+      sha256?: unknown;
+      expiresAtMs?: unknown;
+    };
+    const sha256 = typeof raw?.sha256 === 'string' ? raw.sha256.trim().toLowerCase() : '';
+    const expiresAtMs = typeof raw?.expiresAtMs === 'number' ? raw.expiresAtMs : NaN;
+    if (!/^[0-9a-f]{64}$/.test(sha256) || !Number.isFinite(expiresAtMs) || expiresAtMs <= 0) {
+      return null;
+    }
+    return { sha256, expiresAtMs };
+  } catch {
+    return null;
+  }
+}
+
+function clearPersistedClipGuardState(filePath: string = getClipGuardPath()): void {
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function sweepPersistedSensitiveClipboardOnBoot(deps?: {
+  guardPath?: string;
+  readText?: () => Promise<string> | string;
+  clear?: () => void;
+  nowMs?: () => number;
+  scheduleWipe?: (delayMs: number, sha256: string) => void;
+}): Promise<{ action: 'none' | 'wiped' | 'rearmed' | 'cleared_stale' }> {
+  const guardPath = deps?.guardPath ?? getClipGuardPath();
+  const guard = readPersistedClipGuardState(guardPath);
+  if (!guard) {
+    return { action: 'none' };
+  }
+  const readText = deps?.readText ?? (() => clipboard.readText());
+  const clearClip = deps?.clear ?? (() => clipboard.clear());
+  const nowMs = deps?.nowMs ?? (() => Date.now());
+  try {
+    const current = await readText();
+    const currentSha = sha256HexDigest(typeof current === 'string' ? current : '');
+    if (currentSha !== guard.sha256) {
+      clearPersistedClipGuardState(guardPath);
+      return { action: 'cleared_stale' };
+    }
+    const remainingMs = guard.expiresAtMs - nowMs();
+    if (remainingMs <= 0) {
+      clearClip();
+      clearPersistedClipGuardState(guardPath);
+      return { action: 'wiped' };
+    }
+    const boundedDelay = Math.min(MAX_CLIPBOARD_TTL_MS, Math.max(1_000, remainingMs));
+    if (deps?.scheduleWipe) {
+      deps.scheduleWipe(boundedDelay, guard.sha256);
+    } else {
+      activeSensitiveClipSha256 = guard.sha256;
+      if (sensitiveClipTimer !== null) {
+        clearTimeout(sensitiveClipTimer);
+      }
+      sensitiveClipTimer = setTimeout(() => {
+        void wipeSensitiveClipboardNow(false);
+      }, boundedDelay);
+      sensitiveClipTimer.unref();
+    }
+    return { action: 'rearmed' };
+  } catch {
+    // Do not delete guard file if clipboard read transiently failed on boot
+    return { action: 'none' };
+  }
+}
 
 function sha256HexDigest(val: string): string {
   return crypto.createHash('sha256').update(val, 'utf8').digest('hex');
@@ -2034,6 +2165,7 @@ async function wipeSensitiveClipboardNow(
     if (unconditional) {
       clipboard.clear();
       activeSensitiveClipSha256 = null;
+      clearPersistedClipGuardState();
       return;
     }
     if (!targetSha) return;
@@ -2043,6 +2175,7 @@ async function wipeSensitiveClipboardNow(
     }
     if (!opts?.expectedSha256 || opts.expectedSha256 === activeSensitiveClipSha256) {
       activeSensitiveClipSha256 = null;
+      clearPersistedClipGuardState();
     }
   } catch {
     if (unconditional) {
@@ -2052,6 +2185,7 @@ async function wipeSensitiveClipboardNow(
         // Non-fatal
       }
       activeSensitiveClipSha256 = null;
+      clearPersistedClipGuardState();
       return;
     }
     // M17: On transient Windows OpenClipboard contention, DO NOT lose activeSensitiveClipSha256;
@@ -2066,6 +2200,7 @@ async function wipeSensitiveClipboardNow(
       sensitiveClipTimer.unref();
     } else if (!opts?.expectedSha256 || opts.expectedSha256 === activeSensitiveClipSha256) {
       activeSensitiveClipSha256 = null;
+      clearPersistedClipGuardState();
     }
   }
 }
@@ -2084,6 +2219,7 @@ export interface ClipboardWriteDependencies {
   readText?: () => Promise<string> | string;
   clear?: () => void;
   createClipboardItem?: (data: Record<string, Blob>) => ClipboardItem;
+  persistGuardPath?: string;
 }
 
 export async function writeClipboardHardened(
@@ -2162,6 +2298,11 @@ export async function writeClipboardHardened(
         clearTimeout(sensitiveClipTimer);
       }
       const boundedTtl = sanitizeClipboardTtlMs(ttlMs);
+      if (!deps) {
+        persistClipGuardState(actualSha, Date.now() + boundedTtl);
+      } else if (deps.persistGuardPath) {
+        persistClipGuardState(actualSha, Date.now() + boundedTtl, deps.persistGuardPath);
+      }
       sensitiveClipTimer = setTimeout(() => {
         void wipeSensitiveClipboardNow(false);
       }, boundedTtl);
@@ -2191,67 +2332,91 @@ function attachNativeContextMenu(contents: WebContents): void {
     if (contents.isDestroyed()) return;
 
     const hasClipboardText = clipText.length > 0;
-    const isPasswordField = params.formControlType === 'input-password';
-    // M17: Allow right-click Paste in explicit BIP-39 recovery textareas marked data-allow-secret-paste="true"
-    // Check both hit-tested element at (params.x, params.y) AND activeElement so right-clicking an unfocused textarea works
+    const isNativePasswordField = params.formControlType === 'input-password';
+    // M17 + P-5: Inspect hit-tested element & activeElement for BOTH explicit BIP-39 recovery textareas
+    // (`data-allow-secret-paste="true"`) AND revealed password/passphrase inputs (`data-secret-input="password"`)
+    // so Cut/Copy stay disabled even when the visibility eye toggle flips type="password" to type="text".
     let isExplicitSecretPasteField = false;
-    if (params.isEditable && !isPasswordField) {
+    let isExplicitSecretPasswordField = false;
+    if (params.isEditable) {
       const clickX = Number.isFinite(params.x) ? Math.round(params.x) : -1;
       const clickY = Number.isFinite(params.y) ? Math.round(params.y) : -1;
       try {
-        isExplicitSecretPasteField = Boolean(
-          await contents.executeJavaScript(
-            `(() => {
-              const hasAttr = (node) => Boolean(node && typeof node.closest === 'function' && node.closest('[data-allow-secret-paste="true"]'));
-              const activeEl = document.activeElement;
-              if (hasAttr(activeEl)) return true;
-              const hitEl = ${clickX} >= 0 && ${clickY} >= 0 ? document.elementFromPoint(${clickX}, ${clickY}) : null;
-              return hasAttr(hitEl);
-            })()`
-          )
-        );
+        const probe = (await contents.executeJavaScript(
+          `(() => {
+            const matchesAttr = (node, selector) =>
+              Boolean(node && typeof node.closest === 'function' && node.closest(selector));
+            const activeEl = document.activeElement;
+            const hitEl = ${clickX} >= 0 && ${clickY} >= 0 ? document.elementFromPoint(${clickX}, ${clickY}) : null;
+            return {
+              allowSecretPaste:
+                matchesAttr(activeEl, '[data-allow-secret-paste="true"]') ||
+                matchesAttr(hitEl, '[data-allow-secret-paste="true"]'),
+              secretPassword:
+                matchesAttr(activeEl, '[data-secret-input="password"]') ||
+                matchesAttr(hitEl, '[data-secret-input="password"]'),
+            };
+          })()`
+        )) as { allowSecretPaste?: boolean; secretPassword?: boolean } | null;
+        isExplicitSecretPasteField = Boolean(probe?.allowSecretPaste);
+        isExplicitSecretPasswordField = Boolean(probe?.secretPassword);
       } catch {
         isExplicitSecretPasteField = false;
+        isExplicitSecretPasswordField = false;
       }
       if (contents.isDestroyed()) return;
     }
-    const allowSecretPasteField = isPasswordField || isExplicitSecretPasteField;
+    const isPasswordField = isNativePasswordField || isExplicitSecretPasswordField;
     const secretCheck = hasClipboardText
       ? detectSecretClipboardPayload(clipText)
-      : { isSecret: false };
+      : { isSecret: false, cloudSyncForbidden: false };
+    const shouldBlockClipboardPaste = (check: { isSecret: boolean; cloudSyncForbidden?: boolean }): boolean => {
+      if (isExplicitSecretPasteField) return false;
+      if (isPasswordField) {
+        // P-5: Inside password/passphrase inputs, allow normal passwords from password managers,
+        // but block pasting 12-24 word recovery seeds, private keys, .mlvault JSON, or live tokens.
+        return Boolean(check.isSecret && check.cloudSyncForbidden);
+      }
+      return Boolean(check.isSecret);
+    };
     const selectionText = typeof params.selectionText === 'string' ? params.selectionText : '';
     const selectionIsSecret =
-      selectionText.length > 0 && detectSecretClipboardPayload(selectionText).isSecret;
+      selectionText.length > 0 &&
+      (detectSecretClipboardPayload(selectionText).isSecret || isExplicitSecretPasteField);
 
-    const pasteItem: MenuItemConstructorOptions =
-      !allowSecretPasteField && secretCheck.isSecret
-        ? {
-            label: 'Paste Blocked (Recovery Phrase / Private Key)',
-            enabled: false,
-          }
-        : {
-            label: 'Paste',
-            accelerator: 'CmdOrCtrl+V',
-            enabled: params.editFlags.canPaste || hasClipboardText,
-            click: () => {
-              void (async () => {
-                if (contents.isDestroyed()) return;
-                if (!allowSecretPasteField) {
-                  try {
-                    const latest = await clipboard.readText();
-                    if (detectSecretClipboardPayload(typeof latest === 'string' ? latest : '').isSecret) {
-                      return;
-                    }
-                  } catch {
+    const pasteItem: MenuItemConstructorOptions = shouldBlockClipboardPaste(secretCheck)
+      ? {
+          label: isPasswordField
+            ? 'Paste Blocked (Do Not Paste Seed / Private Key Into Password Field)'
+            : 'Paste Blocked (Recovery Phrase / Private Key)',
+          enabled: false,
+        }
+      : {
+          label: 'Paste',
+          accelerator: 'CmdOrCtrl+V',
+          enabled: params.editFlags.canPaste || hasClipboardText,
+          click: () => {
+            void (async () => {
+              if (contents.isDestroyed()) return;
+              if (!isExplicitSecretPasteField) {
+                try {
+                  const latest = await clipboard.readText();
+                  const latestCheck = detectSecretClipboardPayload(
+                    typeof latest === 'string' ? latest : ''
+                  );
+                  if (shouldBlockClipboardPaste(latestCheck)) {
                     return;
                   }
+                } catch {
+                  return;
                 }
-                if (!contents.isDestroyed()) {
-                  contents.paste();
-                }
-              })();
-            },
-          };
+              }
+              if (!contents.isDestroyed()) {
+                contents.paste();
+              }
+            })();
+          },
+        };
 
     const template: MenuItemConstructorOptions[] = params.isEditable
       ? [
@@ -2498,6 +2663,27 @@ function createMainWindow(serverUrl: string | null): void {
 
   // Enforce strict origin-scoped CSP across exact activeServerOrigin or static file:// fallback
   attachStrictCspHeaders();
+
+  // P-6 defense-in-depth: if a recovery .txt ever triggers Chromium download handling, force Save-As
+  // with dontAddToRecent instead of silently writing plaintext secrets into OneDrive-synced Downloads.
+  if (!downloadGuardAttached && typeof session.defaultSession?.on === 'function') {
+    downloadGuardAttached = true;
+    session.defaultSession.on('will-download', (_event, item) => {
+      try {
+        const fname = typeof item?.getFilename === 'function' ? item.getFilename() : '';
+        if (/^ml-poolops-hot-wallet-recovery.*\.txt$/i.test(fname)) {
+          item.setSaveDialogOptions({
+            title: 'Save Hot Wallet Recovery Backup (Prefer Offline / USB Drive)',
+            defaultPath: sanitizeRecoveryExportFilename(fname),
+            filters: [{ name: 'Recovery Backup (.txt)', extensions: ['txt'] }],
+            properties: ['showOverwriteConfirmation', 'dontAddToRecent'],
+          });
+        }
+      } catch {
+        // Non-fatal
+      }
+    });
+  }
 
   // Deny unexpected browser hardware/device/origin permissions in Electron renderer
   // Keep browser 'clipboard-read', 'media', 'display-capture', and 'geolocation' strictly denied.
@@ -3266,6 +3452,61 @@ function registerIpcHandlers(): void {
     const mode = normalizeShutdownMode(rawMode);
     return await performSafeQuit(mode);
   });
+
+  // P-6: Save Hot Wallet Recovery .txt via native Windows "Save As…" dialog with dontAddToRecent
+  // so operators explicitly choose an offline/USB location instead of silently writing to synced Downloads.
+  ipcMain.handle(
+    'ml-desktop:save-recovery-txt',
+    async (event, payload: { filename?: unknown; content?: unknown } | null) => {
+      assertAuthorized(event);
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return { ok: false, error: 'Main window is unavailable.' };
+      }
+      const content = typeof payload?.content === 'string' ? payload.content : '';
+      if (!content || content.length > MAX_RECOVERY_TXT_LEN) {
+        return { ok: false, error: 'Recovery backup payload is empty or exceeds size limit.' };
+      }
+      const cleanName = sanitizeRecoveryExportFilename(payload?.filename);
+      const saveRes = await dialog.showSaveDialog(mainWindow, {
+        title: 'Save Hot Wallet Recovery Backup (Prefer Offline / Encrypted USB Drive)',
+        defaultPath: cleanName,
+        filters: [{ name: 'Recovery Backup (.txt)', extensions: ['txt'] }],
+        properties: ['showOverwriteConfirmation', 'dontAddToRecent'],
+      });
+      if (saveRes.canceled || !saveRes.filePath) {
+        return { ok: false, cancelled: true };
+      }
+      const targetPath = saveRes.filePath;
+      const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+      let fd: number | null = null;
+      try {
+        fd = fs.openSync(tmpPath, 'w', 0o600);
+        fs.writeFileSync(fd, content, 'utf8');
+        fs.fsyncSync(fd);
+        fs.closeSync(fd);
+        fd = null;
+        fs.renameSync(tmpPath, targetPath);
+        return { ok: true, savedPath: targetPath };
+      } catch (err) {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            // Non-fatal
+          }
+        }
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+          // Non-fatal
+        }
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to write recovery backup file.',
+        };
+      }
+    }
+  );
 }
 
 // Enforce single instance on Windows 11 so Start menu & Desktop shortcuts focus the active window
@@ -3285,6 +3526,8 @@ if (!gotSingleInstanceLock) {
   app.whenReady().then(async () => {
     app.setAppUserModelId(WINDOWS_APP_USER_MODEL_ID);
     hydrateDesktopPrefsFromUserProfile();
+    // P-10: Sweep any expired sensitive clipboard payload left behind by an earlier hard crash/kill
+    void sweepPersistedSensitiveClipboardOnBoot().catch(() => {});
     registerIpcHandlers();
     armBootCrashLoopGuard();
     // M19: Run Authenticode check asynchronously so PowerShell never stalls window startup

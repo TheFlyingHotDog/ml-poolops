@@ -3781,16 +3781,24 @@ export class OrchestratorEngine {
     action: 'create' | 'recover';
     mnemonic?: string;
     encryptionPassword?: string;
+    passphrase?: string | null;
   }): Promise<{
     ok: boolean;
     generatedMnemonic?: string;
     words?: string[];
     checksumSha256?: string;
     primaryDepositAddress?: string | null;
+    coldSeedCollision?: boolean;
     error?: string;
     state: OrchestratorState;
   }> {
     return this.hotWalletRpcService.createOrRecoverDaemonHotWallet(opts);
+  }
+
+  public async encryptDaemonHotWallet(
+    encryptionPassword: string
+  ): Promise<{ ok: boolean; error?: string; state: OrchestratorState }> {
+    return this.hotWalletRpcService.encryptDaemonHotWallet(encryptionPassword);
   }
 
   public async openDaemonHotWallet(opts: {
@@ -3833,12 +3841,15 @@ export class OrchestratorEngine {
     return this.hotWalletRpcService.revealDaemonHotWalletSeed(opts);
   }
 
-  public async purgeDaemonHotWalletSeed(): Promise<{
+  public async purgeDaemonHotWalletSeed(opts: {
+    confirmPurge: boolean;
+    password?: string;
+  }): Promise<{
     ok: boolean;
     error?: string;
     state: OrchestratorState;
   }> {
-    return this.hotWalletRpcService.purgeDaemonHotWalletSeed();
+    return this.hotWalletRpcService.purgeDaemonHotWalletSeed(opts);
   }
 
   private async advancePendingMainnetSelfDelegation(pool: StakingPool): Promise<boolean> {
@@ -4017,6 +4028,15 @@ export class OrchestratorEngine {
 
     if (payload.event === 'on-ac') {
       this.lastUpsQuiesceAtMs = 0;
+    }
+
+    // P-7: Invalidate the cached session password verifier whenever the workstation locks, suspends, or shuts down
+    if (
+      payload.event === 'lock-screen' ||
+      payload.event === 'suspend' ||
+      payload.event === 'shutdown'
+    ) {
+      this.hotWalletRpcService.clearSessionPasswordVerifier();
     }
 
     if (

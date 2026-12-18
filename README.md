@@ -11,7 +11,7 @@
 Ready-to-run Windows installers are published on the [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases) page.
 
 1. Open the latest release under [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases).
-2. Download `ML-PoolOps-Setup-<version>-x64.exe` (e.g., `ML-PoolOps-Setup-1.6.3-x64.exe`) and `SHA256SUMS.txt`.
+2. Download `ML-PoolOps-Setup-<version>-x64.exe` (e.g., `ML-PoolOps-Setup-1.6.4-x64.exe`) and `SHA256SUMS.txt`.
 3. Verify the installer checksum in PowerShell before running:
    ```powershell
    Get-FileHash .\ML-PoolOps-Setup-<version>-x64.exe -Algorithm SHA256
@@ -72,7 +72,7 @@ npm install
 npm run lint
 
 # Run the full automated verification suite:
-# tsc --noEmit + build:electron + all 13 verification scripts (including verify-app-update-notice.ts & verify-clock-drift-guard.ts)
+# tsc --noEmit + build:electron + all 14 verification scripts (including verify-app-update-notice.ts, verify-clock-drift-guard.ts & verify-passphrase-security.ts)
 npm test
 
 # Run locally in browser development mode or Electron dev shell
@@ -86,7 +86,7 @@ npm run build:desktop
 npm run dist:win
 
 # Full release preparation pipeline:
-# typecheck -> desktop bundles -> all 13 verification scripts -> NSIS installer -> release\SHA256SUMS.txt
+# typecheck -> desktop bundles -> all 14 verification scripts -> NSIS installer -> release\SHA256SUMS.txt
 npm run release:prep
 ```
 

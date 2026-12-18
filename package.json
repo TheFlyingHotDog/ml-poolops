@@ -1,7 +1,7 @@
 {
     "name": "ml-poolops",
     "private": true,
-    "version": "1.6.3",
+    "version": "1.6.4",
     "description": "Mintlayer Autonomous Pool & Delegator Orchestrator (Windows 11 Desktop App)",
     "main": "dist-electron/main.cjs",
     "type": "module",
@@ -20,7 +20,7 @@
         "preview": "vite preview",
         "clean": "node scripts/clean.mjs",
         "lint": "tsc --noEmit",
-        "test": "tsc --noEmit && npm run build:electron && tsx scripts/verify-core-v150-compat.ts && tsx scripts/verify-wave1-companion-security.ts && tsx scripts/verify-wave1-orchestrator.ts && tsx scripts/verify-wave2-electron-hardening.ts && tsx scripts/verify-wave3-hardening.ts && tsx scripts/verify-wave3-ui-electron.ts && tsx scripts/verify-security-audit.ts && tsx scripts/verify-bug-audit.ts && tsx scripts/verify-streamlined-features.ts && tsx scripts/verify-daemon-manager.ts && tsx scripts/verify-audit-fixes.ts && tsx scripts/verify-app-update-notice.ts && tsx scripts/verify-clock-drift-guard.ts"
+        "test": "tsc --noEmit && npm run build:electron && tsx scripts/verify-core-v150-compat.ts && tsx scripts/verify-wave1-companion-security.ts && tsx scripts/verify-wave1-orchestrator.ts && tsx scripts/verify-wave2-electron-hardening.ts && tsx scripts/verify-wave3-hardening.ts && tsx scripts/verify-wave3-ui-electron.ts && tsx scripts/verify-security-audit.ts && tsx scripts/verify-bug-audit.ts && tsx scripts/verify-streamlined-features.ts && tsx scripts/verify-daemon-manager.ts && tsx scripts/verify-audit-fixes.ts && tsx scripts/verify-app-update-notice.ts && tsx scripts/verify-clock-drift-guard.ts && tsx scripts/verify-passphrase-security.ts"
     },
     "dependencies": {
         "dotenv": "^17.2.3",

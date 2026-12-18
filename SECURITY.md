@@ -2,7 +2,7 @@
 
 > **Independent Project Notice:** ML-PoolOps is an independent, community-built open-source Windows desktop application. It is not affiliated with, sponsored by, or officially endorsed by Mintlayer or RBB S.r.l.
 
-This document describes ML-PoolOps's **v1.6.3** security architecture, threat model, defense-in-depth controls, explicit operational boundaries, and automated verification suite.
+This document describes ML-PoolOps's **v1.6.4** security architecture, threat model, defense-in-depth controls, explicit operational boundaries, and automated verification suite.
 
 ---
 
@@ -34,7 +34,7 @@ This document describes ML-PoolOps's **v1.6.3** security architecture, threat mo
 - **Unsigned community installers:** Because ML-PoolOps does not use a paid commercial Authenticode certificate, the embedded Electron auto-updater intentionally **fails closed** and never silently installs unsigned binaries. Operators must download releases from GitHub and verify `SHA256SUMS.txt` before installing.
 - **Elevation-dependent Windows operations:** Certain Windows actions—such as `w32tm /resync /force` clock resync or modifying Windows Firewall rules—require Administrator privileges. When running unprivileged, ML-PoolOps reports status honestly rather than fabricating a green check.
 - **Screen-capture policy (Windows Phone Link convenience):** Desktop window capture protection (`setContentProtection`) is intentionally **not** enabled so operators can manage their node over Windows Phone Link or remote desktop workflows. Sensitive panels (hot-wallet seed reveal and Mobile Companion QR/code pairing) display explicit screen-capture warnings and auto-hide timers; operators must avoid screen sharing, recording, or Windows Recall while viewing secrets.
-- **Optional plaintext hot-wallet `.txt` export:** The hot-wallet seed reveal panel retains an operator-initiated "Download Recovery .txt" convenience action that saves a plaintext backup into the user's browser/Electron `Downloads` directory. Operators who use it must promptly move the file to offline/encrypted media and delete it from `Downloads` (or back up on paper instead).
+- **Optional plaintext hot-wallet `.txt` export:** The hot-wallet seed reveal panel retains an operator-initiated "Download Recovery .txt" convenience action gated behind a cloud-sync warning modal and Electron's native Windows **"Save As…"** dialog (`dontAddToRecent`, atomic `0o600` write) so operators choose an offline/encrypted USB path rather than silently writing plaintext secrets into OneDrive-synced `Downloads`. Operators must still store backups strictly offline (or write them on paper instead).
 
 ---
 
@@ -42,7 +42,9 @@ This document describes ML-PoolOps's **v1.6.3** security architecture, threat mo
 
 ### Loopback HTTP API & Daemon RPC Hardening
 - **Strict `127.0.0.1` Binding:** Express HUD routes and Mintlayer daemon RPC clients (`node-daemon` `127.0.0.1:3030`, `wallet-rpc-daemon` `127.0.0.1:3034`) bind exclusively to loopback and fail closed on non-loopback hosts.
-- **Session Auth, CSRF & Rate Limiting:** Per-boot 256-bit HUD authentication token, `Host`/`Origin` allowlist checks, `X-PoolOps-HUD` anti-CSRF header enforcement, child-process environment scrubbing, bounded request sizes, and per-route rate limiting (`enforceOsProbeRateLimit`) on OS-probing endpoints.
+- **Session Auth, CSRF & Rate Limiting:** Per-boot 256-bit HUD authentication token, `Host`/`Origin` allowlist checks, `X-PoolOps-HUD` anti-CSRF header enforcement, child-process environment scrubbing (`buildSanitizedChildEnv` stripping session tokens and RPC credentials from all spawned daemons, PowerShell DPAPI helpers, and system probes), bounded request sizes, and per-route rate limiting (`enforceOsProbeRateLimit`) on OS-probing endpoints.
+- **Mandatory Hot Wallet Encryption, Optional BIP-39 Passphrase & Cold-Vault Collision Guard:** Creating or recovering a Mainnet hot wallet requires a confirmed encryption password (`>= 8` characters, ASCII control characters stripped, leading/trailing space & invisible-Unicode hazard warnings; never trimmed) plus optional confirmed BIP-39 passphrase ("25th word") support. Recovery immediately checks Account 0 addresses against the configured Cold Decommission Vault and automatically purges and closes the wallet if a collision is detected. If initial encryption fails, the newly generated mnemonic is preserved and an inline **Encrypt Open Wallet Now** remediation action (`POST /api/mainnet/wallet/encrypt`) is presented.
+- **Password Re-Verification & Brute-Force Throttling for Seed Reveal / Purge:** Both `POST /api/mainnet/wallet/reveal-seed` and `POST /api/mainnet/wallet/purge-seed` enforce non-disruptive password re-verification (using an async `crypto.scrypt` session verifier with a 20-minute TTL that clears on `lock-screen` / `suspend` / `shutdown`, plus 5-failure progressive cooldown from `60s` up to `300s`). Raw RPC error messages and rotating daemon logs (`%LOCALAPPDATA%\ML-PoolOps\logs\` under user-only ACLs) pass through `sanitizeSecretErrorText` so cookies, passwords, and candidate seed runs are redacted.
 - **Confined Daemon Binary Execution & Verified Downloads (`src/server/daemonManager.ts`, `src/server/safeZip.ts`):** Managed Mintlayer Core releases are downloaded strictly from allowlisted GitHub/CDN HTTPS hosts, verified against official SHA-256 digests (failing closed on missing or mismatched digests), extracted with Zip-Slip/symlink/size caps, promoted atomically into `%LOCALAPPDATA%\ML-PoolOps\bin\`, and launched with `fs.realpathSync` confinement checks.
 
 ### Electron Runtime Hardening & Security Fuses (`scripts/apply-electron-fuses.mjs`)
@@ -60,8 +62,8 @@ This document describes ML-PoolOps's **v1.6.3** security architecture, threat mo
 ### Clipboard Anti-Fallback & Secret-Paste Hardening
 - **Strict Allowlist Cloud-Sync Blocking & No Plaintext Fallback (`writeClipboardHardened`):** All sensitive payloads—including BIP-39 12/24-word recovery phrases, passwords/passphrases, private keys, `.mlvault` JSON, 6-digit codes, and long-lived `mlpo_live_` Bearer tokens—are unconditionally written on Windows via `ClipboardItem` tagged with `0x00000000` DWORD markers (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`, `CanUploadToCloudClipboard`), ignoring any renderer `allowCloudSync: true` flag via a strict main-process allowlist. If the hardened clipboard write fails, ML-PoolOps **refuses to fall back to plain `clipboard.writeText()`**, preventing custody secrets from leaking into Windows Clipboard History (`Win+V`) or Microsoft Cloud Clipboard.
 - **Scoped Opt-In Phone Link Sync for Pairing URIs Only:** The Mobile Companion pairing screen offers an explicit opt-in checkbox (`allowCloudSync: true`) strictly allowlisted for a standalone short-lived (3-minute, single-use) `mlpo_pair_` pairing URI/token; it still enforces SHA-256 read-back verification and 30-second local auto-clear and can never be activated for recovery seeds, passwords, or private keys.
-- **Anti-Clipper Verification & Auto-Wipe:** Every write performs SHA-256 read-back verification (clearing immediately on tampering) and schedules a bounded auto-wipe TTL (`5–30 s`) for sensitive payloads.
-- **Secret-Paste Prevention:** Capture-phase `paste` and context-menu guards block accidental pasting of 12/24-word mnemonics, `xprv`/`mprv` extended private keys, and PEM private keys into HUD inputs.
+- **Anti-Clipper Verification, Crash-Resilient Sweep & Auto-Wipe:** Every write performs SHA-256 read-back verification (clearing immediately on tampering), schedules a bounded auto-wipe TTL (`5–30 s`) for sensitive payloads, and persists a plaintext-free `{ sha256, expiresAtMs }` marker (`clip-guard.json`) so any expired secret left on the clipboard after a hard crash/kill is deterministically swept on next launch.
+- **Secret-Paste, Copy-Out & Lock-Screen Scrubbing:** Capture-phase `paste` and native context-menu guards tag all password/passphrase inputs with `data-secret-input="password"` (blocking Cut/Copy even when the eye toggle is active, and blocking accidental pasting of 12–24 word seeds or private keys into password or public fields). Wall-clock countdown timers, `Win+L` (`lock-screen`), `suspend`, `shutdown`, `visibilitychange`, and window `blur` hooks automatically re-mask toggles and scrub revealed recovery seeds, passwords, passphrases, and Mobile Companion pairing codes/QRs.
 
 ### Mobile Companion Hardening (`src/server/companionInterop.ts`)
 - **Opt-In Dedicated TLS 1.3 Listener:** Disabled by default (`allowMobileLanAccess: false`). When enabled, serves **only** `/api/poolops/v1/*` routes over TLS 1.3 (`TCP 3001`, with fallback port range `TCP 3001-3029` excluding Mintlayer Core ports `3030/3031/3034`)—desktop HUD and wallet endpoints are never mounted on this listener.
@@ -79,7 +81,7 @@ This document describes ML-PoolOps's **v1.6.3** security architecture, threat mo
 
 ## 4. Automated Security & Regression Verification Suite
 
-Run the complete verification pipeline locally via `npm test` (which executes `tsc --noEmit`, `npm run build:electron`, and all 13 isolated verification scripts with zero mutations to host Windows settings):
+Run the complete verification pipeline locally via `npm test` (which executes `tsc --noEmit`, `npm run build:electron`, and all 14 isolated verification scripts with zero mutations to host Windows settings):
 
 | Script | Coverage |
 |---|---|
@@ -96,6 +98,7 @@ Run the complete verification pipeline locally via `npm test` (which executes `t
 | `scripts/verify-audit-fixes.ts` | Regression coverage for all 66 v1.6.1 audit findings + live Mainnet IBD stall recovery, Core v1.5.1 already-unlocked wallet handling, and Companion SSE recursion-storm prevention |
 | `scripts/verify-app-update-notice.ts` | Read-only `TheFlyingHotDog/ml-poolops` GitHub Releases watcher, `.exe` download/redirect blocking, `SHA256SUMS.txt` + digest cross-verification, dismiss persistence, and UI command/SHA sanitization |
 | `scripts/verify-clock-drift-guard.ts` | SNTP/w32tm/HTTPS clock-drift confirmation guard, RFC 9110/9111/9211/7234 cache-header rejection, concurrency serialization, stale resync error cleanup, and Windows multi-NIC/VPN profile detection (`-IncludeHidden`) |
+| `scripts/verify-passphrase-security.ts` | Passphrase & wallet-secret audit regression suite (`P-1`–`P-10`): mandatory password confirmation, optional BIP-39 passphrase & Cold Vault recovery collision guard, password-gated `purge-seed`, 5-failure cooldown & `lock-screen` verifier wipe, sanitized child env & error redaction, native Save-As export (`dontAddToRecent`), and `clip-guard.json` post-crash clipboard sweep |
 
 ---
 
@@ -104,10 +107,10 @@ Run the complete verification pipeline locally via `npm test` (which executes `t
 Always download Windows installers from the [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases) section of this GitHub repository and verify the SHA-256 hash against the `SHA256SUMS.txt` attached to the release before running it:
 
 ```powershell
-Get-FileHash .\ML-PoolOps-Setup-1.6.3-x64.exe -Algorithm SHA256
+Get-FileHash .\ML-PoolOps-Setup-1.6.4-x64.exe -Algorithm SHA256
 ```
 
-*(Replace `1.6.3` with the exact release version you downloaded.)*
+*(Replace `1.6.4` with the exact release version you downloaded.)*
 
 ---
 

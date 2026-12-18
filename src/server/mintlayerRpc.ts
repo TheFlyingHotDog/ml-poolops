@@ -50,7 +50,7 @@ export const BABBAGE_TESTNET_DATADIR_NOTE =
  * (forwarded by Electron main for packaged builds) before reading `package.json` or fallback.
  */
 export function readPoolOpsPackageVersion(): string {
-  const fallback = '1.6.3';
+  const fallback = '1.6.4';
   const envVer = (process.env.ML_POOLOPS_APP_VERSION || '').trim().replace(/^v/i, '');
   if (/^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?$/.test(envVer)) {
     return envVer;
@@ -3083,6 +3083,7 @@ try {
     "--node-rpc-cookie-file", $activeNodeCookieForWallet
   )
   if ($WalletAuthMode -eq "user_pass") {
+    Write-Warning "[Phase 2 SECURITY WARNING] authMode=user_pass passes --rpc-password on the command line (visible in Win32_Process.CommandLine / Task Manager / Event 4688). Strongly prefer cookie_file authentication instead."
     $rpcUser = if (-not [string]::IsNullOrWhiteSpace($env:MINTLAYER_WALLET_RPC_USER)) { $env:MINTLAYER_WALLET_RPC_USER } else { $env:MINTLAYER_RPC_USER }
     $rpcPass = if (-not [string]::IsNullOrWhiteSpace($env:MINTLAYER_WALLET_RPC_PASSWORD)) { $env:MINTLAYER_WALLET_RPC_PASSWORD } elseif (-not [string]::IsNullOrWhiteSpace($env:MINTLAYER_WALLET_RPC_PASS)) { $env:MINTLAYER_WALLET_RPC_PASS } elseif (-not [string]::IsNullOrWhiteSpace($env:MINTLAYER_RPC_PASSWORD)) { $env:MINTLAYER_RPC_PASSWORD } else { $env:MINTLAYER_RPC_PASS }
     if ([string]::IsNullOrWhiteSpace($rpcUser) -or [string]::IsNullOrWhiteSpace($rpcPass)) {

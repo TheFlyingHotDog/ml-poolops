@@ -15,11 +15,12 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
+  ApiError,
   api,
   computeBrowserSha256,
-  downloadTextFile,
   formatMl,
   formatUsd,
+  saveRecoveryTextFile,
 } from '../lib/api';
 import {
   clearClipboardSafe,
@@ -27,7 +28,12 @@ import {
   writeClipboardTextSafe,
 } from '../lib/clipboard';
 import { encodeBech32m, validateMintlayerAddress } from '../shared/bech32';
-import { formatAddressPreviewEnds, type SafePasteKind } from '../shared/clipboardSecurity';
+import {
+  detectPassphraseHazards,
+  formatAddressPreviewEnds,
+  sanitizePassphraseInput,
+  type SafePasteKind,
+} from '../shared/clipboardSecurity';
 import type {
   OrchestratorState,
   PoolLifecycleState,
@@ -648,16 +654,22 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
   const [savingAddrs, setSavingAddrs] = useState(false);
   const [confirmSaveMainnetAddrs, setConfirmSaveMainnetAddrs] = useState(false);
   const [confirmLockWallet, setConfirmLockWallet] = useState(false);
-  const [confirmUnencryptedWallet, setConfirmUnencryptedWallet] = useState<'create' | 'recover' | null>(null);
   const hadPendingDecommRef = useRef(false);
 
   // Live 127.0.0.1 wallet-rpc-daemon Hot Wallet Manager state
   const [daemonBusy, setDaemonBusy] = useState(false);
   const [daemonMsg, setDaemonMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [daemonPassword, setDaemonPassword] = useState('');
+  const [confirmDaemonPassword, setConfirmDaemonPassword] = useState('');
   const [showDaemonPassword, setShowDaemonPassword] = useState(false);
+  const [showConfirmDaemonPassword, setShowConfirmDaemonPassword] = useState(false);
   const [highlightDaemonPassword, setHighlightDaemonPassword] = useState(false);
   const daemonPasswordInputRef = useRef<HTMLInputElement | null>(null);
+  const [showBip39PassphraseSection, setShowBip39PassphraseSection] = useState(false);
+  const [bip39Passphrase, setBip39Passphrase] = useState('');
+  const [confirmBip39Passphrase, setConfirmBip39Passphrase] = useState('');
+  const [showBip39Passphrase, setShowBip39Passphrase] = useState(false);
+  const [showConfirmBip39Passphrase, setShowConfirmBip39Passphrase] = useState(false);
   const [daemonRecoverSeed, setDaemonRecoverSeed] = useState('');
   const [showDaemonRecoverBox, setShowDaemonRecoverBox] = useState(false);
   const [oneTimeDaemonSeed, setOneTimeDaemonSeed] = useState<string | null>(null);
@@ -669,8 +681,17 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
   } | null>(null);
   const [showAllDaemonAddresses, setShowAllDaemonAddresses] = useState(false);
   const [confirmPurgeDaemonSeed, setConfirmPurgeDaemonSeed] = useState(false);
+  const [purgePassword, setPurgePassword] = useState('');
+  const [showPurgePassword, setShowPurgePassword] = useState(false);
+  const [purgeBackupAck, setPurgeBackupAck] = useState(false);
+  const [purgeConfirmKeyword, setPurgeConfirmKeyword] = useState('');
+  const [purgeModalError, setPurgeModalError] = useState<string | null>(null);
+  const [confirmDownloadRecoveryTxt, setConfirmDownloadRecoveryTxt] = useState(false);
   const oneTimeSeedTimerRef = useRef<number | null>(null);
+  const oneTimeSeedExpiresAtMsRef = useRef<number | null>(null);
   const daemonClipTimerRef = useRef<number | null>(null);
+  const daemonClipExpiresAtMsRef = useRef<number | null>(null);
+  const saveDialogInProgressRef = useRef(false);
 
   const [addrMsg, setAddrMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [callbackOriginOptions, setCallbackOriginOptions] = useState<
@@ -785,40 +806,105 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
     };
   }, []);
 
+  const resetSecretVisibilityToggles = () => {
+    setShowDaemonPassword(false);
+    setShowConfirmDaemonPassword(false);
+    setShowBip39Passphrase(false);
+    setShowConfirmBip39Passphrase(false);
+    setShowPurgePassword(false);
+  };
+
+  const scrubAllSensitiveUiState = () => {
+    setOneTimeDaemonSeed(null);
+    setOneTimeDaemonSeedChecksum(null);
+    setOneTimeSeedSecondsLeft(0);
+    oneTimeSeedExpiresAtMsRef.current = null;
+    setConfirmPurgeDaemonSeed(false);
+    setPurgePassword('');
+    setPurgeBackupAck(false);
+    setPurgeConfirmKeyword('');
+    setPurgeModalError(null);
+    setConfirmDownloadRecoveryTxt(false);
+    setDaemonPassword('');
+    setConfirmDaemonPassword('');
+    setBip39Passphrase('');
+    setConfirmBip39Passphrase('');
+    setShowBip39PassphraseSection(false);
+    setDaemonRecoverSeed('');
+    setShowDaemonRecoverBox(false);
+    resetSecretVisibilityToggles();
+    if (oneTimeSeedTimerRef.current) {
+      window.clearInterval(oneTimeSeedTimerRef.current);
+      oneTimeSeedTimerRef.current = null;
+    }
+    if (daemonClipTimerRef.current) {
+      window.clearInterval(daemonClipTimerRef.current);
+      daemonClipTimerRef.current = null;
+      daemonClipExpiresAtMsRef.current = null;
+      setDaemonSeedClipStatus(null);
+      void clearClipboardSafe();
+    }
+  };
+
   useEffect(() => {
     const scrubSecretsOnHidden = () => {
       if (document.visibilityState === 'hidden') {
-        setOneTimeDaemonSeed(null);
-        setOneTimeDaemonSeedChecksum(null);
-        setOneTimeSeedSecondsLeft(0);
-        setConfirmPurgeDaemonSeed(false);
-        setDaemonPassword('');
-        setDaemonRecoverSeed('');
-        setShowDaemonRecoverBox(false);
+        scrubAllSensitiveUiState();
+      }
+    };
+
+    const handleWindowBlur = () => {
+      // P-3: Re-mask all revealed password/passphrase inputs immediately on Alt-Tab / focus loss.
+      // Also hide any revealed recovery seed unless the user is actively interacting with the native Save As… dialog.
+      resetSecretVisibilityToggles();
+      if (!saveDialogInProgressRef.current) {
         if (oneTimeSeedTimerRef.current) {
           window.clearInterval(oneTimeSeedTimerRef.current);
           oneTimeSeedTimerRef.current = null;
         }
-        if (daemonClipTimerRef.current) {
-          window.clearInterval(daemonClipTimerRef.current);
-          daemonClipTimerRef.current = null;
-          setDaemonSeedClipStatus(null);
-          void clearClipboardSafe();
-        }
+        oneTimeSeedExpiresAtMsRef.current = null;
+        setOneTimeDaemonSeed(null);
+        setOneTimeDaemonSeedChecksum(null);
+        setOneTimeSeedSecondsLeft(0);
+        setConfirmDownloadRecoveryTxt(false);
       }
     };
 
+    const handleScrubEvent = () => {
+      scrubAllSensitiveUiState();
+    };
+
+    const unsubPower = window.mlDesktop?.onPowerEvent?.((payload) => {
+      if (
+        payload.event === 'lock-screen' ||
+        payload.event === 'suspend' ||
+        payload.event === 'shutdown'
+      ) {
+        scrubAllSensitiveUiState();
+      }
+    });
+
     document.addEventListener('visibilitychange', scrubSecretsOnHidden);
+    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('ml-poolops:scrub-secrets', handleScrubEvent);
     return () => {
       document.removeEventListener('visibilitychange', scrubSecretsOnHidden);
+      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('ml-poolops:scrub-secrets', handleScrubEvent);
+      unsubPower?.();
       if (oneTimeSeedTimerRef.current) {
         window.clearInterval(oneTimeSeedTimerRef.current);
+        oneTimeSeedTimerRef.current = null;
       }
+      oneTimeSeedExpiresAtMsRef.current = null;
       if (daemonClipTimerRef.current) {
         window.clearInterval(daemonClipTimerRef.current);
+        daemonClipTimerRef.current = null;
+        daemonClipExpiresAtMsRef.current = null;
         void clearClipboardSafe();
       }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleSyncOnChain = () =>
@@ -1012,10 +1098,17 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
       window.clearInterval(oneTimeSeedTimerRef.current);
       oneTimeSeedTimerRef.current = null;
     }
+    oneTimeSeedExpiresAtMsRef.current = null;
     setOneTimeDaemonSeed(null);
     setOneTimeDaemonSeedChecksum(null);
     setOneTimeSeedSecondsLeft(0);
+    setConfirmDownloadRecoveryTxt(false);
     setConfirmPurgeDaemonSeed(false);
+    setPurgePassword('');
+    setPurgeBackupAck(false);
+    setPurgeConfirmKeyword('');
+    setPurgeModalError(null);
+    setShowPurgePassword(false);
   };
 
   const clearDaemonSeedClipboard = () => {
@@ -1023,6 +1116,7 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
       window.clearInterval(daemonClipTimerRef.current);
       daemonClipTimerRef.current = null;
     }
+    daemonClipExpiresAtMsRef.current = null;
     setDaemonSeedClipStatus(null);
     void clearClipboardSafe();
   };
@@ -1031,25 +1125,31 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
     if (oneTimeSeedTimerRef.current) {
       window.clearInterval(oneTimeSeedTimerRef.current);
     }
+    const deadlineMs = Date.now() + 60_000;
+    oneTimeSeedExpiresAtMsRef.current = deadlineMs;
     setOneTimeDaemonSeed(mnemonic);
     setOneTimeDaemonSeedChecksum(checksumSha256 ?? null);
     setOneTimeSeedSecondsLeft(60);
     setConfirmPurgeDaemonSeed(false);
+    setConfirmDownloadRecoveryTxt(false);
+    // P-3: Wall-clock deadline ensures OS sleep / timer suspension cannot extend seed visibility past 60s
     oneTimeSeedTimerRef.current = window.setInterval(() => {
-      setOneTimeSeedSecondsLeft((prev) => {
-        if (prev <= 1) {
-          if (oneTimeSeedTimerRef.current) {
-            window.clearInterval(oneTimeSeedTimerRef.current);
-            oneTimeSeedTimerRef.current = null;
-          }
-          setOneTimeDaemonSeed(null);
-          setOneTimeDaemonSeedChecksum(null);
-          setConfirmPurgeDaemonSeed(false);
-          return 0;
+      const target = oneTimeSeedExpiresAtMsRef.current;
+      const remaining = target ? Math.ceil((target - Date.now()) / 1000) : 0;
+      if (remaining <= 0) {
+        if (oneTimeSeedTimerRef.current) {
+          window.clearInterval(oneTimeSeedTimerRef.current);
+          oneTimeSeedTimerRef.current = null;
         }
-        return prev - 1;
-      });
-    }, 1000);
+        oneTimeSeedExpiresAtMsRef.current = null;
+        setOneTimeDaemonSeed(null);
+        setOneTimeDaemonSeedChecksum(null);
+        setOneTimeSeedSecondsLeft(0);
+        setConfirmDownloadRecoveryTxt(false);
+        return;
+      }
+      setOneTimeSeedSecondsLeft(remaining);
+    }, 500);
   };
 
   const handleProbeDaemonWallet = () =>
@@ -1080,23 +1180,88 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
       }
     });
 
-  const executeCreateDaemonWallet = () =>
+  const focusDaemonPasswordInput = () => {
+    setHighlightDaemonPassword(true);
+    window.setTimeout(() => {
+      daemonPasswordInputRef.current?.focus();
+      daemonPasswordInputRef.current?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'center',
+      });
+    }, 30);
+  };
+
+  const validateNewWalletCredentials = (): boolean => {
+    if (daemonPassword.length < 8) {
+      setDaemonMsg({
+        type: 'err',
+        text: 'A wallet encryption password of at least 8 characters is required to protect your PC hot wallet on disk.',
+      });
+      focusDaemonPasswordInput();
+      return false;
+    }
+    if (daemonPassword !== confirmDaemonPassword) {
+      setDaemonMsg({
+        type: 'err',
+        text: 'Hot wallet encryption passwords do not match. Re-enter both fields identically to prevent typos.',
+      });
+      return false;
+    }
+    if (bip39Passphrase.length > 0 && bip39Passphrase !== confirmBip39Passphrase) {
+      setDaemonMsg({
+        type: 'err',
+        text: 'Optional BIP-39 passphrases do not match. Re-enter both fields identically (or clear both to use no BIP-39 passphrase).',
+      });
+      return false;
+    }
+    return true;
+  };
+
+  const handleCreateDaemonWallet = () =>
     runVaultMutation('create_daemon_wallet', async () => {
+      if (!validateNewWalletCredentials()) return;
       setDaemonBusy(true);
       setDaemonMsg(null);
-      setConfirmUnencryptedWallet(null);
       try {
-        const res = await api.createLiveDaemonWallet(daemonPassword.length > 0 ? daemonPassword : undefined);
+        const res = await api.createLiveDaemonWallet(
+          daemonPassword,
+          bip39Passphrase.length > 0 ? bip39Passphrase : undefined
+        );
         if (res.state) onStateChange(res.state);
+        const hadPassphrase = bip39Passphrase.length > 0;
         setDaemonPassword('');
+        setConfirmDaemonPassword('');
+        setBip39Passphrase('');
+        setConfirmBip39Passphrase('');
+        setShowBip39PassphraseSection(false);
+        resetSecretVisibilityToggles();
         if (res.generatedMnemonic) {
           startOneTimeDaemonSeedCountdown(res.generatedMnemonic, res.checksumSha256);
         }
         setDaemonMsg({
           type: 'ok',
-          text: `Created live hot wallet in wallet-rpc-daemon (${res.primaryDepositAddress || 'address ready'}). Copy or back up your 24-word recovery phrase below.`,
+          text: `Created encrypted live hot wallet in wallet-rpc-daemon (${res.primaryDepositAddress || 'address ready'})${hadPassphrase ? ' with optional BIP-39 passphrase' : ''}. Copy or back up your 24-word recovery phrase below.`,
         });
       } catch (err) {
+        // P-1: Even if wallet_encrypt_private_keys failed after wallet_create, preserve the newly
+        // generated mnemonic and updated state so the operator never loses the seed and can immediately encrypt!
+        if (err instanceof ApiError && err.data && typeof err.data === 'object') {
+          const payload = err.data as {
+            generatedMnemonic?: unknown;
+            checksumSha256?: unknown;
+            state?: OrchestratorState;
+          };
+          if (payload.state) {
+            onStateChange(payload.state);
+          }
+          if (typeof payload.generatedMnemonic === 'string' && payload.generatedMnemonic.trim()) {
+            startOneTimeDaemonSeedCountdown(
+              payload.generatedMnemonic,
+              typeof payload.checksumSha256 === 'string' ? payload.checksumSha256 : undefined
+            );
+          }
+        }
+        resetSecretVisibilityToggles();
         setDaemonMsg({
           type: 'err',
           text: err instanceof Error ? err.message : 'Failed to create hot wallet in wallet-rpc-daemon.',
@@ -1106,41 +1271,43 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
       }
     });
 
-  const handleCreateDaemonWallet = async () => {
-    if (daemonPassword.length > 0 && daemonPassword.length < 8) {
-      setDaemonMsg({
-        type: 'err',
-        text: 'Wallet encryption password must be at least 8 characters (or leave blank to create unencrypted after confirmation).',
-      });
-      return;
-    }
-    if (daemonPassword.length === 0) {
-      setConfirmUnencryptedWallet('create');
-      return;
-    }
-    await executeCreateDaemonWallet();
-  };
-
-  const executeRecoverDaemonWallet = () =>
+  const handleRecoverDaemonWallet = () =>
     runVaultMutation('recover_daemon_wallet', async () => {
       if (!daemonRecoverSeed.trim()) return;
+      if (!validateNewWalletCredentials()) return;
       setDaemonBusy(true);
       setDaemonMsg(null);
-      setConfirmUnencryptedWallet(null);
       try {
         const res = await api.recoverLiveDaemonWallet(
           daemonRecoverSeed.trim(),
-          daemonPassword.length > 0 ? daemonPassword : undefined
+          daemonPassword,
+          bip39Passphrase.length > 0 ? bip39Passphrase : undefined
         );
         if (res.state) onStateChange(res.state);
         setDaemonRecoverSeed('');
         setDaemonPassword('');
+        setConfirmDaemonPassword('');
+        setBip39Passphrase('');
+        setConfirmBip39Passphrase('');
+        setShowBip39PassphraseSection(false);
         setShowDaemonRecoverBox(false);
+        resetSecretVisibilityToggles();
         setDaemonMsg({
           type: 'ok',
-          text: `Recovered hot wallet in wallet-rpc-daemon (${res.primaryDepositAddress || 'address ready'}).`,
+          text: `Recovered encrypted hot wallet in wallet-rpc-daemon (${res.primaryDepositAddress || 'address ready'}).`,
         });
       } catch (err) {
+        if (err instanceof ApiError && err.data && typeof err.data === 'object') {
+          const payload = err.data as { state?: OrchestratorState; coldSeedCollision?: unknown };
+          if (payload.state) {
+            onStateChange(payload.state);
+          }
+          if (payload.coldSeedCollision === true) {
+            setDaemonRecoverSeed('');
+            setShowDaemonRecoverBox(false);
+          }
+        }
+        resetSecretVisibilityToggles();
         setDaemonMsg({
           type: 'err',
           text: err instanceof Error ? err.message : 'Failed to recover hot wallet.',
@@ -1150,21 +1317,45 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
       }
     });
 
-  const handleRecoverDaemonWallet = async () => {
-    if (!daemonRecoverSeed.trim()) return;
-    if (daemonPassword.length > 0 && daemonPassword.length < 8) {
-      setDaemonMsg({
-        type: 'err',
-        text: 'Wallet encryption password must be at least 8 characters (or leave blank to recover unencrypted after confirmation).',
-      });
-      return;
-    }
-    if (daemonPassword.length === 0) {
-      setConfirmUnencryptedWallet('recover');
-      return;
-    }
-    await executeRecoverDaemonWallet();
-  };
+  const handleEncryptOpenDaemonWallet = () =>
+    runVaultMutation('encrypt_daemon_wallet', async () => {
+      if (daemonPassword.length < 8) {
+        setDaemonMsg({
+          type: 'err',
+          text: 'Enter a wallet encryption password of at least 8 characters to encrypt your open hot wallet.',
+        });
+        focusDaemonPasswordInput();
+        return;
+      }
+      if (daemonPassword !== confirmDaemonPassword) {
+        setDaemonMsg({
+          type: 'err',
+          text: 'Wallet encryption passwords do not match. Re-enter both fields identically.',
+        });
+        return;
+      }
+      setDaemonBusy(true);
+      setDaemonMsg(null);
+      try {
+        const res = await api.encryptLiveDaemonWallet(daemonPassword);
+        if (res.state) onStateChange(res.state);
+        setDaemonPassword('');
+        setConfirmDaemonPassword('');
+        resetSecretVisibilityToggles();
+        setDaemonMsg({
+          type: 'ok',
+          text: 'Hot wallet private keys and SQLite DB are now encrypted with your password.',
+        });
+      } catch (err) {
+        resetSecretVisibilityToggles();
+        setDaemonMsg({
+          type: 'err',
+          text: err instanceof Error ? err.message : 'Failed to encrypt open hot wallet.',
+        });
+      } finally {
+        setDaemonBusy(false);
+      }
+    });
 
   const handleOpenDaemonWallet = () =>
     runVaultMutation('open_daemon_wallet', async () => {
@@ -1174,8 +1365,11 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
         const res = await api.openLiveDaemonWallet(daemonPassword.length > 0 ? daemonPassword : undefined);
         if (res.state) onStateChange(res.state);
         setDaemonPassword('');
+        setConfirmDaemonPassword('');
+        resetSecretVisibilityToggles();
         setDaemonMsg({ type: 'ok', text: 'Opened local wallet-rpc-daemon hot wallet.' });
       } catch (err) {
+        resetSecretVisibilityToggles();
         setDaemonMsg({
           type: 'err',
           text: err instanceof Error ? err.message : 'Failed to open hot wallet.',
@@ -1197,8 +1391,10 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
         const res = await api.unlockLiveDaemonWallet(daemonPassword);
         if (res.state) onStateChange(res.state);
         setDaemonPassword('');
+        resetSecretVisibilityToggles();
         setDaemonMsg({ type: 'ok', text: 'Unlocked wallet-rpc-daemon private keys for live staking & harvesting.' });
       } catch (err) {
+        resetSecretVisibilityToggles();
         setDaemonMsg({
           type: 'err',
           text: err instanceof Error ? err.message : 'Failed to unlock wallet.',
@@ -1257,6 +1453,7 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
         const res = await api.revealLiveDaemonSeed(daemonPassword.length > 0 ? daemonPassword : undefined);
         if (res.state) onStateChange(res.state);
         setDaemonPassword('');
+        resetSecretVisibilityToggles();
         if (res.mnemonic) {
           startOneTimeDaemonSeedCountdown(res.mnemonic, res.checksumSha256);
           setDaemonMsg({
@@ -1265,6 +1462,7 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
           });
         }
       } catch (err) {
+        resetSecretVisibilityToggles();
         setDaemonMsg({
           type: 'err',
           text: err instanceof Error ? err.message : 'Unable to reveal hot wallet seed phrase.',
@@ -1300,33 +1498,46 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
     if (daemonClipTimerRef.current) {
       window.clearInterval(daemonClipTimerRef.current);
     }
+    const clipDeadlineMs = Date.now() + 30_000;
+    daemonClipExpiresAtMsRef.current = clipDeadlineMs;
+    const shortHash = computed.slice(0, 12).toUpperCase();
     setDaemonSeedClipStatus({
-      verifiedSha256: computed.slice(0, 12).toUpperCase(),
+      verifiedSha256: shortHash,
       secondsLeft: 30,
     });
     daemonClipTimerRef.current = window.setInterval(() => {
-      setDaemonSeedClipStatus((prev) => {
-        if (!prev || prev.secondsLeft <= 1) {
-          if (daemonClipTimerRef.current) {
-            window.clearInterval(daemonClipTimerRef.current);
-            daemonClipTimerRef.current = null;
-          }
-          void clearClipboardSafe();
-          return null;
+      const target = daemonClipExpiresAtMsRef.current;
+      const remaining = target ? Math.ceil((target - Date.now()) / 1000) : 0;
+      if (remaining <= 0) {
+        if (daemonClipTimerRef.current) {
+          window.clearInterval(daemonClipTimerRef.current);
+          daemonClipTimerRef.current = null;
         }
-        return { ...prev, secondsLeft: prev.secondsLeft - 1 };
+        daemonClipExpiresAtMsRef.current = null;
+        setDaemonSeedClipStatus(null);
+        void clearClipboardSafe();
+        return;
+      }
+      setDaemonSeedClipStatus({
+        verifiedSha256: shortHash,
+        secondsLeft: remaining,
       });
-    }, 1000);
+    }, 500);
     setDaemonMsg({
       type: 'ok',
-      text: `Hot wallet seed copied with SHA-256 check (${computed.slice(0, 12).toUpperCase()}). Windows Cloud Clipboard / Win+V history blocked · auto-clears in 30s.`,
+      text: `Hot wallet seed copied with SHA-256 check (${shortHash}). Windows Cloud Clipboard / Win+V history blocked · auto-clears in 30s.`,
     });
   };
 
-  const handleDownloadDaemonRecoveryTxt = async () => {
-    if (!oneTimeDaemonSeed) return;
-    const computed = oneTimeDaemonSeedChecksum || (await computeBrowserSha256(oneTimeDaemonSeed));
-    const words = oneTimeDaemonSeed.trim().split(/\s+/).filter(Boolean);
+  const handleConfirmDownloadRecoveryTxt = async () => {
+    const seedSnapshot = oneTimeDaemonSeed;
+    if (!seedSnapshot) {
+      setConfirmDownloadRecoveryTxt(false);
+      return;
+    }
+    setConfirmDownloadRecoveryTxt(false);
+    const computed = oneTimeDaemonSeedChecksum || (await computeBrowserSha256(seedSnapshot));
+    const words = seedSnapshot.trim().split(/\s+/).filter(Boolean);
     const allAddrs =
       state.liveDaemonWallet.accountAddresses && state.liveDaemonWallet.accountAddresses.length > 0
         ? state.liveDaemonWallet.accountAddresses
@@ -1334,6 +1545,7 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
           ? [state.liveDaemonWallet.primaryDepositAddress]
           : [];
     const dateStamp = new Date().toISOString().slice(0, 10);
+    const filename = `ml-poolops-hot-wallet-recovery-${dateStamp}.txt`;
     const lines = [
       'ML-PoolOps — Live PC Hot Staking & Harvester Wallet Recovery Backup',
       '===================================================================',
@@ -1349,7 +1561,7 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
         : []),
       '',
       'BIP-39 Recovery Seed Phrase (Single Line):',
-      oneTimeDaemonSeed,
+      seedSnapshot,
       '',
       'Numbered Words:',
       ...words.map((w, idx) => `  ${String(idx + 1).padStart(2, '0')}. ${w}`),
@@ -1358,33 +1570,84 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
       '',
       'SECURITY NOTICE:',
       '- Store this file strictly offline (e.g., encrypted USB drive or printed paper backup).',
-      '- Delete it from your Downloads folder after moving it to offline storage.',
-      '- Never share this phrase or store it in cloud-synced folders.',
+      '- Never save this file into OneDrive, Google Drive, Dropbox, or cloud-synced Downloads/Desktop folders.',
+      '- If you configured an optional BIP-39 Passphrase ("25th word"), it is NOT included here — record it separately.',
     ];
-    downloadTextFile(`ml-poolops-hot-wallet-recovery-${dateStamp}.txt`, `${lines.join('\n')}\n`, 'text/plain;charset=utf-8');
-    setDaemonMsg({
-      type: 'ok',
-      text: `Downloaded offline recovery file ml-poolops-hot-wallet-recovery-${dateStamp}.txt — move it to offline/USB storage and delete it from Downloads.`,
-    });
+    saveDialogInProgressRef.current = true;
+    try {
+      const saveRes = await saveRecoveryTextFile(filename, `${lines.join('\n')}\n`);
+      if (saveRes.cancelled) {
+        setDaemonMsg({
+          type: 'ok',
+          text: 'Save cancelled — no recovery .txt file was written to disk.',
+        });
+      } else if (saveRes.ok) {
+        setDaemonMsg({
+          type: 'ok',
+          text: saveRes.usedNativeDialog
+            ? `Saved recovery backup via Windows Save As… (${saveRes.savedPath || filename}) without adding it to Windows Recent Files.`
+            : `Downloaded offline recovery file ${filename} — move it immediately to offline/USB storage and delete it from Downloads.`,
+        });
+      } else {
+        setDaemonMsg({
+          type: 'err',
+          text: saveRes.error || 'Failed to save recovery backup file.',
+        });
+      }
+    } catch (err) {
+      setDaemonMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to save recovery backup file.',
+      });
+    } finally {
+      saveDialogInProgressRef.current = false;
+    }
+  };
+
+  const openPurgeSeedModal = () => {
+    setPurgePassword('');
+    setShowPurgePassword(false);
+    setPurgeBackupAck(false);
+    setPurgeConfirmKeyword('');
+    setPurgeModalError(null);
+    setConfirmPurgeDaemonSeed(true);
   };
 
   const handlePurgeDaemonSeed = () =>
     runVaultMutation('purge_daemon_seed', async () => {
+      if (!purgeBackupAck) {
+        setPurgeModalError('Confirm that you have safely backed up the recovery phrase offline.');
+        return;
+      }
+      if (purgeConfirmKeyword.trim().toUpperCase() !== 'PURGE') {
+        setPurgeModalError('Type PURGE in the confirmation box to proceed.');
+        return;
+      }
+      if (purgePassword.length === 0) {
+        setPurgeModalError('Enter your hot wallet encryption password to authorize purging the stored seed.');
+        return;
+      }
       setDaemonBusy(true);
       setDaemonMsg(null);
+      setPurgeModalError(null);
       try {
-        const res = await api.purgeLiveDaemonSeed();
+        const res = await api.purgeLiveDaemonSeed(purgePassword);
         if (res.state) onStateChange(res.state);
         hideDaemonSeed();
+        resetSecretVisibilityToggles();
         setDaemonMsg({
           type: 'ok',
-          text: 'Purged recovery seed phrase from the local wallet-rpc-daemon SQLite database. Active staking continues unaffected.',
+          text: 'Purged recovery seed phrase from the local wallet-rpc-daemon SQLite database (password verified). Active staking continues unaffected.',
         });
       } catch (err) {
-        setDaemonMsg({
-          type: 'err',
-          text: err instanceof Error ? err.message : 'Failed to purge seed phrase from wallet-rpc-daemon.',
-        });
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Failed to purge seed phrase from wallet-rpc-daemon.';
+        setPurgePassword('');
+        setShowPurgePassword(false);
+        setPurgeModalError(msg);
+        setDaemonMsg({ type: 'err', text: msg });
       } finally {
         setDaemonBusy(false);
       }
@@ -1464,6 +1727,14 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
     coldTrimmed && hotDaemonAddrsLower.has(coldTrimmed.toLowerCase())
   );
   const isLiveRpc = state.poolWalletRegistry.executionMode === 'live_wallet_rpc';
+  const isOpenWalletUnencrypted =
+    state.liveDaemonWallet.walletOpen && !state.liveDaemonWallet.encryptionEnabled;
+  const needsPasswordConfirmation =
+    !state.liveDaemonWallet.walletOpen || isOpenWalletUnencrypted;
+  const daemonPasswordHazards = detectPassphraseHazards(daemonPassword, 'password');
+  const bip39PassphraseHazards = detectPassphraseHazards(bip39Passphrase, 'passphrase');
+  const bip39MatchesEncryptionPass =
+    bip39Passphrase.length > 0 && daemonPassword.length > 0 && bip39Passphrase === daemonPassword;
   const shortfall = Math.max(0, state.vault.requiredFundingMl - state.vault.stagingVaultBalanceMl);
   const anyVaultMutationBusy = busyAction !== null;
   const coldDecommCtx = resolveColdDecommContext(decommPoolId);
@@ -1631,31 +1902,42 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
 
           <div className="space-y-3 rounded-lg border border-slate-800 bg-[#0b1120] p-4 lg:col-span-5">
             <div className="text-xs font-semibold text-white">Wallet Lifecycle &amp; Unlock Controls</div>
+            {isOpenWalletUnencrypted && (
+              <div className="rounded-lg border border-rose-500/45 bg-rose-950/35 px-3 py-2 text-[11px] leading-relaxed text-rose-200">
+                <strong className="text-rose-100">UNENCRYPTED HOT WALLET DETECTED:</strong> Your open{' '}
+                <span className="font-mono">mainnet-hot-wallet.sqlite</span> is currently unencrypted on disk. Set and confirm a strong password below, then click{' '}
+                <strong>Encrypt Open Wallet Now</strong> before funding.
+              </div>
+            )}
             <div className="space-y-1">
               <label
                 htmlFor="daemon-wallet-password-input"
                 className="block text-[11px] font-medium text-slate-300"
               >
-                {state.liveDaemonWallet.walletOpen
+                {state.liveDaemonWallet.walletOpen && !isOpenWalletUnencrypted
                   ? 'Hot Wallet Unlock Password'
-                  : 'Hot Wallet Encryption Password (recommended, min 8 chars)'}
+                  : 'Hot Wallet Encryption Password (Required, min 8 chars)'}
               </label>
               <div className="relative">
                 <input
                   id="daemon-wallet-password-input"
                   ref={daemonPasswordInputRef}
+                  data-secret-input="password"
                   type={showDaemonPassword ? 'text' : 'password'}
                   autoComplete="off"
                   spellCheck={false}
                   value={daemonPassword}
+                  onCopy={(e) => e.preventDefault()}
+                  onCut={(e) => e.preventDefault()}
                   onChange={(e) => {
-                    setDaemonPassword(e.target.value);
+                    const sanitized = sanitizePassphraseInput(e.target.value);
+                    setDaemonPassword(sanitized.value);
                     if (highlightDaemonPassword) setHighlightDaemonPassword(false);
                   }}
                   placeholder={
-                    state.liveDaemonWallet.walletOpen
+                    state.liveDaemonWallet.walletOpen && !isOpenWalletUnencrypted
                       ? 'Enter hot wallet password to unlock or reveal seed'
-                      : 'Enter a password (min 8 chars) or leave blank for unencrypted'
+                      : 'Enter a strong password (min 8 chars, required)'
                   }
                   className={`w-full rounded-lg border bg-slate-950 py-1.5 pl-3 pr-9 font-mono text-xs text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none ${
                     highlightDaemonPassword
@@ -1672,7 +1954,199 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
                   {showDaemonPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                 </button>
               </div>
+              {needsPasswordConfirmation && daemonPasswordHazards.length > 0 && (
+                <div className="space-y-0.5 pt-0.5 text-[10.5px] text-amber-300">
+                  {daemonPasswordHazards.map((w, idx) => (
+                    <div key={idx}>⚠ {w}</div>
+                  ))}
+                </div>
+              )}
             </div>
+
+            {needsPasswordConfirmation && (
+              <div className="space-y-1">
+                <label
+                  htmlFor="daemon-wallet-confirm-password-input"
+                  className="flex items-center justify-between text-[11px] font-medium text-slate-300"
+                >
+                  <span>
+                    Confirm Encryption Password{' '}
+                    {!state.liveDaemonWallet.walletOpen && (
+                      <span className="font-normal text-slate-500">(Create / Recover)</span>
+                    )}
+                  </span>
+                  {confirmDaemonPassword.length > 0 && (
+                    <span
+                      className={`font-mono text-[10px] ${
+                        daemonPassword === confirmDaemonPassword
+                          ? 'text-emerald-400'
+                          : 'text-rose-400'
+                      }`}
+                    >
+                      {daemonPassword === confirmDaemonPassword ? 'Matches' : 'Mismatch'}
+                    </span>
+                  )}
+                </label>
+                <div className="relative">
+                  <input
+                    id="daemon-wallet-confirm-password-input"
+                    data-secret-input="password"
+                    type={showConfirmDaemonPassword ? 'text' : 'password'}
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={confirmDaemonPassword}
+                    onCopy={(e) => e.preventDefault()}
+                    onCut={(e) => e.preventDefault()}
+                    onChange={(e) => {
+                      const sanitized = sanitizePassphraseInput(e.target.value);
+                      setConfirmDaemonPassword(sanitized.value);
+                    }}
+                    placeholder="Re-enter encryption password to prevent typos"
+                    className="w-full rounded-lg border border-slate-600 bg-slate-950 py-1.5 pl-3 pr-9 font-mono text-xs text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    aria-label={
+                      showConfirmDaemonPassword ? 'Hide confirm password' : 'Show confirm password'
+                    }
+                    onClick={() => setShowConfirmDaemonPassword((v) => !v)}
+                    className="absolute inset-y-0 right-1.5 inline-flex items-center px-1.5 text-slate-400 hover:text-slate-200"
+                  >
+                    {showConfirmDaemonPassword ? (
+                      <EyeOff className="h-3.5 w-3.5" />
+                    ) : (
+                      <Eye className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {!state.liveDaemonWallet.walletOpen && (
+              <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowBip39PassphraseSection((v) => !v)}
+                  className="flex w-full items-center justify-between text-left text-[11px] font-semibold text-sky-300 hover:text-sky-200"
+                >
+                  <span>Optional BIP-39 Passphrase (&ldquo;25th Word&rdquo; — Advanced)</span>
+                  <span className="font-mono text-[10px] text-slate-400">
+                    {showBip39PassphraseSection ? 'Hide' : bip39Passphrase ? 'Configured' : 'Optional'}
+                  </span>
+                </button>
+                {showBip39PassphraseSection && (
+                  <div className="space-y-2 border-t border-slate-800 pt-2">
+                    <p className="text-[10.5px] leading-relaxed text-slate-400">
+                      <strong className="text-amber-300">Different from your Wallet Encryption Password above:</strong>{' '}
+                      A BIP-39 passphrase mathematically derives a separate wallet from your 24 words. It is{' '}
+                      <strong className="text-slate-200">never stored on disk</strong> — losing it permanently loses access to funds. Leave blank unless you specifically use a 25th word.
+                    </p>
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="daemon-bip39-passphrase-input"
+                        className="block text-[10.5px] font-medium text-slate-300"
+                      >
+                        BIP-39 Passphrase (optional)
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="daemon-bip39-passphrase-input"
+                          data-secret-input="password"
+                          type={showBip39Passphrase ? 'text' : 'password'}
+                          autoComplete="off"
+                          spellCheck={false}
+                          value={bip39Passphrase}
+                          onCopy={(e) => e.preventDefault()}
+                          onCut={(e) => e.preventDefault()}
+                          onChange={(e) => {
+                            const sanitized = sanitizePassphraseInput(e.target.value);
+                            setBip39Passphrase(sanitized.value);
+                          }}
+                          placeholder="Leave blank for standard 24-word wallet"
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 py-1.5 pl-3 pr-9 font-mono text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          aria-label={showBip39Passphrase ? 'Hide BIP-39 passphrase' : 'Show BIP-39 passphrase'}
+                          onClick={() => setShowBip39Passphrase((v) => !v)}
+                          className="absolute inset-y-0 right-1.5 inline-flex items-center px-1.5 text-slate-400 hover:text-slate-200"
+                        >
+                          {showBip39Passphrase ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+                    {bip39Passphrase.length > 0 && (
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="daemon-bip39-confirm-input"
+                          className="flex items-center justify-between text-[10.5px] font-medium text-slate-300"
+                        >
+                          <span>Confirm BIP-39 Passphrase</span>
+                          {confirmBip39Passphrase.length > 0 && (
+                            <span
+                              className={`font-mono text-[10px] ${
+                                bip39Passphrase === confirmBip39Passphrase
+                                  ? 'text-emerald-400'
+                                  : 'text-rose-400'
+                              }`}
+                            >
+                              {bip39Passphrase === confirmBip39Passphrase ? 'Matches' : 'Mismatch'}
+                            </span>
+                          )}
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="daemon-bip39-confirm-input"
+                            data-secret-input="password"
+                            type={showConfirmBip39Passphrase ? 'text' : 'password'}
+                            autoComplete="off"
+                            spellCheck={false}
+                            value={confirmBip39Passphrase}
+                            onCopy={(e) => e.preventDefault()}
+                            onCut={(e) => e.preventDefault()}
+                            onChange={(e) => {
+                              const sanitized = sanitizePassphraseInput(e.target.value);
+                              setConfirmBip39Passphrase(sanitized.value);
+                            }}
+                            placeholder="Re-enter BIP-39 passphrase identically"
+                            className="w-full rounded-lg border border-slate-700 bg-slate-950 py-1.5 pl-3 pr-9 font-mono text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            aria-label={
+                              showConfirmBip39Passphrase
+                                ? 'Hide confirm BIP-39 passphrase'
+                                : 'Show confirm BIP-39 passphrase'
+                            }
+                            onClick={() => setShowConfirmBip39Passphrase((v) => !v)}
+                            className="absolute inset-y-0 right-1.5 inline-flex items-center px-1.5 text-slate-400 hover:text-slate-200"
+                          >
+                            {showConfirmBip39Passphrase ? (
+                              <EyeOff className="h-3.5 w-3.5" />
+                            ) : (
+                              <Eye className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {(bip39PassphraseHazards.length > 0 || bip39MatchesEncryptionPass) && (
+                      <div className="space-y-0.5 text-[10.5px] text-amber-300">
+                        {bip39PassphraseHazards.map((w, idx) => (
+                          <div key={idx}>⚠ {w}</div>
+                        ))}
+                        {bip39MatchesEncryptionPass && (
+                          <div>
+                            ⚠ Your BIP-39 passphrase matches your Wallet Encryption Password. Consider keeping them distinct so an encryption password compromise does not reveal your 25th word.
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="flex flex-wrap gap-2">
               {!state.liveDaemonWallet.walletOpen ? (
                 <>
@@ -1699,6 +2173,26 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
                     className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-amber-500/50"
                   >
                     {showDaemonRecoverBox ? 'Hide Recover' : 'Recover Seed'}
+                  </button>
+                </>
+              ) : isOpenWalletUnencrypted ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={daemonBusy || anyVaultMutationBusy}
+                    onClick={() => void handleEncryptOpenDaemonWallet()}
+                    className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-40"
+                  >
+                    Encrypt Open Wallet Now
+                  </button>
+                  <button
+                    type="button"
+                    disabled={daemonBusy || (anyVaultMutationBusy && !oneTimeDaemonSeed)}
+                    onClick={() => void handleRevealDaemonSeed()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-300 hover:bg-sky-500/25 disabled:opacity-40"
+                  >
+                    {oneTimeDaemonSeed ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                    {oneTimeDaemonSeed ? 'Hide Seed' : 'Reveal Recovery Seed'}
                   </button>
                 </>
               ) : (
@@ -1744,7 +2238,7 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
           <div className="space-y-2 rounded-lg border border-amber-500/35 bg-[#0b1120] p-3.5 text-xs">
             <div className="font-semibold text-amber-300">Recover Existing Mintlayer Core Hot Staking Seed (12 or 24 words)</div>
             <div className="rounded-md border border-amber-500/35 bg-amber-950/35 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-200">
-              <strong>Screen-Capture Notice:</strong> Desktop screen-capture protection is off for Windows Phone Link convenience — pause screen sharing, screen recording, and Windows Recall while entering your recovery seed.
+              <strong>Screen-Capture Notice:</strong> Desktop screen-capture protection is off for Windows Phone Link convenience — pause screen sharing, screen recording, and Windows Recall while entering your recovery seed. ML-PoolOps automatically verifies and blocks importing your Cold Decommission Vault seed.
             </div>
             <textarea
               rows={2}
@@ -1752,6 +2246,8 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
               autoComplete="off"
               spellCheck={false}
               value={daemonRecoverSeed}
+              onCopy={(e) => e.preventDefault()}
+              onCut={(e) => e.preventDefault()}
               onChange={(e) => setDaemonRecoverSeed(e.target.value)}
               placeholder="Paste BIP-39 mnemonic strictly for your PC hot staking wallet (NEVER paste your Cold Decommission seed here)..."
               className="w-full rounded-lg border border-slate-700 bg-slate-950 p-2 font-mono text-xs text-white focus:border-amber-500 focus:outline-none"
@@ -1822,7 +2318,7 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
               </button>
               <button
                 type="button"
-                onClick={() => void handleDownloadDaemonRecoveryTxt()}
+                onClick={() => setConfirmDownloadRecoveryTxt(true)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-300 hover:bg-sky-500/25"
               >
                 <Download className="h-3.5 w-3.5" />
@@ -1845,34 +2341,14 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
               )}
               {state.liveDaemonWallet.seedStoredInDaemon !== false && (
                 <div className="ml-auto flex items-center gap-1.5">
-                  {!confirmPurgeDaemonSeed ? (
-                    <button
-                      type="button"
-                      disabled={daemonBusy}
-                      onClick={() => setConfirmPurgeDaemonSeed(true)}
-                      className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
-                    >
-                      Purge Seed from PC DB
-                    </button>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        disabled={daemonBusy || anyVaultMutationBusy}
-                        onClick={() => void handlePurgeDaemonSeed()}
-                        className="rounded-lg bg-rose-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-rose-500 disabled:opacity-40"
-                      >
-                        Confirm Purge from SQLite DB
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmPurgeDaemonSeed(false)}
-                        className="rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5 text-[11px] text-slate-300 hover:bg-slate-700"
-                      >
-                        Cancel
-                      </button>
-                    </>
-                  )}
+                  <button
+                    type="button"
+                    disabled={daemonBusy || anyVaultMutationBusy}
+                    onClick={openPurgeSeedModal}
+                    className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
+                  >
+                    Purge Seed from PC DB
+                  </button>
                 </div>
               )}
             </div>
@@ -2791,22 +3267,153 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
         </div>
       )}
 
-      {/* Confirmation Modal: Create / Recover Unencrypted Hot Wallet */}
-      {confirmUnencryptedWallet && (
+      {/* Warning Modal: Save Plaintext Hot Wallet Recovery .txt via Save As… (P-6) */}
+      {confirmDownloadRecoveryTxt && oneTimeDaemonSeed && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
           <div className="w-full max-w-lg rounded-xl border border-amber-500/45 bg-[#111827] p-6 shadow-2xl">
             <div className="flex items-start gap-3">
               <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
               <div className="space-y-2 text-xs text-slate-300">
                 <h3 className="font-display text-lg font-semibold text-white">
-                  {confirmUnencryptedWallet === 'create'
-                    ? 'Create Hot Wallet WITHOUT Encryption Password?'
-                    : 'Recover Hot Wallet WITHOUT Encryption Password?'}
+                  Save Plaintext Hot Wallet Recovery Backup?
                 </h3>
                 <p className="leading-relaxed">
-                  You left the encryption password blank. The <span className="font-mono text-emerald-300">wallet-rpc-daemon</span>{' '}
-                  SQLite database will be stored unencrypted on disk. Set a strong password unless you deliberately want unattended auto-staking without manual unlock after reboot.
+                  This creates an <strong className="text-amber-200">unencrypted .txt file</strong> containing your 24-word PC hot staking recovery phrase.
                 </p>
+                <ul className="list-disc space-y-1 pl-4 text-[11.5px] leading-relaxed text-slate-300">
+                  <li>
+                    <strong className="text-rose-300">Avoid cloud-synced folders:</strong> Do not save into <span className="font-mono">Downloads</span>, <span className="font-mono">Desktop</span>, or <span className="font-mono">Documents</span> if OneDrive / Google Drive / Dropbox backup is enabled.
+                  </li>
+                  <li>
+                    <strong className="text-emerald-300">Best practice:</strong> Save directly onto a dedicated encrypted/offline USB drive (or write the words down on paper instead).
+                  </li>
+                  <li>
+                    ML-PoolOps will open Windows <strong>Save As…</strong> with <em>Recent Files</em> history disabled so you choose the exact location.
+                  </li>
+                </ul>
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setConfirmDownloadRecoveryTxt(false)}
+                className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmDownloadRecoveryTxt()}
+                className="rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500"
+              >
+                Choose Save Location (Save As…)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Modal: Permanently Purge Stored Seed Phrase from SQLite DB (P-4) */}
+      {confirmPurgeDaemonSeed && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="w-full max-w-lg rounded-xl border border-rose-500/45 bg-[#111827] p-6 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-400" />
+              <div className="w-full space-y-3 text-xs text-slate-300">
+                <div>
+                  <h3 className="font-display text-lg font-semibold text-white">
+                    Permanently Purge Recovery Seed from PC Database?
+                  </h3>
+                  <p className="mt-1 leading-relaxed">
+                    This irreversibly deletes the stored 24-word mnemonic copy from{' '}
+                    <span className="font-mono text-emerald-300">mainnet-hot-wallet.sqlite</span>.
+                    Active staking continues unaffected, but you will{' '}
+                    <strong className="text-rose-300">never be able to reveal the seed again</strong> from this PC.
+                  </p>
+                </div>
+
+                <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-slate-800 bg-[#0b1120] p-2.5 text-[11.5px]">
+                  <input
+                    type="checkbox"
+                    checked={purgeBackupAck}
+                    onChange={(e) => {
+                      setPurgeBackupAck(e.target.checked);
+                      if (purgeModalError) setPurgeModalError(null);
+                    }}
+                    className="mt-0.5 h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 text-rose-500 focus:ring-rose-500"
+                  />
+                  <span>
+                    I confirm I have verified and stored an offline backup of this recovery phrase (paper or encrypted USB) and understand this action cannot be undone.
+                  </span>
+                </label>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="purge-seed-keyword-input"
+                    className="block text-[11px] font-medium text-slate-300"
+                  >
+                    Type <span className="font-mono font-bold text-rose-300">PURGE</span> to confirm
+                  </label>
+                  <input
+                    id="purge-seed-keyword-input"
+                    type="text"
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={purgeConfirmKeyword}
+                    onChange={(e) => {
+                      setPurgeConfirmKeyword(e.target.value);
+                      if (purgeModalError) setPurgeModalError(null);
+                    }}
+                    placeholder="Type PURGE"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-white placeholder:text-slate-500 focus:border-rose-500 focus:outline-none"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="purge-seed-password-input"
+                    className="block text-[11px] font-medium text-slate-300"
+                  >
+                    Re-enter Hot Wallet Encryption Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="purge-seed-password-input"
+                      data-secret-input="password"
+                      type={showPurgePassword ? 'text' : 'password'}
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={purgePassword}
+                      onCopy={(e) => e.preventDefault()}
+                      onCut={(e) => e.preventDefault()}
+                      onChange={(e) => {
+                        const sanitized = sanitizePassphraseInput(e.target.value);
+                        setPurgePassword(sanitized.value);
+                        if (purgeModalError) setPurgeModalError(null);
+                      }}
+                      placeholder="Enter your hot wallet encryption password"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 py-1.5 pl-3 pr-9 font-mono text-xs text-white placeholder:text-slate-500 focus:border-rose-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      aria-label={showPurgePassword ? 'Hide password' : 'Show password'}
+                      onClick={() => setShowPurgePassword((v) => !v)}
+                      className="absolute inset-y-0 right-1.5 inline-flex items-center px-1.5 text-slate-400 hover:text-slate-200"
+                    >
+                      {showPurgePassword ? (
+                        <EyeOff className="h-3.5 w-3.5" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {purgeModalError && (
+                  <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-2.5 py-1.5 text-[11px] text-rose-200">
+                    {purgeModalError}
+                  </div>
+                )}
               </div>
             </div>
             <div className="mt-5 flex justify-end gap-2.5">
@@ -2814,31 +3421,30 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
                 type="button"
                 disabled={daemonBusy}
                 onClick={() => {
-                  setConfirmUnencryptedWallet(null);
-                  setHighlightDaemonPassword(true);
-                  window.setTimeout(() => {
-                    daemonPasswordInputRef.current?.focus();
-                    daemonPasswordInputRef.current?.scrollIntoView({
-                      behavior: 'smooth',
-                      block: 'center',
-                    });
-                  }, 30);
+                  setConfirmPurgeDaemonSeed(false);
+                  setPurgePassword('');
+                  setShowPurgePassword(false);
+                  setPurgeBackupAck(false);
+                  setPurgeConfirmKeyword('');
+                  setPurgeModalError(null);
                 }}
                 className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
               >
-                Cancel &amp; Set Password
+                Cancel
               </button>
               <button
                 type="button"
-                disabled={daemonBusy}
-                onClick={() =>
-                  void (confirmUnencryptedWallet === 'create'
-                    ? executeCreateDaemonWallet()
-                    : executeRecoverDaemonWallet())
+                disabled={
+                  daemonBusy ||
+                  anyVaultMutationBusy ||
+                  !purgeBackupAck ||
+                  purgeConfirmKeyword.trim().toUpperCase() !== 'PURGE' ||
+                  purgePassword.length === 0
                 }
-                className="rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
+                onClick={() => void handlePurgeDaemonSeed()}
+                className="rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                {daemonBusy ? 'Processing…' : 'Proceed Unencrypted'}
+                {daemonBusy ? 'Verifying & Purging…' : 'Verify Password & Purge Seed'}
               </button>
             </div>
           </div>

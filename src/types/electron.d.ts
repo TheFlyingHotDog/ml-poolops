@@ -68,6 +68,10 @@ export interface MlDesktopBridge {
     error?: string;
   }>;
   clearClipboard?: (opts?: { expectedSha256?: string; force?: boolean }) => Promise<{ ok: boolean }>;
+  saveRecoveryTxt?: (payload: {
+    filename: string;
+    content: string;
+  }) => Promise<{ ok: boolean; cancelled?: boolean; savedPath?: string; error?: string }>;
   quitSafely: (mode?: ShutdownMode) => Promise<SafeShutdownResult | void>;
   getPowerStatus?: () => Promise<DesktopPowerStatus>;
   onPowerEvent?: (listener: (payload: DesktopPowerEventPayload) => void) => () => void;

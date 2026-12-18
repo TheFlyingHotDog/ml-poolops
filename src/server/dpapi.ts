@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { execFile, execFileSync } from 'child_process';
 import path from 'path';
-import { resolveSystem32Binary } from './userDataStore.ts';
+import { buildSanitizedChildEnv, resolveSystem32Binary } from './userDataStore.ts';
 
 /**
  * Windows DPAPI (ProtectedData CurrentUser scope) & SHA-256 helpers.
@@ -42,10 +42,7 @@ function runPowerShellSync(
         windowsHide: true,
         timeout: timeoutMs,
         maxBuffer: 4 * 1024 * 1024,
-        env: {
-          ...process.env,
-          ...extraEnv,
-        },
+        env: buildSanitizedChildEnv(extraEnv),
       }
     );
     const trimmed = String(out || '').trim();
@@ -72,10 +69,7 @@ function runPowerShellAsync(
           windowsHide: true,
           timeout: timeoutMs,
           maxBuffer: 4 * 1024 * 1024,
-          env: {
-            ...process.env,
-            ...extraEnv,
-          },
+          env: buildSanitizedChildEnv(extraEnv),
         },
         (err, stdout) => {
           if (err) {
@@ -230,12 +224,22 @@ export async function tryWindowsDpapiUnprotectAsync(
 
 export function dpapiProtectUtf8(secret: string): string | null {
   if (!secret) return null;
-  return tryWindowsDpapiProtect(Buffer.from(secret, 'utf8'));
+  const buf = Buffer.from(secret, 'utf8');
+  try {
+    return tryWindowsDpapiProtect(buf);
+  } finally {
+    buf.fill(0);
+  }
 }
 
 export async function dpapiProtectUtf8Async(secret: string): Promise<string | null> {
   if (!secret) return null;
-  return tryWindowsDpapiProtectAsync(Buffer.from(secret, 'utf8'));
+  const buf = Buffer.from(secret, 'utf8');
+  try {
+    return await tryWindowsDpapiProtectAsync(buf);
+  } finally {
+    buf.fill(0);
+  }
 }
 
 export function dpapiUnprotectUtf8WithMeta(
@@ -243,10 +247,14 @@ export function dpapiUnprotectUtf8WithMeta(
 ): { value: string; usedLegacyNullEntropy: boolean } | null {
   const res = tryWindowsDpapiUnprotectWithMeta(protectedBase64);
   if (!res) return null;
-  return {
-    value: res.buffer.toString('utf8'),
-    usedLegacyNullEntropy: res.usedLegacyNullEntropy,
-  };
+  try {
+    return {
+      value: res.buffer.toString('utf8'),
+      usedLegacyNullEntropy: res.usedLegacyNullEntropy,
+    };
+  } finally {
+    res.buffer.fill(0);
+  }
 }
 
 export async function dpapiUnprotectUtf8WithMetaAsync(
@@ -254,18 +262,32 @@ export async function dpapiUnprotectUtf8WithMetaAsync(
 ): Promise<{ value: string; usedLegacyNullEntropy: boolean } | null> {
   const res = await tryWindowsDpapiUnprotectWithMetaAsync(protectedBase64);
   if (!res) return null;
-  return {
-    value: res.buffer.toString('utf8'),
-    usedLegacyNullEntropy: res.usedLegacyNullEntropy,
-  };
+  try {
+    return {
+      value: res.buffer.toString('utf8'),
+      usedLegacyNullEntropy: res.usedLegacyNullEntropy,
+    };
+  } finally {
+    res.buffer.fill(0);
+  }
 }
 
 export function dpapiUnprotectUtf8(protectedBase64: string): string | null {
   const buf = tryWindowsDpapiUnprotect(protectedBase64);
-  return buf ? buf.toString('utf8') : null;
+  if (!buf) return null;
+  try {
+    return buf.toString('utf8');
+  } finally {
+    buf.fill(0);
+  }
 }
 
 export async function dpapiUnprotectUtf8Async(protectedBase64: string): Promise<string | null> {
   const buf = await tryWindowsDpapiUnprotectAsync(protectedBase64);
-  return buf ? buf.toString('utf8') : null;
+  if (!buf) return null;
+  try {
+    return buf.toString('utf8');
+  } finally {
+    buf.fill(0);
+  }
 }

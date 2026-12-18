@@ -47,7 +47,7 @@ import {
   selectWindowsReleaseZipAsset,
   SUPPORTED_CORE_RANGE_LABEL,
 } from './mintlayerRpc.ts';
-import { isPathInside, writeJsonAtomically } from './userDataStore.ts';
+import { buildSanitizedChildEnv, isPathInside, writeJsonAtomically } from './userDataStore.ts';
 
 /**
  * Autonomous Config, Endpoint, Mintlayer Core & ML-PoolOps Release Monitor
@@ -523,7 +523,7 @@ async function execVersionProbe(
       execFile(
         canonicalExe,
         ['--version'],
-        { timeout: 2500, windowsHide: true },
+        { timeout: 2500, windowsHide: true, env: buildSanitizedChildEnv() },
         (err, stdout, stderr) => {
           if (err) {
             resolve(null);
@@ -820,7 +820,7 @@ export class ConfigUpdateEngine {
         }),
       },
       appUpdater: (() => {
-        const installedAppVersion = normalizeAppVersionTag(readPoolOpsPackageVersion()) || 'v1.6.3';
+        const installedAppVersion = normalizeAppVersionTag(readPoolOpsPackageVersion()) || 'v1.6.4';
         return {
           installedVersion: installedAppVersion,
           latestVersion: installedAppVersion,

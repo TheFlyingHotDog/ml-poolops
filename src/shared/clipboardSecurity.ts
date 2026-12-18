@@ -185,3 +185,137 @@ export function formatAddressPreviewEnds(address: string): string {
   if (t.length <= 22) return t;
   return `${t.slice(0, 10)}…${t.slice(-8)}`;
 }
+
+export interface SanitizedPassphraseResult {
+  value: string;
+  strippedControlChars: boolean;
+}
+
+const SPACE_LIKE_UNICODE_CHARS = new Set([
+  '\u00A0', // Non-breaking space
+  '\u2007', // Figure space
+  '\u202F', // Narrow no-break space
+  '\u3000', // Ideographic full-width space
+]);
+
+const INVISIBLE_UNICODE_CHARS = new Set([
+  '\uFEFF', // BOM / ZWNBSP
+  '\u200B', // Zero-width space
+  '\u200C', // Zero-width non-joiner
+  '\u200D', // Zero-width joiner
+  '\u2060', // Word joiner
+  '\u00AD', // Soft hyphen
+]);
+
+export function hasAsciiControlChars(raw: string): boolean {
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if ((code >= 0x00 && code <= 0x1f) || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strips ASCII control characters (\r, \n, \t, \0, etc.) from password or BIP-39 passphrase inputs
+ * while preserving spaces and full UTF-8 characters verbatim for Mintlayer Core / Mojito parity.
+ */
+export function sanitizePassphraseInput(raw: string): SanitizedPassphraseResult {
+  if (!raw) return { value: '', strippedControlChars: false };
+  let stripped = false;
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if ((code >= 0x00 && code <= 0x1f) || code === 0x7f) {
+      stripped = true;
+    } else {
+      out += raw[i];
+    }
+  }
+  return {
+    value: stripped ? out : raw,
+    strippedControlChars: stripped,
+  };
+}
+
+/**
+ * Detects silent-typo hazards in passwords or optional BIP-39 passphrases (leading/trailing spaces
+ * or invisible Unicode formatting characters) without mutating the user's secret.
+ */
+export function detectPassphraseHazards(
+  secret: string,
+  label: 'password' | 'passphrase' = 'passphrase'
+): string[] {
+  if (!secret) return [];
+  const warnings: string[] = [];
+  const first = secret[0];
+  const last = secret[secret.length - 1];
+  const startsOrEndsWithSpace =
+    first === ' ' ||
+    last === ' ' ||
+    SPACE_LIKE_UNICODE_CHARS.has(first) ||
+    SPACE_LIKE_UNICODE_CHARS.has(last);
+  if (startsOrEndsWithSpace) {
+    warnings.push(
+      label === 'passphrase'
+        ? 'Passphrase starts or ends with a space — spaces are significant in BIP-39 and change derived wallet addresses.'
+        : 'Password starts or ends with a space — spaces are preserved verbatim and required on every future unlock.'
+    );
+  }
+  let hasInvisible = false;
+  for (let i = 0; i < secret.length; i += 1) {
+    const ch = secret[i];
+    if (INVISIBLE_UNICODE_CHARS.has(ch) || SPACE_LIKE_UNICODE_CHARS.has(ch)) {
+      hasInvisible = true;
+      break;
+    }
+  }
+  if (hasInvisible) {
+    warnings.push(
+      `Contains invisible or non-standard Unicode whitespace characters that are hidden when masked.`
+    );
+  }
+  return warnings;
+}
+
+/**
+ * Redacts credentials, RPC cookies, Bearer tokens, CLI password flags, JSON secret values,
+ * private keys, and candidate 12–24 word BIP-39 recovery phrases from error or log strings.
+ */
+export function sanitizeSecretErrorText(raw: string, maxLen = 400): string {
+  if (typeof raw !== 'string') return '';
+  let text = raw.trim();
+  if (!text) return '';
+
+  text = text
+    .replace(/__cookie__:[^\s"']+/gi, '__cookie__:[REDACTED]')
+    .replace(/\bmlpo_(?:live|pair)_[0-9a-f]+\b/gi, '[REDACTED_TOKEN]')
+    .replace(
+      /(--(?:rpc-)?(?:password|passphrase|token|secret)\s*(?:=|\s))\s*(?:"[^"]*"|'[^']*'|\S+)/gi,
+      '$1[REDACTED]'
+    )
+    .replace(
+      /("(?:password|passphrase|mnemonic|seed|seed_phrase|token|privateKeyPem|privateKeyHex)"\s*:\s*)"[^"]*"/gi,
+      '$1"[REDACTED]"'
+    )
+    .replace(
+      /\b(password|passphrase|mnemonic|seed_phrase|seed|token)\s*[:=]\s*(?:"[^"]*"|'[^']*'|(?:[a-z]{2,12}\s+){11,23}[a-z]{2,12}|\S+)/gi,
+      '$1=[REDACTED]'
+    )
+    .replace(
+      /(?:^|[\s:=,"'(\[{])(xprv|tprv|yprv|zprv|uprv|vprv|mprv1|tmprv1|msk1|tmsk1|nsec1)[a-zA-Z0-9]{20,}/gi,
+      ' [REDACTED_KEY]'
+    )
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi, '[REDACTED_PEM_KEY]');
+
+  // Scrub any embedded 12–24 lowercase word run that looks like a BIP-39 recovery seed
+  text = text.replace(/\b(?:[a-z]{2,12}\s+){11,23}[a-z]{2,12}\b/g, (match) =>
+    extractCandidateSeedWords(match) !== null ? '[REDACTED_SEED_PHRASE]' : match
+  );
+
+  if (text.length > maxLen) {
+    return `${text.slice(0, maxLen)}…`;
+  }
+  return text;
+}

@@ -2054,7 +2054,7 @@ async function runAuditFixesSuite(): Promise<void> {
           assert.equal(engComp.getWalletLockState(), 'unlocked', 'Wallet lock state must become unlocked when Core reports "already unlocked"');
           assert.equal(unlockRes.state.liveDaemonWallet.walletLocked, false);
           assert.equal(
-            (engComp as any).hotWalletRpcService.verifySessionPassword('SomePassword123'),
+            await (engComp as any).hotWalletRpcService.verifySessionPassword('SomePassword123'),
             null,
             'Core "already unlocked" does not verify password and must NOT populate session password verifier'
           );

@@ -1095,11 +1095,14 @@ async function startServer() {
     '/api/mainnet/wallet/create',
     enforceVaultActionRateLimit,
     asyncHandler(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
       const encryptionPassword =
         typeof req.body?.encryptionPassword === 'string' ? req.body.encryptionPassword : undefined;
+      const passphrase = typeof req.body?.passphrase === 'string' ? req.body.passphrase : undefined;
       const result = await engine.createOrRecoverDaemonHotWallet({
         action: 'create',
         encryptionPassword,
+        passphrase,
       });
       if (!result.ok) {
         res.status(400).json(result);
@@ -1113,14 +1116,33 @@ async function startServer() {
     '/api/mainnet/wallet/recover',
     enforceVaultActionRateLimit,
     asyncHandler(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
       const mnemonic = typeof req.body?.mnemonic === 'string' ? req.body.mnemonic : '';
       const encryptionPassword =
         typeof req.body?.encryptionPassword === 'string' ? req.body.encryptionPassword : undefined;
+      const passphrase = typeof req.body?.passphrase === 'string' ? req.body.passphrase : undefined;
       const result = await engine.createOrRecoverDaemonHotWallet({
         action: 'recover',
         mnemonic,
         encryptionPassword,
+        passphrase,
       });
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json(result);
+    })
+  );
+
+  app.post(
+    '/api/mainnet/wallet/encrypt',
+    enforceVaultActionRateLimit,
+    asyncHandler(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const encryptionPassword =
+        typeof req.body?.encryptionPassword === 'string' ? req.body.encryptionPassword : '';
+      const result = await engine.encryptDaemonHotWallet(encryptionPassword);
       if (!result.ok) {
         res.status(400).json(result);
         return;
@@ -1213,7 +1235,11 @@ async function startServer() {
         res.status(400).json({ ok: false, error: 'Explicit purge confirmation is required.' });
         return;
       }
-      const result = await engine.purgeDaemonHotWalletSeed();
+      const password = typeof req.body?.password === 'string' ? req.body.password : undefined;
+      const result = await engine.purgeDaemonHotWalletSeed({
+        confirmPurge: true,
+        password,
+      });
       if (!result.ok) {
         res.status(400).json(result);
         return;

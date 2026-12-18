@@ -31,7 +31,7 @@ import {
   type PoolOpsSseEventType,
   type StakingPool,
 } from '../shared/types.ts';
-import { writeJsonAtomically } from './userDataStore.ts';
+import { buildSanitizedChildEnv, writeJsonAtomically } from './userDataStore.ts';
 import {
   dpapiProtectUtf8,
   dpapiProtectUtf8Async,
@@ -293,7 +293,7 @@ async function detectActiveWindowsNetworkProfile(): Promise<HostNetworkProfile> 
       execFile(
         resolveWindowsPowerShellPath(),
         ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-        { encoding: 'utf8', timeout: 5000, windowsHide: true },
+        { encoding: 'utf8', timeout: 5000, windowsHide: true, env: buildSanitizedChildEnv() },
         (err, stdout) => {
           if (err || !stdout) {
             resolve('Unknown');

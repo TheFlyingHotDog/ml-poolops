@@ -2,6 +2,7 @@ import { execFile, execFileSync, spawn, type SpawnOptions } from 'child_process'
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { sanitizeSecretErrorText } from '../shared/clipboardSecurity.ts';
 import type {
   AuditLogEntry,
   DaemonManagerState,
@@ -23,6 +24,7 @@ import {
 } from './mintlayerRpc.ts';
 import { extractZipFileSafely, locateExtractedCoreBinaries } from './safeZip.ts';
 import {
+  buildSanitizedChildEnv,
   hardenWindowsDirectoryAcl,
   isPathInside,
   resolveSystem32Binary,
@@ -211,6 +213,7 @@ function defaultGracefulStopPid(pid: number, platform: NodeJS.Platform): void {
         timeout: 3_000,
         windowsHide: true,
         stdio: 'ignore',
+        env: buildSanitizedChildEnv(),
       });
     } else {
       process.kill(pid, 'SIGTERM');
@@ -229,6 +232,7 @@ function defaultForceKillPid(pid: number, platform: NodeJS.Platform): void {
         timeout: 5_000,
         windowsHide: true,
         stdio: 'ignore',
+        env: buildSanitizedChildEnv(),
       });
     } else {
       process.kill(pid, 'SIGKILL');
@@ -244,7 +248,7 @@ function defaultExecVersionProbe(exePath: string): Promise<string | null> {
       execFile(
         exePath,
         ['--version'],
-        { timeout: 5_000, windowsHide: true, maxBuffer: 256 * 1024 },
+        { timeout: 5_000, windowsHide: true, maxBuffer: 256 * 1024, env: buildSanitizedChildEnv() },
         (err, stdout, stderr) => {
           if (err) {
             resolve(null);
@@ -282,7 +286,8 @@ function sha256FileHex(filePath: string): string {
 
 function openRotatingLogFd(logsDir: string, filename: string): number | 'ignore' {
   try {
-    fs.mkdirSync(logsDir, { recursive: true });
+    fs.mkdirSync(logsDir, { recursive: true, mode: 0o700 });
+    hardenWindowsDirectoryAcl(logsDir);
     const logPath = path.resolve(logsDir, filename);
     if (!isPathInside(logPath, logsDir)) return 'ignore';
     try {
@@ -630,10 +635,7 @@ export class DaemonManager {
           .filter(Boolean);
         const lastLine = lines[lines.length - 1];
         if (!lastLine) return null;
-        return lastLine
-          .replace(/__cookie__:[^\s"']+/gi, '__cookie__:[REDACTED]')
-          .replace(/(password|passphrase|mnemonic|seed|token)\s*[:=]\s*\S+/gi, '$1=[REDACTED]')
-          .slice(0, 220);
+        return sanitizeSecretErrorText(lastLine, 220);
       } finally {
         fs.closeSync(fd);
       }
@@ -1621,6 +1623,7 @@ export class DaemonManager {
               detached: true,
               windowsHide: true,
               stdio: logFd === 'ignore' ? 'ignore' : ['ignore', logFd, logFd],
+              env: buildSanitizedChildEnv(),
             });
             child.unref();
             this.state.managedNodePid = child.pid ?? null;
@@ -1858,6 +1861,7 @@ export class DaemonManager {
               detached: true,
               windowsHide: true,
               stdio: logFd === 'ignore' ? 'ignore' : ['ignore', logFd, logFd],
+              env: buildSanitizedChildEnv(),
             });
             child.unref();
             this.state.managedWalletPid = child.pid ?? null;

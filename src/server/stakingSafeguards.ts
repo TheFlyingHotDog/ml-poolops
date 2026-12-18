@@ -17,7 +17,7 @@ import type {
   TaxLedgerEvent,
   W32TimeServiceStatus,
 } from '../shared/types.ts';
-import { resolveSystem32Binary } from './userDataStore.ts';
+import { buildSanitizedChildEnv, resolveSystem32Binary } from './userDataStore.ts';
 import { resolveWindowsPowerShellPath } from './dpapi.ts';
 
 /**
@@ -45,48 +45,75 @@ export const WINDOWS_TIME_RESYNC_REMEDIATION =
  *
  * Security invariant (fail closed):
  * - Excludes virtual/VPN/loopback adapters (`Virtual -eq $true`, `HardwareInterface -eq $false`,
- *   or matching virtual adapter names/descriptions) when active physical adapters exist.
+ *   or matching virtual adapter names/descriptions) and non-Up adapters (both `Status -ne "Up"`
+ *   and `InterfaceOperationalStatus -ne 1`, covering the Windows `NetAdapter.Types.ps1xml` case
+ *   where an operationally Down adapter evaluates `Status` to `$null`), and NEVER falls back
+ *   to excluded virtual/VPN/disconnected adapters when no active physical adapter exists
+ *   (reports `Unknown` with `$null` alias instead of a false `Public` alert during transient
+ *   Wi-Fi/Ethernet drops).
+ * - Excludes transient Windows NLA exact-case `"Identifying..."` handshakes (`Public` without
+ *   `Internet` connectivity) during brief reconnects, while failing closed for genuine `Public`
+ *   networks (including `Unidentified network`, captive portals, case/whitespace variants like
+ *   `IDENTIFYING...`, or an SSID named `Identifying...` with `Internet` connectivity).
  * - If ANY active physical adapter is on the `Public` network profile, reports `Public`
- *   (preventing Public Wi-Fi exposure bypass when another adapter is `Private`).
+ *   (preventing Public Wi-Fi exposure bypass when another adapter is `Private`, and preferring
+ *   a default-routed `Public` adapter if multiple `Public` physical adapters exist).
  * - Prefers active physical adapters carrying a default route (`0.0.0.0/0` or `::/0`).
  *
- * Sets `$activeCat` (`string`) and `$activeAlias` (`string | $null`).
+ * Sets canonical `$activeCat` (`"Public" | "Private" | "DomainAuthenticated" | "Unknown"`)
+ * and `$activeAlias` (`string | $null`).
  */
 export const WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET = [
   '$ProgressPreference = "SilentlyContinue"',
+  '$parseIdx = { param($v) $n = 0; if ($null -ne $v -and [int]::TryParse(([string]$v).Trim(), [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { $n } else { $null } }',
   '$profiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue)',
   '$adaptersByIdx = @{}',
   'foreach ($a in @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue)) {',
-  '  if ($null -ne $a -and $null -ne $a.ifIndex) { $adaptersByIdx[[int]$a.ifIndex] = $a }',
+  '  if ($null -eq $a) { continue }',
+  '  $aIdx = & $parseIdx $a.ifIndex',
+  '  if ($null -eq $aIdx) { $aIdx = & $parseIdx $a.InterfaceIndex }',
+  '  if ($null -ne $aIdx) { $adaptersByIdx[$aIdx] = $a }',
   '}',
   '$defaultRouteIdxs = @{}',
   'foreach ($rt in @(Get-NetRoute -DestinationPrefix "0.0.0.0/0","::/0" -ErrorAction SilentlyContinue)) {',
-  '  if ($rt.InterfaceIndex) { $defaultRouteIdxs[[int]$rt.InterfaceIndex] = $true }',
+  '  if ($null -eq $rt) { continue }',
+  '  $rIdx = & $parseIdx $rt.InterfaceIndex',
+  '  if ($null -ne $rIdx) { $defaultRouteIdxs[$rIdx] = $true }',
   '}',
   '$virtualPattern = "(?i)(vEthernet|WSL|Hyper-V|Docker|Loopback|Tailscale|WireGuard|ZeroTier|OpenVPN|TAP-Windows|Wintun|VMware|VirtualBox|Npcap|Bluetooth|Pseudo|Tunnel|Fortinet|Cisco AnyConnect|GlobalProtect|NordLynx|ProtonVPN|ExpressVPN|Mullvad|Surfshark|CyberGhost|Windscribe|CloudflareWARP|Cloudflare WARP|Private Internet Access|IVPN)"',
   '$physicalProfiles = @()',
   'foreach ($p in $profiles) {',
-  '  $idx = [int]$p.InterfaceIndex',
-  '  $ad = if ($adaptersByIdx.ContainsKey($idx)) { $adaptersByIdx[$idx] } else { $null }',
+  '  if ($null -eq $p) { continue }',
+  '  $idx = & $parseIdx $p.InterfaceIndex',
+  '  $ad = if ($null -ne $idx -and $adaptersByIdx.ContainsKey($idx)) { $adaptersByIdx[$idx] } else { $null }',
   '  $aliasStr = [string]$p.InterfaceAlias',
   '  $descStr = if ($ad) { [string]$ad.InterfaceDescription } else { "" }',
   '  $isVirtual = ($aliasStr -match $virtualPattern) -or ($descStr -match $virtualPattern)',
   '  if ($ad) {',
   '    if ($ad.Virtual -eq $true -or $ad.HardwareInterface -eq $false) { $isVirtual = $true }',
-  '    if ($ad.Status -and [string]$ad.Status -ne "Up") { continue }',
+  '    $opStatus = & $parseIdx $ad.InterfaceOperationalStatus',
+  '    if ($null -ne $opStatus -and $opStatus -ne 1) { continue }',
+  '    $statusStr = if ($null -ne $ad.Status) { ([string]$ad.Status).Trim() } else { "" }',
+  '    if ($statusStr -ne "" -and $statusStr -ne "Up") { continue }',
   '  }',
-  '  if (-not $isVirtual) { $physicalProfiles += $p }',
+  '  if ($isVirtual) { continue }',
+  '  $nameRaw = if ($null -ne $p.Name) { [string]$p.Name } else { "" }',
+  '  $isPublicCat = ([string]$p.NetworkCategory).Trim() -in @("Public","0")',
+  '  $hasInternet = (([string]$p.IPv4Connectivity).Trim() -in @("Internet","4")) -or (([string]$p.IPv6Connectivity).Trim() -in @("Internet","4"))',
+  '  if ($nameRaw -ceq "Identifying..." -and $isPublicCat -and -not $hasInternet) { continue }',
+  '  $physicalProfiles += $p',
   '}',
-  '$candidates = if ($physicalProfiles.Count -gt 0) { $physicalProfiles } else { $profiles }',
-  '$publicCand = $candidates | Where-Object { [string]$_.NetworkCategory -eq "Public" } | Select-Object -First 1',
-  'if ($publicCand) {',
-  '  $chosenProf = $publicCand',
+  '$publicCands = @($physicalProfiles | Where-Object { ([string]$_.NetworkCategory).Trim() -in @("Public","0") })',
+  'if ($publicCands.Count -gt 0) {',
+  '  $routedPub = $publicCands | Where-Object { $i = & $parseIdx $_.InterfaceIndex; $null -ne $i -and $defaultRouteIdxs.ContainsKey($i) } | Select-Object -First 1',
+  '  $chosenProf = if ($routedPub) { $routedPub } else { $publicCands | Select-Object -First 1 }',
   '} else {',
-  '  $routedCand = $candidates | Where-Object { $defaultRouteIdxs.ContainsKey([int]$_.InterfaceIndex) } | Select-Object -First 1',
-  '  $chosenProf = if ($routedCand) { $routedCand } else { $candidates | Select-Object -First 1 }',
+  '  $routedCand = $physicalProfiles | Where-Object { $i = & $parseIdx $_.InterfaceIndex; $null -ne $i -and $defaultRouteIdxs.ContainsKey($i) } | Select-Object -First 1',
+  '  $chosenProf = if ($routedCand) { $routedCand } else { $physicalProfiles | Select-Object -First 1 }',
   '}',
-  '$activeCat = if ($chosenProf) { [string]$chosenProf.NetworkCategory } else { "Unknown" }',
-  '$activeAlias = if ($chosenProf) { [string]$chosenProf.InterfaceAlias } else { $null }',
+  '$rawCat = if ($chosenProf -and $null -ne $chosenProf.NetworkCategory) { ([string]$chosenProf.NetworkCategory).Trim() } else { "" }',
+  '$activeCat = switch ($rawCat) { "0" { "Public"; break } "public" { "Public"; break } "1" { "Private"; break } "private" { "Private"; break } "2" { "DomainAuthenticated"; break } "domainauthenticated" { "DomainAuthenticated"; break } "domain" { "DomainAuthenticated"; break } "" { "Unknown"; break } default { $rawCat } }',
+  '$activeAlias = if ($chosenProf -and $null -ne $chosenProf.InterfaceAlias -and ([string]$chosenProf.InterfaceAlias).Trim() -ne "") { ([string]$chosenProf.InterfaceAlias).Trim() } else { $null }',
 ].join('\n');
 
 const SNTP_POOL_HOSTS = [
@@ -718,16 +745,18 @@ export function parseHttpsDateProbeResponse(
 }
 
 export function normalizeHostNetworkProfile(rawCategory: unknown): HostNetworkProfile {
-  if (rawCategory === 0 || String(rawCategory).trim().toLowerCase() === 'public') {
+  const normalized = String(rawCategory ?? '').trim().toLowerCase();
+  if (rawCategory === 0 || normalized === '0' || normalized === 'public') {
     return 'Public';
   }
-  if (rawCategory === 1 || String(rawCategory).trim().toLowerCase() === 'private') {
+  if (rawCategory === 1 || normalized === '1' || normalized === 'private') {
     return 'Private';
   }
   if (
     rawCategory === 2 ||
-    String(rawCategory).trim().toLowerCase() === 'domainauthenticated' ||
-    String(rawCategory).trim().toLowerCase() === 'domain'
+    normalized === '2' ||
+    normalized === 'domainauthenticated' ||
+    normalized === 'domain'
   ) {
     return 'DomainAuthenticated';
   }
@@ -1034,6 +1063,7 @@ export function detectWindowsFirewallRuleConfigured(): boolean {
         timeout: 2500,
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'ignore'],
+        env: buildSanitizedChildEnv(),
       }
     );
     const hasRuleName = out.includes(FIREWALL_RULE_NAME);
@@ -1194,7 +1224,7 @@ function queryW32tmStripchartAsync(): Promise<ClockProbeMeasurement | null> {
       execFile(
         w32tmExe,
         ['/stripchart', '/computer:time.cloudflare.com', '/samples:3', '/dataonly'],
-        { encoding: 'utf8', timeout: 6000, windowsHide: true },
+        { encoding: 'utf8', timeout: 6000, windowsHide: true, env: buildSanitizedChildEnv() },
         (err, stdout) => {
           if (err && !stdout) {
             resolve(null);
@@ -1227,7 +1257,7 @@ function queryW32TimeServiceStatusAsync(): Promise<W32TimeServiceStatus> {
       execFile(
         w32tmExe,
         ['/query', '/status'],
-        { encoding: 'utf8', timeout: 3000, windowsHide: true },
+        { encoding: 'utf8', timeout: 3000, windowsHide: true, env: buildSanitizedChildEnv() },
         (err, stdout, stderr) => {
           const exitCode = err ? (typeof (err as { code?: unknown }).code === 'number' ? Number((err as { code?: unknown }).code) : 1) : 0;
           resolve(parseW32TimeQueryStatus(`${stdout || ''}\n${stderr || ''}`, exitCode));
@@ -1544,7 +1574,7 @@ export class StakingSafeguardsManager {
         execFile(
           resolveWindowsPowerShellPath(),
           ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-          { encoding: 'utf8', timeout: 10_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true },
+          { encoding: 'utf8', timeout: 10_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true, env: buildSanitizedChildEnv() },
           (err, stdout) => {
             if (err || !stdout?.trim()) {
               resolve({ ok: false, stdout: '' });
@@ -1579,7 +1609,7 @@ export class StakingSafeguardsManager {
         execFile(
           netshExe,
           ['advfirewall', 'firewall', 'show', 'rule', `name=${FIREWALL_RULE_NAME}`],
-          { encoding: 'utf8', timeout: 3000, windowsHide: true },
+          { encoding: 'utf8', timeout: 3000, windowsHide: true, env: buildSanitizedChildEnv() },
           (err, stdout) => {
             if (err || !stdout) {
               resolve({
@@ -1838,7 +1868,7 @@ export class StakingSafeguardsManager {
         execFile(
           resolveWindowsPowerShellPath(),
           ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-          { encoding: 'utf8', timeout: 10_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true },
+          { encoding: 'utf8', timeout: 10_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true, env: buildSanitizedChildEnv() },
           (err, stdout, stderr) => {
             if (err || !stdout?.trim()) {
               resolve({
@@ -2359,7 +2389,7 @@ export class StakingSafeguardsManager {
         execFile(
           w32tmExe,
           ['/resync', '/force'],
-          { encoding: 'utf8', timeout: 6000, windowsHide: true },
+          { encoding: 'utf8', timeout: 6000, windowsHide: true, env: buildSanitizedChildEnv() },
           (err, stdout, stderr) => {
             const combined = `${stdout || ''} ${stderr || ''} ${err?.message || ''}`.trim();
             if (!err) {

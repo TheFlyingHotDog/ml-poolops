@@ -263,29 +263,52 @@ export const api = {
       state: OrchestratorState;
     }>('/api/mainnet/wallet/status'),
 
-  createLiveDaemonWallet: (encryptionPassword?: string) =>
+  createLiveDaemonWallet: (encryptionPassword: string, passphrase?: string) =>
     requestJson<{
       ok: boolean;
       generatedMnemonic?: string;
       words?: string[];
       checksumSha256?: string;
       primaryDepositAddress?: string | null;
+      coldSeedCollision?: boolean;
       error?: string;
       state: OrchestratorState;
     }>('/api/mainnet/wallet/create', {
       method: 'POST',
-      body: JSON.stringify({ encryptionPassword }),
+      body: JSON.stringify({
+        encryptionPassword,
+        ...(passphrase ? { passphrase } : {}),
+      }),
     }),
 
-  recoverLiveDaemonWallet: (mnemonic: string, encryptionPassword?: string) =>
+  recoverLiveDaemonWallet: (
+    mnemonic: string,
+    encryptionPassword: string,
+    passphrase?: string
+  ) =>
     requestJson<{
       ok: boolean;
       primaryDepositAddress?: string | null;
+      coldSeedCollision?: boolean;
       error?: string;
       state: OrchestratorState;
     }>('/api/mainnet/wallet/recover', {
       method: 'POST',
-      body: JSON.stringify({ mnemonic, encryptionPassword }),
+      body: JSON.stringify({
+        mnemonic,
+        encryptionPassword,
+        ...(passphrase ? { passphrase } : {}),
+      }),
+    }),
+
+  encryptLiveDaemonWallet: (encryptionPassword: string) =>
+    requestJson<{
+      ok: boolean;
+      error?: string;
+      state: OrchestratorState;
+    }>('/api/mainnet/wallet/encrypt', {
+      method: 'POST',
+      body: JSON.stringify({ encryptionPassword }),
     }),
 
   openLiveDaemonWallet: (password?: string) =>
@@ -341,14 +364,14 @@ export const api = {
       body: JSON.stringify({ confirmReveal: true, password }),
     }),
 
-  purgeLiveDaemonSeed: () =>
+  purgeLiveDaemonSeed: (password: string) =>
     requestJson<{
       ok: boolean;
       error?: string;
       state: OrchestratorState;
     }>('/api/mainnet/wallet/purge-seed', {
       method: 'POST',
-      body: JSON.stringify({ confirmPurge: true }),
+      body: JSON.stringify({ confirmPurge: true, password }),
     }),
 
   requestColdDecommissionHex: (poolId: string, outputAddress?: string, callbackBaseUrl?: string) =>
@@ -581,6 +604,58 @@ export function downloadTextFile(filename: string, content: string, mime = 'text
       // ignore
     }
   }, 10_000);
+}
+
+/**
+ * P-6: Saves a Hot Wallet recovery .txt backup via Electron's native Save As… dialog
+ * (`dontAddToRecent`, atomic 0o600 write) when running in desktop mode, or falls back to
+ * a short-lived Blob download in standalone browser mode (revoked quickly and on tab hide).
+ */
+export async function saveRecoveryTextFile(
+  filename: string,
+  content: string
+): Promise<{
+  ok: boolean;
+  cancelled?: boolean;
+  savedPath?: string;
+  usedNativeDialog: boolean;
+  error?: string;
+}> {
+  if (typeof window !== 'undefined' && typeof window.mlDesktop?.saveRecoveryTxt === 'function') {
+    const res = await window.mlDesktop.saveRecoveryTxt({ filename, content });
+    return {
+      ok: Boolean(res?.ok),
+      cancelled: Boolean(res?.cancelled),
+      savedPath: res?.savedPath,
+      usedNativeDialog: true,
+      error: res?.error,
+    };
+  }
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  let revoked = false;
+  const revoke = () => {
+    if (revoked) return;
+    revoked = true;
+    document.removeEventListener('visibilitychange', onHide);
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+  };
+  const onHide = () => {
+    if (document.visibilityState === 'hidden') revoke();
+  };
+  document.addEventListener('visibilitychange', onHide);
+  window.setTimeout(revoke, 3_000);
+  return { ok: true, usedNativeDialog: false };
 }
 
 export async function computeBrowserSha256(text: string): Promise<string> {

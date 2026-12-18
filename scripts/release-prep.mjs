@@ -21,6 +21,7 @@ const VERIFICATION_SCRIPTS = [
   'scripts/verify-audit-fixes.ts',
   'scripts/verify-app-update-notice.ts',
   'scripts/verify-clock-drift-guard.ts',
+  'scripts/verify-passphrase-security.ts',
 ];
 
 function runStep(label, command, args) {

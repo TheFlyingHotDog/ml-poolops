@@ -28,6 +28,34 @@ export const WINDOWS_USER_SID_REGEX = /\b(S-1-(?:5|12)-\d+(?:-\d+)+)\b/;
 const STRICT_WINDOWS_ROOT_REGEX = /^[A-Za-z]:\\Windows$/i;
 const SINGLE_SEGMENT_DRIVE_DIR_REGEX = /^[A-Za-z]:\\[^\\<>:"/|?*]+$/;
 
+const SENSITIVE_CHILD_ENV_KEY_RE =
+  /^(?:ML_DESKTOP_SESSION_TOKEN|MINTLAYER_(?:(?:NODE|WALLET)_)?RPC_(?:USER|PASS|PASSWORD))$/i;
+
+/**
+ * P-8: Builds a scrubbed child-process environment that strips ML_DESKTOP_SESSION_TOKEN and
+ * all MINTLAYER_*_RPC_USER/PASS/PASSWORD secrets so spawned OS helpers (powershell.exe,
+ * icacls.exe, whoami.exe) and detached Mintlayer daemons never inherit ambient RPC passwords.
+ */
+export function buildSanitizedChildEnv(
+  extraEnv?: Record<string, string | undefined>,
+  sourceEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [key, val] of Object.entries(sourceEnv)) {
+    if (typeof val !== 'string') continue;
+    if (SENSITIVE_CHILD_ENV_KEY_RE.test(key)) continue;
+    clean[key] = val;
+  }
+  if (extraEnv) {
+    for (const [key, val] of Object.entries(extraEnv)) {
+      if (typeof val === 'string') {
+        clean[key] = val;
+      }
+    }
+  }
+  return clean;
+}
+
 export function resolveSafeWindowsSystemRoot(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform
@@ -104,6 +132,7 @@ function resolveCurrentWindowsUserSid(): string | null {
       timeout: 3000,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore'],
+      env: buildSanitizedChildEnv(),
     });
     const parsedSid = parseWindowsUserSid(out);
     if (parsedSid) {
@@ -156,6 +185,7 @@ export function hardenWindowsDirectoryAcl(dirPath: string): void {
         timeout: 4000,
         windowsHide: true,
         stdio: 'ignore',
+        env: buildSanitizedChildEnv(),
       }
     );
     securedWindowsDirs.add(normKey);

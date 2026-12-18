@@ -11,9 +11,9 @@ import {
   Wifi,
 } from 'lucide-react';
 import QRCode from 'qrcode';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, type CompanionPairingInfo } from '../lib/api';
-import { writeClipboardTextSafe } from '../lib/clipboard';
+import { clearClipboardSafe, writeClipboardTextSafe } from '../lib/clipboard';
 import type { OrchestratorState } from '../shared/types';
 
 interface MobileCompanionProps {
@@ -32,6 +32,7 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [allowPhoneLinkClipboardSync, setAllowPhoneLinkClipboardSync] = useState(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const copiedSensitiveSecretRef = useRef(false);
 
   const isCleartextHttpUrl = (raw: string): boolean => /^http:\/\//i.test(raw.trim());
 
@@ -130,6 +131,59 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // P-3: Scrub displayed 6-digit pairing codes, pairing URIs, and QR images whenever the window
+  // hides, the OS workstation locks (Win+L), suspends, shuts down, or the component unmounts.
+  useEffect(() => {
+    const scrubPairingSecrets = () => {
+      setPairing((prev) =>
+        prev
+          ? {
+              ...prev,
+              pairCode: null,
+              pairCodeExpiresAtMs: null,
+              pairingUri: null,
+              legacyPairingUri: null,
+              pairingQrDataUrl: null,
+              token: null,
+            }
+          : prev
+      );
+      setFallbackQrUrl(null);
+      if (copiedSensitiveSecretRef.current) {
+        copiedSensitiveSecretRef.current = false;
+        void clearClipboardSafe();
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        scrubPairingSecrets();
+      }
+    };
+    const onScrubEvent = () => {
+      scrubPairingSecrets();
+    };
+    const unsubPower = window.mlDesktop?.onPowerEvent?.((payload) => {
+      if (
+        payload.event === 'lock-screen' ||
+        payload.event === 'suspend' ||
+        payload.event === 'shutdown'
+      ) {
+        scrubPairingSecrets();
+      }
+    });
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('ml-poolops:scrub-secrets', onScrubEvent);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('ml-poolops:scrub-secrets', onScrubEvent);
+      unsubPower?.();
+      if (copiedSensitiveSecretRef.current) {
+        copiedSensitiveSecretRef.current = false;
+        void clearClipboardSafe();
+      }
+    };
+  }, []);
+
   useEffect(() => {
     setNowMs(Date.now());
     if (!pairing?.pairCodeExpiresAtMs) return;
@@ -178,6 +232,9 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
         text: 'Clipboard write verification failed — clipboard cleared for safety.',
       });
       return;
+    }
+    if (sensitive) {
+      copiedSensitiveSecretRef.current = true;
     }
     setCopiedKey(key);
     window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 2000);

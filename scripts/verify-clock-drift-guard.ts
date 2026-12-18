@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,8 @@ import {
   StakingSafeguardsManager,
   WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET,
   WINDOWS_TIME_RESYNC_REMEDIATION,
+  normalizeHostNetworkProfile,
+  parseFirewallAuditJson,
   parseHttpsDateProbeResponse,
   type ClockProbeMeasurement,
 } from '../src/server/stakingSafeguards.ts';
@@ -92,16 +94,20 @@ async function main() {
       'scripts/release-prep.mjs must include scripts/verify-clock-drift-guard.ts'
     );
     const securityMd = fs.readFileSync(path.join(repoRoot, 'SECURITY.md'), 'utf8');
+    const securityCountMatch = /\ball (\d+) isolated verification scripts\b/.exec(securityMd);
     assert.ok(
       securityMd.includes('scripts/verify-clock-drift-guard.ts') &&
-        securityMd.includes('all 13 isolated verification scripts'),
-      'SECURITY.md must list scripts/verify-clock-drift-guard.ts and updated count (13)'
+        securityCountMatch !== null &&
+        Number(securityCountMatch[1]) >= 13,
+      'SECURITY.md must list scripts/verify-clock-drift-guard.ts and verification script count (>= 13)'
     );
     const readmeMd = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+    const readmeCountMatch = /\ball (\d+) verification scripts\b/.exec(readmeMd);
     assert.ok(
-      readmeMd.includes('all 13 verification scripts') &&
+      readmeCountMatch !== null &&
+        Number(readmeCountMatch[1]) >= 13 &&
         readmeMd.includes('verify-clock-drift-guard.ts'),
-      'README.md must reference all 13 verification scripts and verify-clock-drift-guard.ts'
+      'README.md must reference all verification scripts (>= 13) and verify-clock-drift-guard.ts'
     );
     passed += 1;
   }
@@ -1533,11 +1539,16 @@ async function main() {
     passed += 1;
   }
 
-  // 8. LOW-1: Windows PowerShell multi-NIC / VPN / -IncludeHidden / physical Public negative control / zero CLIXML
+  // 8. LOW-1: Windows PowerShell multi-NIC / VPN / -IncludeHidden / transient disconnect & NLA Identifying... / physical Public negative controls / zero CLIXML
   {
     assert.ok(
       WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET.includes('Get-NetAdapter -IncludeHidden'),
       'WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET must pass -IncludeHidden to Get-NetAdapter'
+    );
+    assert.equal(
+      WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET.includes('else { $profiles }'),
+      false,
+      'WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET must never fall back to unfiltered $profiles (VPN/virtual/disconnected adapters)'
     );
     for (const vpnToken of [
       'ExpressVPN',
@@ -1559,16 +1570,80 @@ async function main() {
       );
     }
 
+    // Pure TS boundary checks: numeric & string profile normalization and Unknown/Public firewall parsing
+    assert.equal(normalizeHostNetworkProfile(0), 'Public');
+    assert.equal(normalizeHostNetworkProfile('0'), 'Public');
+    assert.equal(normalizeHostNetworkProfile('Public'), 'Public');
+    assert.equal(normalizeHostNetworkProfile(1), 'Private');
+    assert.equal(normalizeHostNetworkProfile('1'), 'Private');
+    assert.equal(normalizeHostNetworkProfile('Private'), 'Private');
+    assert.equal(normalizeHostNetworkProfile(2), 'DomainAuthenticated');
+    assert.equal(normalizeHostNetworkProfile('2'), 'DomainAuthenticated');
+    assert.equal(normalizeHostNetworkProfile('DomainAuthenticated'), 'DomainAuthenticated');
+    assert.equal(normalizeHostNetworkProfile('domain'), 'DomainAuthenticated');
+    assert.equal(normalizeHostNetworkProfile('Unknown'), 'Unknown');
+    assert.equal(normalizeHostNetworkProfile(''), 'Unknown');
+    assert.equal(normalizeHostNetworkProfile(null), 'Unknown');
+
+    const privateOnlyRule = {
+      Name: 'ml-p2p-in',
+      DisplayName: 'ML-PoolOps - Mintlayer node-daemon (P2P In)',
+      Enabled: 'True',
+      Action: 'Allow',
+      Direction: 'Inbound',
+      Profile: 'Private',
+      LocalPort: '3031',
+      Protocol: 'TCP',
+      Program: 'C:\\Program Files\\Mintlayer\\node-daemon.exe',
+    };
+    const fwUnknown = parseFirewallAuditJson(
+      JSON.stringify({ rules: [privateOnlyRule], activeProfile: 'Unknown' })
+    );
+    assert.equal(fwUnknown.activeNetworkProfile, 'Unknown');
+    assert.equal(fwUnknown.publicProfileWarning, false);
+    assert.equal(fwUnknown.firewallRuleStatus, 'verified');
+
+    const fwPublicNumeric = parseFirewallAuditJson(
+      JSON.stringify({ rules: [privateOnlyRule], activeProfile: '0' })
+    );
+    assert.equal(fwPublicNumeric.activeNetworkProfile, 'Public');
+    assert.equal(fwPublicNumeric.publicProfileWarning, true);
+
     if (process.platform === 'win32') {
-      const psProbe = [
-        'function Run-Case($name, $mockProfiles, $mockAdapters, $mockRoutes) {',
-        '  $script:sawIncludeHidden = $false',
-        '  function Get-NetConnectionProfile { param($ErrorAction) $mockProfiles }',
-        '  function Get-NetAdapter { param([switch]$IncludeHidden, $ErrorAction) if ($IncludeHidden) { $script:sawIncludeHidden = $true }; if ($IncludeHidden) { $mockAdapters } else { @($mockAdapters | Where-Object { -not $_.IsHidden }) } }',
-        '  function Get-NetRoute { param($DestinationPrefix, $ErrorAction) $mockRoutes }',
-        WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET,
-        '  Write-Output ("$name=" + $activeCat + ":" + $activeAlias + ":hidden=" + $script:sawIncludeHidden)',
-        '}',
+      const runPsEncoded = (script: string, label: string): string => {
+        const enc = Buffer.from(script, 'utf16le').toString('base64');
+        const res = spawnSync(
+          resolveWindowsPowerShellPath(),
+          ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc],
+          { encoding: 'utf8', windowsHide: true }
+        );
+        assert.equal(res.error, undefined, `${label}: PowerShell spawn failed: ${res.error?.message}`);
+        assert.equal(res.status, 0, `${label}: PowerShell exited ${res.status}; stderr=${res.stderr}`);
+        const stdout = res.stdout ?? '';
+        const stderr = res.stderr ?? '';
+        assert.equal(stdout.includes('CLIXML'), false, `${label}: PowerShell stdout must contain zero CLIXML`);
+        assert.equal(stderr.includes('CLIXML'), false, `${label}: PowerShell stderr must contain zero CLIXML: ${stderr}`);
+        assert.equal(stderr.trim(), '', `${label}: PowerShell stderr must be empty, got: ${stderr}`);
+        return stdout;
+      };
+
+      const runPsBatch = (caseLines: string[], label: string): string => {
+        const psProbe = [
+          'function Run-Case($name, $mockProfiles, $mockAdapters, $mockRoutes) {',
+          '  $script:sawIncludeHidden = $false',
+          '  function Get-NetConnectionProfile { param($ErrorAction) $mockProfiles }',
+          '  function Get-NetAdapter { param([switch]$IncludeHidden, $ErrorAction) if ($IncludeHidden) { $script:sawIncludeHidden = $true }; if ($IncludeHidden) { $mockAdapters } else { @($mockAdapters | Where-Object { -not $_.IsHidden }) } }',
+          '  function Get-NetRoute { param($DestinationPrefix, $ErrorAction) $mockRoutes }',
+          WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET,
+          '  $aliasNull = ($null -eq $activeAlias)',
+          '  Write-Output ("$name=" + $activeCat + ":" + $activeAlias + ":aliasNull=" + $aliasNull + ":hidden=" + $script:sawIncludeHidden)',
+          '}',
+          ...caseLines,
+        ].join('\n');
+        return runPsEncoded(psProbe, label);
+      };
+
+      const outVpn = runPsBatch([
         // VPN recreate races (missing from Get-NetAdapter) alongside Private physical NIC
         'Run-Case "ExpressVpnRace_WiFiPriv" @([PSCustomObject]@{InterfaceIndex=60;InterfaceAlias="ExpressVPN 255";NetworkCategory="Public"},[PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";NetworkCategory="Private"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wireless-AC 9560";Virtual=$false;HardwareInterface=$true;Status="Up"}) @([PSCustomObject]@{InterfaceIndex=10})',
         'Run-Case "CloudflareWarp_EthPriv" @([PSCustomObject]@{InterfaceIndex=61;InterfaceAlias="CloudflareWARP";NetworkCategory="Public"},[PSCustomObject]@{InterfaceIndex=11;InterfaceAlias="Ethernet";NetworkCategory="Private"}) @([PSCustomObject]@{ifIndex=11;InterfaceDescription="Realtek PCIe GbE";Virtual=$false;HardwareInterface=$true;Status="Up"}) @([PSCustomObject]@{InterfaceIndex=11})',
@@ -1580,22 +1655,133 @@ async function main() {
         'Run-Case "HiddenVirtual_EthPriv" @([PSCustomObject]@{InterfaceIndex=70;InterfaceAlias="Local Area Connection* 12";NetworkCategory="Public"},[PSCustomObject]@{InterfaceIndex=11;InterfaceAlias="Ethernet";NetworkCategory="Private"}) @([PSCustomObject]@{ifIndex=70;InterfaceDescription="Microsoft Generic Adapter";Virtual=$true;HardwareInterface=$false;Status="Up";IsHidden=$true},[PSCustomObject]@{ifIndex=11;InterfaceDescription="Realtek PCIe GbE";Virtual=$false;HardwareInterface=$true;Status="Up";IsHidden=$false}) @([PSCustomObject]@{InterfaceIndex=11})',
         // Negative control: genuine physical Public Wi-Fi MUST fail closed to Public even when Ethernet is Private
         'Run-Case "PhysicalPubWiFi_EthPriv" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";NetworkCategory="Public"},[PSCustomObject]@{InterfaceIndex=11;InterfaceAlias="Ethernet";NetworkCategory="Private"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wireless-AC 9560";Virtual=$false;HardwareInterface=$true;Status="Up"},[PSCustomObject]@{ifIndex=11;InterfaceDescription="Realtek PCIe GbE";Virtual=$false;HardwareInterface=$true;Status="Up"}) @([PSCustomObject]@{InterfaceIndex=11})',
+      ], 'batch-vpn');
+
+      const outTransient = runPsBatch([
+        // Transient Wi-Fi disconnect: ExpressVPN (Public) + Tailscale (Private) remain briefly after Wi-Fi drops -> MUST report Unknown, never fall back to ExpressVPN
+        'Run-Case "VpnOnly_WiFiDisconnected" @([PSCustomObject]@{InterfaceIndex=60;InterfaceAlias="ExpressVPN";Name="ExpressVPN";NetworkCategory="Public";IPv4Connectivity="Internet"},[PSCustomObject]@{InterfaceIndex=61;InterfaceAlias="Tailscale";Name="Tailscale";NetworkCategory="Private";IPv4Connectivity="LocalNetwork"}) @([PSCustomObject]@{ifIndex=60;InterfaceDescription="ExpressVPN Wintun Driver";Virtual=$true;HardwareInterface=$false;Status="Up"},[PSCustomObject]@{ifIndex=61;InterfaceDescription="Tailscale Tunnel";Virtual=$true;HardwareInterface=$false;Status="Up"}) @([PSCustomObject]@{InterfaceIndex=60})',
+        // Transient Wi-Fi disconnect where stale Wi-Fi profile remains while Get-NetAdapter Status is Disconnected
+        'Run-Case "VpnOnly_WiFiStatusDisconnected" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="Deco mesh network";NetworkCategory="Public"},[PSCustomObject]@{InterfaceIndex=60;InterfaceAlias="ExpressVPN";Name="ExpressVPN";NetworkCategory="Public"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wireless-AC 9560";Virtual=$false;HardwareInterface=$true;Status="Disconnected"},[PSCustomObject]@{ifIndex=60;InterfaceDescription="ExpressVPN Lightway";Virtual=$true;HardwareInterface=$false;Status="Up"}) @()',
+        // Hidden virtual adapter only (no active physical NIC) -> MUST report Unknown
+        'Run-Case "HiddenVirtualOnly_NoPhysical" @([PSCustomObject]@{InterfaceIndex=70;InterfaceAlias="Local Area Connection* 12";NetworkCategory="Public"}) @([PSCustomObject]@{ifIndex=70;InterfaceDescription="Microsoft Generic Adapter";Virtual=$true;HardwareInterface=$false;Status="Up";IsHidden=$true}) @()',
+        // WSL virtual adapter only (no active physical NIC) -> MUST report Unknown
+        'Run-Case "WslOnly_NoPhysical" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="vEthernet (WSL)";NetworkCategory="Public"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Hyper-V Virtual Ethernet Adapter";Virtual=$true;HardwareInterface=$false;Status="Up"}) @()',
+        // Transient NLA Identifying... handshake on Wi-Fi reconnect alongside ExpressVPN & Tailscale -> MUST report Unknown
+        'Run-Case "WiFiIdentifying_WithExpressVPN" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="Identifying...";NetworkCategory="Public";IPv4Connectivity="NoTraffic";IPv6Connectivity="NoTraffic"},[PSCustomObject]@{InterfaceIndex=60;InterfaceAlias="ExpressVPN";Name="ExpressVPN";NetworkCategory="Public";IPv4Connectivity="Internet"},[PSCustomObject]@{InterfaceIndex=61;InterfaceAlias="Tailscale";Name="Tailscale";NetworkCategory="Private";IPv4Connectivity="LocalNetwork"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wireless-AC 9560";Virtual=$false;HardwareInterface=$true;Status="Up"},[PSCustomObject]@{ifIndex=60;InterfaceDescription="ExpressVPN Wintun Driver";Virtual=$true;HardwareInterface=$false;Status="Up"},[PSCustomObject]@{ifIndex=61;InterfaceDescription="Tailscale Tunnel";Virtual=$true;HardwareInterface=$false;Status="Up"}) @([PSCustomObject]@{InterfaceIndex=60})',
+        // Transient NLA Identifying... handshake (LocalNetwork before resolution) while Ethernet is Private -> MUST pick Private Ethernet
+        'Run-Case "WiFiIdentifying_LocalNetwork_EthPriv" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="Identifying...";NetworkCategory="Public";IPv4Connectivity="LocalNetwork";IPv6Connectivity="Disconnected"},[PSCustomObject]@{InterfaceIndex=11;InterfaceAlias="Ethernet";Name="Deco mesh network";NetworkCategory="Private";IPv4Connectivity="Internet"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wireless-AC 9560";Virtual=$false;HardwareInterface=$true;Status="Up"},[PSCustomObject]@{ifIndex=11;InterfaceDescription="Realtek PCIe GbE";Virtual=$false;HardwareInterface=$true;Status="Up"}) @([PSCustomObject]@{InterfaceIndex=11})',
+        // Transient NLA Identifying... on Wi-Fi while Ethernet is genuinely Public -> MUST still fail closed to Public Ethernet
+        'Run-Case "WiFiIdentifying_EthPub_FailClosed" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="Identifying...";NetworkCategory="Public";IPv4Connectivity="NoTraffic"},[PSCustomObject]@{InterfaceIndex=11;InterfaceAlias="Ethernet";Name="Hotel LAN";NetworkCategory="Public";IPv4Connectivity="Internet"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wireless-AC 9560";Virtual=$false;HardwareInterface=$true;Status="Up"},[PSCustomObject]@{ifIndex=11;InterfaceDescription="Realtek PCIe GbE";Virtual=$false;HardwareInterface=$true;Status="Up"}) @([PSCustomObject]@{InterfaceIndex=11})',
+      ], 'batch-transient');
+
+      const outControls = runPsBatch([
+        // Adversarial negative controls: rogue Public Wi-Fi AP literally named "Identifying..." with Internet connectivity MUST fail closed to Public
+        'Run-Case "RogueSsidIdentifyingV4Internet_FailClosed" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="Identifying...";NetworkCategory="Public";IPv4Connectivity="Internet";IPv6Connectivity="NoTraffic"},[PSCustomObject]@{InterfaceIndex=11;InterfaceAlias="Ethernet";Name="Home LAN";NetworkCategory="Private";IPv4Connectivity="Internet"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wireless-AC 9560";Virtual=$false;HardwareInterface=$true;Status="Up"},[PSCustomObject]@{ifIndex=11;InterfaceDescription="Realtek PCIe GbE";Virtual=$false;HardwareInterface=$true;Status="Up"}) @([PSCustomObject]@{InterfaceIndex=11})',
+        'Run-Case "RogueSsidIdentifyingV6Internet_FailClosed" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="Identifying...";NetworkCategory="Public";IPv4Connectivity="NoTraffic";IPv6Connectivity="Internet"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wireless-AC 9560";Virtual=$false;HardwareInterface=$true;Status="Up"}) @([PSCustomObject]@{InterfaceIndex=10})',
+        'Run-Case "RogueSsidIdentifyingNumeric4_FailClosed" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="Identifying...";NetworkCategory=0;IPv4Connectivity=4}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wireless-AC 9560";Virtual=$false;HardwareInterface=$true;Status="Up"}) @([PSCustomObject]@{InterfaceIndex=10})',
+        // Adversarial negative controls: case/whitespace variants of "Identifying..." MUST fail closed to Public even without Internet
+        'Run-Case "IdentifyingAllCaps_FailClosed" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="IDENTIFYING...";NetworkCategory="Public";IPv4Connectivity="LocalNetwork"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wireless-AC 9560";Virtual=$false;HardwareInterface=$true;Status="Up"}) @()',
+        'Run-Case "IdentifyingPaddedSpaces_FailClosed" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name=" Identifying... ";NetworkCategory="Public";IPv4Connectivity="NoTraffic"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wireless-AC 9560";Virtual=$false;HardwareInterface=$true;Status="Up"}) @()',
+        // Negative controls: persistent Unidentified network and captive-portal Public Wi-Fi (NoTraffic) MUST fail closed to Public
+        'Run-Case "UnidentifiedNetwork_FailClosed" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="Unidentified network";NetworkCategory="Public";IPv4Connectivity="NoTraffic"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wireless-AC 9560";Virtual=$false;HardwareInterface=$true;Status="Up"}) @()',
+        'Run-Case "CaptivePortalPublicWiFi_FailClosed" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="Airport_Free_WiFi";NetworkCategory="Public";IPv4Connectivity="NoTraffic"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wireless-AC 9560";Virtual=$false;HardwareInterface=$true;Status="Up"}) @()',
+        // Boundary cases: empty profiles, numeric category, default-route preference, and Private profile named Identifying...
+        'Run-Case "NoProfilesAtAll" @() @() @()',
+        'Run-Case "NumericCategoryPublic_FailClosed" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="Cafe";NetworkCategory=0}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wireless-AC 9560";Virtual=$false;HardwareInterface=$true;Status="Up"}) @([PSCustomObject]@{InterfaceIndex=10})',
+        'Run-Case "DefaultRoutePreference_MultiPhysical" @([PSCustomObject]@{InterfaceIndex=11;InterfaceAlias="Ethernet";Name="LAN";NetworkCategory="Private"},[PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="Corp";NetworkCategory="DomainAuthenticated"}) @([PSCustomObject]@{ifIndex=11;InterfaceDescription="Realtek PCIe GbE";Virtual=$false;HardwareInterface=$true;Status="Up"},[PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wireless-AC 9560";Virtual=$false;HardwareInterface=$true;Status="Up"}) @([PSCustomObject]@{InterfaceIndex=10})',
+        'Run-Case "IdentifyingPrivate_Preserved" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="Identifying...";NetworkCategory="Private";IPv4Connectivity="NoTraffic"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wireless-AC 9560";Virtual=$false;HardwareInterface=$true;Status="Up"}) @()',
+      ], 'batch-controls');
+
+      const outHardening = runPsBatch([
+        // CIM property InterfaceIndex fallback (when ETS AliasProperty ifIndex is absent)
+        'Run-Case "CimInterfaceIndexOnly_Disconnected" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="Deco";NetworkCategory="Public"}) @([PSCustomObject]@{InterfaceIndex=10;InterfaceDescription="Intel Wi-Fi";Virtual=$false;HardwareInterface=$true;Status="Disconnected"}) @()',
+        'Run-Case "CimInterfaceIndexOnly_Virtual" @([PSCustomObject]@{InterfaceIndex=70;InterfaceAlias="Local Area Connection* 12";Name="VPN";NetworkCategory="Public"}) @([PSCustomObject]@{InterfaceIndex=70;InterfaceDescription="Generic Driver";Virtual=$true;HardwareInterface=$false;Status="Up"}) @()',
+        // Windows NetAdapter.Types.ps1xml gap: InterfaceOperationalStatus=2 (Down) with Status=$null
+        'Run-Case "OpStatusDown_NullStatus" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="Deco";NetworkCategory="Public"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wi-Fi";Virtual=$false;HardwareInterface=$true;InterfaceOperationalStatus=2;Status=$null}) @()',
+        // Whitespace-padded Status=" Up " must remain active and fail closed
+        'Run-Case "StatusWithWhitespace_FailClosed" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="Cafe";NetworkCategory="Public"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wi-Fi";Virtual=$false;HardwareInterface=$true;Status=" Up "}) @()',
+        // Malformed / empty InterfaceIndex must emit zero stderr/CLIXML and never collide with ifIndex=0
+        'Run-Case "NonNumericIdx_ZeroStderr" @([PSCustomObject]@{InterfaceIndex="bad";InterfaceAlias="Wi-Fi";Name="Cafe";NetworkCategory="Public"}) @([PSCustomObject]@{ifIndex="bad";InterfaceDescription="Intel Wi-Fi";Virtual=$false;HardwareInterface=$true;Status="Up"}) @([PSCustomObject]@{InterfaceIndex="bad"})',
+        'Run-Case "EmptyStrIdxNoCollision_FailClosed" @([PSCustomObject]@{InterfaceIndex="";InterfaceAlias="Wi-Fi";Name="Cafe";NetworkCategory="Public"}) @([PSCustomObject]@{ifIndex=0;InterfaceDescription="Virtual0";Virtual=$true;HardwareInterface=$false;Status="Up"}) @()',
+        // Canonical $activeCat casing, blank alias -> $null, multi-Public default route preference, $null & scalar cmdlet returns
+        'Run-Case "LowercasePublicCanonical" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="Cafe";NetworkCategory="public"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wi-Fi";Virtual=$false;HardwareInterface=$true;Status="Up"}) @()',
+        'Run-Case "EmptyAliasReturnsNull" @([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="   ";Name="Cafe";NetworkCategory="Public"}) @([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wi-Fi";Virtual=$false;HardwareInterface=$true;Status="Up"}) @()',
+        'Run-Case "MultiPublicPrefersDefaultRoute" @([PSCustomObject]@{InterfaceIndex=11;InterfaceAlias="Ethernet";Name="CafeLAN";NetworkCategory="Public"},[PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="CafeWiFi";NetworkCategory="Public"}) @([PSCustomObject]@{ifIndex=11;InterfaceDescription="Realtek GbE";Virtual=$false;HardwareInterface=$true;Status="Up"},[PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wi-Fi";Virtual=$false;HardwareInterface=$true;Status="Up"}) @([PSCustomObject]@{InterfaceIndex=10})',
+        'Run-Case "NullCmdletReturns" $null $null $null',
+        'Run-Case "SingleObjectReturns" ([PSCustomObject]@{InterfaceIndex=10;InterfaceAlias="Wi-Fi";Name="Deco";NetworkCategory="Private"}) ([PSCustomObject]@{ifIndex=10;InterfaceDescription="Intel Wi-Fi";Virtual=$false;HardwareInterface=$true;Status="Up"}) ([PSCustomObject]@{InterfaceIndex=10})',
+      ], 'batch-hardening');
+
+      const out = `${outVpn}\n${outTransient}\n${outControls}\n${outHardening}`;
+      assert.ok(out.includes('ExpressVpnRace_WiFiPriv=Private:Wi-Fi:aliasNull=False:hidden=True'), `Unexpected ExpressVPN result: ${out}`);
+      assert.ok(out.includes('CloudflareWarp_EthPriv=Private:Ethernet:aliasNull=False:hidden=True'), `Unexpected CloudflareWARP result: ${out}`);
+      assert.ok(out.includes('CloudflareWarpSpacedDesc_EthPriv=Private:Ethernet:aliasNull=False:hidden=True'), `Unexpected Cloudflare WARP description result: ${out}`);
+      assert.ok(out.includes('PiaVpn_EthPriv=Private:Ethernet:aliasNull=False:hidden=True'), `Unexpected PIA result: ${out}`);
+      assert.ok(out.includes('Ivpn_EthPriv=Private:Ethernet:aliasNull=False:hidden=True'), `Unexpected IVPN result: ${out}`);
+      assert.ok(out.includes('NordProtonMullvad_EthPriv=Private:Ethernet:aliasNull=False:hidden=True'), `Unexpected VPN bundle result: ${out}`);
+      assert.ok(out.includes('HiddenVirtual_EthPriv=Private:Ethernet:aliasNull=False:hidden=True'), `Hidden virtual adapter must be filtered via -IncludeHidden: ${out}`);
+      assert.ok(out.includes('PhysicalPubWiFi_EthPriv=Public:Wi-Fi:aliasNull=False:hidden=True'), `Physical Public Wi-Fi negative control MUST fail closed to Public: ${out}`);
+      assert.ok(out.includes('VpnOnly_WiFiDisconnected=Unknown::aliasNull=True:hidden=True'), `VPN-only transient disconnect MUST report Unknown with null alias (never ExpressVPN Public): ${out}`);
+      assert.ok(out.includes('VpnOnly_WiFiStatusDisconnected=Unknown::aliasNull=True:hidden=True'), `Disconnected physical NIC + VPN MUST report Unknown with null alias: ${out}`);
+      assert.ok(out.includes('HiddenVirtualOnly_NoPhysical=Unknown::aliasNull=True:hidden=True'), `Hidden virtual-only MUST report Unknown with null alias: ${out}`);
+      assert.ok(out.includes('WslOnly_NoPhysical=Unknown::aliasNull=True:hidden=True'), `WSL-only MUST report Unknown with null alias: ${out}`);
+      assert.ok(out.includes('WiFiIdentifying_WithExpressVPN=Unknown::aliasNull=True:hidden=True'), `Transient NLA Identifying... + ExpressVPN MUST report Unknown: ${out}`);
+      assert.ok(out.includes('WiFiIdentifying_LocalNetwork_EthPriv=Private:Ethernet:aliasNull=False:hidden=True'), `Transient NLA Identifying... with Private Ethernet MUST select Private Ethernet: ${out}`);
+      assert.ok(out.includes('WiFiIdentifying_EthPub_FailClosed=Public:Ethernet:aliasNull=False:hidden=True'), `Transient NLA Identifying... with Public Ethernet MUST fail closed to Public Ethernet: ${out}`);
+      assert.ok(out.includes('RogueSsidIdentifyingV4Internet_FailClosed=Public:Wi-Fi:aliasNull=False:hidden=True'), `Rogue SSID "Identifying..." with IPv4 Internet MUST fail closed to Public: ${out}`);
+      assert.ok(out.includes('RogueSsidIdentifyingV6Internet_FailClosed=Public:Wi-Fi:aliasNull=False:hidden=True'), `Rogue SSID "Identifying..." with IPv6 Internet MUST fail closed to Public: ${out}`);
+      assert.ok(out.includes('RogueSsidIdentifyingNumeric4_FailClosed=Public:Wi-Fi:aliasNull=False:hidden=True'), `Rogue SSID "Identifying..." with numeric category/connectivity MUST fail closed to Public: ${out}`);
+      assert.ok(out.includes('IdentifyingAllCaps_FailClosed=Public:Wi-Fi:aliasNull=False:hidden=True'), `Case variant "IDENTIFYING..." MUST fail closed to Public: ${out}`);
+      assert.ok(out.includes('IdentifyingPaddedSpaces_FailClosed=Public:Wi-Fi:aliasNull=False:hidden=True'), `Whitespace-padded " Identifying... " MUST fail closed to Public: ${out}`);
+      assert.ok(out.includes('UnidentifiedNetwork_FailClosed=Public:Wi-Fi:aliasNull=False:hidden=True'), `Unidentified network MUST fail closed to Public: ${out}`);
+      assert.ok(out.includes('CaptivePortalPublicWiFi_FailClosed=Public:Wi-Fi:aliasNull=False:hidden=True'), `Captive-portal Public Wi-Fi MUST fail closed to Public: ${out}`);
+      assert.ok(out.includes('NoProfilesAtAll=Unknown::aliasNull=True:hidden=True'), `Empty profiles MUST report Unknown with null alias: ${out}`);
+      assert.ok(out.includes('NumericCategoryPublic_FailClosed=Public:Wi-Fi:aliasNull=False:hidden=True'), `Numeric NetworkCategory 0 MUST normalize to Public: ${out}`);
+      assert.ok(out.includes('DefaultRoutePreference_MultiPhysical=DomainAuthenticated:Wi-Fi:aliasNull=False:hidden=True'), `Must prefer default-routed physical adapter when none are Public: ${out}`);
+      assert.ok(out.includes('IdentifyingPrivate_Preserved=Private:Wi-Fi:aliasNull=False:hidden=True'), `Private profile named Identifying... must remain Private: ${out}`);
+      assert.ok(out.includes('CimInterfaceIndexOnly_Disconnected=Unknown::aliasNull=True:hidden=True'), `CIM InterfaceIndex-only Disconnected adapter must be excluded: ${out}`);
+      assert.ok(out.includes('CimInterfaceIndexOnly_Virtual=Unknown::aliasNull=True:hidden=True'), `CIM InterfaceIndex-only Virtual adapter must be excluded: ${out}`);
+      assert.ok(out.includes('OpStatusDown_NullStatus=Unknown::aliasNull=True:hidden=True'), `InterfaceOperationalStatus=2 with null Status must be excluded: ${out}`);
+      assert.ok(out.includes('StatusWithWhitespace_FailClosed=Public:Wi-Fi:aliasNull=False:hidden=True'), `Status=" Up " must remain active and fail closed to Public: ${out}`);
+      assert.ok(out.includes('NonNumericIdx_ZeroStderr=Public:Wi-Fi:aliasNull=False:hidden=True'), `Non-numeric InterfaceIndex must fail closed cleanly with zero stderr: ${out}`);
+      assert.ok(out.includes('EmptyStrIdxNoCollision_FailClosed=Public:Wi-Fi:aliasNull=False:hidden=True'), `Empty InterfaceIndex must not collide with ifIndex=0 virtual adapter: ${out}`);
+      assert.ok(out.includes('LowercasePublicCanonical=Public:Wi-Fi:aliasNull=False:hidden=True'), `Lowercase "public" must canonicalize to "Public": ${out}`);
+      assert.ok(out.includes('EmptyAliasReturnsNull=Public::aliasNull=True:hidden=True'), `Blank InterfaceAlias must yield $null activeAlias: ${out}`);
+      assert.ok(out.includes('MultiPublicPrefersDefaultRoute=Public:Wi-Fi:aliasNull=False:hidden=True'), `Multiple Public physical adapters should prefer default-routed Public adapter: ${out}`);
+      assert.ok(out.includes('NullCmdletReturns=Unknown::aliasNull=True:hidden=True'), `Null cmdlet returns must cleanly report Unknown with null alias: ${out}`);
+      assert.ok(out.includes('SingleObjectReturns=Private:Wi-Fi:aliasNull=False:hidden=True'), `Scalar non-array cmdlet returns must work cleanly: ${out}`);
+
+      // Verify JSON serialization shape used by runHostExposureAudit when no active physical adapter exists
+      const jsonProbe = [
+        'function Get-NetConnectionProfile { param($ErrorAction) @([PSCustomObject]@{InterfaceIndex=60;InterfaceAlias="ExpressVPN";Name="ExpressVPN";NetworkCategory="Public"}) }',
+        'function Get-NetAdapter { param([switch]$IncludeHidden, $ErrorAction) @([PSCustomObject]@{ifIndex=60;InterfaceDescription="ExpressVPN Wintun Driver";Virtual=$true;HardwareInterface=$false;Status="Up"}) }',
+        'function Get-NetRoute { param($DestinationPrefix, $ErrorAction) @([PSCustomObject]@{InterfaceIndex=60}) }',
+        WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET,
+        '[PSCustomObject]@{ sockets = @(); activeProfile = $activeCat; activeAdapter = $activeAlias } | ConvertTo-Json -Depth 4 -Compress',
       ].join('\n');
-      const enc = Buffer.from(psProbe, 'utf16le').toString('base64');
-      const out = execFileSync(
-        resolveWindowsPowerShellPath(),
-        ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc],
-        { encoding: 'utf8', windowsHide: true }
-      );
-      assert.equal(out.includes('CLIXML'), false, 'PowerShell output must contain zero CLIXML progress noise');
-      assert.ok(out.includes('ExpressVpnRace_WiFiPriv=Private:Wi-Fi:hidden=True'), `Unexpected ExpressVPN result: ${out}`);
-      assert.ok(out.includes('CloudflareWarp_EthPriv=Private:Ethernet:hidden=True'), `Unexpected CloudflareWARP result: ${out}`);
-      assert.ok(out.includes('CloudflareWarpSpacedDesc_EthPriv=Private:Ethernet:hidden=True'), `Unexpected Cloudflare WARP description result: ${out}`);
-      assert.ok(out.includes('PiaVpn_EthPriv=Private:Ethernet:hidden=True'), `Unexpected PIA result: ${out}`);
-      assert.ok(out.includes('Ivpn_EthPriv=Private:Ethernet:hidden=True'), `Unexpected IVPN result: ${out}`);
-      assert.ok(out.includes('NordProtonMullvad_EthPriv=Private:Ethernet:hidden=True'), `Unexpected VPN bundle result: ${out}`);
-      assert.ok(out.includes('HiddenVirtual_EthPriv=Private:Ethernet:hidden=True'), `Hidden virtual adapter must be filtered via -IncludeHidden: ${out}`);
-      assert.ok(out.includes('PhysicalPubWiFi_EthPriv=Public:Wi-Fi:hidden=True'), `Physical Public Wi-Fi negative control MUST fail closed to Public: ${out}`);
+      const jsonOut = runPsEncoded(jsonProbe, 'exposure-json-probe').trim();
+      const parsedExposure = JSON.parse(jsonOut) as {
+        sockets: unknown[];
+        activeProfile: string;
+        activeAdapter: string | null;
+      };
+      assert.equal(normalizeHostNetworkProfile(parsedExposure.activeProfile), 'Unknown');
+      assert.equal(parsedExposure.activeAdapter, null);
+
+      // Verify single-line stdout cleanliness (used by companionInterop.ts detectActiveWindowsNetworkProfile)
+      // and ensure EncodedCommand stays comfortably below Windows 32,767-char CreateProcess limit
+      const snippetB64Len = Buffer.from(WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET, 'utf16le').toString('base64').length;
+      assert.ok(snippetB64Len < 16_000, `PS snippet EncodedCommand base64 too long: ${snippetB64Len}`);
+      const companionProbe = [
+        '$ProgressPreference = "SilentlyContinue"',
+        '$ErrorActionPreference = "SilentlyContinue"',
+        'function Get-NetConnectionProfile { param($ErrorAction) @([PSCustomObject]@{InterfaceIndex=60;InterfaceAlias="ExpressVPN";Name="ExpressVPN";NetworkCategory="Public"}) }',
+        'function Get-NetAdapter { param([switch]$IncludeHidden, $ErrorAction) @([PSCustomObject]@{ifIndex=60;InterfaceDescription="ExpressVPN Wintun Driver";Virtual=$true;HardwareInterface=$false;Status="Up"}) }',
+        'function Get-NetRoute { param($DestinationPrefix, $ErrorAction) @([PSCustomObject]@{InterfaceIndex=60}) }',
+        WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET,
+        '$activeCat',
+      ].join('\n');
+      const companionOut = runPsEncoded(companionProbe, 'companion-stdout-probe').trim();
+      assert.equal(companionOut, 'Unknown', `Expected clean single-line "Unknown" stdout, got: ${JSON.stringify(companionOut)}`);
     }
     passed += 1;
   }
