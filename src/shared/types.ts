@@ -93,6 +93,32 @@ export interface SelfDelegationSlot {
   pendingHarvestCountedAsSwept?: boolean | null;
 }
 
+export type UnbondingLockKind =
+  | 'pool_decommission'
+  | 'delegation_unstake'
+  | 'delegation_harvest';
+
+export type UnbondingLockStatus = 'UNBONDING_LOCK' | 'MATURED';
+
+export interface UnbondingMaturityLock {
+  id: string;
+  kind: UnbondingLockKind;
+  status: UnbondingLockStatus;
+  poolId: string;
+  poolLabel: string;
+  delegationId: string | null;
+  amountMl: number;
+  destinationAddress: string;
+  txHash: string;
+  startHeight: number | null;
+  totalBlocks: number;
+  blocksRemaining: number;
+  unlockHeight: number | null;
+  startedAt: string;
+  maturedAt?: string | null;
+  pendingMempool?: boolean;
+}
+
 export interface StakingPool {
   id: string;
   poolAddress: string; // mpool1...
@@ -215,6 +241,9 @@ export interface PoolRegistryEntry {
   totalStakeMl: number;
   coldDecommissionAddress: string;
   delegationId: string | null;
+  unbondingStartHeight?: number | null;
+  unbondingBlocksRemaining?: number;
+  unbondingTotalBlocks?: number;
   maskedSigningKeyRef: string;
   operationSource: 'live_wallet_rpc';
   lastUpdatedAt: string;
@@ -1055,6 +1084,7 @@ export interface OrchestratorState {
     targetMonthlyProfitUsd: number;
   };
   pools: StakingPool[];
+  unbondingLocks?: UnbondingMaturityLock[];
   vault: VaultState;
   poolWalletRegistry: PoolWalletRegistryState;
   storageIsolation: StorageIsolationInfo;

@@ -3586,6 +3586,14 @@ export class PoolOpsCompanionService {
       : 0;
     const lowPeers = peerCount < st.safeguards.peerFirewall.minHealthyPeers;
     const activeHeight = st.sharedNodeDaemon.chainHeight || st.benchmark.liveChainHeight || 0;
+    const rawObservedBlockSec = dt.networkPulse.observedAvgBlockTimeSeconds;
+    const effectiveBlockTimeSec =
+      typeof rawObservedBlockSec === 'number' &&
+      Number.isFinite(rawObservedBlockSec) &&
+      rawObservedBlockSec >= 30 &&
+      rawObservedBlockSec <= 600
+        ? rawObservedBlockSec
+        : dt.networkPulse.targetBlockTimeSeconds || 120;
     const blockSubsidyMl = getBlockRewardMl(activeHeight);
     // Report the actual staking operator address (hot staking key), NEVER mainWalletDepositAddress (harvest payout destination)
     const harvestDestLower = (st.vault.mainWalletDepositAddress || '').trim().toLowerCase();
@@ -3638,6 +3646,7 @@ export class PoolOpsCompanionService {
 
       const healthFlags: string[] = [];
       if (p.state === 'PAUSED_MAINTENANCE') healthFlags.push('STAKING_DISABLED');
+      if (p.state === 'UNBONDING_LOCK') healthFlags.push('UNBONDING');
       if (isDecomm) healthFlags.push('DECOMMISSIONED');
       if (!isDecomm && (costPerBlockMl >= blockSubsidyMl || effectiveApy === 0)) {
         healthFlags.push('ZERO_YIELD');
@@ -3680,6 +3689,30 @@ export class PoolOpsCompanionService {
       const rewards24hMl =
         harvested24hMl > 0 ? Number(harvested24hMl.toFixed(4)) : realized24hFromBlocksMl;
 
+      const unbondingTotalBlocks = Math.max(1, Math.round(Number(p.unbondingTotalBlocks) || 7200));
+      const unbondingBlocksRemaining =
+        p.state === 'UNBONDING_LOCK'
+          ? Math.max(0, Math.round(Number(p.unbondingBlocksRemaining) || 0))
+          : 0;
+      const unbondingStartHeight =
+        typeof p.unbondingStartHeight === 'number' &&
+        Number.isFinite(p.unbondingStartHeight) &&
+        p.unbondingStartHeight > 0
+          ? Math.round(p.unbondingStartHeight)
+          : null;
+      const unbondingUnlockHeight =
+        p.state === 'UNBONDING_LOCK'
+          ? unbondingStartHeight !== null
+            ? unbondingStartHeight + unbondingTotalBlocks
+            : activeHeight > 0
+              ? activeHeight + unbondingBlocksRemaining
+              : null
+          : null;
+      const unbondingEtaSeconds =
+        p.state === 'UNBONDING_LOCK'
+          ? Math.max(0, Math.round(unbondingBlocksRemaining * effectiveBlockTimeSec))
+          : 0;
+
       return {
         pool_id: p.poolAddress || p.id,
         pool_name: p.label,
@@ -3704,14 +3737,78 @@ export class PoolOpsCompanionService {
         blocks_produced_7d: poolBlocks7d,
         rewards_earned_24h_ml: rewards24hMl,
         last_parameter_change_height: 0,
+        unbonding_start_height: unbondingStartHeight,
+        unbonding_blocks_remaining: unbondingBlocksRemaining,
+        unbonding_total_blocks: unbondingTotalBlocks,
+        unbonding_unlock_height: unbondingUnlockHeight,
+        unbonding_eta_seconds: unbondingEtaSeconds,
         health_flags: healthFlags,
       };
     });
 
+    const unbondingDelegations = (st.unbondingLocks || [])
+      .filter((lk) => lk.kind !== 'pool_decommission')
+      .slice()
+      .sort((a, b) => {
+        if (a.status !== b.status) return a.status === 'UNBONDING_LOCK' ? -1 : 1;
+        const aPending = a.pendingMempool === true ? 1 : 0;
+        const bPending = b.pendingMempool === true ? 1 : 0;
+        if (aPending !== bPending) return aPending - bPending;
+        return a.blocksRemaining - b.blocksRemaining;
+      })
+      .slice(0, 50)
+      .map((lk) => {
+        const isPending = lk.status === 'UNBONDING_LOCK' && lk.pendingMempool === true;
+        const total = Math.max(1, Math.round(Number(lk.totalBlocks) || 7200));
+        const rem =
+          lk.status === 'MATURED'
+            ? 0
+            : Math.max(0, Math.round(Number(lk.blocksRemaining) || 0));
+        const startH =
+          !isPending &&
+          typeof lk.startHeight === 'number' &&
+          Number.isFinite(lk.startHeight) &&
+          lk.startHeight > 0
+            ? Math.round(lk.startHeight)
+            : null;
+        const unlockH = isPending
+          ? null
+          : typeof lk.unlockHeight === 'number' &&
+              Number.isFinite(lk.unlockHeight) &&
+              lk.unlockHeight > 0
+            ? Math.round(lk.unlockHeight)
+            : startH !== null
+              ? startH + total
+              : activeHeight > 0 && lk.status === 'UNBONDING_LOCK'
+                ? activeHeight + rem
+                : null;
+        return {
+          id: lk.id,
+          kind: lk.kind,
+          status: lk.status,
+          pool_id: lk.poolId,
+          pool_label: lk.poolLabel,
+          delegation_id: lk.delegationId || '',
+          amount_ml: Number((lk.amountMl || 0).toFixed(6)),
+          destination_address: lk.destinationAddress || '',
+          tx_hash: lk.txHash || '',
+          start_height: startH,
+          total_blocks: total,
+          blocks_remaining: rem,
+          unlock_height: unlockH,
+          eta_seconds: lk.status === 'MATURED' ? 0 : Math.max(0, Math.round(rem * effectiveBlockTimeSec)),
+          started_at: lk.startedAt || '',
+          matured_at: lk.maturedAt || '',
+          pending_mempool: isPending,
+        };
+      });
+
     return {
       schema_version: 1,
       timestamp_ms: nowMs,
+      observed_avg_block_time_sec: effectiveBlockTimeSec,
       pools,
+      unbonding_delegations: unbondingDelegations,
     };
   }
 

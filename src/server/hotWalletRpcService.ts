@@ -198,22 +198,40 @@ export class HotWalletRpcService {
       target === 'wallet'
         ? ['wallet-rpc-cookie', 'wallet.cookie', '.wallet-cookie']
         : ['.cookie', 'node-rpc-cookie'];
+    const userDataDirResolved = path.resolve(this.host.getUserDataDir());
+    const defaultProdUserDataDir =
+      process.platform === 'win32'
+        ? path.resolve(
+            process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
+            'ML-PoolOps',
+            'user-data'
+          )
+        : path.resolve(os.homedir(), '.local', 'share', 'ML-PoolOps', 'user-data');
+    const normalizePathForCompare = (p: string): string =>
+      process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
+    const isIsolatedUserData =
+      process.env.ML_POOLOPS_OFFLINE_TEST_MODE === '1' ||
+      normalizePathForCompare(userDataDirResolved) !==
+        normalizePathForCompare(defaultProdUserDataDir);
+
     const candidateDirs: string[] = [
-      path.resolve(path.dirname(this.host.getUserDataDir()), 'mainnet-ssd'),
+      path.resolve(path.dirname(userDataDirResolved), 'mainnet-ssd'),
     ];
     const cfgDataDir = this.host.getState()?.configSync?.dataDirPath?.trim() || '';
     if (cfgDataDir && !cfgDataDir.includes('%')) {
       candidateDirs.push(path.resolve(cfgDataDir));
     }
-    if (process.platform === 'win32') {
-      if (process.env.APPDATA) {
-        candidateDirs.push(path.resolve(process.env.APPDATA, 'Mintlayer', 'mainnet'));
+    if (!isIsolatedUserData) {
+      if (process.platform === 'win32') {
+        if (process.env.APPDATA) {
+          candidateDirs.push(path.resolve(process.env.APPDATA, 'Mintlayer', 'mainnet'));
+        }
+        const localAppData =
+          process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+        candidateDirs.push(path.resolve(localAppData, 'Mintlayer', 'mainnet'));
       }
-      const localAppData =
-        process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-      candidateDirs.push(path.resolve(localAppData, 'Mintlayer', 'mainnet'));
+      candidateDirs.push(path.resolve(os.homedir(), '.mintlayer', 'mainnet'));
     }
-    candidateDirs.push(path.resolve(os.homedir(), '.mintlayer', 'mainnet'));
     // Mirrored rpcDataDir checked LAST so fresh rotated daemon cookies always take precedence
     candidateDirs.push(this.host.getRpcDataDir());
 

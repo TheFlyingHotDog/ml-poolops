@@ -130,6 +130,16 @@ export interface MainnetAutopilotHost {
     notes: string,
     txHash?: string
   ) => void;
+  recordDelegationUnbondingLock?: (opts: {
+    kind: 'delegation_unstake' | 'delegation_harvest';
+    poolId: string;
+    poolLabel: string;
+    delegationId: string | null;
+    amountMl: number;
+    destinationAddress: string;
+    txHash?: string | null;
+    pendingMempool?: boolean;
+  }) => void;
   appendLog: (
     category: AuditLogEntry['category'],
     summary: string,
@@ -1748,6 +1758,16 @@ export class MainnetAutopilotService {
               );
             }
             this.host.persistMainnetPoolsSafe(epoch);
+            this.host.recordDelegationUnbondingLock?.({
+              kind: 'delegation_harvest',
+              poolId: pool.poolAddress || pool.id,
+              poolLabel: pool.label,
+              delegationId: pool.selfDelegation.delegationId,
+              amountMl: harvestAmt,
+              destinationAddress: destAddress,
+              txHash: realTxId || pendingHarvestLockId,
+              pendingMempool: true,
+            });
             this.host.recordTaxEvent(
               'reward_harvest',
               pool.label,

@@ -19,6 +19,7 @@ import {
   api,
   computeBrowserSha256,
   formatMl,
+  formatUnbondingCountdown,
   formatUsd,
   saveRecoveryTextFile,
 } from '../lib/api';
@@ -774,6 +775,60 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
   useEffect(() => {
     setColdAddr(state.vault.coldDecommissionAddress);
   }, [state.vault.coldDecommissionAddress]);
+
+  const registryUnbondingEntries = state.poolWalletRegistry.pools
+    .filter((entry) => entry.status === 'UNBONDING_LOCK')
+    .map((entry) => {
+      const matchedPool = state.pools.find(
+        (p) =>
+          p.id === entry.poolId ||
+          p.poolAddress.toLowerCase() === entry.poolAddress.toLowerCase()
+      );
+      const remBlocks =
+        matchedPool?.state === 'UNBONDING_LOCK'
+          ? matchedPool.unbondingBlocksRemaining
+          : (entry.unbondingBlocksRemaining ?? matchedPool?.unbondingBlocksRemaining ?? 0);
+      return { poolId: entry.poolId, remBlocks };
+    });
+  const hasRegistryUnbonding = registryUnbondingEntries.some((item) => item.remBlocks > 0);
+  const hasImminentRegistryUnbonding = registryUnbondingEntries.some(
+    (item) => item.remBlocks > 0 && item.remBlocks <= 30
+  );
+  const registryChainHeight =
+    state.benchmark.liveChainHeight ??
+    state.configSync.indexer.liveChainHeight ??
+    state.sharedNodeDaemon.chainHeight;
+  const registryObservedBlockTimeSec =
+    state.dashboardTelemetry.networkPulse.observedAvgBlockTimeSeconds ??
+    state.dashboardTelemetry.networkPulse.targetBlockTimeSeconds ??
+    120;
+  const registryUnbondingAnchorKey = `${registryChainHeight}:${registryUnbondingEntries
+    .map((item) => `${item.poolId}=${item.remBlocks}`)
+    .join(',')}`;
+  const [registryUnbondingAnchorMs, setRegistryUnbondingAnchorMs] = useState<number>(() =>
+    Date.now()
+  );
+  const [registryCountdownNowMs, setRegistryCountdownNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const now = Date.now();
+    setRegistryUnbondingAnchorMs(now);
+    setRegistryCountdownNowMs(now);
+  }, [registryUnbondingAnchorKey]);
+
+  useEffect(() => {
+    if (!hasRegistryUnbonding) return;
+    const intervalMs = hasImminentRegistryUnbonding ? 1_000 : 15_000;
+    const timer = window.setInterval(() => {
+      setRegistryCountdownNowMs(Date.now());
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [hasRegistryUnbonding, hasImminentRegistryUnbonding]);
+
+  const registryElapsedSinceAnchorSec = Math.max(
+    0,
+    (registryCountdownNowMs - registryUnbondingAnchorMs) / 1000
+  );
 
   useEffect(() => {
     let active = true;
@@ -2723,6 +2778,45 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
                         <span className={`inline-block rounded-md border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${badge.tone}`}>
                           {badge.label}
                         </span>
+                        {entry.status === 'UNBONDING_LOCK' && (() => {
+                          const matchedPool = state.pools.find(
+                            (p) =>
+                              p.id === entry.poolId ||
+                              p.poolAddress.toLowerCase() === entry.poolAddress.toLowerCase()
+                          );
+                          const remBlocks =
+                            matchedPool?.state === 'UNBONDING_LOCK'
+                              ? matchedPool.unbondingBlocksRemaining
+                              : (entry.unbondingBlocksRemaining ??
+                                matchedPool?.unbondingBlocksRemaining ??
+                                0);
+                          const totalBlocks =
+                            matchedPool?.state === 'UNBONDING_LOCK'
+                              ? matchedPool.unbondingTotalBlocks
+                              : (entry.unbondingTotalBlocks ??
+                                matchedPool?.unbondingTotalBlocks ??
+                                7200);
+                          const startHeight =
+                            matchedPool?.state === 'UNBONDING_LOCK'
+                              ? (matchedPool.unbondingStartHeight ?? entry.unbondingStartHeight ?? null)
+                              : (entry.unbondingStartHeight ?? matchedPool?.unbondingStartHeight ?? null);
+                          const cd = formatUnbondingCountdown({
+                            blocksRemaining: remBlocks,
+                            totalBlocks,
+                            startHeight,
+                            currentHeight: registryChainHeight,
+                            blockTimeSeconds: registryObservedBlockTimeSec,
+                            elapsedSinceAnchorSec: registryElapsedSinceAnchorSec,
+                            nowMs: registryCountdownNowMs,
+                          });
+                          return (
+                            <div className="mt-1 font-mono text-[10px] text-orange-300 whitespace-nowrap tabular-nums">
+                              {cd.isMatured
+                                ? 'Matured'
+                                : `${cd.etaShort} · ${cd.remainingBlocks.toLocaleString()} ${cd.remainingBlocks === 1 ? 'blk' : 'blks'}`}
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td className="px-3.5 py-2.5 text-right font-mono text-slate-200 whitespace-nowrap">
                         {formatMl(entry.pledgeMl, state.mode)}

@@ -1,6 +1,12 @@
 import { Clock, Download, FileSpreadsheet, FileText, Search } from 'lucide-react';
-import { useState } from 'react';
-import { api, downloadTextFile, formatBlocksToEta, formatMl, formatUsd } from '../lib/api';
+import { useEffect, useState } from 'react';
+import {
+  api,
+  downloadTextFile,
+  formatMl,
+  formatUnbondingCountdown,
+  formatUsd,
+} from '../lib/api';
 import type { AuditLogEntry, OrchestratorState } from '../shared/types';
 
 interface AuditLogsProps {
@@ -66,9 +72,67 @@ export function AuditLogs({ state }: AuditLogsProps) {
     }
   };
 
-  const unbondingPools = state.pools.filter(
-    (p) => p.state === 'UNBONDING_LOCK' || p.state === 'SWEPT_COMPLETE'
-  );
+  const unbondingPools = state.pools
+    .filter((p) => p.state === 'UNBONDING_LOCK' || p.state === 'SWEPT_COMPLETE')
+    .sort((a, b) => {
+      if (a.state !== b.state) return a.state === 'UNBONDING_LOCK' ? -1 : 1;
+      return a.unbondingBlocksRemaining - b.unbondingBlocksRemaining;
+    });
+  const unbondingDelegations = (state.unbondingLocks ?? [])
+    .filter((lk) => lk.kind !== 'pool_decommission')
+    .slice()
+    .sort((a, b) => {
+      if (a.status !== b.status) return a.status === 'UNBONDING_LOCK' ? -1 : 1;
+      const aPending = a.pendingMempool === true ? 1 : 0;
+      const bPending = b.pendingMempool === true ? 1 : 0;
+      if (aPending !== bPending) return aPending - bPending;
+      return a.blocksRemaining - b.blocksRemaining;
+    });
+  const totalTrackedUnbonding = unbondingPools.length + unbondingDelegations.length;
+  const hasLiveUnbonding =
+    unbondingPools.some((p) => p.state === 'UNBONDING_LOCK') ||
+    unbondingDelegations.some((lk) => lk.status === 'UNBONDING_LOCK');
+  const hasImminentUnbonding =
+    unbondingPools.some(
+      (p) =>
+        p.state === 'UNBONDING_LOCK' &&
+        p.unbondingBlocksRemaining > 0 &&
+        p.unbondingBlocksRemaining <= 30
+    ) ||
+    unbondingDelegations.some(
+      (lk) =>
+        lk.status === 'UNBONDING_LOCK' &&
+        !lk.pendingMempool &&
+        lk.blocksRemaining > 0 &&
+        lk.blocksRemaining <= 30
+    );
+  const observedBlockTimeSec =
+    state.dashboardTelemetry.networkPulse.observedAvgBlockTimeSeconds ??
+    state.dashboardTelemetry.networkPulse.targetBlockTimeSeconds ??
+    120;
+  const countdownAnchorKey = `${activeBlockHeight}:${unbondingPools
+    .map((p) => `${p.id}=${p.unbondingBlocksRemaining}`)
+    .join(',')}:${unbondingDelegations
+    .map((l) => `${l.id}=${l.blocksRemaining}:${l.pendingMempool ? 1 : 0}`)
+    .join(',')}`;
+  const [countdownAnchorMs, setCountdownAnchorMs] = useState<number>(() => Date.now());
+  const [countdownNowMs, setCountdownNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const now = Date.now();
+    setCountdownAnchorMs(now);
+    setCountdownNowMs(now);
+  }, [countdownAnchorKey]);
+
+  useEffect(() => {
+    if (!hasLiveUnbonding) return;
+    const timer = window.setInterval(() => {
+      setCountdownNowMs(Date.now());
+    }, hasImminentUnbonding ? 1_000 : 15_000);
+    return () => window.clearInterval(timer);
+  }, [hasLiveUnbonding, hasImminentUnbonding]);
+
+  const elapsedSinceAnchorSec = Math.max(0, (countdownNowMs - countdownAnchorMs) / 1000);
 
   const filteredLogs = state.auditLogs.filter((entry) => {
     if (filter !== 'all' && entry.category !== filter) return false;
@@ -93,6 +157,7 @@ export function AuditLogs({ state }: AuditLogsProps) {
           mode: state.mode,
           blockHeight: activeBlockHeight,
           unbondingPools,
+          unbondingDelegations,
           auditLogs: state.auditLogs,
         },
         null,
@@ -266,74 +331,198 @@ export function AuditLogs({ state }: AuditLogsProps) {
         </div>
       </section>
 
-      {/* 7,200-Block (~10-Day) Unbonding Lock Tracker */}
+      {/* 7,200-Block (~10-Day) Unbonding Lock Tracker (Pools & Delegations) */}
       <section className="rounded-xl border border-slate-800 bg-[#111827] p-5">
         <div className="flex items-center justify-between border-b border-slate-800 pb-3">
           <div className="flex items-center gap-2">
             <Clock className="h-4 w-4 text-rose-400" />
             <div>
               <h2 className="font-display text-base font-semibold text-white">
-                Decommissioning &amp; 7,200-Block (~10-Day) Maturity Queue
+                Unbonding &amp; Unstaking Maturity Queue (Pools &amp; Delegations)
               </h2>
               <p className="text-xs text-slate-400">
-                Protocol maturity timelock before decommissioned pool funds become spendable at your Cold Decommission address.
+                Live 7,200-block (~10-day) protocol maturity countdowns before decommissioned pool funds and withdrawn delegations become spendable.
               </p>
             </div>
           </div>
           <span className="font-mono text-xs text-slate-400">
-            {unbondingPools.length} Tracked
+            {totalTrackedUnbonding} Tracked
           </span>
         </div>
 
-        {unbondingPools.length === 0 ? (
+        {totalTrackedUnbonding === 0 ? (
           <div className="py-6 text-center text-xs text-slate-400">
-            No pools are currently in the 7,200-block unbonding lock.
+            No pools or delegations are currently in the 7,200-block unbonding lock.
           </div>
         ) : (
           <div className="mt-4 space-y-3">
             {unbondingPools.map((pool) => {
-              const totalBlocks = Math.max(0, Number(pool.unbondingTotalBlocks) || 0);
-              const remainingBlocks = Math.max(0, Number(pool.unbondingBlocksRemaining) || 0);
-              const progressPct =
-                pool.state === 'SWEPT_COMPLETE'
-                  ? 100
-                  : totalBlocks > 0
-                    ? Math.min(100, Math.max(0, ((totalBlocks - remainingBlocks) / totalBlocks) * 100))
-                    : 0;
+              const isSwept = pool.state === 'SWEPT_COMPLETE';
+              const cd = formatUnbondingCountdown({
+                blocksRemaining: pool.unbondingBlocksRemaining,
+                totalBlocks: pool.unbondingTotalBlocks,
+                startHeight: pool.unbondingStartHeight,
+                currentHeight: activeBlockHeight,
+                blockTimeSeconds: observedBlockTimeSec,
+                elapsedSinceAnchorSec,
+                nowMs: countdownNowMs,
+                isMaturedOverride: isSwept,
+              });
               return (
                 <div
                   key={pool.id}
                   className="rounded-lg border border-slate-800 bg-[#0b1120] p-4 text-xs"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                          isSwept
+                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                            : 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                        }`}
+                      >
+                        POOL UNBONDING
+                      </span>
                       <span className="font-semibold text-white">{pool.label}</span>
-                      <span className="mx-2 text-slate-600" aria-hidden="true">·</span>
-                      <span className="font-mono text-slate-300">
+                      <span className="text-slate-600" aria-hidden="true">·</span>
+                      <span className="font-mono text-slate-300 tabular-nums">
                         {formatMl(pool.pledgeMl + pool.compoundedPledgeRewardsMl, state.mode, 2)}
                       </span>
-                      <span className="mx-2 text-slate-600" aria-hidden="true">·</span>
+                      <span className="text-slate-600" aria-hidden="true">·</span>
                       <span className="font-mono text-amber-300">
                         Destination: {pool.coldDecommissionAddress}
                       </span>
                     </div>
                     <span
-                      className={`font-mono font-semibold ${
-                        pool.state === 'SWEPT_COMPLETE' ? 'text-emerald-400' : 'text-rose-300'
+                      className={`font-mono font-semibold tabular-nums ${
+                        isSwept ? 'text-emerald-400' : 'text-rose-300'
                       }`}
                     >
-                      {pool.state === 'SWEPT_COMPLETE'
+                      {isSwept
                         ? 'Unlocked & Swept to Cold'
-                        : `${remainingBlocks.toLocaleString()} / ${(totalBlocks > 0 ? totalBlocks : 7200).toLocaleString()} blocks (${formatBlocksToEta(remainingBlocks)})`}
+                        : cd.isMatured
+                          ? 'Matured · Ready to Spend (0 blocks)'
+                          : `${cd.etaShort} left · ${cd.remainingBlocks.toLocaleString()} / ${cd.totalBlocks.toLocaleString()} blocks`}
                     </span>
                   </div>
-                  <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800"
+                    role="progressbar"
+                    aria-label={`${pool.label} unbonding progress`}
+                    aria-valuenow={Math.round(cd.progressPct)}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                  >
                     <div
                       className={`h-full transition-all ${
-                        pool.state === 'SWEPT_COMPLETE' ? 'bg-emerald-500' : 'bg-rose-500'
+                        isSwept ? 'bg-emerald-500' : 'bg-rose-500'
                       }`}
-                      style={{ width: `${progressPct}%` }}
+                      style={{ width: `${cd.progressPct}%` }}
                     />
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-400 tabular-nums">
+                    <span>
+                      Pool: {pool.poolAddress.slice(0, 12)}…{pool.poolAddress.slice(-6)} · {cd.progressPct.toFixed(1)}% matured
+                    </span>
+                    <span>
+                      {isSwept
+                        ? 'Spendable in Cold Vault'
+                        : `${cd.unlockHeight !== null ? `Unlock Block #${cd.unlockHeight.toLocaleString()}` : '7,200-block lock'}${cd.unlockDateLabel ? ` · Est. ${cd.unlockDateLabel}` : ''}`}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+
+            {unbondingDelegations.map((lk) => {
+              const isMatured = lk.status === 'MATURED';
+              const cd = formatUnbondingCountdown({
+                blocksRemaining: lk.blocksRemaining,
+                totalBlocks: lk.totalBlocks,
+                startHeight: lk.startHeight,
+                currentHeight: activeBlockHeight,
+                blockTimeSeconds: observedBlockTimeSec,
+                elapsedSinceAnchorSec: lk.pendingMempool ? 0 : elapsedSinceAnchorSec,
+                nowMs: countdownNowMs,
+                isMaturedOverride: isMatured,
+                pendingMempool: lk.pendingMempool === true,
+              });
+              const kindBadgeLabel =
+                lk.kind === 'delegation_unstake'
+                  ? 'DELEGATION UNSTAKING'
+                  : 'DELEGATION HARVEST LOCK';
+              return (
+                <div
+                  key={lk.id}
+                  className="rounded-lg border border-slate-800 bg-[#0b1120] p-4 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                          isMatured
+                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                            : 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                        }`}
+                      >
+                        {kindBadgeLabel}
+                      </span>
+                      <span className="font-semibold text-white">{lk.poolLabel}</span>
+                      <span className="text-slate-600" aria-hidden="true">·</span>
+                      <span className="font-mono text-slate-300 tabular-nums">
+                        {formatMl(lk.amountMl, state.mode, 2)}
+                      </span>
+                      {lk.destinationAddress && (
+                        <>
+                          <span className="text-slate-600" aria-hidden="true">·</span>
+                          <span className="font-mono text-sky-300">
+                            Dest: {lk.destinationAddress.slice(0, 10)}…{lk.destinationAddress.slice(-6)}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <span
+                      className={`font-mono font-semibold tabular-nums ${
+                        isMatured ? 'text-emerald-400' : 'text-amber-300'
+                      }`}
+                    >
+                      {isMatured || cd.isMatured
+                        ? 'Matured · Spendable'
+                        : lk.pendingMempool
+                          ? `Mempool · ~${cd.etaShort} (${cd.totalBlocks.toLocaleString()} blocks)`
+                          : `${cd.etaShort} left · ${cd.remainingBlocks.toLocaleString()} / ${cd.totalBlocks.toLocaleString()} blocks`}
+                    </span>
+                  </div>
+                  <div
+                    className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800"
+                    role="progressbar"
+                    aria-label={`${lk.poolLabel} delegation unbonding progress`}
+                    aria-valuenow={Math.round(cd.progressPct)}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                  >
+                    <div
+                      className={`h-full transition-all ${
+                        isMatured ? 'bg-emerald-500' : 'bg-amber-400'
+                      }`}
+                      style={{ width: `${cd.progressPct}%` }}
+                    />
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-400 tabular-nums">
+                    <span>
+                      {lk.delegationId
+                        ? `Delegation: ${lk.delegationId.slice(0, 12)}…${lk.delegationId.slice(-6)}`
+                        : `Pool: ${lk.poolId.slice(0, 12)}…`}
+                      {lk.pendingMempool ? ' · Awaiting block confirmation' : ` · ${cd.progressPct.toFixed(1)}% matured`}
+                    </span>
+                    <span>
+                      {isMatured
+                        ? 'Unlocked at destination wallet'
+                        : lk.pendingMempool
+                          ? '7,200-block lock begins once confirmed'
+                          : `${cd.unlockHeight !== null ? `Unlock Block #${cd.unlockHeight.toLocaleString()}` : '7,200-block lock'}${cd.unlockDateLabel ? ` · Est. ${cd.unlockDateLabel}` : ''}`}
+                    </span>
                   </div>
                 </div>
               );

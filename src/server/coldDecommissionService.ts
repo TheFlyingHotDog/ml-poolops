@@ -85,6 +85,16 @@ export interface ColdDecommissionHost {
     notes: string,
     txHash?: string
   ) => void;
+  recordDelegationUnbondingLock?: (opts: {
+    kind: 'delegation_unstake' | 'delegation_harvest';
+    poolId: string;
+    poolLabel: string;
+    delegationId: string | null;
+    amountMl: number;
+    destinationAddress: string;
+    txHash?: string | null;
+    pendingMempool?: boolean;
+  }) => void;
   appendLog: (
     category: AuditLogEntry['category'],
     summary: string,
@@ -673,6 +683,7 @@ export class ColdDecommissionService {
     const sweepTxId = String(
       (sweepRpc.result as Record<string, unknown> | undefined)?.tx_id || ''
     ).trim();
+    const sweptDelegationId = pool.selfDelegation.delegationId;
     const pendingRewardsAtoms = mlToAtomsFloor(pool.selfDelegation.pendingRewardsMl);
     const pendingRewards = atomsToMlNumberFloor(pendingRewardsAtoms, 6);
     const sweptSelf = atomsToMlNumberFloor(
@@ -683,6 +694,18 @@ export class ColdDecommissionService {
       mlToAtomsFloor(pool.selfDelegation.totalHarvestedMl) + pendingRewardsAtoms,
       6
     );
+    if (sweptSelf > 0) {
+      this.host.recordDelegationUnbondingLock?.({
+        kind: 'delegation_unstake',
+        poolId: pool.poolAddress || pool.id,
+        poolLabel: pool.label,
+        delegationId: sweptDelegationId,
+        amountMl: sweptSelf,
+        destinationAddress: mainDest,
+        txHash: sweepTxId,
+        pendingMempool: false,
+      });
+    }
     if (pendingRewards > 0) {
       state.rewardStrategy.totalSweptToMainWalletMl = atomsToMlNumberFloor(
         mlToAtomsFloor(state.rewardStrategy.totalSweptToMainWalletMl) + pendingRewardsAtoms,
@@ -742,6 +765,7 @@ export class ColdDecommissionService {
     const recordCompletedSelfDelegationSweep = (txId?: string, actualFeeMl?: number) => {
       if (selfDelegationAlreadyRecorded || !hasSelfDelegation) return;
       selfDelegationAlreadyRecorded = true;
+      const sweptDelegationId = pool.selfDelegation.delegationId;
       const pendingRewardsAtoms = mlToAtomsFloor(pool.selfDelegation.pendingRewardsMl);
       const pendingRewards = atomsToMlNumberFloor(pendingRewardsAtoms, 6);
       const sweptSelf = atomsToMlNumberFloor(
@@ -752,6 +776,18 @@ export class ColdDecommissionService {
         mlToAtomsFloor(pool.selfDelegation.totalHarvestedMl) + pendingRewardsAtoms,
         6
       );
+      if (sweptSelf > 0) {
+        this.host.recordDelegationUnbondingLock?.({
+          kind: 'delegation_unstake',
+          poolId: pool.poolAddress || pool.id,
+          poolLabel: pool.label,
+          delegationId: sweptDelegationId,
+          amountMl: sweptSelf,
+          destinationAddress: mainDest,
+          txHash: txId || '',
+          pendingMempool: false,
+        });
+      }
       if (pendingRewards > 0) {
         state.rewardStrategy.totalSweptToMainWalletMl = atomsToMlNumberFloor(
           mlToAtomsFloor(state.rewardStrategy.totalSweptToMainWalletMl) + pendingRewardsAtoms,

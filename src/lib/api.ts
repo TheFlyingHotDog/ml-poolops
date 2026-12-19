@@ -581,10 +581,133 @@ export function formatCountdownSeconds(seconds: number | null): string {
 }
 
 export function formatBlocksToEta(blocks: number): string {
-  const totalMinutes = blocks * 2; // 120s average Mintlayer block time
+  if (!Number.isFinite(blocks) || blocks <= 0) return 'Matured';
+  const totalMinutes = Math.max(1, Math.round(blocks * 2)); // 120s average Mintlayer block time
   const days = Math.floor(totalMinutes / 1440);
   const hours = Math.floor((totalMinutes % 1440) / 60);
-  return `~${days}d ${hours}h`;
+  const mins = totalMinutes % 60;
+  if (days > 0) return `~${days}d ${hours}h`;
+  if (hours > 0) return `~${hours}h ${mins}m`;
+  return `~${mins}m`;
+}
+
+export interface UnbondingCountdownView {
+  isMatured: boolean;
+  remainingBlocks: number;
+  totalBlocks: number;
+  remainingSeconds: number;
+  progressPct: number;
+  etaShort: string;
+  unlockHeight: number | null;
+  unlockDateLabel: string | null;
+}
+
+export function formatUnbondingCountdown(params: {
+  blocksRemaining: number;
+  totalBlocks?: number | null;
+  startHeight?: number | null;
+  currentHeight?: number | null;
+  blockTimeSeconds?: number | null;
+  elapsedSinceAnchorSec?: number;
+  nowMs?: number;
+  isMaturedOverride?: boolean;
+  pendingMempool?: boolean;
+}): UnbondingCountdownView {
+  const safeTotal = Math.max(1, Math.round(Number(params.totalBlocks) || 7200));
+  const isPending = params.pendingMempool === true && !params.isMaturedOverride;
+  const remBlocks = params.isMaturedOverride
+    ? 0
+    : isPending
+      ? Math.max(1, Math.round(Number(params.blocksRemaining) || safeTotal))
+      : Math.max(0, Math.round(Number(params.blocksRemaining) || 0));
+  const startH =
+    !isPending &&
+    typeof params.startHeight === 'number' &&
+    Number.isFinite(params.startHeight) &&
+    params.startHeight > 0
+      ? Math.round(params.startHeight)
+      : null;
+  const curH =
+    typeof params.currentHeight === 'number' &&
+    Number.isFinite(params.currentHeight) &&
+    params.currentHeight > 0
+      ? Math.round(params.currentHeight)
+      : null;
+  const unlockHeight = isPending
+    ? null
+    : startH !== null
+      ? startH + safeTotal
+      : curH !== null && remBlocks > 0
+        ? curH + remBlocks
+        : null;
+
+  if (!isPending && (params.isMaturedOverride || remBlocks <= 0)) {
+    return {
+      isMatured: true,
+      remainingBlocks: 0,
+      totalBlocks: safeTotal,
+      remainingSeconds: 0,
+      progressPct: 100,
+      etaShort: 'Matured',
+      unlockHeight,
+      unlockDateLabel: null,
+    };
+  }
+
+  const safeBlockSec =
+    typeof params.blockTimeSeconds === 'number' &&
+    Number.isFinite(params.blockTimeSeconds) &&
+    params.blockTimeSeconds >= 30 &&
+    params.blockTimeSeconds <= 600
+      ? params.blockTimeSeconds
+      : 120;
+  const rawSeconds = Math.max(1, Math.round(remBlocks * safeBlockSec));
+  // Tick down smoothly within a single block interval without falsely hitting 0 before confirmation
+  const clampedElapsed = isPending
+    ? 0
+    : Math.max(
+        0,
+        Math.min(
+          Math.max(0, Math.floor(safeBlockSec) - 1),
+          Math.floor(params.elapsedSinceAnchorSec || 0)
+        )
+      );
+  const remainingSeconds = Math.max(1, rawSeconds - clampedElapsed);
+  const days = Math.floor(remainingSeconds / 86_400);
+  const hours = Math.floor((remainingSeconds % 86_400) / 3_600);
+  const mins = Math.floor((remainingSeconds % 3_600) / 60);
+  const secs = remainingSeconds % 60;
+  const etaShort =
+    days > 0
+      ? `${days}d ${hours}h ${mins}m`
+      : hours > 0
+        ? `${hours}h ${mins}m`
+        : `${mins}m ${secs}s`;
+  const progressPct = isPending
+    ? 0
+    : Number(
+        Math.min(100, Math.max(0, ((safeTotal - remBlocks) / safeTotal) * 100)).toFixed(1)
+      );
+  const baseNowMs = typeof params.nowMs === 'number' && Number.isFinite(params.nowMs) ? params.nowMs : Date.now();
+  const unlockDateLabel = isPending
+    ? null
+    : new Date(baseNowMs + remainingSeconds * 1000).toLocaleString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+      });
+
+  return {
+    isMatured: false,
+    remainingBlocks: remBlocks,
+    totalBlocks: safeTotal,
+    remainingSeconds,
+    progressPct,
+    etaShort,
+    unlockHeight,
+    unlockDateLabel,
+  };
 }
 
 export function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {

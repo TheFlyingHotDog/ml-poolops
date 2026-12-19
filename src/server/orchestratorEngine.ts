@@ -29,6 +29,7 @@ import {
   type ShutdownMode,
   type StakingPool,
   type TaxLedgerEvent,
+  type UnbondingMaturityLock,
   type UpsPowerGuardConfig,
   type UpsPowerStatus,
   type WalletRpcAuthMode,
@@ -223,6 +224,9 @@ export class OrchestratorEngine {
       withMainnetTxLock: (fn) => this.withMainnetTxLock(fn),
       recordTaxEvent: (eventType, poolLabel, mlAmount, feeMl, destinationAddress, notes, txHash) =>
         this.recordTaxEvent(eventType, poolLabel, mlAmount, feeMl, destinationAddress, notes, txHash),
+      recordDelegationUnbondingLock: (opts) => {
+        this.recordDelegationUnbondingLock(opts);
+      },
       appendLog: (category, summary, detail, severity, rpcMethod, poolId) =>
         this.appendLog(category, summary, detail, severity, rpcMethod, poolId),
     });
@@ -275,6 +279,11 @@ export class OrchestratorEngine {
       rollbackEvictedHarvestTaxEvent: (opts) => {
         this.rollbackEvictedHarvestTaxEvent(opts);
       },
+      confirmDelegationUnbondingLock: (opts) => {
+        this.confirmDelegationUnbondingLock(opts);
+      },
+      advanceUnbondingLocksForHeight: (liveTipHeight) =>
+        this.advanceUnbondingLocksForHeight(liveTipHeight),
       hasDeferredColdSweep: (poolId) => this.coldDecommissionService.hasDeferredSweep(poolId),
       executeDeferredSelfDelegationSweepForPool: (pool, reasonPrefix) =>
         this.executeDeferredSelfDelegationSweepForPool(pool, reasonPrefix),
@@ -333,6 +342,9 @@ export class OrchestratorEngine {
       withMainnetTxLock: (fn) => this.withMainnetTxLock(fn),
       recordTaxEvent: (eventType, poolLabel, mlAmount, feeMl, destinationAddress, notes, txHash) =>
         this.recordTaxEvent(eventType, poolLabel, mlAmount, feeMl, destinationAddress, notes, txHash),
+      recordDelegationUnbondingLock: (opts) => {
+        this.recordDelegationUnbondingLock(opts);
+      },
       appendLog: (category, summary, detail, severity, rpcMethod, poolId) =>
         this.appendLog(category, summary, detail, severity, rpcMethod, poolId),
     });
@@ -599,6 +611,7 @@ export class OrchestratorEngine {
         .toFixed(4)
     );
     const initialMainnetPools = this.userDataStore.loadMainnetPools();
+    const initialUnbondingLocks = this.userDataStore.loadUnbondingLocks();
     const initialActivePoolsCount = initialMainnetPools.filter(
       (p) => p.state !== 'SWEPT_COMPLETE'
     ).length;
@@ -702,6 +715,7 @@ export class OrchestratorEngine {
         targetMonthlyProfitUsd: 212.5,
       },
       pools: initialMainnetPools,
+      unbondingLocks: initialUnbondingLocks,
       vault: {
         mainWalletDepositAddress: initialMainWallet,
         coldDecommissionAddress: initialColdDecommission,
@@ -1417,6 +1431,240 @@ export class OrchestratorEngine {
       });
     }
     this.state.taxLedger = this.allMainnetTaxLedger.slice(0, 500);
+    // Also roll back any matching unconfirmed/evicted delegation unbonding countdown entry
+    const currentLocks = Array.isArray(this.state.unbondingLocks) ? this.state.unbondingLocks : [];
+    if (currentLocks.length > 0) {
+      let nextLocks = currentLocks;
+      if (hasValidHash) {
+        nextLocks = currentLocks.filter(
+          (lk) =>
+            !(
+              lk.kind === 'delegation_harvest' &&
+              (lk.txHash || '').trim().toLowerCase() === cleanHash
+            )
+        );
+      } else if (
+        opts.poolLabel &&
+        typeof opts.amountMl === 'number' &&
+        Number.isFinite(opts.amountMl) &&
+        opts.amountMl > 0
+      ) {
+        const targetHarvestMs = opts.lastHarvestAt ? Date.parse(opts.lastHarvestAt) : NaN;
+        let removedLock = false;
+        nextLocks = currentLocks.filter((lk) => {
+          if (removedLock) return true;
+          const cleanLkTx = (lk.txHash || '').trim();
+          const isSyntheticOrBlank = cleanLkTx === '' || cleanLkTx.startsWith('pending-harvest-');
+          if (
+            lk.kind === 'delegation_harvest' &&
+            lk.status === 'UNBONDING_LOCK' &&
+            lk.pendingMempool === true &&
+            isSyntheticOrBlank &&
+            (lk.poolLabel || '').trim() === opts.poolLabel.trim() &&
+            Math.abs(lk.amountMl - opts.amountMl) < 1e-5
+          ) {
+            const startedMs = Date.parse(lk.startedAt || '');
+            if (
+              !Number.isFinite(targetHarvestMs) ||
+              (Number.isFinite(startedMs) && Math.abs(startedMs - targetHarvestMs) <= 120_000)
+            ) {
+              removedLock = true;
+              return false;
+            }
+          }
+          return true;
+        });
+      }
+      if (nextLocks.length !== currentLocks.length) {
+        this.state.unbondingLocks = nextLocks;
+        this.userDataStore.saveUnbondingLocks(nextLocks);
+      }
+    }
+  }
+
+  public recordDelegationUnbondingLock(opts: {
+    kind: 'delegation_unstake' | 'delegation_harvest';
+    poolId: string;
+    poolLabel: string;
+    delegationId: string | null;
+    amountMl: number;
+    destinationAddress: string;
+    txHash?: string | null;
+    pendingMempool?: boolean;
+  }): UnbondingMaturityLock | null {
+    if (!Number.isFinite(opts.amountMl) || opts.amountMl <= 0) return null;
+    const cleanTx = String(opts.txHash || '').trim();
+    const cleanDelegId = opts.delegationId ? String(opts.delegationId).trim() : null;
+    const locks = Array.isArray(this.state.unbondingLocks) ? this.state.unbondingLocks : [];
+
+    // Deduplicate by explicit txHash (real 64-hex or synthetic pending-harvest sentinel)
+    if (cleanTx) {
+      const existing = locks.find(
+        (lk) =>
+          lk.kind === opts.kind &&
+          (lk.txHash || '').trim().toLowerCase() === cleanTx.toLowerCase() &&
+          (cleanDelegId ? (lk.delegationId || '').toLowerCase() === cleanDelegId.toLowerCase() : true)
+      );
+      if (existing) return existing;
+    }
+
+    const isPending = opts.pendingMempool === true;
+    const confirmedTip =
+      !isPending && this.hasConfirmedMainnetTipHeight && this.getActiveBlockHeight() > 0
+        ? this.getActiveBlockHeight()
+        : null;
+    const totalBlocks = UNBONDING_BLOCKS;
+    const unlockHeight = confirmedTip !== null ? confirmedTip + totalBlocks : null;
+    const nowIso = new Date().toISOString();
+
+    const entry: UnbondingMaturityLock = {
+      id: `unbond-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      kind: opts.kind,
+      status: 'UNBONDING_LOCK',
+      poolId: String(opts.poolId || '').trim(),
+      poolLabel: String(opts.poolLabel || 'Staking Pool').trim(),
+      delegationId: cleanDelegId,
+      amountMl: Number(opts.amountMl.toFixed(6)),
+      destinationAddress: String(opts.destinationAddress || '').trim(),
+      txHash: cleanTx,
+      startHeight: confirmedTip,
+      totalBlocks,
+      blocksRemaining: totalBlocks,
+      unlockHeight,
+      startedAt: nowIso,
+      maturedAt: null,
+      pendingMempool: isPending,
+    };
+
+    const nextLocks = [entry, ...locks].slice(0, 200);
+    this.state.unbondingLocks = nextLocks;
+    this.userDataStore.saveUnbondingLocks(nextLocks);
+    return entry;
+  }
+
+  public confirmDelegationUnbondingLock(opts: {
+    txHash?: string | null;
+    poolId?: string | null;
+    delegationId?: string | null;
+    confirmedHeight: number | null;
+  }): void {
+    const locks = Array.isArray(this.state.unbondingLocks) ? this.state.unbondingLocks : [];
+    if (locks.length === 0) return;
+    const cleanTx = String(opts.txHash || '').trim().toLowerCase();
+    const cleanPool = String(opts.poolId || '').trim().toLowerCase();
+    const cleanDeleg = String(opts.delegationId || '').trim().toLowerCase();
+    const height =
+      typeof opts.confirmedHeight === 'number' &&
+      Number.isFinite(opts.confirmedHeight) &&
+      opts.confirmedHeight > 0
+        ? Math.round(opts.confirmedHeight)
+        : null;
+
+    const isRealTxHash = /^[0-9a-f]{64}$/.test(cleanTx);
+    const hasExactTxMatch =
+      cleanTx !== '' &&
+      locks.some(
+        (lk) =>
+          lk.status === 'UNBONDING_LOCK' &&
+          (lk.txHash || '').trim().toLowerCase() === cleanTx
+      );
+
+    let changed = false;
+    for (const lock of locks) {
+      if (lock.status !== 'UNBONDING_LOCK') continue;
+      const lockTx = (lock.txHash || '').trim().toLowerCase();
+      const matchesTx = cleanTx !== '' && lockTx === cleanTx;
+      const lockHasDifferentRealTx =
+        /^[0-9a-f]{64}$/.test(lockTx) && cleanTx !== '' && lockTx !== cleanTx;
+      const lockIsSyntheticOrBlank = lockTx === '' || lockTx.startsWith('pending-harvest-');
+      const allowTargetFallback =
+        !hasExactTxMatch &&
+        !lockHasDifferentRealTx &&
+        (!isRealTxHash || lockIsSyntheticOrBlank);
+      const matchesPendingTarget =
+        allowTargetFallback &&
+        lock.pendingMempool === true &&
+        ((cleanDeleg !== '' && (lock.delegationId || '').trim().toLowerCase() === cleanDeleg) ||
+          (cleanPool !== '' && (lock.poolId || '').trim().toLowerCase() === cleanPool));
+      if (!matchesTx && !matchesPendingTarget) continue;
+
+      if (lock.pendingMempool) {
+        lock.pendingMempool = false;
+        changed = true;
+      }
+      if (isRealTxHash && lockIsSyntheticOrBlank && lockTx !== cleanTx) {
+        lock.txHash = cleanTx;
+        changed = true;
+      }
+      if (
+        height !== null &&
+        (lock.startHeight === null || !Number.isFinite(lock.startHeight) || lock.startHeight <= 0)
+      ) {
+        const total = lock.totalBlocks > 0 ? lock.totalBlocks : UNBONDING_BLOCKS;
+        lock.startHeight = height;
+        lock.unlockHeight = height + total;
+        lock.blocksRemaining = total;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.userDataStore.saveUnbondingLocks(locks);
+    }
+  }
+
+  public advanceUnbondingLocksForHeight(liveTipHeight: number): boolean {
+    if (!Number.isFinite(liveTipHeight) || liveTipHeight <= 0) return false;
+    const tip = Math.round(liveTipHeight);
+    const locks = Array.isArray(this.state.unbondingLocks) ? this.state.unbondingLocks : [];
+    if (locks.length === 0) return false;
+
+    let changed = false;
+    for (const lock of locks) {
+      if (lock.status === 'MATURED') continue;
+      if (lock.pendingMempool === true) continue;
+
+      const total = lock.totalBlocks > 0 ? lock.totalBlocks : UNBONDING_BLOCKS;
+      const preservedStart =
+        typeof lock.startHeight === 'number' &&
+        Number.isFinite(lock.startHeight) &&
+        lock.startHeight > 0
+          ? Math.round(lock.startHeight)
+          : null;
+      const startH = preservedStart ?? tip;
+      const unlockH = startH + total;
+      const elapsed = Math.max(0, tip - startH);
+      const nextRemaining = Math.max(0, total - elapsed);
+
+      if (
+        lock.startHeight !== startH ||
+        lock.unlockHeight !== unlockH ||
+        lock.blocksRemaining !== nextRemaining
+      ) {
+        lock.startHeight = startH;
+        lock.unlockHeight = unlockH;
+        lock.blocksRemaining = nextRemaining;
+        changed = true;
+      }
+
+      if (nextRemaining === 0) {
+        lock.status = 'MATURED';
+        lock.maturedAt = new Date().toISOString();
+        changed = true;
+        this.appendLog(
+          'lifecycle',
+          `${lock.poolLabel} delegation unbonding matured — ${lock.amountMl.toLocaleString()} ML spendable`,
+          `Completed ${total.toLocaleString()}-block maturity lock at block #${tip.toLocaleString()} -> ${lock.destinationAddress || 'configured payout wallet'}.`,
+          'success',
+          undefined,
+          lock.poolId
+        );
+      }
+    }
+
+    if (changed) {
+      this.userDataStore.saveUnbondingLocks(locks);
+    }
+    return changed;
   }
 
   private readInstalledArchiveSha256(): string | null {
@@ -3572,6 +3820,16 @@ export class OrchestratorEngine {
             this.mainnetSyncService.deleteIndexerCacheEntry(pool.poolAddress);
             this.recalcPoolMetrics(pool);
             this.userDataStore.saveMainnetPools(this.state.pools);
+            this.recordDelegationUnbondingLock({
+              kind: 'delegation_harvest',
+              poolId: pool.poolAddress || pool.id,
+              poolLabel: pool.label,
+              delegationId: pool.selfDelegation.delegationId,
+              amountMl: amt,
+              destinationAddress: manualDest,
+              txHash: realTxId || pendingHarvestLockId,
+              pendingMempool: true,
+            });
             this.recordTaxEvent(
               'reward_harvest',
               pool.label,

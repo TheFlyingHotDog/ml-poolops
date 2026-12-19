@@ -228,6 +228,9 @@ async function runAuditSuite(): Promise<void> {
           ML_DESKTOP_SESSION_TOKEN: desktopToken,
           ML_POOLOPS_DATA_ROOT: tempRoot,
           ML_POOLOPS_USER_DATA_DIR: path.join(tempRoot, 'live-server-user-data'),
+          ML_POOLOPS_OFFLINE_TEST_MODE: '1',
+          MINTLAYER_NODE_RPC_URL: 'http://127.0.0.1:59930',
+          MINTLAYER_WALLET_RPC_URL: 'http://127.0.0.1:59934',
         },
       });
 

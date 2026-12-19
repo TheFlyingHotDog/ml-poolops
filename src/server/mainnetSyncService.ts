@@ -99,6 +99,13 @@ export interface MainnetSyncHost {
     amountMl: number;
     lastHarvestAt?: string | null;
   }) => void;
+  confirmDelegationUnbondingLock?: (opts: {
+    txHash?: string | null;
+    poolId?: string | null;
+    delegationId?: string | null;
+    confirmedHeight: number | null;
+  }) => void;
+  advanceUnbondingLocksForHeight?: (liveTipHeight: number) => boolean;
   hasDeferredColdSweep: (poolId: string) => boolean;
   executeDeferredSelfDelegationSweepForPool: (
     pool: StakingPool,
@@ -313,6 +320,9 @@ export class MainnetSyncService {
         totalStakeMl: p.totalStakeMl,
         coldDecommissionAddress: p.coldDecommissionAddress,
         delegationId: p.selfDelegation.delegationId,
+        unbondingStartHeight: p.unbondingStartHeight ?? null,
+        unbondingBlocksRemaining: p.unbondingBlocksRemaining,
+        unbondingTotalBlocks: p.unbondingTotalBlocks,
         maskedSigningKeyRef: hotMask,
         operationSource: opSource,
         lastUpdatedAt: p.lastUpdatedAt,
@@ -1555,11 +1565,20 @@ export class MainnetSyncService {
               rawPendingAtoms < minDropAtoms;
 
             if (balanceConfirmedDropped) {
+              const confirmedPendingTxId = existing.selfDelegation.pendingHarvestTxId;
               existing.selfDelegation.pendingHarvestTxId = null;
               existing.selfDelegation.preHarvestBalanceMl = null;
               existing.selfDelegation.pendingHarvestAmountMl = null;
               existing.selfDelegation.pendingHarvestCountedAsSwept = null;
               existing.selfDelegation.pendingRewardsMl = rawPending;
+              this.host.confirmDelegationUnbondingLock?.({
+                txHash: confirmedPendingTxId,
+                poolId: existing.poolAddress || existing.id,
+                delegationId: existing.selfDelegation.delegationId,
+                confirmedHeight: this.host.hasConfirmedMainnetTipHeight()
+                  ? this.host.getActiveBlockHeight()
+                  : null,
+              });
             } else if (harvestElapsedMs > 1_800_000) {
               const pendingTxId = existing.selfDelegation.pendingHarvestTxId;
               const isSyntheticSentinel = pendingTxId.startsWith('pending-harvest-');
@@ -1604,6 +1623,16 @@ export class MainnetSyncService {
                       lastHarvestAt: existing.selfDelegation.lastHarvestAt,
                     });
                   }
+                }
+                if (txStatus === 'confirmed') {
+                  this.host.confirmDelegationUnbondingLock?.({
+                    txHash: pendingTxId,
+                    poolId: existing.poolAddress || existing.id,
+                    delegationId: existing.selfDelegation.delegationId,
+                    confirmedHeight: this.host.hasConfirmedMainnetTipHeight()
+                      ? this.host.getActiveBlockHeight()
+                      : null,
+                  });
                 }
                 existing.selfDelegation.pendingHarvestTxId = null;
                 existing.selfDelegation.preHarvestBalanceMl = null;
@@ -1987,6 +2016,10 @@ export class MainnetSyncService {
           );
         }
       }
+    }
+
+    if (this.host.hasConfirmedMainnetTipHeight() && liveTipHeight > 0) {
+      this.host.advanceUnbondingLocksForHeight?.(liveTipHeight);
     }
 
     if (isEpochStale()) {

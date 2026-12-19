@@ -649,6 +649,9 @@ async function runWave1CompanionSecuritySuite(): Promise<void> {
             ML_DESKTOP_SESSION_TOKEN: 'too-short-token',
             ML_POOLOPS_DATA_ROOT: tempRoot,
             ML_POOLOPS_USER_DATA_DIR: path.join(tempRoot, 'short-tok-user-data'),
+            ML_POOLOPS_OFFLINE_TEST_MODE: '1',
+            MINTLAYER_NODE_RPC_URL: 'http://127.0.0.1:59930',
+            MINTLAYER_WALLET_RPC_URL: 'http://127.0.0.1:59934',
           },
         });
         const timer = setTimeout(() => {
@@ -678,6 +681,9 @@ async function runWave1CompanionSecuritySuite(): Promise<void> {
           ML_DESKTOP_DIST_DIR: distDir,
           ML_POOLOPS_DATA_ROOT: tempRoot,
           ML_POOLOPS_USER_DATA_DIR: path.join(tempRoot, 'unset-tok-user-data'),
+          ML_POOLOPS_OFFLINE_TEST_MODE: '1',
+          MINTLAYER_NODE_RPC_URL: 'http://127.0.0.1:59930',
+          MINTLAYER_WALLET_RPC_URL: 'http://127.0.0.1:59934',
         },
       });
       let unsetStdout = '';
@@ -736,6 +742,9 @@ async function runWave1CompanionSecuritySuite(): Promise<void> {
           ML_DESKTOP_SESSION_TOKEN: desktopToken,
           ML_POOLOPS_DATA_ROOT: tempRoot,
           ML_POOLOPS_USER_DATA_DIR: path.join(tempRoot, 'auth-server-user-data'),
+          ML_POOLOPS_OFFLINE_TEST_MODE: '1',
+          MINTLAYER_NODE_RPC_URL: 'http://127.0.0.1:59930',
+          MINTLAYER_WALLET_RPC_URL: 'http://127.0.0.1:59934',
         },
       });
       try {

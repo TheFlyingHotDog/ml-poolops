@@ -1131,6 +1131,9 @@ async function runAuditFixesSuite(): Promise<void> {
           ML_DESKTOP_SESSION_TOKEN: token,
           ML_POOLOPS_DATA_ROOT: path.join(tmpRoot, 'srv-root'),
           ML_POOLOPS_USER_DATA_DIR: srvDataDir,
+          ML_POOLOPS_OFFLINE_TEST_MODE: '1',
+          MINTLAYER_NODE_RPC_URL: 'http://127.0.0.1:59930',
+          MINTLAYER_WALLET_RPC_URL: 'http://127.0.0.1:59934',
         },
         stdio: 'pipe',
       });

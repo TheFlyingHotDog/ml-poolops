@@ -664,27 +664,36 @@ export class ConfigUpdateEngine {
   private appReleaseCheckInFlightHasCustomFetch = false;
   private appReleaseCheckAbort: AbortController | null = null;
   private appReleaseCheckSeq = 0;
+  private readonly isIsolatedDataRoot: boolean;
+  private hasVerifiedOfficialIndexerOnce = false;
+  private consecutiveOfficialIndexerFailures = 0;
+  private lastHealthyOfficialIndexerUrl: string | null = null;
 
   constructor(log: LogCallback, onSync: StateSyncCallback, userDataDir?: string) {
     this.log = log;
     this.onSync = onSync;
 
+    const defaultProdUserDataDir =
+      process.platform === 'win32'
+        ? path.resolve(
+            process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
+            'ML-PoolOps',
+            'user-data'
+          )
+        : path.resolve(os.homedir(), '.local', 'share', 'ML-PoolOps', 'user-data');
+
     // Confined local user-data directory (%LOCALAPPDATA%\ML-PoolOps\user-data on Windows 11)
     if (userDataDir && userDataDir.trim().length > 0) {
       this.managedBaseDir = path.resolve(userDataDir);
-    } else if (process.platform === 'win32') {
-      const localAppData =
-        process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-      this.managedBaseDir = path.resolve(localAppData, 'ML-PoolOps', 'user-data');
     } else {
-      this.managedBaseDir = path.resolve(
-        os.homedir(),
-        '.local',
-        'share',
-        'ML-PoolOps',
-        'user-data'
-      );
+      this.managedBaseDir = defaultProdUserDataDir;
     }
+    const normalizePathForCompare = (p: string): string =>
+      process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
+    this.isIsolatedDataRoot =
+      process.env.ML_POOLOPS_OFFLINE_TEST_MODE === '1' ||
+      normalizePathForCompare(this.managedBaseDir) !==
+        normalizePathForCompare(defaultProdUserDataDir);
     this.configStorePath = path.resolve(this.managedBaseDir, 'dynamic-config.json');
 
     const initialNode = parseLoopbackUrl(process.env.MINTLAYER_NODE_RPC_URL, 3030);
@@ -699,8 +708,9 @@ export class ConfigUpdateEngine {
     const nowIso = new Date().toISOString();
     const nextCheckIso = new Date(Date.now() + RELEASE_CHECK_INTERVAL_MS).toISOString();
 
-    const winDisplayDir =
-      process.platform === 'win32'
+    const winDisplayDir = this.isIsolatedDataRoot
+      ? path.resolve(this.managedBaseDir, '..', 'mainnet-ssd')
+      : process.platform === 'win32'
         ? path.join(process.env.LOCALAPPDATA || '%LOCALAPPDATA%', 'ML-PoolOps', 'mainnet-ssd')
         : '%LOCALAPPDATA%\\ML-PoolOps\\mainnet-ssd';
 
@@ -820,7 +830,7 @@ export class ConfigUpdateEngine {
         }),
       },
       appUpdater: (() => {
-        const installedAppVersion = normalizeAppVersionTag(readPoolOpsPackageVersion()) || 'v1.6.4';
+        const installedAppVersion = normalizeAppVersionTag(readPoolOpsPackageVersion()) || 'v1.6.5';
         return {
           installedVersion: installedAppVersion,
           latestVersion: installedAppVersion,
@@ -1068,17 +1078,20 @@ export class ConfigUpdateEngine {
       path.resolve(this.managedBaseDir, '..', 'mainnet-ssd'),
     ];
 
-    if (process.platform === 'win32') {
-      const localAppData =
-        process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-      dirs.push(path.resolve(localAppData, 'ML-PoolOps', 'mainnet-ssd'));
-      if (process.env.APPDATA) {
-        dirs.push(path.resolve(process.env.APPDATA, 'Mintlayer', 'mainnet'));
+    // Never reach outside an isolated/test userDataDir into host production %LOCALAPPDATA% cookies
+    if (!this.isIsolatedDataRoot) {
+      if (process.platform === 'win32') {
+        const localAppData =
+          process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+        dirs.push(path.resolve(localAppData, 'ML-PoolOps', 'mainnet-ssd'));
+        if (process.env.APPDATA) {
+          dirs.push(path.resolve(process.env.APPDATA, 'Mintlayer', 'mainnet'));
+        }
+        dirs.push(path.resolve(localAppData, 'Mintlayer', 'mainnet'));
       }
-      dirs.push(path.resolve(localAppData, 'Mintlayer', 'mainnet'));
-    }
 
-    dirs.push(path.resolve(os.homedir(), '.mintlayer', 'mainnet'));
+      dirs.push(path.resolve(os.homedir(), '.mintlayer', 'mainnet'));
+    }
     dirs.push(path.resolve(this.managedBaseDir, 'mainnet'));
     dirs.push(path.resolve(this.managedBaseDir, 'rpc'));
 
@@ -1656,9 +1669,17 @@ export class ConfigUpdateEngine {
       return;
     }
     const nowIso = new Date().toISOString();
+    const previousUrl = this.state.indexer.activeUrl;
+    const previousApiVersion = this.state.indexer.activeApiVersion;
+    const previousStatus = this.state.indexer.status;
+    const localCandidate = this.state.indexer.registry.find((r) => r.kind === 'local_node_rpc');
+    const previousWasLocalFallback =
+      previousStatus === 'failover_local_rpc' ||
+      previousApiVersion === 'local-rpc-fallback' ||
+      (localCandidate !== undefined && previousUrl === localCandidate.url);
+
     this.state.indexer.status = 'probing';
 
-    const previousUrl = this.state.indexer.activeUrl;
     let foundHealthyOfficial = false;
 
     for (const candidate of this.state.indexer.registry) {
@@ -1679,7 +1700,7 @@ export class ConfigUpdateEngine {
 
       const startMs = Date.now();
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
+      const timer = setTimeout(() => controller.abort(), 8000);
       try {
         const { response: res } = await fetchWithRetry429(
           `${candidate.url}/chain/tip`,
@@ -1706,6 +1727,8 @@ export class ConfigUpdateEngine {
 
           if (schemaOk && !foundHealthyOfficial) {
             foundHealthyOfficial = true;
+            this.hasVerifiedOfficialIndexerOnce = true;
+            this.consecutiveOfficialIndexerFailures = 0;
             candidate.status = 'active';
             this.state.indexer.activeUrl = candidate.url;
             this.state.indexer.activeApiVersion = candidate.apiVersion;
@@ -1734,13 +1757,35 @@ export class ConfigUpdateEngine {
                 : `Live chain tip #${json.block_height?.toLocaleString()} verified (HTTP 200 · schema compatible · ${candidate.latencyMs}ms).`;
 
             if (previousUrl !== candidate.url) {
-              this.log(
-                'watchdog',
-                `Automatically switched Indexer API endpoint to ${candidate.apiVersion}`,
-                `Detected API path update and switched active indexer from ${previousUrl} to ${candidate.url} without manual .env edits.`,
-                'info'
-              );
+              if (previousWasLocalFallback) {
+                if (
+                  this.lastHealthyOfficialIndexerUrl &&
+                  this.lastHealthyOfficialIndexerUrl !== candidate.url
+                ) {
+                  this.log(
+                    'watchdog',
+                    `Automatically switched Indexer API endpoint to ${candidate.apiVersion}`,
+                    `Detected API path update and switched active indexer from ${this.lastHealthyOfficialIndexerUrl} to ${candidate.url} without manual .env edits.`,
+                    'info'
+                  );
+                } else {
+                  this.log(
+                    'watchdog',
+                    `Public Indexer API (${candidate.apiVersion}) recovered`,
+                    `Official indexer ${candidate.url} is reachable again; switched back from local node-daemon RPC failover (${previousUrl}).`,
+                    'info'
+                  );
+                }
+              } else {
+                this.log(
+                  'watchdog',
+                  `Automatically switched Indexer API endpoint to ${candidate.apiVersion}`,
+                  `Detected API path update and switched active indexer from ${previousUrl} to ${candidate.url} without manual .env edits.`,
+                  'info'
+                );
+              }
             }
+            this.lastHealthyOfficialIndexerUrl = candidate.url;
           } else {
             candidate.status = schemaOk ? 'standby' : 'degraded';
           }
@@ -1759,61 +1804,77 @@ export class ConfigUpdateEngine {
       }
     }
 
-    const localCandidate = this.state.indexer.registry.find((r) => r.kind === 'local_node_rpc');
     if (!foundHealthyOfficial && localCandidate) {
-      localCandidate.lastCheckedAt = nowIso;
-      this.state.indexer.activeUrl = localCandidate.url;
-      this.state.indexer.activeApiVersion = 'local-rpc-fallback';
-      this.state.indexer.status = 'failover_local_rpc';
+      this.consecutiveOfficialIndexerFailures += 1;
+      const absorbTransientBlip =
+        !userTriggered &&
+        this.hasVerifiedOfficialIndexerOnce &&
+        !previousWasLocalFallback &&
+        this.consecutiveOfficialIndexerFailures < 2;
 
-      const candidateAuthHeaders = this.readCandidateAuthHeaders('node-rpc-cookie');
-      const authAttempts: Array<string | null> =
-        candidateAuthHeaders.length > 0 ? candidateAuthHeaders : [null];
-      let localProbe = await probeLocalNodeChainstateInfo(
-        this.state.nodeRpc.port,
-        authAttempts[0]
-      );
-      for (let i = 1; i < authAttempts.length && !localProbe.reachable; i += 1) {
-        if (localProbe.httpStatus !== 401 && localProbe.httpStatus !== 403) break;
-        localProbe = await probeLocalNodeChainstateInfo(this.state.nodeRpc.port, authAttempts[i]);
-      }
-      localCandidate.status = localProbe.reachable ? 'active' : 'unreachable';
-      localCandidate.httpStatus = localProbe.httpStatus;
-      localCandidate.latencyMs = localProbe.latencyMs;
-      localCandidate.schemaCompatible = localProbe.reachable;
-      this.state.indexer.httpStatus = localProbe.httpStatus;
-      this.state.indexer.schemaCompatible = localProbe.reachable;
-      // Never overwrite the Mainnet network tip with a local node still in IBD (or unknown IBD),
-      // and never regress below a previously confirmed higher network tip.
-      if (localProbe.height !== null && localProbe.isInitialBlockDownload === false) {
-        const prevTip = this.state.indexer.liveChainHeight ?? 0;
-        if (localProbe.height > prevTip) {
-          this.state.indexer.liveChainHeight = localProbe.height;
-        }
-      }
-      const officialV2Status = this.state.indexer.registry.find(
-        (r) => r.id === 'official-v2'
-      )?.httpStatus;
-      const publicReason =
-        officialV2Status === 503
-          ? 'Public API v2 returned HTTP 503 (CatchupInProgress)'
-          : officialV2Status === 429
-            ? 'Public API v2 rate-limited (HTTP 429)'
-            : 'Public indexer unreachable';
-      const localIbdSuffix = localProbe.isInitialBlockDownload === true ? ', IBD syncing' : '';
-      this.state.indexer.tipFreshnessNote = localProbe.reachable
-        ? `${publicReason} — verified local shared node-daemon RPC (${localCandidate.url}, chainstate_info OK${localProbe.height ? ` · #${localProbe.height.toLocaleString()}${localIbdSuffix}` : ''}).`
-        : `${publicReason} AND local node-daemon RPC (${localCandidate.url}) did not respond to chainstate_info (HTTP ${localProbe.httpStatus ?? 'offline'}). Start node-daemon to restore live chain telemetry.`;
+      if (absorbTransientBlip) {
+        // Hold the active official endpoint through 1 transient background blip (prevents local-RPC flapping & log spam)
+        this.state.indexer.activeUrl = previousUrl;
+        this.state.indexer.activeApiVersion = previousApiVersion;
+        this.state.indexer.status = 'healthy';
+        this.state.indexer.tipFreshnessNote =
+          'Transient public API v2 probe miss (1/2) — retrying next cycle before failing over to local node-daemon RPC.';
+        localCandidate.status = 'standby';
+      } else {
+        localCandidate.lastCheckedAt = nowIso;
+        this.state.indexer.activeUrl = localCandidate.url;
+        this.state.indexer.activeApiVersion = 'local-rpc-fallback';
+        this.state.indexer.status = 'failover_local_rpc';
 
-      if (userTriggered) {
-        this.log(
-          'watchdog',
-          localCandidate.status === 'active'
-            ? 'Indexer API failover activated -> local shared node-daemon RPC'
-            : 'Indexer API unreachable and local node-daemon RPC offline',
-          this.state.indexer.tipFreshnessNote,
-          'warning'
+        const candidateAuthHeaders = this.readCandidateAuthHeaders('node-rpc-cookie');
+        const authAttempts: Array<string | null> =
+          candidateAuthHeaders.length > 0 ? candidateAuthHeaders : [null];
+        let localProbe = await probeLocalNodeChainstateInfo(
+          this.state.nodeRpc.port,
+          authAttempts[0]
         );
+        for (let i = 1; i < authAttempts.length && !localProbe.reachable; i += 1) {
+          if (localProbe.httpStatus !== 401 && localProbe.httpStatus !== 403) break;
+          localProbe = await probeLocalNodeChainstateInfo(this.state.nodeRpc.port, authAttempts[i]);
+        }
+        localCandidate.status = localProbe.reachable ? 'active' : 'unreachable';
+        localCandidate.httpStatus = localProbe.httpStatus;
+        localCandidate.latencyMs = localProbe.latencyMs;
+        localCandidate.schemaCompatible = localProbe.reachable;
+        this.state.indexer.httpStatus = localProbe.httpStatus;
+        this.state.indexer.schemaCompatible = localProbe.reachable;
+        // Never overwrite the Mainnet network tip with a local node still in IBD (or unknown IBD),
+        // and never regress below a previously confirmed higher network tip.
+        if (localProbe.height !== null && localProbe.isInitialBlockDownload === false) {
+          const prevTip = this.state.indexer.liveChainHeight ?? 0;
+          if (localProbe.height > prevTip) {
+            this.state.indexer.liveChainHeight = localProbe.height;
+          }
+        }
+        const officialV2Status = this.state.indexer.registry.find(
+          (r) => r.id === 'official-v2'
+        )?.httpStatus;
+        const publicReason =
+          officialV2Status === 503
+            ? 'Public API v2 returned HTTP 503 (CatchupInProgress)'
+            : officialV2Status === 429
+              ? 'Public API v2 rate-limited (HTTP 429)'
+              : 'Public indexer unreachable';
+        const localIbdSuffix = localProbe.isInitialBlockDownload === true ? ', IBD syncing' : '';
+        this.state.indexer.tipFreshnessNote = localProbe.reachable
+          ? `${publicReason} — verified local shared node-daemon RPC (${localCandidate.url}, chainstate_info OK${localProbe.height ? ` · #${localProbe.height.toLocaleString()}${localIbdSuffix}` : ''}).`
+          : `${publicReason} AND local node-daemon RPC (${localCandidate.url}) did not respond to chainstate_info (HTTP ${localProbe.httpStatus ?? 'offline'}). Start node-daemon to restore live chain telemetry.`;
+
+        if (userTriggered || (this.hasVerifiedOfficialIndexerOnce && !previousWasLocalFallback)) {
+          this.log(
+            'watchdog',
+            localCandidate.status === 'active'
+              ? 'Indexer API failover activated -> local shared node-daemon RPC'
+              : 'Indexer API unreachable and local node-daemon RPC offline',
+            this.state.indexer.tipFreshnessNote,
+            'warning'
+          );
+        }
       }
     } else if (localCandidate) {
       localCandidate.status = 'standby';

@@ -14,6 +14,7 @@ import {
   type ResourceGuardScalingTier,
   type StakingPool,
   type StorageIsolationInfo,
+  type UnbondingMaturityLock,
   type UpsPowerGuardConfig,
   type WalletRpcAuthMode,
   type WatchdogConfig,
@@ -818,6 +819,100 @@ export class LocalUserDataStore {
       pools,
     };
     this.writeJsonAtomically(this.getMainnetPoolsFilePath(), payload, 'mainnet-pools');
+  }
+
+  public getUnbondingLocksFilePath(): string {
+    return this.resolveConfinedPath('unbonding-locks.json');
+  }
+
+  public loadUnbondingLocks(): UnbondingMaturityLock[] {
+    if (!this.isOutsideAppDir) return [];
+    try {
+      const filePath = this.getUnbondingLocksFilePath();
+      if (!fs.existsSync(filePath)) return [];
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const parsed = JSON.parse(raw) as { schemaVersion?: number; locks?: unknown };
+      if (!parsed || parsed.schemaVersion !== 1 || !Array.isArray(parsed.locks)) return [];
+      const validKinds = new Set(['pool_decommission', 'delegation_unstake', 'delegation_harvest']);
+      const validStatuses = new Set(['UNBONDING_LOCK', 'MATURED']);
+      const sanitized: UnbondingMaturityLock[] = [];
+      for (const item of parsed.locks) {
+        if (sanitized.length >= 200) break;
+        if (!item || typeof item !== 'object') continue;
+        const lock = item as Partial<UnbondingMaturityLock>;
+        if (typeof lock.id !== 'string' || !lock.id.trim()) continue;
+        if (!lock.kind || !validKinds.has(lock.kind)) continue;
+        if (!lock.status || !validStatuses.has(lock.status)) continue;
+        if (typeof lock.amountMl !== 'number' || !Number.isFinite(lock.amountMl) || lock.amountMl < 0) {
+          continue;
+        }
+        if (typeof lock.totalBlocks !== 'number' || !Number.isFinite(lock.totalBlocks) || lock.totalBlocks <= 0) {
+          continue;
+        }
+        if (typeof lock.blocksRemaining !== 'number' || !Number.isFinite(lock.blocksRemaining) || lock.blocksRemaining < 0) {
+          continue;
+        }
+        const totalBlocks = Math.max(1, Math.round(lock.totalBlocks));
+        const pendingMempool = lock.status === 'MATURED' ? false : lock.pendingMempool === true;
+        const blocksRemaining =
+          lock.status === 'MATURED' ? 0 : Math.max(0, Math.round(lock.blocksRemaining));
+        const startHeight =
+          !pendingMempool &&
+          typeof lock.startHeight === 'number' &&
+          Number.isFinite(lock.startHeight) &&
+          lock.startHeight > 0
+            ? Math.round(lock.startHeight)
+            : null;
+        const unlockHeight =
+          !pendingMempool &&
+          typeof lock.unlockHeight === 'number' &&
+          Number.isFinite(lock.unlockHeight) &&
+          lock.unlockHeight > 0
+            ? Math.round(lock.unlockHeight)
+            : startHeight !== null
+              ? startHeight + totalBlocks
+              : null;
+        sanitized.push({
+          id: lock.id.trim(),
+          kind: lock.kind,
+          status: lock.status,
+          poolId: typeof lock.poolId === 'string' ? lock.poolId.trim() : '',
+          poolLabel:
+            typeof lock.poolLabel === 'string' && lock.poolLabel.trim()
+              ? lock.poolLabel.trim()
+              : 'Staking Pool',
+          delegationId:
+            typeof lock.delegationId === 'string' && lock.delegationId.trim()
+              ? lock.delegationId.trim()
+              : null,
+          amountMl: Number(lock.amountMl.toFixed(6)),
+          destinationAddress:
+            typeof lock.destinationAddress === 'string' ? lock.destinationAddress.trim() : '',
+          txHash: typeof lock.txHash === 'string' ? lock.txHash.trim() : '',
+          startHeight,
+          totalBlocks,
+          blocksRemaining,
+          unlockHeight,
+          startedAt: typeof lock.startedAt === 'string' ? lock.startedAt : '',
+          maturedAt: typeof lock.maturedAt === 'string' ? lock.maturedAt : null,
+          pendingMempool,
+        });
+      }
+      return sanitized;
+    } catch {
+      return [];
+    }
+  }
+
+  public saveUnbondingLocks(locks: UnbondingMaturityLock[]): void {
+    if (!this.isOutsideAppDir) return;
+    const bounded = Array.isArray(locks) ? locks.slice(0, 200) : [];
+    const payload = {
+      schemaVersion: 1,
+      updatedAt: new Date().toISOString(),
+      locks: bounded,
+    };
+    this.writeJsonAtomically(this.getUnbondingLocksFilePath(), payload, 'unbonding-locks');
   }
 
   public getStorageIsolationInfo(): StorageIsolationInfo {
