@@ -204,7 +204,7 @@ export const BABBAGE_TESTNET_DATADIR_NOTE =
  * (forwarded by Electron main for packaged builds) before reading `package.json` or fallback.
  */
 export function readPoolOpsPackageVersion(): string {
-  const fallback = '1.6.6';
+  const fallback = '1.6.7';
   const envVer = (process.env.ML_POOLOPS_APP_VERSION || '').trim().replace(/^v/i, '');
   if (/^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?$/.test(envVer)) {
     return envVer;
@@ -1138,6 +1138,7 @@ export async function fetchWithRetry429(
       return { response: res, retryCount, http429Count };
     }
     const retryAfterHeader = res.headers.get('retry-after');
+    await res.body?.cancel().catch(() => undefined);
     const expDelayMs = baseDelayMs * 2 ** retryCount;
     let backoffMs = parseRetryAfterMs(retryAfterHeader, expDelayMs, maxDelayMs);
     if (applyJitter && (!retryAfterHeader || !retryAfterHeader.trim())) {

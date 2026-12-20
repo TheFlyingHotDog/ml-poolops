@@ -4,8 +4,11 @@ import http from 'node:http';
 import type net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { PoolOpsCompanionService } from '../src/server/companionInterop.ts';
 import { ConfigUpdateEngine } from '../src/server/configUpdateEngine.ts';
 import { HotWalletRpcService } from '../src/server/hotWalletRpcService.ts';
+import { OrchestratorEngine } from '../src/server/orchestratorEngine.ts';
+import { generateDeterministicMintlayerAddress } from '../src/shared/bech32.ts';
 import type { AuditLogEntry } from '../src/shared/types.ts';
 
 interface TestResult {
@@ -231,12 +234,26 @@ async function main(): Promise<void> {
     return `Verified all live-server spawn blocks across ${files.length} verification scripts isolate RPC URLs and offline test mode.`;
   });
 
-  // 4. Indexer transient blip hysteresis & honest failover/recovery audit copy
-  await runTest('Indexer Transient Blip Hysteresis & Honest Recovery Copy', async () => {
+  // 4. Indexer in-tick retry, 3-miss hysteresis, exact failure diagnostics, severity & in-flight dedupe
+  await runTest('Indexer In-Tick Retry, 3-Miss Hysteresis, Exact Diagnostics & Severity', async () => {
     const tempRoot = makeTempDir('ml-poolops-idx-hyst-');
     const userDataDir = path.join(tempRoot, 'user-data');
     fs.mkdirSync(userDataDir, { recursive: true });
+    let mockNodeOnline = true;
     const mockNode = await startMockNodeRpc(754_500);
+    // Replace request handler with toggleable availability so we can test local-offline severity too
+    const origListeners = mockNode.server.listeners('request').slice();
+    mockNode.server.removeAllListeners('request');
+    mockNode.server.on('request', (req, res) => {
+      if (!mockNodeOnline) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'simulated offline local node' }));
+        return;
+      }
+      for (const fn of origListeners) {
+        (fn as (r: http.IncomingMessage, s: http.ServerResponse) => void)(req, res);
+      }
+    });
 
     const prevNodeUrl = process.env.MINTLAYER_NODE_RPC_URL;
     const prevOffline = process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
@@ -248,7 +265,9 @@ async function main(): Promise<void> {
       severity: AuditLogEntry['severity'];
     }> = [];
 
-    let officialOutcome: 'ok' | 'fail' = 'ok';
+    type OfficialMode = 'ok' | 'fail_once_then_ok' | 'http_504' | 'abort_timeout' | 'econnreset';
+    let officialMode: OfficialMode = 'ok';
+    let officialFetchCalls = 0;
     try {
       process.env.MINTLAYER_NODE_RPC_URL = `http://127.0.0.1:${mockNode.port}`;
       delete process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
@@ -256,7 +275,8 @@ async function main(): Promise<void> {
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
         if (urlStr.includes('api-server.mintlayer.org')) {
-          if (officialOutcome === 'ok') {
+          officialFetchCalls += 1;
+          if (officialMode === 'ok') {
             return new Response(
               JSON.stringify({
                 block_height: 754_500,
@@ -265,7 +285,22 @@ async function main(): Promise<void> {
               { status: 200, headers: { 'Content-Type': 'application/json' } }
             );
           }
-          return new Response('Service Unavailable', { status: 503 });
+          if (officialMode === 'fail_once_then_ok') {
+            officialMode = 'ok';
+            return new Response('Bad Gateway', { status: 502 });
+          }
+          if (officialMode === 'http_504') {
+            return new Response('Gateway Timeout', { status: 504 });
+          }
+          if (officialMode === 'abort_timeout') {
+            const abortErr = new Error('The operation was aborted.');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+          const netErr = Object.assign(new TypeError('fetch failed'), {
+            cause: { code: 'ECONNRESET' },
+          });
+          throw netErr;
         }
         return origFetch(input, init);
       }) as typeof fetch;
@@ -284,50 +319,70 @@ async function main(): Promise<void> {
         assert.equal(cue.getState().indexer.activeUrl, 'https://api-server.mintlayer.org/api/v2');
         assert.equal(logs.length, 0, 'Initial healthy check should not emit switch logs');
 
-        // Step 2: Single transient background blip must NOT flap to local RPC or emit switch spam
-        officialOutcome = 'fail';
+        // Step 2: Single transient 502 inside one tick should recover via in-tick retry immediately
+        const callsBeforeInTick = officialFetchCalls;
+        officialMode = 'fail_once_then_ok';
         await cue.verifyIndexerEndpoints(false);
+        assert.equal(cue.getState().indexer.status, 'healthy');
+        assert.ok(
+          officialFetchCalls >= callsBeforeInTick + 2,
+          'Transient 502 should trigger an in-tick retry before counting a missed cycle'
+        );
+        assert.equal(logs.length, 0, 'In-tick retry recovery must emit zero logs');
+
+        // Step 3: Two consecutive missed cycles (HTTP 504) must be absorbed by 3-miss hysteresis
+        officialMode = 'http_504';
+        await cue.verifyIndexerEndpoints(false);
+        assert.equal(cue.getState().indexer.status, 'healthy');
+        assert.equal(cue.getState().indexer.activeUrl, 'https://api-server.mintlayer.org/api/v2');
+        await cue.verifyIndexerEndpoints(false);
+        assert.equal(
+          cue.getState().indexer.status,
+          'healthy',
+          'Second consecutive background miss must still be absorbed by 3-miss hysteresis'
+        );
         assert.equal(
           cue.getState().indexer.activeUrl,
           'https://api-server.mintlayer.org/api/v2',
-          'Single transient official API miss must not flap activeUrl to 127.0.0.1'
+          'Active URL must remain official v2 through 2 consecutive misses'
         );
-        assert.notEqual(
-          cue.getState().indexer.status,
-          'failover_local_rpc',
-          'Single transient official API miss must not immediately enter failover_local_rpc'
-        );
+        assert.equal(logs.length, 0, 'Absorbed misses must emit zero audit logs');
 
-        // Step 3: Official recovers on next tick -> ZERO switch or API path update logs
-        officialOutcome = 'ok';
+        // Concurrent overlapping calls during a probe must share the single in-flight probe (not double-count)
+        officialMode = 'ok';
         await cue.verifyIndexerEndpoints(false);
-        assert.equal(cue.getState().indexer.status, 'healthy');
+        officialMode = 'http_504';
+        await Promise.all([cue.verifyIndexerEndpoints(false), cue.verifyIndexerEndpoints(false)]);
         assert.equal(
-          logs.length,
-          0,
-          `Single-tick blip recovery must not spam audit logs (got: ${logs.map((l) => l.summary).join(' | ')})`
+          cue.getState().indexer.status,
+          'healthy',
+          'Overlapping concurrent verifyIndexerEndpoints calls must deduplicate in-flight and count as 1 miss'
         );
 
-        // Step 4: Two consecutive background failures -> genuine failover with 1 honest warning log
-        officialOutcome = 'fail';
-        await cue.verifyIndexerEndpoints(false);
-        assert.notEqual(cue.getState().indexer.status, 'failover_local_rpc');
-        await cue.verifyIndexerEndpoints(false);
+        // Step 4: Reach 3rd consecutive missed cycle (HTTP 504) -> failover with EXACT HTTP 504 reason & INFO severity (local node healthy)
+        await cue.verifyIndexerEndpoints(false); // miss 2
+        assert.equal(cue.getState().indexer.status, 'healthy');
+        await cue.verifyIndexerEndpoints(false); // miss 3 -> failover
         assert.equal(cue.getState().indexer.status, 'failover_local_rpc');
         assert.equal(cue.getState().indexer.activeUrl, `http://127.0.0.1:${mockNode.port}`);
-        const failoverLogsAfter2 = logs.filter((l) => l.summary.includes('failover'));
-        assert.equal(failoverLogsAfter2.length, 1, 'Entering sustained local RPC failover should log once');
-
-        // 3rd consecutive failure should not spam duplicate failover logs
-        await cue.verifyIndexerEndpoints(false);
+        const failoverLogs = logs.filter((l) => l.summary.includes('failover'));
+        assert.equal(failoverLogs.length, 1, 'Entering sustained local RPC failover should log once');
         assert.equal(
-          logs.filter((l) => l.summary.includes('failover')).length,
-          1,
-          'Repeated checks while already in local RPC failover must not spam logs'
+          failoverLogs[0].severity,
+          'info',
+          'Healthy local-node failover must log at info severity (not warning) so it does not look like a node failure'
+        );
+        assert.ok(
+          failoverLogs[0].detail.includes('HTTP 504'),
+          `Failover detail must include exact HTTP 504 reason, got: ${failoverLogs[0].detail}`
         );
 
-        // Step 5: Official recovers after real failover -> logs honest recovery, NEVER "Detected API path update"
-        officialOutcome = 'ok';
+        // 4th consecutive failure must not spam duplicate failover logs
+        await cue.verifyIndexerEndpoints(false);
+        assert.equal(logs.filter((l) => l.summary.includes('failover')).length, 1);
+
+        // Step 5: Recover -> honest recovery log, NEVER "Detected API path update"
+        officialMode = 'ok';
         await cue.verifyIndexerEndpoints(false);
         assert.equal(cue.getState().indexer.status, 'healthy');
         assert.equal(cue.getState().indexer.activeUrl, 'https://api-server.mintlayer.org/api/v2');
@@ -336,18 +391,46 @@ async function main(): Promise<void> {
             l.summary.includes('Automatically switched Indexer API endpoint') ||
             l.detail.includes('Detected API path update')
         );
-        assert.deepEqual(
-          badPathUpdateLogs,
-          [],
-          `Recovery from local RPC failover must NEVER log misleading "Detected API path update": ${JSON.stringify(badPathUpdateLogs)}`
+        assert.deepEqual(badPathUpdateLogs, []);
+        assert.equal(logs.filter((l) => l.summary.includes('recovered')).length, 1);
+
+        // Step 6: Timeout (AbortError) reports exact timeout reason (not generic unreachable)
+        officialMode = 'abort_timeout';
+        await cue.verifyIndexerEndpoints(false);
+        await cue.verifyIndexerEndpoints(false);
+        await cue.verifyIndexerEndpoints(false);
+        const timeoutFailover = logs.filter((l) => l.summary.includes('failover')).at(-1);
+        assert.ok(
+          timeoutFailover && /timed out after 8s/i.test(timeoutFailover.detail),
+          `AbortError failover must report timeout reason, got: ${timeoutFailover?.detail}`
         );
-        const recoveryLogs = logs.filter((l) => l.summary.includes('recovered'));
-        assert.equal(recoveryLogs.length, 1, 'Recovery from local RPC failover should emit 1 clear recovery log');
+
+        // Step 7: Recover, then simulate BOTH public ECONNRESET AND local node offline -> MUST log WARNING with ECONNRESET
+        officialMode = 'ok';
+        await cue.verifyIndexerEndpoints(false);
+        mockNodeOnline = false;
+        officialMode = 'econnreset';
+        await cue.verifyIndexerEndpoints(false);
+        await cue.verifyIndexerEndpoints(false);
+        await cue.verifyIndexerEndpoints(false);
+        const bothOfflineLog = logs.find((l) =>
+          l.summary.includes('Indexer API unreachable and local node-daemon RPC offline')
+        );
+        assert.ok(bothOfflineLog, 'Both public indexer and local node offline must emit warning log');
+        assert.equal(
+          bothOfflineLog.severity,
+          'warning',
+          'Both public indexer and local node offline must stay warning severity'
+        );
+        assert.ok(
+          bothOfflineLog.detail.includes('ECONNRESET'),
+          `Network failure must include socket error code ECONNRESET, got: ${bothOfflineLog.detail}`
+        );
       } finally {
         cue.dispose();
       }
 
-      return 'Verified single-blip hysteresis, sustained failover transition without log spam, and honest recovery message without bogus API path update copy.';
+      return 'Verified in-tick retry, 3-miss hysteresis, in-flight dedupe, exact HTTP/timeout/socket diagnostics, info severity on healthy local failover, and warning severity when local node is offline.';
     } finally {
       globalThis.fetch = origFetch;
       if (prevNodeUrl === undefined) delete process.env.MINTLAYER_NODE_RPC_URL;
@@ -355,6 +438,337 @@ async function main(): Promise<void> {
       if (prevOffline === undefined) delete process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
       else process.env.ML_POOLOPS_OFFLINE_TEST_MODE = prevOffline;
       await new Promise<void>((resolve) => mockNode.server.close(() => resolve()));
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  // 5. HotWalletRpcService staking_status transient failure resilience & pool state preservation
+  await runTest('Wallet staking_status Transient Retry, Hysteresis & Pool State Preservation', async () => {
+    const tempRoot = makeTempDir('ml-poolops-staking-resil-');
+    const dataRoot = path.join(tempRoot, 'root');
+    const userDataDir = path.join(dataRoot, 'user-data');
+    fs.mkdirSync(userDataDir, { recursive: true });
+
+    const hotAddr = generateDeterministicMintlayerAddress('mtc', 'hot-resil-test');
+    const coldAddr = generateDeterministicMintlayerAddress('mtc', 'cold-resil-test');
+    const poolId = generateDeterministicMintlayerAddress('mpool', 'pool-resil-test');
+    const delgId = generateDeterministicMintlayerAddress('mdelg', 'delg-resil-test');
+
+    let stakingStatusMode: 'staking' | 'fail_once_then_staking' | 'transient_error' | 'not_staking' | 'locked' = 'staking';
+    let stakingStatusCalls = 0;
+
+    const mockNode = await startMockNodeRpc(754_670);
+    const walletServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => {
+        body += c.toString('utf8');
+      });
+      req.on('end', () => {
+        const rpc = JSON.parse(body || '{}') as { id?: unknown; method?: string };
+        const reply = (result: unknown) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id ?? 1, result }));
+        };
+        const replyErr = (message: string, httpStatus = 200) => {
+          res.writeHead(httpStatus, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id ?? 1, error: { code: -32000, message } }));
+        };
+        switch (rpc.method) {
+          case 'wallet_sync':
+            reply(null);
+            return;
+          case 'wallet_info':
+            reply({ wallet_id: 'resil-wallet', locked: stakingStatusMode === 'locked' });
+            return;
+          case 'address_show':
+            reply([{ address: hotAddr }]);
+            return;
+          case 'account_balance':
+            reply({ coins: { decimal: '1000' } });
+            return;
+          case 'staking_status':
+            stakingStatusCalls += 1;
+            if (stakingStatusMode === 'staking') {
+              reply('Staking');
+            } else if (stakingStatusMode === 'fail_once_then_staking') {
+              stakingStatusMode = 'staking';
+              replyErr('RPC server temporarily busy', 503);
+            } else if (stakingStatusMode === 'transient_error') {
+              replyErr('RPC server temporarily busy', 503);
+            } else if (stakingStatusMode === 'locked') {
+              replyErr('Wallet controller error: Wallet is locked');
+            } else {
+              reply('NotStaking');
+            }
+            return;
+          case 'staking_list_pools':
+            reply([
+              {
+                pool_id: poolId,
+                staker_balance: { decimal: '40000' },
+                balance: { decimal: '40000' },
+                cost_per_block: { decimal: '2' },
+                margin_ratio_per_thousand: '5%',
+                decommission_destination: coldAddr,
+                decommissioned: false,
+              },
+            ]);
+            return;
+          case 'delegation_list_ids':
+            reply([{ pool_id: poolId, delegation_id: delgId, balance: { decimal: '100' } }]);
+            return;
+          case 'staking_list_created_block_ids':
+            reply([]);
+            return;
+          default:
+            reply(null);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => walletServer.listen(0, '127.0.0.1', resolve));
+    const walletPort = (walletServer.address() as net.AddressInfo).port;
+
+    const prevDataRoot = process.env.ML_POOLOPS_DATA_ROOT;
+    const prevUserData = process.env.ML_POOLOPS_USER_DATA_DIR;
+    const prevNodeUrl = process.env.MINTLAYER_NODE_RPC_URL;
+    const prevWalletUrl = process.env.MINTLAYER_WALLET_RPC_URL;
+    const prevOffline = process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
+    try {
+      process.env.ML_POOLOPS_DATA_ROOT = dataRoot;
+      process.env.ML_POOLOPS_USER_DATA_DIR = userDataDir;
+      process.env.MINTLAYER_NODE_RPC_URL = `http://127.0.0.1:${mockNode.port}`;
+      process.env.MINTLAYER_WALLET_RPC_URL = `http://127.0.0.1:${walletPort}`;
+      process.env.ML_POOLOPS_OFFLINE_TEST_MODE = '1';
+
+      const engine = new OrchestratorEngine();
+      try {
+        // 1. Baseline healthy sync -> stakingStatus='staking', pool='STAKING_ACTIVE'
+        await engine.syncLiveMainnetFromWalletRpc(true);
+        assert.equal(engine.getState().liveDaemonWallet.stakingStatus, 'staking');
+        assert.equal(engine.getState().pools.find((p) => p.poolAddress === poolId)?.state, 'STAKING_ACTIVE');
+
+        // 2. Transient single RPC failure on staking_status recovers via in-call retry
+        const callsBeforeRetry = stakingStatusCalls;
+        stakingStatusMode = 'fail_once_then_staking';
+        await engine.probeLiveDaemonWallet();
+        assert.ok(
+          stakingStatusCalls >= callsBeforeRetry + 2,
+          'Transient staking_status failure should retry once inside probeLiveDaemonWallet'
+        );
+        assert.equal(engine.getState().liveDaemonWallet.stakingStatus, 'staking');
+
+        // 3. Full-cycle transient failure (both attempts fail, wallet_info OK & unlocked) -> 1st cycle holds 'staking'
+        stakingStatusMode = 'transient_error';
+        await engine.syncLiveMainnetFromWalletRpc(true);
+        assert.equal(
+          engine.getState().liveDaemonWallet.stakingStatus,
+          'staking',
+          'Single failed staking_status cycle while wallet_info succeeds must preserve confirmed staking status'
+        );
+        assert.equal(
+          engine.getState().pools.find((p) => p.poolAddress === poolId)?.state,
+          'STAKING_ACTIVE',
+          'Pool must remain STAKING_ACTIVE through a single transient staking_status miss'
+        );
+
+        // 4. Sustained 2nd consecutive failed cycle -> transitions to 'unknown', but STILL does NOT flip active pool to PAUSED_MAINTENANCE
+        await engine.syncLiveMainnetFromWalletRpc(true);
+        assert.equal(
+          engine.getState().liveDaemonWallet.stakingStatus,
+          'unknown',
+          'Sustained staking_status failure across 2 consecutive cycles should report unknown'
+        );
+        assert.equal(
+          engine.getState().pools.find((p) => p.poolAddress === poolId)?.state,
+          'STAKING_ACTIVE',
+          'stakingStatus=unknown must NOT falsely flip active pool to PAUSED_MAINTENANCE'
+        );
+
+        // 5. Explicit NotStaking -> immediately transitions to 'paused' AND PAUSED_MAINTENANCE
+        stakingStatusMode = 'not_staking';
+        await engine.syncLiveMainnetFromWalletRpc(true);
+        assert.equal(engine.getState().liveDaemonWallet.stakingStatus, 'paused');
+        assert.equal(
+          engine.getState().pools.find((p) => p.poolAddress === poolId)?.state,
+          'PAUSED_MAINTENANCE',
+          'Confirmed NotStaking must set pool state to PAUSED_MAINTENANCE'
+        );
+      } finally {
+        engine.dispose();
+      }
+
+      return 'Verified staking_status in-call retry, single-cycle hysteresis, unknown-state pool preservation, and immediate pause on confirmed NotStaking.';
+    } finally {
+      if (prevDataRoot === undefined) delete process.env.ML_POOLOPS_DATA_ROOT;
+      else process.env.ML_POOLOPS_DATA_ROOT = prevDataRoot;
+      if (prevUserData === undefined) delete process.env.ML_POOLOPS_USER_DATA_DIR;
+      else process.env.ML_POOLOPS_USER_DATA_DIR = prevUserData;
+      if (prevNodeUrl === undefined) delete process.env.MINTLAYER_NODE_RPC_URL;
+      else process.env.MINTLAYER_NODE_RPC_URL = prevNodeUrl;
+      if (prevWalletUrl === undefined) delete process.env.MINTLAYER_WALLET_RPC_URL;
+      else process.env.MINTLAYER_WALLET_RPC_URL = prevWalletUrl;
+      if (prevOffline === undefined) delete process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
+      else process.env.ML_POOLOPS_OFFLINE_TEST_MODE = prevOffline;
+      await new Promise<void>((resolve) => walletServer.close(() => resolve()));
+      await new Promise<void>((resolve) => mockNode.server.close(() => resolve()));
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  // 6. Companion false-alarm prevention (transient unknown staking + healthy external indexer failover)
+  await runTest('Companion False-Alarm Prevention for Unknown Staking & Healthy Indexer Failover', () => {
+    const tempRoot = makeTempDir('ml-poolops-comp-alerts-');
+    const userDataDir = path.join(tempRoot, 'user-data');
+    fs.mkdirSync(userDataDir, { recursive: true });
+
+    const mockState: any = {
+      mode: 'mainnet',
+      pools: [
+        {
+          id: 'pool-1',
+          label: 'Pool #1',
+          poolAddress: generateDeterministicMintlayerAddress('mpool', 'comp-pool-1'),
+          state: 'STAKING_ACTIVE',
+          marginRatioPct: 5,
+          costPerBlockMl: 2,
+          pledgeMl: 40_000,
+          externalDelegatedMl: 0,
+          selfDelegation: { stakedMl: 100, delegationId: '' },
+          blocksSigned: 1,
+          coldDecommissionAddress: '',
+        },
+      ],
+      auditLogs: [] as AuditLogEntry[],
+      storageIsolation: { resolvedUserDataDir: userDataDir },
+      vault: { mainWalletDepositAddress: '', coldDecommissionAddress: '' },
+      liveDaemonWallet: {
+        daemonReachable: true,
+        stakingStatus: 'staking',
+        walletLocked: false,
+        lastSyncedAt: new Date().toISOString(),
+      },
+      sharedNodeDaemon: { syncProgressPct: 100, chainHeight: 754_674, version: '1.5.1' },
+      benchmark: { liveChainHeight: 754_674 },
+      watchdogStatus: { peerCount: 18 },
+      safeguards: { clockDrift: { alertActive: false } },
+      resourceGuard: { lowDiskBrake: { emergencyBrakeActive: false } },
+      upsPower: { powerSource: 'ac', batteryPercent: null },
+      hostExposureAudit: { exposedRpcSockets: [] },
+      dashboardTelemetry: {
+        networkPulse: { currentHeight: 754_674 },
+      },
+    };
+    const mockEngine = {
+      getState: () => mockState,
+      getActiveBlockHeightSnapshot: () => 754_674,
+    } as unknown as OrchestratorEngine;
+
+    const companion = new PoolOpsCompanionService(mockEngine, 39995);
+    const origDateNow = Date.now;
+    let fakeNowMs = origDateNow();
+    try {
+      Date.now = () => fakeNowMs;
+      const runDiff = () => (companion as any).diffOrchestratorState();
+      const events = (): Array<{ event_type: string; severity: string; title: string; message: string }> =>
+        (companion as any).eventRing;
+
+      // 1. Transient stakingStatus='unknown' while daemonReachable & unlocked must emit ZERO staking_stopped alerts
+      mockState.liveDaemonWallet.stakingStatus = 'unknown';
+      runDiff();
+      fakeNowMs += 30_000;
+      runDiff();
+      assert.equal(
+        events().filter((e) => e.event_type === 'staking_stopped').length,
+        0,
+        'Transient stakingStatus=unknown (<65s) must NOT fire [CRITICAL] Staking Paused alert'
+      );
+
+      // Recovery back to staking clears pending timer with zero alerts
+      mockState.liveDaemonWallet.stakingStatus = 'staking';
+      fakeNowMs += 3_000;
+      runDiff();
+      assert.equal(events().filter((e) => e.event_type === 'staking_stopped').length, 0);
+
+      // 2. Sustained stakingStatus='unknown' for >= 65s (2+ sync cycles) emits once without spamming
+      mockState.liveDaemonWallet.stakingStatus = 'unknown';
+      runDiff();
+      fakeNowMs += 66_000;
+      runDiff();
+      const afterSustainedUnknown = events().filter((e) => e.event_type === 'staking_stopped');
+      assert.equal(
+        afterSustainedUnknown.length,
+        1,
+        'Sustained stakingStatus=unknown (>=65s) should emit 1 staking_stopped alert'
+      );
+      fakeNowMs += 10_000;
+      runDiff();
+      assert.equal(
+        events().filter((e) => e.event_type === 'staking_stopped').length,
+        1,
+        'Sustained unknown must not spam duplicate staking_stopped alerts'
+      );
+
+      // 3. Confirmed 'paused' fires CRITICAL immediately after recovering to staking
+      mockState.liveDaemonWallet.stakingStatus = 'staking';
+      runDiff();
+      mockState.liveDaemonWallet.stakingStatus = 'paused';
+      runDiff();
+      const pausedAlerts = events().filter((e) => e.event_type === 'staking_stopped');
+      assert.equal(pausedAlerts.length, 2, 'Confirmed stakingStatus=paused must fire immediately');
+      assert.ok(pausedAlerts[1].message.includes('(paused)'));
+
+      // 4. Confirmed walletLocked fires CRITICAL immediately
+      mockState.liveDaemonWallet.stakingStatus = 'staking';
+      mockState.liveDaemonWallet.walletLocked = false;
+      runDiff();
+      mockState.liveDaemonWallet.walletLocked = true;
+      runDiff();
+      const lockedAlerts = events().filter((e) => e.event_type === 'staking_stopped');
+      assert.equal(lockedAlerts.length, 3, 'Confirmed walletLocked must fire immediately');
+      assert.ok(lockedAlerts[2].message.includes('(wallet locked)'));
+
+      // 5. Healthy external-indexer failover (even if logged as watchdog warning) must emit ZERO node_lag alerts
+      mockState.auditLogs.unshift({
+        id: 'log-healthy-failover-warn',
+        timestamp: new Date(fakeNowMs).toISOString(),
+        blockHeight: 754_674,
+        category: 'watchdog',
+        severity: 'warning',
+        summary: 'Indexer API failover activated -> local shared node-daemon RPC',
+        detail:
+          'Public API v2 timed out after 8s — verified local shared node-daemon RPC (http://127.0.0.1:3030, chainstate_info OK · #754,674).',
+      });
+      runDiff();
+      assert.equal(
+        events().filter((e) => e.event_type === 'node_lag').length,
+        0,
+        'Healthy external-indexer failover to synced local node-daemon must NOT emit [HIGH] node_lag Companion alert'
+      );
+
+      // 6. Genuine local node offline watchdog warning MUST still emit HIGH node_lag alert
+      mockState.auditLogs.unshift({
+        id: 'log-local-offline-warn',
+        timestamp: new Date(fakeNowMs).toISOString(),
+        blockHeight: 754_674,
+        category: 'watchdog',
+        severity: 'warning',
+        summary: 'Indexer API unreachable and local node-daemon RPC offline',
+        detail:
+          'Public API v2 timed out after 8s AND local node-daemon RPC (http://127.0.0.1:3030) did not respond to chainstate_info.',
+      });
+      runDiff();
+      const nodeLagAlerts = events().filter((e) => e.event_type === 'node_lag');
+      assert.equal(
+        nodeLagAlerts.length,
+        1,
+        'Genuine local node-daemon RPC offline warning MUST still emit node_lag Companion alert'
+      );
+      assert.equal(nodeLagAlerts[0].severity, 'HIGH');
+
+      return 'Verified Companion suppresses false CRITICAL staking_stopped on transient unknown and false HIGH node_lag on healthy external indexer failover while preserving real alerts.';
+    } finally {
+      Date.now = origDateNow;
+      companion.dispose();
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   });

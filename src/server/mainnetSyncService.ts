@@ -1301,7 +1301,10 @@ export class MainnetSyncService {
       };
     }
 
-    const stakingEnabled = state.liveDaemonWallet.stakingStatus === 'staking';
+    const stakingStatus = state.liveDaemonWallet.stakingStatus;
+    const stakingEnabled = stakingStatus === 'staking';
+    const stakingConfirmedPaused =
+      stakingStatus === 'paused' || Boolean(state.liveDaemonWallet.walletLocked);
 
     const rawPools = Array.isArray(poolsRpc.result) ? poolsRpc.result : [];
     const rawDelgs = Array.isArray(delgsRpc.result) ? delgsRpc.result : [];
@@ -2006,7 +2009,12 @@ export class MainnetSyncService {
           existing.state !== 'UNBONDING_LOCK' &&
           existing.state !== 'OVERSATURATED_HOLD'
         ) {
-          existing.state = stakingEnabled ? 'STAKING_ACTIVE' : 'PAUSED_MAINTENANCE';
+          if (stakingEnabled) {
+            existing.state = 'STAKING_ACTIVE';
+          } else if (stakingConfirmedPaused) {
+            existing.state = 'PAUSED_MAINTENANCE';
+          }
+          // When stakingStatus === 'unknown' (transient RPC error while unlocked), preserve existing pool state
         }
         this.host.recalcPoolMetrics(existing);
       } else {
@@ -2271,7 +2279,7 @@ export class MainnetSyncService {
     this.host.persistMainnetPoolsSafe(epoch);
 
     this.host.recomputeDerivedState();
-    const message = `Synced ${syncedPools} on-chain pool(s), ${rawDelgs.length} delegation(s), and ${state.liveDaemonWallet.confirmedSpendableMl.toLocaleString()} ML spendable from wallet-rpc-daemon (staking: ${stakingEnabled ? 'ACTIVE' : 'PAUSED'}).`;
+    const message = `Synced ${syncedPools} on-chain pool(s), ${rawDelgs.length} delegation(s), and ${state.liveDaemonWallet.confirmedSpendableMl.toLocaleString()} ML spendable from wallet-rpc-daemon (staking: ${stakingEnabled ? 'ACTIVE' : stakingConfirmedPaused ? 'PAUSED' : 'UNKNOWN'}).`;
     if (!quiet) {
       this.host.appendLog(
         'rpc',

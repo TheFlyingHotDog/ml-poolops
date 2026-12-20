@@ -73,6 +73,9 @@ const OFFICIAL_GITHUB_RELEASE_URL =
   'https://api.github.com/repos/mintlayer/mintlayer-core/releases/latest';
 
 const DISCOVERY_INTERVAL_MS = 60_000; // 60 seconds
+const INDEXER_PROBE_TIMEOUT_MS = 8_000;
+const INDEXER_IN_TICK_RETRY_DELAY_MS = 250;
+const INDEXER_FAILOVER_HYSTERESIS_THRESHOLD = 3;
 const RELEASE_CHECK_INTERVAL_MS = APP_UPDATE_CHECK_INTERVAL_MS; // 6 hours
 const MAX_APP_RELEASE_JSON_BYTES = 256 * 1024; // 256 KB cap for GitHub Releases JSON
 const MAX_APP_SHA256SUMS_BYTES = 64 * 1024; // 64 KB cap for SHA256SUMS.txt
@@ -330,6 +333,50 @@ export function resolveSafeManagedBinaryCandidates(
     // Non-fatal
   }
   return candidates;
+}
+
+function describeIndexerProbeFailure(
+  err: unknown,
+  httpStatus: number | null,
+  schemaInvalid: boolean,
+  timeoutMs: number
+): string {
+  if (httpStatus === 503) {
+    return 'Public API v2 returned HTTP 503 (CatchupInProgress)';
+  }
+  if (httpStatus === 429) {
+    return 'Public API v2 rate-limited (HTTP 429)';
+  }
+  if (httpStatus !== null && (httpStatus < 200 || httpStatus >= 300)) {
+    return `Public API v2 returned HTTP ${httpStatus}`;
+  }
+  if (schemaInvalid) {
+    return 'Public API v2 returned invalid /chain/tip schema';
+  }
+  const errObj = err as {
+    name?: string;
+    message?: string;
+    code?: string;
+    cause?: { code?: string; name?: string; message?: string };
+  } | null;
+  const errName = String(errObj?.name || errObj?.cause?.name || '').trim();
+  const errCode = String(errObj?.cause?.code || errObj?.code || '').trim();
+  const errMessage = String(errObj?.message || errObj?.cause?.message || '').trim();
+  if (
+    errName === 'AbortError' ||
+    errName === 'TimeoutError' ||
+    /abort|timeout/i.test(errCode) ||
+    /aborted|timed out/i.test(errMessage)
+  ) {
+    return `Public API v2 timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s`;
+  }
+  if (/redirect/i.test(errMessage)) {
+    return 'Public indexer rejected unexpected HTTP redirect';
+  }
+  if (errCode && /^[A-Z0-9_-]{2,40}$/i.test(errCode)) {
+    return `Public indexer unreachable (${errCode})`;
+  }
+  return 'Public indexer unreachable';
 }
 
 function sha256Short(input: string): string {
@@ -668,6 +715,8 @@ export class ConfigUpdateEngine {
   private hasVerifiedOfficialIndexerOnce = false;
   private consecutiveOfficialIndexerFailures = 0;
   private lastHealthyOfficialIndexerUrl: string | null = null;
+  private verifyIndexerInFlight: Promise<void> | null = null;
+  private lastOfficialIndexerFailureReason: string | null = null;
 
   constructor(log: LogCallback, onSync: StateSyncCallback, userDataDir?: string) {
     this.log = log;
@@ -830,7 +879,7 @@ export class ConfigUpdateEngine {
         }),
       },
       appUpdater: (() => {
-        const installedAppVersion = normalizeAppVersionTag(readPoolOpsPackageVersion()) || 'v1.6.6';
+        const installedAppVersion = normalizeAppVersionTag(readPoolOpsPackageVersion()) || 'v1.6.7';
         return {
           installedVersion: installedAppVersion,
           latestVersion: installedAppVersion,
@@ -1668,6 +1717,26 @@ export class ConfigUpdateEngine {
     if (process.env.ML_POOLOPS_OFFLINE_TEST_MODE === '1') {
       return;
     }
+    if (this.verifyIndexerInFlight !== null) {
+      if (!userTriggered) {
+        return this.verifyIndexerInFlight;
+      }
+      await this.verifyIndexerInFlight.catch(() => undefined);
+      if (this.disposed) return;
+    }
+    const run = this.verifyIndexerEndpointsInternal(userTriggered);
+    this.verifyIndexerInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.verifyIndexerInFlight === run) {
+        this.verifyIndexerInFlight = null;
+      }
+    }
+  }
+
+  private async verifyIndexerEndpointsInternal(userTriggered: boolean): Promise<void> {
+    if (this.disposed) return;
     const nowIso = new Date().toISOString();
     const previousUrl = this.state.indexer.activeUrl;
     const previousApiVersion = this.state.indexer.activeApiVersion;
@@ -1681,6 +1750,7 @@ export class ConfigUpdateEngine {
     this.state.indexer.status = 'probing';
 
     let foundHealthyOfficial = false;
+    let latestOfficialFailureReason: string | null = null;
 
     for (const candidate of this.state.indexer.registry) {
       if (candidate.kind === 'local_node_rpc') continue;
@@ -1691,134 +1761,187 @@ export class ConfigUpdateEngine {
         parsed = new URL(candidate.url);
       } catch {
         candidate.status = 'unreachable';
+        latestOfficialFailureReason = 'Public indexer URL invalid';
         continue;
       }
       if (parsed.protocol !== 'https:' || !ALLOWED_INDEXER_HOSTS.has(parsed.hostname)) {
         candidate.status = 'unreachable';
+        latestOfficialFailureReason = 'Public indexer host blocked by SSRF allowlist';
         continue;
       }
 
-      const startMs = Date.now();
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      try {
-        const { response: res } = await fetchWithRetry429(
-          `${candidate.url}/chain/tip`,
-          {
-            signal: controller.signal,
-            headers: { Accept: 'application/json' },
-            redirect: 'error',
-          },
-          { maxRetries: 1, baseDelayMs: 250, maxDelayMs: 1200 }
-        );
+      const maxAttempts = 2;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        if (this.disposed) return;
+        const startMs = Date.now();
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), INDEXER_PROBE_TIMEOUT_MS);
+        timer.unref?.();
+        let shouldRetry = false;
+        try {
+          const { response: res } = await fetchWithRetry429(
+            `${candidate.url}/chain/tip`,
+            {
+              signal: controller.signal,
+              headers: { Accept: 'application/json' },
+              redirect: 'error',
+            },
+            { maxRetries: 1, baseDelayMs: 250, maxDelayMs: 1200 }
+          );
 
-        candidate.httpStatus = res.status;
-        candidate.latencyMs = Date.now() - startMs;
-        candidate.lastCheckedAt = nowIso;
+          candidate.httpStatus = res.status;
+          candidate.latencyMs = Date.now() - startMs;
+          candidate.lastCheckedAt = nowIso;
 
-        if (res.ok) {
-          const json = (await res.json()) as {
-            block_height?: number;
-            block_timestamp?: number | { timestamp?: number };
-            timestamp?: number | { timestamp?: number };
-          };
-          const schemaOk = typeof json.block_height === 'number' && json.block_height > 0;
-          candidate.schemaCompatible = schemaOk;
+          if (res.ok) {
+            const json = (await res.json()) as {
+              block_height?: number;
+              block_timestamp?: number | { timestamp?: number };
+              timestamp?: number | { timestamp?: number };
+            };
+            const schemaOk = typeof json.block_height === 'number' && json.block_height > 0;
+            candidate.schemaCompatible = schemaOk;
 
-          if (schemaOk && !foundHealthyOfficial) {
-            foundHealthyOfficial = true;
-            this.hasVerifiedOfficialIndexerOnce = true;
-            this.consecutiveOfficialIndexerFailures = 0;
-            candidate.status = 'active';
-            this.state.indexer.activeUrl = candidate.url;
-            this.state.indexer.activeApiVersion = candidate.apiVersion;
-            this.state.indexer.status = 'healthy';
-            this.state.indexer.httpStatus = res.status;
-            this.state.indexer.schemaCompatible = true;
-            if (typeof json.block_height === 'number' && json.block_height > 0) {
-              const prevTip = this.state.indexer.liveChainHeight ?? 0;
-              this.state.indexer.liveChainHeight = Math.max(prevTip, Math.round(json.block_height));
-            }
+            if (schemaOk && !foundHealthyOfficial) {
+              foundHealthyOfficial = true;
+              this.hasVerifiedOfficialIndexerOnce = true;
+              this.consecutiveOfficialIndexerFailures = 0;
+              this.lastOfficialIndexerFailureReason = null;
+              candidate.status = 'active';
+              this.state.indexer.activeUrl = candidate.url;
+              this.state.indexer.activeApiVersion = candidate.apiVersion;
+              this.state.indexer.status = 'healthy';
+              this.state.indexer.httpStatus = res.status;
+              this.state.indexer.schemaCompatible = true;
+              if (typeof json.block_height === 'number' && json.block_height > 0) {
+                const prevTip = this.state.indexer.liveChainHeight ?? 0;
+                this.state.indexer.liveChainHeight = Math.max(prevTip, Math.round(json.block_height));
+              }
 
-            const rawTs = json.block_timestamp ?? json.timestamp;
-            const tsSec =
-              typeof rawTs === 'number'
-                ? rawTs
-                : rawTs && typeof rawTs === 'object' && typeof rawTs.timestamp === 'number'
-                  ? rawTs.timestamp
+              const rawTs = json.block_timestamp ?? json.timestamp;
+              const tsSec =
+                typeof rawTs === 'number'
+                  ? rawTs
+                  : rawTs && typeof rawTs === 'object' && typeof rawTs.timestamp === 'number'
+                    ? rawTs.timestamp
+                    : null;
+              const ageSeconds =
+                tsSec !== null && Number.isFinite(tsSec)
+                  ? Math.max(0, Math.round(Date.now() / 1000 - tsSec))
                   : null;
-            const ageSeconds =
-              tsSec !== null && Number.isFinite(tsSec)
-                ? Math.max(0, Math.round(Date.now() / 1000 - tsSec))
-                : null;
-            this.state.indexer.tipFreshnessNote =
-              ageSeconds !== null
-                ? `Live chain tip #${json.block_height?.toLocaleString()} verified (${Math.round(ageSeconds / 60)}m ago · ${candidate.latencyMs}ms).`
-                : `Live chain tip #${json.block_height?.toLocaleString()} verified (HTTP 200 · schema compatible · ${candidate.latencyMs}ms).`;
+              this.state.indexer.tipFreshnessNote =
+                ageSeconds !== null
+                  ? `Live chain tip #${json.block_height?.toLocaleString()} verified (${Math.round(ageSeconds / 60)}m ago · ${candidate.latencyMs}ms).`
+                  : `Live chain tip #${json.block_height?.toLocaleString()} verified (HTTP 200 · schema compatible · ${candidate.latencyMs}ms).`;
 
-            if (previousUrl !== candidate.url) {
-              if (previousWasLocalFallback) {
-                if (
-                  this.lastHealthyOfficialIndexerUrl &&
-                  this.lastHealthyOfficialIndexerUrl !== candidate.url
-                ) {
-                  this.log(
-                    'watchdog',
-                    `Automatically switched Indexer API endpoint to ${candidate.apiVersion}`,
-                    `Detected API path update and switched active indexer from ${this.lastHealthyOfficialIndexerUrl} to ${candidate.url} without manual .env edits.`,
-                    'info'
-                  );
+              if (previousUrl !== candidate.url) {
+                if (previousWasLocalFallback) {
+                  if (
+                    this.lastHealthyOfficialIndexerUrl &&
+                    this.lastHealthyOfficialIndexerUrl !== candidate.url
+                  ) {
+                    this.log(
+                      'watchdog',
+                      `Automatically switched Indexer API endpoint to ${candidate.apiVersion}`,
+                      `Detected API path update and switched active indexer from ${this.lastHealthyOfficialIndexerUrl} to ${candidate.url} without manual .env edits.`,
+                      'info'
+                    );
+                  } else {
+                    this.log(
+                      'watchdog',
+                      `Public Indexer API (${candidate.apiVersion}) recovered`,
+                      `Official indexer ${candidate.url} is reachable again; switched back from local node-daemon RPC failover (${previousUrl}).`,
+                      'info'
+                    );
+                  }
                 } else {
                   this.log(
                     'watchdog',
-                    `Public Indexer API (${candidate.apiVersion}) recovered`,
-                    `Official indexer ${candidate.url} is reachable again; switched back from local node-daemon RPC failover (${previousUrl}).`,
+                    `Automatically switched Indexer API endpoint to ${candidate.apiVersion}`,
+                    `Detected API path update and switched active indexer from ${previousUrl} to ${candidate.url} without manual .env edits.`,
                     'info'
                   );
                 }
-              } else {
-                this.log(
-                  'watchdog',
-                  `Automatically switched Indexer API endpoint to ${candidate.apiVersion}`,
-                  `Detected API path update and switched active indexer from ${previousUrl} to ${candidate.url} without manual .env edits.`,
-                  'info'
+              }
+              this.lastHealthyOfficialIndexerUrl = candidate.url;
+              break;
+            } else {
+              candidate.status = schemaOk ? 'standby' : 'degraded';
+              if (!schemaOk) {
+                latestOfficialFailureReason = describeIndexerProbeFailure(
+                  null,
+                  res.status,
+                  true,
+                  INDEXER_PROBE_TIMEOUT_MS
                 );
+                shouldRetry = attempt < maxAttempts;
+              } else {
+                break;
               }
             }
-            this.lastHealthyOfficialIndexerUrl = candidate.url;
           } else {
-            candidate.status = schemaOk ? 'standby' : 'degraded';
+            await res.body?.cancel().catch(() => undefined);
+            candidate.status = 'degraded';
+            candidate.schemaCompatible = false;
+            latestOfficialFailureReason = describeIndexerProbeFailure(
+              null,
+              res.status,
+              false,
+              INDEXER_PROBE_TIMEOUT_MS
+            );
+            shouldRetry = attempt < maxAttempts && res.status >= 500 && res.status <= 599;
           }
-        } else {
-          candidate.status = 'degraded';
+        } catch (err) {
+          candidate.status = 'unreachable';
+          candidate.httpStatus = null;
+          candidate.latencyMs = null;
           candidate.schemaCompatible = false;
+          candidate.lastCheckedAt = nowIso;
+          latestOfficialFailureReason = describeIndexerProbeFailure(
+            err,
+            null,
+            false,
+            INDEXER_PROBE_TIMEOUT_MS
+          );
+          shouldRetry = attempt < maxAttempts;
+        } finally {
+          clearTimeout(timer);
         }
-      } catch {
-        candidate.status = 'unreachable';
-        candidate.httpStatus = null;
-        candidate.latencyMs = null;
-        candidate.schemaCompatible = false;
-        candidate.lastCheckedAt = nowIso;
-      } finally {
-        clearTimeout(timer);
+
+        if (shouldRetry && !this.disposed) {
+          await new Promise<void>((resolve) => {
+            const retryTimer = setTimeout(resolve, INDEXER_IN_TICK_RETRY_DELAY_MS);
+            retryTimer.unref?.();
+          });
+        } else {
+          break;
+        }
       }
     }
 
     if (!foundHealthyOfficial && localCandidate) {
       this.consecutiveOfficialIndexerFailures += 1;
+      const officialV2Status = this.state.indexer.registry.find(
+        (r) => r.id === 'official-v2'
+      )?.httpStatus ?? null;
+      const publicReason =
+        latestOfficialFailureReason ||
+        describeIndexerProbeFailure(null, officialV2Status, false, INDEXER_PROBE_TIMEOUT_MS);
+      this.lastOfficialIndexerFailureReason = publicReason;
+
       const absorbTransientBlip =
         !userTriggered &&
         this.hasVerifiedOfficialIndexerOnce &&
         !previousWasLocalFallback &&
-        this.consecutiveOfficialIndexerFailures < 2;
+        this.consecutiveOfficialIndexerFailures < INDEXER_FAILOVER_HYSTERESIS_THRESHOLD;
 
       if (absorbTransientBlip) {
-        // Hold the active official endpoint through 1 transient background blip (prevents local-RPC flapping & log spam)
+        // Hold the active official endpoint through brief background blips (prevents local-RPC flapping & log spam)
         this.state.indexer.activeUrl = previousUrl;
         this.state.indexer.activeApiVersion = previousApiVersion;
         this.state.indexer.status = 'healthy';
         this.state.indexer.tipFreshnessNote =
-          'Transient public API v2 probe miss (1/2) — retrying next cycle before failing over to local node-daemon RPC.';
+          `Transient public API v2 probe miss (${this.consecutiveOfficialIndexerFailures}/${INDEXER_FAILOVER_HYSTERESIS_THRESHOLD}: ${publicReason}) — retrying next cycle before failing over to local node-daemon RPC.`;
         localCandidate.status = 'standby';
       } else {
         localCandidate.lastCheckedAt = nowIso;
@@ -1851,28 +1974,20 @@ export class ConfigUpdateEngine {
             this.state.indexer.liveChainHeight = localProbe.height;
           }
         }
-        const officialV2Status = this.state.indexer.registry.find(
-          (r) => r.id === 'official-v2'
-        )?.httpStatus;
-        const publicReason =
-          officialV2Status === 503
-            ? 'Public API v2 returned HTTP 503 (CatchupInProgress)'
-            : officialV2Status === 429
-              ? 'Public API v2 rate-limited (HTTP 429)'
-              : 'Public indexer unreachable';
         const localIbdSuffix = localProbe.isInitialBlockDownload === true ? ', IBD syncing' : '';
         this.state.indexer.tipFreshnessNote = localProbe.reachable
           ? `${publicReason} — verified local shared node-daemon RPC (${localCandidate.url}, chainstate_info OK${localProbe.height ? ` · #${localProbe.height.toLocaleString()}${localIbdSuffix}` : ''}).`
           : `${publicReason} AND local node-daemon RPC (${localCandidate.url}) did not respond to chainstate_info (HTTP ${localProbe.httpStatus ?? 'offline'}). Start node-daemon to restore live chain telemetry.`;
 
         if (userTriggered || (this.hasVerifiedOfficialIndexerOnce && !previousWasLocalFallback)) {
+          const localHealthy = localCandidate.status === 'active';
           this.log(
             'watchdog',
-            localCandidate.status === 'active'
+            localHealthy
               ? 'Indexer API failover activated -> local shared node-daemon RPC'
               : 'Indexer API unreachable and local node-daemon RPC offline',
             this.state.indexer.tipFreshnessNote,
-            'warning'
+            localHealthy ? 'info' : 'warning'
           );
         }
       }

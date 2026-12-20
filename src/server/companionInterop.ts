@@ -63,6 +63,18 @@ import { WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET } from './stakingSafeguards.
 export const LAN_DISCOVERY_UDP_PORT = 41235;
 export const LAN_DISCOVERY_PROBE_MAGIC = 'ML_POOLOPS_DISCOVER_V1';
 export const FALLBACK_NETWORK_STAKE_ML = 200_000_000;
+const SUSTAINED_UNKNOWN_STAKING_GRACE_MS = 65_000;
+
+function isHealthyExternalIndexerFailoverAudit(log: AuditLogEntry): boolean {
+  const summary = (log.summary || '').toLowerCase();
+  const detail = (log.detail || '').toLowerCase();
+  return (
+    summary.includes('indexer api failover activated') &&
+    summary.includes('local shared node-daemon rpc') &&
+    !summary.includes('offline') &&
+    !detail.includes('did not respond')
+  );
+}
 
 /**
  * Dynamically computes a Mintlayer staking pool's effective net delegator APY (%)
@@ -1470,6 +1482,7 @@ export class PoolOpsCompanionService {
     }
   >();
   private prevStakingActive = false;
+  private unknownStakingSinceMs: number | null = null;
   private prevLastSyncedAt: string | null = null;
   private prevOperationalFlags = {
     clockDrift: false,
@@ -4148,6 +4161,7 @@ export class PoolOpsCompanionService {
     }
     this.prevStakingActive =
       st.liveDaemonWallet.stakingStatus === 'staking' && !st.liveDaemonWallet.walletLocked;
+    this.unknownStakingSinceMs = null;
     this.prevLastSyncedAt = st.liveDaemonWallet.lastSyncedAt ?? null;
     this.prevOperationalFlags = {
       clockDrift: Boolean(st.safeguards?.clockDrift?.alertActive),
@@ -4201,28 +4215,70 @@ export class PoolOpsCompanionService {
       st.liveDaemonWallet.daemonReachable &&
       st.liveDaemonWallet.stakingStatus === 'staking' &&
       !st.liveDaemonWallet.walletLocked;
-    if (this.prevStakingActive && !stakingNow && st.pools.length > 0) {
-      const stopReason = st.liveDaemonWallet.walletLocked
-        ? 'wallet locked'
-        : !st.liveDaemonWallet.daemonReachable
-          ? 'wallet-rpc-daemon unreachable'
-          : st.liveDaemonWallet.stakingStatus || 'paused';
-      this.emitEvent({
-        event_type: 'staking_stopped',
-        severity: 'CRITICAL',
-        pool_id: '',
-        wallet_address: st.vault.mainWalletDepositAddress || '',
-        delegation_id: '',
-        tx_hash: '',
-        direction: '',
-        amount_ml: 0,
-        previous_value: 1,
-        new_value: 0,
-        title: 'Staking Paused on ML-PoolOps Node',
-        message: `Node ${this.config.nodeId} stopped live Mainnet staking (${stopReason}).`,
-      });
+    const isTransientUnknownStaking =
+      !stakingNow &&
+      st.liveDaemonWallet.daemonReachable &&
+      !st.liveDaemonWallet.walletLocked &&
+      st.liveDaemonWallet.stakingStatus === 'unknown';
+
+    if (stakingNow) {
+      this.unknownStakingSinceMs = null;
+      this.prevStakingActive = true;
+    } else if (this.prevStakingActive && st.pools.length > 0) {
+      if (isTransientUnknownStaking) {
+        const nowMs = Date.now();
+        if (this.unknownStakingSinceMs === null) {
+          this.unknownStakingSinceMs = nowMs;
+        }
+        if (nowMs - this.unknownStakingSinceMs >= SUSTAINED_UNKNOWN_STAKING_GRACE_MS) {
+          const unverifiedSeconds = Math.max(
+            1,
+            Math.round((nowMs - this.unknownStakingSinceMs) / 1000)
+          );
+          this.emitEvent({
+            event_type: 'staking_stopped',
+            severity: 'CRITICAL',
+            pool_id: '',
+            wallet_address: st.vault.mainWalletDepositAddress || '',
+            delegation_id: '',
+            tx_hash: '',
+            direction: '',
+            amount_ml: 0,
+            previous_value: 1,
+            new_value: 0,
+            title: 'Staking Paused on ML-PoolOps Node',
+            message: `Node ${this.config.nodeId} stopped live Mainnet staking (status unverified for ${unverifiedSeconds}s).`,
+          });
+          this.prevStakingActive = false;
+          this.unknownStakingSinceMs = null;
+        }
+      } else {
+        this.unknownStakingSinceMs = null;
+        const stopReason = st.liveDaemonWallet.walletLocked
+          ? 'wallet locked'
+          : !st.liveDaemonWallet.daemonReachable
+            ? 'wallet-rpc-daemon unreachable'
+            : st.liveDaemonWallet.stakingStatus || 'paused';
+        this.emitEvent({
+          event_type: 'staking_stopped',
+          severity: 'CRITICAL',
+          pool_id: '',
+          wallet_address: st.vault.mainWalletDepositAddress || '',
+          delegation_id: '',
+          tx_hash: '',
+          direction: '',
+          amount_ml: 0,
+          previous_value: 1,
+          new_value: 0,
+          title: 'Staking Paused on ML-PoolOps Node',
+          message: `Node ${this.config.nodeId} stopped live Mainnet staking (${stopReason}).`,
+        });
+        this.prevStakingActive = false;
+      }
+    } else {
+      this.unknownStakingSinceMs = null;
+      this.prevStakingActive = false;
     }
-    this.prevStakingActive = stakingNow;
 
     const currentPoolKeys = new Set<string>();
     const liveTipHeight =
@@ -4360,7 +4416,11 @@ export class PoolOpsCompanionService {
     for (const log of st.auditLogs.slice(0, 10)) {
       if (this.seenAuditLogIds.has(log.id)) continue;
       this.seenAuditLogIds.add(log.id);
-      if (log.category === 'watchdog' && (log.severity === 'warning' || log.severity === 'critical')) {
+      if (
+        log.category === 'watchdog' &&
+        (log.severity === 'warning' || log.severity === 'critical') &&
+        !isHealthyExternalIndexerFailoverAudit(log)
+      ) {
         this.emitNodeLagFromAudit(log);
       }
     }

@@ -100,6 +100,7 @@ export class HotWalletRpcService {
   private sessionPasswordVerifier: { salt: Buffer; hash: Buffer; verifiedAtMs: number } | null = null;
   private consecutivePasswordFailures = 0;
   private passwordCooldownUntilMs = 0;
+  private consecutiveStakingStatusProbeMisses = 0;
 
   constructor(host: HotWalletRpcHost) {
     this.host = host;
@@ -358,7 +359,7 @@ export class HotWalletRpcService {
         : isLongScanMethod
           ? 120_000
           : isReadOnlyMethod
-            ? 5_000
+            ? 10_000
             : 25_000;
 
     const controller = new AbortController();
@@ -428,6 +429,7 @@ export class HotWalletRpcService {
         );
         res = outcome.response;
         if ((res.status === 401 || res.status === 403) && idx < authAttempts.length - 1) {
+          await res.body?.cancel().catch(() => undefined);
           continue;
         }
         if (res.ok && authHeader) {
@@ -438,6 +440,7 @@ export class HotWalletRpcService {
 
       if (!res || !res.ok) {
         const status = res ? res.status : 0;
+        await res?.body?.cancel().catch(() => undefined);
         if (target === 'wallet' && status !== 429) {
           this.host.setLiveWalletRpcConnected(false);
         }
@@ -842,6 +845,7 @@ export class HotWalletRpcService {
       this.host.setConfirmedSpendableAtoms(0n);
       lw.walletId = null;
       lw.accountAddresses = [];
+      this.consecutiveStakingStatusProbeMisses = 0;
       lw.stakingStatus = 'unknown';
       lw.lastSyncedAt = now;
       lw.lastError = errText;
@@ -860,7 +864,8 @@ export class HotWalletRpcService {
       lw.encryptionEnabled = true;
     }
 
-    const [addrRpc, balRpc, statusRpc] = await Promise.all([
+    // Pace wallet RPC calls (2 parallel + isolated staking_status) to avoid 3-way Core v1.5 Argon2id contention
+    const [addrRpc, balRpc] = await Promise.all([
       this.callLocalMintlayerRpc('wallet', 'address_show', {
         account: 0,
         include_change_addresses: false,
@@ -870,8 +875,28 @@ export class HotWalletRpcService {
         utxo_states: ['Confirmed'],
         with_locked: null,
       }),
-      this.callLocalMintlayerRpc('wallet', 'staking_status', { account: 0 }),
     ]);
+
+    const isDefinitiveStakingStatusError = (errStr?: string): boolean => {
+      if (!errStr) return false;
+      const lower = errStr.toLowerCase();
+      return (
+        (!ALREADY_UNLOCKED_ERR_RE.test(errStr) && WALLET_LOCKED_ERR_RE.test(errStr)) ||
+        lower.includes('no wallet') ||
+        lower.includes('not loaded')
+      );
+    };
+
+    let statusRpc = await this.callLocalMintlayerRpc('wallet', 'staking_status', { account: 0 });
+    if (!statusRpc.ok && !isDefinitiveStakingStatusError(statusRpc.error)) {
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 200);
+        t.unref?.();
+      });
+      statusRpc = await this.callLocalMintlayerRpc('wallet', 'staking_status', { account: 0 });
+    }
+    // wallet_info already succeeded in this probe, so keep wallet RPC marked connected even if staking_status blipped
+    this.host.setLiveWalletRpcConnected(true);
 
     let addrs = this.extractAddressList(addrRpc.ok ? addrRpc.result : []);
     if (addrs.length === 0) {
@@ -913,6 +938,7 @@ export class HotWalletRpcService {
         typeof statusRpc.result === 'boolean'
           ? statusRpc.result
           : String(statusRpc.result || '').toLowerCase() === 'staking';
+      this.consecutiveStakingStatusProbeMisses = 0;
       lw.stakingStatus = isStaking ? 'staking' : 'paused';
       // staking_status is read-only and returns "NotStaking" even when keys are locked;
       // only mark walletLockState = 'unlocked' when active staking is confirmed (unlocking is required to stake).
@@ -921,11 +947,27 @@ export class HotWalletRpcService {
         this.host.setWalletLockState('unlocked');
       }
     } else if (statusRpc.error) {
-      if (!ALREADY_UNLOCKED_ERR_RE.test(statusRpc.error) && WALLET_LOCKED_ERR_RE.test(statusRpc.error)) {
+      const isLockedErr =
+        !ALREADY_UNLOCKED_ERR_RE.test(statusRpc.error) && WALLET_LOCKED_ERR_RE.test(statusRpc.error);
+      if (isLockedErr) {
+        this.consecutiveStakingStatusProbeMisses = 0;
         this.host.setWalletLockState('locked');
         lw.encryptionEnabled = true;
+        lw.stakingStatus = 'unknown';
+      } else if (
+        lw.stakingStatus === 'staking' &&
+        lw.daemonReachable &&
+        lw.walletOpen &&
+        !lw.walletLocked &&
+        this.consecutiveStakingStatusProbeMisses < 1
+      ) {
+        // Hold confirmed 'staking' across a single transient non-lock probe failure so brief
+        // Argon2id/CPU spikes do not flap UI pool state or trigger false Companion alerts.
+        this.consecutiveStakingStatusProbeMisses += 1;
+      } else {
+        this.consecutiveStakingStatusProbeMisses += 1;
+        lw.stakingStatus = 'unknown';
       }
-      lw.stakingStatus = 'unknown';
     }
 
     lw.lastSyncedAt = now;
