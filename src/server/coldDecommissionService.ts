@@ -703,7 +703,7 @@ export class ColdDecommissionService {
         amountMl: sweptSelf,
         destinationAddress: mainDest,
         txHash: sweepTxId,
-        pendingMempool: false,
+        pendingMempool: Boolean(sweepTxId),
       });
     }
     if (pendingRewards > 0) {
@@ -777,6 +777,7 @@ export class ColdDecommissionService {
         6
       );
       if (sweptSelf > 0) {
+        const cleanSweepTx = (txId || '').trim();
         this.host.recordDelegationUnbondingLock?.({
           kind: 'delegation_unstake',
           poolId: pool.poolAddress || pool.id,
@@ -784,8 +785,8 @@ export class ColdDecommissionService {
           delegationId: sweptDelegationId,
           amountMl: sweptSelf,
           destinationAddress: mainDest,
-          txHash: txId || '',
-          pendingMempool: false,
+          txHash: cleanSweepTx,
+          pendingMempool: Boolean(cleanSweepTx),
         });
       }
       if (pendingRewards > 0) {

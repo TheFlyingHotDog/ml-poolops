@@ -593,28 +593,83 @@ export class HotWalletRpcService {
     return 0;
   }
 
-  public async checkPendingTxStatus(
-    txId: string
-  ): Promise<'confirmed' | 'mempool' | 'not_found' | 'unknown'> {
+  public async checkPendingTxDetails(txId: string): Promise<{
+    status: 'confirmed' | 'mempool' | 'not_found' | 'unknown';
+    blockHeight: number | null;
+  }> {
     const cleanTx = (txId || '').trim();
     if (!cleanTx || cleanTx.startsWith('pending-harvest-')) {
-      return 'unknown';
+      return { status: 'unknown', blockHeight: null };
     }
+    const parsePositiveHeight = (raw: unknown): number | null => {
+      if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+        return Math.round(raw);
+      }
+      if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+        const parsed = Number.parseInt(raw.trim(), 10);
+        return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+      }
+      return null;
+    };
+    const extractBlockHeightFromRpcRec = (rec: Record<string, unknown>): number | null => {
+      const direct =
+        parsePositiveHeight(rec.block_height) ??
+        parsePositiveHeight(rec.blockHeight);
+      if (direct !== null) return direct;
+      const stateVal = rec.state ?? rec.status;
+      if (stateVal && typeof stateVal === 'object' && !Array.isArray(stateVal)) {
+        const stateObj = stateVal as Record<string, unknown>;
+        const confirmed = stateObj.Confirmed ?? stateObj.confirmed;
+        if (Array.isArray(confirmed) && confirmed.length > 0) {
+          const fromTuple = parsePositiveHeight(confirmed[0]);
+          if (fromTuple !== null) return fromTuple;
+        } else if (confirmed && typeof confirmed === 'object' && !Array.isArray(confirmed)) {
+          const cObj = confirmed as Record<string, unknown>;
+          const fromObj =
+            parsePositiveHeight(cObj.block_height) ??
+            parsePositiveHeight(cObj.blockHeight) ??
+            parsePositiveHeight(cObj.height);
+          if (fromObj !== null) return fromObj;
+        } else {
+          const fromScalar = parsePositiveHeight(confirmed);
+          if (fromScalar !== null) return fromScalar;
+        }
+      }
+      return null;
+    };
+
     const txRpc = await this.callLocalMintlayerRpc('wallet', 'transaction_get', {
       account: 0,
       transaction_id: cleanTx,
     });
     if (txRpc.ok && txRpc.result && typeof txRpc.result === 'object') {
       const rec = txRpc.result as Record<string, unknown>;
-      const stateStr = String(rec.state ?? rec.status ?? '').toLowerCase();
+      const rawState = rec.state ?? rec.status;
+      const stateStr =
+        typeof rawState === 'string'
+          ? rawState.toLowerCase()
+          : rawState && typeof rawState === 'object' && !Array.isArray(rawState)
+            ? Object.keys(rawState as Record<string, unknown>).join(' ').toLowerCase()
+            : '';
       const confirmations = parseApiV2Confirmations(rec.confirmations) ?? 0;
-      const blockHeight = Number(rec.block_height ?? rec.blockHeight ?? 0);
+      let blockHeight = extractBlockHeightFromRpcRec(rec);
       if (
         stateStr.includes('confirmed') ||
         (Number.isFinite(confirmations) && confirmations > 0) ||
-        (Number.isFinite(blockHeight) && blockHeight > 0)
+        (blockHeight !== null && blockHeight > 0)
       ) {
-        return 'confirmed';
+        if (blockHeight === null) {
+          const idxRes = await probeMainnetTransactionIndexer(cleanTx);
+          if (
+            idxRes.status === 'confirmed' &&
+            typeof idxRes.blockHeight === 'number' &&
+            Number.isFinite(idxRes.blockHeight) &&
+            idxRes.blockHeight > 0
+          ) {
+            blockHeight = Math.round(idxRes.blockHeight);
+          }
+        }
+        return { status: 'confirmed', blockHeight };
       }
       if (
         stateStr.includes('mempool') ||
@@ -622,7 +677,7 @@ export class HotWalletRpcService {
         stateStr.includes('in_mempool') ||
         stateStr.includes('pending')
       ) {
-        return 'mempool';
+        return { status: 'mempool', blockHeight: null };
       }
       if (
         stateStr.includes('abandoned') ||
@@ -630,9 +685,9 @@ export class HotWalletRpcService {
         stateStr.includes('inactive') ||
         stateStr.includes('evicted')
       ) {
-        return 'not_found';
+        return { status: 'not_found', blockHeight: null };
       }
-      return 'mempool';
+      return { status: 'mempool', blockHeight: null };
     }
 
     const errLower = (txRpc.error || '').toLowerCase();
@@ -649,12 +704,27 @@ export class HotWalletRpcService {
     // NEVER treat public indexer 404 as 'not_found' unless local wallet-rpc-daemon ALSO explicitly
     // confirmed the transaction does not exist (prevents double-staking on transient RPC timeouts).
     const idxRes = await probeMainnetTransactionIndexer(cleanTx);
-    if (idxRes.status === 'confirmed') return 'confirmed';
-    if (idxRes.status === 'mempool') return 'mempool';
-    if (idxRes.status === 'not_found') {
-      return daemonExplicitlyNotFound ? 'not_found' : 'unknown';
+    if (idxRes.status === 'confirmed') {
+      const idxHeight =
+        typeof idxRes.blockHeight === 'number' &&
+        Number.isFinite(idxRes.blockHeight) &&
+        idxRes.blockHeight > 0
+          ? Math.round(idxRes.blockHeight)
+          : null;
+      return { status: 'confirmed', blockHeight: idxHeight };
     }
-    return daemonExplicitlyNotFound ? 'not_found' : 'unknown';
+    if (idxRes.status === 'mempool') return { status: 'mempool', blockHeight: null };
+    if (idxRes.status === 'not_found') {
+      return { status: daemonExplicitlyNotFound ? 'not_found' : 'unknown', blockHeight: null };
+    }
+    return { status: daemonExplicitlyNotFound ? 'not_found' : 'unknown', blockHeight: null };
+  }
+
+  public async checkPendingTxStatus(
+    txId: string
+  ): Promise<'confirmed' | 'mempool' | 'not_found' | 'unknown'> {
+    const details = await this.checkPendingTxDetails(txId);
+    return details.status;
   }
 
   public extractAddressList(raw: unknown): string[] {

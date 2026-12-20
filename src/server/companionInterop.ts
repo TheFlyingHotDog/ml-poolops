@@ -3585,7 +3585,25 @@ export class PoolOpsCompanionService {
       ? (st.watchdogStatus.peerCount ?? st.safeguards.peerFirewall.activePeerCount ?? 0)
       : 0;
     const lowPeers = peerCount < st.safeguards.peerFirewall.minHealthyPeers;
-    const activeHeight = st.sharedNodeDaemon.chainHeight || st.benchmark.liveChainHeight || 0;
+    const benchHeight =
+      typeof st.benchmark.liveChainHeight === 'number' &&
+      Number.isFinite(st.benchmark.liveChainHeight) &&
+      st.benchmark.liveChainHeight > 0
+        ? Math.round(st.benchmark.liveChainHeight)
+        : 0;
+    const indexerHeight =
+      typeof st.configSync?.indexer?.liveChainHeight === 'number' &&
+      Number.isFinite(st.configSync.indexer.liveChainHeight) &&
+      st.configSync.indexer.liveChainHeight > 0
+        ? Math.round(st.configSync.indexer.liveChainHeight)
+        : 0;
+    const nodeHeight =
+      typeof st.sharedNodeDaemon.chainHeight === 'number' &&
+      Number.isFinite(st.sharedNodeDaemon.chainHeight) &&
+      st.sharedNodeDaemon.chainHeight > 0
+        ? Math.round(st.sharedNodeDaemon.chainHeight)
+        : 0;
+    const activeHeight = Math.max(benchHeight, indexerHeight, nodeHeight);
     const rawObservedBlockSec = dt.networkPulse.observedAvgBlockTimeSeconds;
     const effectiveBlockTimeSec =
       typeof rawObservedBlockSec === 'number' &&
@@ -3690,7 +3708,7 @@ export class PoolOpsCompanionService {
         harvested24hMl > 0 ? Number(harvested24hMl.toFixed(4)) : realized24hFromBlocksMl;
 
       const unbondingTotalBlocks = Math.max(1, Math.round(Number(p.unbondingTotalBlocks) || 7200));
-      const unbondingBlocksRemaining =
+      const storedPoolRemaining =
         p.state === 'UNBONDING_LOCK'
           ? Math.max(0, Math.round(Number(p.unbondingBlocksRemaining) || 0))
           : 0;
@@ -3705,9 +3723,15 @@ export class PoolOpsCompanionService {
           ? unbondingStartHeight !== null
             ? unbondingStartHeight + unbondingTotalBlocks
             : activeHeight > 0
-              ? activeHeight + unbondingBlocksRemaining
+              ? activeHeight + storedPoolRemaining
               : null
           : null;
+      const unbondingBlocksRemaining =
+        p.state === 'UNBONDING_LOCK'
+          ? activeHeight > 0 && unbondingUnlockHeight !== null
+            ? Math.max(0, unbondingUnlockHeight - activeHeight)
+            : storedPoolRemaining
+          : 0;
       const unbondingEtaSeconds =
         p.state === 'UNBONDING_LOCK'
           ? Math.max(0, Math.round(unbondingBlocksRemaining * effectiveBlockTimeSec))
@@ -3746,21 +3770,23 @@ export class PoolOpsCompanionService {
       };
     });
 
+    const representedUnbondingPoolIds = new Set<string>();
+    for (const p of st.pools) {
+      if (p.state !== 'UNBONDING_LOCK') continue;
+      if (p.poolAddress) representedUnbondingPoolIds.add(p.poolAddress.trim().toLowerCase());
+      if (p.id) representedUnbondingPoolIds.add(p.id.trim().toLowerCase());
+    }
+
     const unbondingDelegations = (st.unbondingLocks || [])
-      .filter((lk) => lk.kind !== 'pool_decommission')
-      .slice()
-      .sort((a, b) => {
-        if (a.status !== b.status) return a.status === 'UNBONDING_LOCK' ? -1 : 1;
-        const aPending = a.pendingMempool === true ? 1 : 0;
-        const bPending = b.pendingMempool === true ? 1 : 0;
-        if (aPending !== bPending) return aPending - bPending;
-        return a.blocksRemaining - b.blocksRemaining;
+      .filter((lk) => {
+        if (lk.kind !== 'pool_decommission') return true;
+        const lkPoolId = (lk.poolId || '').trim().toLowerCase();
+        return !lkPoolId || !representedUnbondingPoolIds.has(lkPoolId);
       })
-      .slice(0, 50)
       .map((lk) => {
         const isPending = lk.status === 'UNBONDING_LOCK' && lk.pendingMempool === true;
         const total = Math.max(1, Math.round(Number(lk.totalBlocks) || 7200));
-        const rem =
+        const storedRem =
           lk.status === 'MATURED'
             ? 0
             : Math.max(0, Math.round(Number(lk.blocksRemaining) || 0));
@@ -3780,12 +3806,20 @@ export class PoolOpsCompanionService {
             : startH !== null
               ? startH + total
               : activeHeight > 0 && lk.status === 'UNBONDING_LOCK'
-                ? activeHeight + rem
+                ? activeHeight + storedRem
                 : null;
+        const rem =
+          lk.status === 'MATURED'
+            ? 0
+            : !isPending && activeHeight > 0 && unlockH !== null
+              ? Math.max(0, unlockH - activeHeight)
+              : storedRem;
+        const effectiveStatus =
+          lk.status === 'MATURED' || (!isPending && rem === 0) ? 'MATURED' : lk.status;
         return {
           id: lk.id,
           kind: lk.kind,
-          status: lk.status,
+          status: effectiveStatus,
           pool_id: lk.poolId,
           pool_label: lk.poolLabel,
           delegation_id: lk.delegationId || '',
@@ -3796,12 +3830,20 @@ export class PoolOpsCompanionService {
           total_blocks: total,
           blocks_remaining: rem,
           unlock_height: unlockH,
-          eta_seconds: lk.status === 'MATURED' ? 0 : Math.max(0, Math.round(rem * effectiveBlockTimeSec)),
+          eta_seconds: effectiveStatus === 'MATURED' ? 0 : Math.max(0, Math.round(rem * effectiveBlockTimeSec)),
           started_at: lk.startedAt || '',
           matured_at: lk.maturedAt || '',
           pending_mempool: isPending,
         };
-      });
+      })
+      .sort((a, b) => {
+        if (a.status !== b.status) return a.status === 'UNBONDING_LOCK' ? -1 : 1;
+        const aPending = a.pending_mempool ? 1 : 0;
+        const bPending = b.pending_mempool ? 1 : 0;
+        if (aPending !== bPending) return aPending - bPending;
+        return a.blocks_remaining - b.blocks_remaining;
+      })
+      .slice(0, 50);
 
     return {
       schema_version: 1,

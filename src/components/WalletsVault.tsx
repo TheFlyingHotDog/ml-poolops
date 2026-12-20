@@ -788,12 +788,35 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
         matchedPool?.state === 'UNBONDING_LOCK'
           ? matchedPool.unbondingBlocksRemaining
           : (entry.unbondingBlocksRemaining ?? matchedPool?.unbondingBlocksRemaining ?? 0);
-      return { poolId: entry.poolId, remBlocks };
+      return { poolId: entry.poolId, poolAddress: entry.poolAddress, remBlocks };
     });
-  const hasRegistryUnbonding = registryUnbondingEntries.some((item) => item.remBlocks > 0);
-  const hasImminentRegistryUnbonding = registryUnbondingEntries.some(
-    (item) => item.remBlocks > 0 && item.remBlocks <= 30
-  );
+  const registryPoolKeys = new Set<string>();
+  for (const item of registryUnbondingEntries) {
+    if (item.poolId) registryPoolKeys.add(item.poolId.trim().toLowerCase());
+    if (item.poolAddress) registryPoolKeys.add(item.poolAddress.trim().toLowerCase());
+  }
+  const activeVaultUnbondingLocks = (state.unbondingLocks ?? [])
+    .filter((lk) => {
+      if (lk.status !== 'UNBONDING_LOCK') return false;
+      if (lk.kind !== 'pool_decommission') return true;
+      const lkPoolId = (lk.poolId || '').trim().toLowerCase();
+      return !lkPoolId || !registryPoolKeys.has(lkPoolId);
+    })
+    .slice()
+    .sort((a, b) => {
+      const aPending = a.pendingMempool === true ? 1 : 0;
+      const bPending = b.pendingMempool === true ? 1 : 0;
+      if (aPending !== bPending) return aPending - bPending;
+      return a.blocksRemaining - b.blocksRemaining;
+    });
+  const hasRegistryUnbonding =
+    registryUnbondingEntries.some((item) => item.remBlocks > 0) ||
+    activeVaultUnbondingLocks.some((lk) => !lk.pendingMempool && lk.blocksRemaining > 0);
+  const hasImminentRegistryUnbonding =
+    registryUnbondingEntries.some((item) => item.remBlocks > 0 && item.remBlocks <= 30) ||
+    activeVaultUnbondingLocks.some(
+      (lk) => !lk.pendingMempool && lk.blocksRemaining > 0 && lk.blocksRemaining <= 30
+    );
   const registryChainHeight =
     state.benchmark.liveChainHeight ??
     state.configSync.indexer.liveChainHeight ??
@@ -802,13 +825,16 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
     state.dashboardTelemetry.networkPulse.observedAvgBlockTimeSeconds ??
     state.dashboardTelemetry.networkPulse.targetBlockTimeSeconds ??
     120;
-  const registryUnbondingAnchorKey = `${registryChainHeight}:${registryUnbondingEntries
+  const registryUnbondingAnchorKey = `${registryUnbondingEntries
     .map((item) => `${item.poolId}=${item.remBlocks}`)
+    .join(',')}:${activeVaultUnbondingLocks
+    .map((l) => `${l.id}=${l.blocksRemaining}:${l.pendingMempool ? 1 : 0}`)
     .join(',')}`;
   const [registryUnbondingAnchorMs, setRegistryUnbondingAnchorMs] = useState<number>(() =>
     Date.now()
   );
   const [registryCountdownNowMs, setRegistryCountdownNowMs] = useState<number>(() => Date.now());
+  const [showAllVaultUnbondingLocks, setShowAllVaultUnbondingLocks] = useState(false);
 
   useEffect(() => {
     const now = Date.now();
@@ -2807,6 +2833,7 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
                             currentHeight: registryChainHeight,
                             blockTimeSeconds: registryObservedBlockTimeSec,
                             elapsedSinceAnchorSec: registryElapsedSinceAnchorSec,
+                            anchorMs: registryUnbondingAnchorMs,
                             nowMs: registryCountdownNowMs,
                           });
                           return (
@@ -2841,6 +2868,108 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
             </tbody>
           </table>
         </div>
+
+        {activeVaultUnbondingLocks.length > 0 && (() => {
+          const totalLockedMl = activeVaultUnbondingLocks.reduce(
+            (sum, lk) => sum + (Number.isFinite(lk.amountMl) ? lk.amountMl : 0),
+            0
+          );
+          const visibleLocks = showAllVaultUnbondingLocks
+            ? activeVaultUnbondingLocks
+            : activeVaultUnbondingLocks.slice(0, 6);
+          return (
+            <div className="space-y-2.5 rounded-lg border border-amber-500/30 bg-[#0b1120] p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold text-amber-200">
+                    Active Delegation Unstaking &amp; Harvest Locks ({activeVaultUnbondingLocks.length})
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    Locked UTXOs awaiting 7,200-block (~10-day) maturity before becoming spendable in your payout wallet.
+                  </p>
+                </div>
+                <span className="font-mono text-xs font-semibold text-amber-300 tabular-nums">
+                  {formatMl(Number(totalLockedMl.toFixed(2)), state.mode, 2)} Locked
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                {visibleLocks.map((lk) => {
+                  const cd = formatUnbondingCountdown({
+                    blocksRemaining: lk.blocksRemaining,
+                    totalBlocks: lk.totalBlocks,
+                    startHeight: lk.startHeight,
+                    unlockHeight: lk.unlockHeight,
+                    currentHeight: registryChainHeight,
+                    blockTimeSeconds: registryObservedBlockTimeSec,
+                    elapsedSinceAnchorSec: lk.pendingMempool ? 0 : registryElapsedSinceAnchorSec,
+                    anchorMs: registryUnbondingAnchorMs,
+                    nowMs: registryCountdownNowMs,
+                    pendingMempool: lk.pendingMempool === true,
+                  });
+                  return (
+                    <div
+                      key={`vault-unbond-${lk.id}`}
+                      className="rounded-md border border-slate-800 bg-[#111827] px-3 py-2 text-[11px]"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="font-mono font-semibold text-white tabular-nums">
+                          {formatMl(lk.amountMl, state.mode, 2)}{' '}
+                          <span className="font-normal text-slate-400">
+                            · {lk.kind === 'delegation_unstake'
+                              ? 'Unstake'
+                              : lk.kind === 'pool_decommission'
+                                ? 'Pool Decomm'
+                                : 'Harvest'}
+                          </span>
+                        </span>
+                        <span className="font-mono font-semibold text-amber-300 tabular-nums">
+                          {lk.pendingMempool
+                            ? `Mempool · ~${cd.etaShort}`
+                            : cd.isMatured
+                              ? 'Matured'
+                              : `${cd.etaShort} · ${cd.remainingBlocks.toLocaleString()} ${cd.remainingBlocks === 1 ? 'blk' : 'blks'}`}
+                        </span>
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center justify-between gap-1 font-mono text-[10px] text-slate-400 tabular-nums">
+                        <span className="truncate">
+                          {lk.poolLabel}
+                          {lk.destinationAddress
+                            ? ` -> ${formatAddressPreviewEnds(lk.destinationAddress)}`
+                            : ''}
+                        </span>
+                        <span>
+                          {lk.pendingMempool
+                            ? 'Awaiting confirmation'
+                            : cd.unlockHeight !== null
+                              ? `Unlock #${cd.unlockHeight.toLocaleString()}`
+                              : '7,200-block lock'}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              {activeVaultUnbondingLocks.length > 6 && (
+                <div className="flex items-center justify-between pt-0.5 text-[11px] text-amber-200/90">
+                  <span className="font-mono">
+                    {showAllVaultUnbondingLocks
+                      ? `Showing all ${activeVaultUnbondingLocks.length} active locks`
+                      : `+${activeVaultUnbondingLocks.length - 6} more active locks`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowAllVaultUnbondingLocks((prev) => !prev)}
+                    className="font-semibold text-amber-300 underline decoration-amber-400/60 underline-offset-2 hover:text-amber-200"
+                  >
+                    {showAllVaultUnbondingLocks
+                      ? 'Show fewer'
+                      : `Show all ${activeVaultUnbondingLocks.length}`}
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </section>
 
       {/* Section 4: Live On-Chain Sync & Cold Decommission Wizard */}

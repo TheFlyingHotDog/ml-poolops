@@ -78,8 +78,17 @@ export function AuditLogs({ state }: AuditLogsProps) {
       if (a.state !== b.state) return a.state === 'UNBONDING_LOCK' ? -1 : 1;
       return a.unbondingBlocksRemaining - b.unbondingBlocksRemaining;
     });
+  const representedPoolKeys = new Set<string>();
+  for (const p of unbondingPools) {
+    if (p.id) representedPoolKeys.add(p.id.trim().toLowerCase());
+    if (p.poolAddress) representedPoolKeys.add(p.poolAddress.trim().toLowerCase());
+  }
   const unbondingDelegations = (state.unbondingLocks ?? [])
-    .filter((lk) => lk.kind !== 'pool_decommission')
+    .filter((lk) => {
+      if (lk.kind !== 'pool_decommission') return true;
+      const lkPoolId = (lk.poolId || '').trim().toLowerCase();
+      return !lkPoolId || !representedPoolKeys.has(lkPoolId);
+    })
     .slice()
     .sort((a, b) => {
       if (a.status !== b.status) return a.status === 'UNBONDING_LOCK' ? -1 : 1;
@@ -110,7 +119,7 @@ export function AuditLogs({ state }: AuditLogsProps) {
     state.dashboardTelemetry.networkPulse.observedAvgBlockTimeSeconds ??
     state.dashboardTelemetry.networkPulse.targetBlockTimeSeconds ??
     120;
-  const countdownAnchorKey = `${activeBlockHeight}:${unbondingPools
+  const countdownAnchorKey = `${unbondingPools
     .map((p) => `${p.id}=${p.unbondingBlocksRemaining}`)
     .join(',')}:${unbondingDelegations
     .map((l) => `${l.id}=${l.blocksRemaining}:${l.pendingMempool ? 1 : 0}`)
@@ -365,6 +374,7 @@ export function AuditLogs({ state }: AuditLogsProps) {
                 currentHeight: activeBlockHeight,
                 blockTimeSeconds: observedBlockTimeSec,
                 elapsedSinceAnchorSec,
+                anchorMs: countdownAnchorMs,
                 nowMs: countdownNowMs,
                 isMaturedOverride: isSwept,
               });
@@ -441,9 +451,11 @@ export function AuditLogs({ state }: AuditLogsProps) {
                 blocksRemaining: lk.blocksRemaining,
                 totalBlocks: lk.totalBlocks,
                 startHeight: lk.startHeight,
+                unlockHeight: lk.unlockHeight,
                 currentHeight: activeBlockHeight,
                 blockTimeSeconds: observedBlockTimeSec,
                 elapsedSinceAnchorSec: lk.pendingMempool ? 0 : elapsedSinceAnchorSec,
+                anchorMs: countdownAnchorMs,
                 nowMs: countdownNowMs,
                 isMaturedOverride: isMatured,
                 pendingMempool: lk.pendingMempool === true,
@@ -451,7 +463,9 @@ export function AuditLogs({ state }: AuditLogsProps) {
               const kindBadgeLabel =
                 lk.kind === 'delegation_unstake'
                   ? 'DELEGATION UNSTAKING'
-                  : 'DELEGATION HARVEST LOCK';
+                  : lk.kind === 'pool_decommission'
+                    ? 'POOL UNBONDING'
+                    : 'DELEGATION HARVEST LOCK';
               return (
                 <div
                   key={lk.id}

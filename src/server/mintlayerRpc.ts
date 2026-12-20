@@ -25,6 +25,160 @@ export type {
  */
 
 const ALLOWED_INDEXER_HOST = 'api-server.mintlayer.org';
+const BLOCK_HEIGHT_CACHE_MAX_ENTRIES = 512;
+const blockHeightByIdCache = new Map<string, number>();
+
+function normalizeIndexerBaseOrigin(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/api\/v2$/i, '');
+}
+
+function isLoopbackHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' || parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedIndexerBaseUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.username || parsed.password) return false;
+    if (parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === ALLOWED_INDEXER_HOST) {
+      return true;
+    }
+    return isLoopbackHttpUrl(raw);
+  } catch {
+    return false;
+  }
+}
+
+export function resolveIndexerBaseUrl(
+  explicitBaseUrl?: string,
+  hasFetchImpl = false
+): string | null {
+  if (explicitBaseUrl && explicitBaseUrl.trim()) {
+    const clean = normalizeIndexerBaseOrigin(explicitBaseUrl);
+    return isAllowedIndexerBaseUrl(clean) ? clean : null;
+  }
+  const envRaw = (process.env.MINTLAYER_INDEXER_URL || '').trim();
+  if (envRaw) {
+    const clean = normalizeIndexerBaseOrigin(envRaw);
+    if (!isAllowedIndexerBaseUrl(clean)) return null;
+    if (process.env.ML_POOLOPS_OFFLINE_TEST_MODE === '1' && !isLoopbackHttpUrl(clean) && !hasFetchImpl) {
+      return null;
+    }
+    return clean;
+  }
+  if (process.env.ML_POOLOPS_OFFLINE_TEST_MODE === '1' && !hasFetchImpl) {
+    return null;
+  }
+  return `https://${ALLOWED_INDEXER_HOST}`;
+}
+
+export function clearMainnetBlockHeightCache(): void {
+  blockHeightByIdCache.clear();
+}
+
+function setCachedBlockHeight(cacheKey: string, height: number): void {
+  if (blockHeightByIdCache.size >= BLOCK_HEIGHT_CACHE_MAX_ENTRIES && !blockHeightByIdCache.has(cacheKey)) {
+    const oldest = blockHeightByIdCache.keys().next().value;
+    if (oldest !== undefined) {
+      blockHeightByIdCache.delete(oldest);
+    }
+  }
+  blockHeightByIdCache.set(cacheKey, height);
+}
+
+function parsePositiveIntegerField(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : null;
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim();
+    if (!/^\d+$/.test(clean)) return null;
+    const parsed = Number.parseInt(clean, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+export async function probeMainnetBlockHeightById(
+  blockId: string,
+  opts: { fetchImpl?: typeof fetch; baseUrl?: string } = {}
+): Promise<{
+  ok: boolean;
+  blockHeight: number | null;
+  cached?: boolean;
+  http503?: boolean;
+  http429?: boolean;
+}> {
+  const cleanBlockId = (blockId || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(cleanBlockId)) {
+    return { ok: false, blockHeight: null };
+  }
+  const baseUrl = resolveIndexerBaseUrl(opts.baseUrl, Boolean(opts.fetchImpl));
+  if (!baseUrl) {
+    return { ok: false, blockHeight: null };
+  }
+  const cacheKey = `${baseUrl}|${cleanBlockId}`;
+  const cached = blockHeightByIdCache.get(cacheKey);
+  if (cached !== undefined) {
+    return { ok: true, blockHeight: cached, cached: true };
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const { response: res } = await fetchWithRetry429(
+      `${baseUrl}/api/v2/block/${encodeURIComponent(cleanBlockId)}`,
+      {
+        signal: controller.signal,
+        redirect: 'error',
+        headers: { Accept: 'application/json' },
+      },
+      {
+        maxRetries: INDEXER_RETRY_BACKOFF_POLICY.maxRetries,
+        baseDelayMs: INDEXER_RETRY_BACKOFF_POLICY.initialDelayMs,
+        maxDelayMs: INDEXER_RETRY_BACKOFF_POLICY.maxDelayMs,
+        jitter: INDEXER_RETRY_BACKOFF_POLICY.jitter,
+        fetchImpl: opts.fetchImpl,
+      }
+    );
+    if (res.status === 503) {
+      return { ok: false, blockHeight: null, http503: true };
+    }
+    if (res.status === 429) {
+      return { ok: false, blockHeight: null, http429: true };
+    }
+    if (!res.ok) {
+      return { ok: false, blockHeight: null };
+    }
+    const json = (await res.json()) as {
+      height?: number | string | null;
+      block_height?: number | string | null;
+      header?: { height?: number | string | null } | null;
+    };
+    const height =
+      parsePositiveIntegerField(json?.height) ??
+      parsePositiveIntegerField(json?.block_height) ??
+      parsePositiveIntegerField(json?.header?.height);
+    if (height !== null) {
+      setCachedBlockHeight(cacheKey, height);
+      return { ok: true, blockHeight: height, cached: false };
+    }
+    return { ok: false, blockHeight: null };
+  } catch {
+    return { ok: false, blockHeight: null };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 const ML_ATOM_DECIMALS = 11;
 const ATOMS_PER_ML = 100_000_000_000n;
 const OPTIMAL_POOL_SATURATION_CAP_ML = 599_990.8;
@@ -50,7 +204,7 @@ export const BABBAGE_TESTNET_DATADIR_NOTE =
  * (forwarded by Electron main for packaged builds) before reading `package.json` or fallback.
  */
 export function readPoolOpsPackageVersion(): string {
-  const fallback = '1.6.5';
+  const fallback = '1.6.6';
   const envVer = (process.env.ML_POOLOPS_APP_VERSION || '').trim().replace(/^v/i, '');
   if (/^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?$/.test(envVer)) {
     return envVer;
@@ -1159,7 +1313,8 @@ export function parseMarginRatioPct(raw: unknown): number | null {
 
 export async function probeMainnetPoolAndDelegationIndexer(
   poolId: string,
-  delegationId?: string | null
+  delegationId?: string | null,
+  opts: { fetchImpl?: typeof fetch; baseUrl?: string } = {}
 ): Promise<{
   totalStakeMl: number | null;
   pledgeMl: number | null;
@@ -1178,7 +1333,8 @@ export async function probeMainnetPoolAndDelegationIndexer(
   errorCount: number;
 }> {
   const cleanPool = (poolId || '').trim();
-  if (!validateMintlayerAddress(cleanPool, ['mpool']).valid) {
+  const baseUrl = resolveIndexerBaseUrl(opts.baseUrl, Boolean(opts.fetchImpl));
+  if (!validateMintlayerAddress(cleanPool, ['mpool']).valid || !baseUrl) {
     return {
       totalStakeMl: null,
       pledgeMl: null,
@@ -1205,7 +1361,7 @@ export async function probeMainnetPoolAndDelegationIndexer(
   try {
     const [poolOutcome, delgOutcome] = await Promise.all([
       fetchWithRetry429(
-        `https://${ALLOWED_INDEXER_HOST}/api/v2/pool/${encodeURIComponent(cleanPool)}`,
+        `${baseUrl}/api/v2/pool/${encodeURIComponent(cleanPool)}`,
         {
           signal: controller.signal,
           redirect: 'error',
@@ -1216,6 +1372,7 @@ export async function probeMainnetPoolAndDelegationIndexer(
           baseDelayMs: INDEXER_RETRY_BACKOFF_POLICY.initialDelayMs,
           maxDelayMs: INDEXER_RETRY_BACKOFF_POLICY.maxDelayMs,
           jitter: INDEXER_RETRY_BACKOFF_POLICY.jitter,
+          fetchImpl: opts.fetchImpl,
         }
       ).catch(() => {
         errorCount += 1;
@@ -1223,7 +1380,7 @@ export async function probeMainnetPoolAndDelegationIndexer(
       }),
       hasDelg
         ? fetchWithRetry429(
-            `https://${ALLOWED_INDEXER_HOST}/api/v2/delegation/${encodeURIComponent(cleanDelg)}`,
+            `${baseUrl}/api/v2/delegation/${encodeURIComponent(cleanDelg)}`,
             {
               signal: controller.signal,
               redirect: 'error',
@@ -1234,6 +1391,7 @@ export async function probeMainnetPoolAndDelegationIndexer(
               baseDelayMs: INDEXER_RETRY_BACKOFF_POLICY.initialDelayMs,
               maxDelayMs: INDEXER_RETRY_BACKOFF_POLICY.maxDelayMs,
               jitter: INDEXER_RETRY_BACKOFF_POLICY.jitter,
+              fetchImpl: opts.fetchImpl,
             }
           ).catch(() => {
             errorCount += 1;
@@ -1445,7 +1603,10 @@ export async function probeMainnetAddressIndexer(
   if (!validateMintlayerAddress(cleanAddr, ['mtc']).valid) {
     return { status: 'error', truncated: false, items: [], raw: null, http429Count: 0 };
   }
-  const baseUrl = (opts.baseUrl || `https://${ALLOWED_INDEXER_HOST}`).replace(/\/+$/, '');
+  const baseUrl = resolveIndexerBaseUrl(opts.baseUrl, Boolean(opts.fetchImpl));
+  if (!baseUrl) {
+    return { status: 'error', truncated: false, items: [], raw: null, http429Count: 0 };
+  }
   const endpoint = opts.endpoint ?? 'summary';
   const suffix = endpoint === 'summary' ? '' : `/${endpoint}`;
   const controller = new AbortController();
@@ -1541,21 +1702,30 @@ export async function probeMainnetFeerateIndexer(
   }
 }
 
+export interface MainnetTransactionIndexerResult {
+  status: 'confirmed' | 'mempool' | 'not_found' | 'error';
+  blockHeight?: number | null;
+  blockId?: string | null;
+  confirmations?: number | null;
+  timestamp?: number | null;
+  inputs?: unknown[];
+  outputs?: unknown[];
+  http503?: boolean;
+  http429?: boolean;
+}
+
 export async function probeMainnetTransactionIndexer(
   txId: string,
   opts: { fetchImpl?: typeof fetch; baseUrl?: string } = {}
-): Promise<{
-  status: 'confirmed' | 'mempool' | 'not_found' | 'error';
-  blockHeight?: number | null;
-  confirmations?: number | null;
-  http503?: boolean;
-  http429?: boolean;
-}> {
+): Promise<MainnetTransactionIndexerResult> {
   const cleanTx = (txId || '').trim().toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(cleanTx)) {
     return { status: 'error' };
   }
-  const baseUrl = (opts.baseUrl || `https://${ALLOWED_INDEXER_HOST}`).replace(/\/+$/, '');
+  const baseUrl = resolveIndexerBaseUrl(opts.baseUrl, Boolean(opts.fetchImpl));
+  if (!baseUrl) {
+    return { status: 'error' };
+  }
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 5000);
   try {
@@ -1588,24 +1758,484 @@ export async function probeMainnetTransactionIndexer(
     }
     const json = (await res.json()) as {
       block_id?: string | null;
-      block_height?: number | null;
+      block_height?: number | string | null;
       confirmations?: number | string | null;
+      timestamp?: number | string | { timestamp?: number | string } | null;
+      inputs?: unknown[];
+      outputs?: unknown[];
     };
-    const height =
-      typeof json?.block_height === 'number' && Number.isFinite(json.block_height)
-        ? json.block_height
+    const blockId =
+      typeof json?.block_id === 'string' && json.block_id.trim().length > 0
+        ? json.block_id.trim().toLowerCase()
         : null;
+    let height = parsePositiveIntegerField(json?.block_height);
+    if (height === null && blockId && /^[0-9a-f]{64}$/.test(blockId)) {
+      const blkRes = await probeMainnetBlockHeightById(blockId, {
+        fetchImpl: opts.fetchImpl,
+        baseUrl,
+      });
+      if (blkRes.ok && blkRes.blockHeight !== null) {
+        height = blkRes.blockHeight;
+      }
+    }
     const confirmations = parseApiV2Confirmations(json?.confirmations);
+    const rawTs = json?.timestamp;
+    const timestamp =
+      parsePositiveIntegerField(rawTs) ??
+      (rawTs && typeof rawTs === 'object'
+        ? parsePositiveIntegerField((rawTs as { timestamp?: unknown }).timestamp)
+        : null);
+    const inputs = Array.isArray(json?.inputs) ? json.inputs : [];
+    const outputs = Array.isArray(json?.outputs) ? json.outputs : [];
     const isConfirmed =
-      Boolean(json?.block_id) ||
+      Boolean(blockId) ||
       (height !== null && height > 0) ||
       (confirmations !== null && confirmations > 0);
-    return { status: isConfirmed ? 'confirmed' : 'mempool', blockHeight: height, confirmations };
+    return {
+      status: isConfirmed ? 'confirmed' : 'mempool',
+      blockHeight: height,
+      blockId,
+      confirmations,
+      timestamp,
+      inputs,
+      outputs,
+    };
   } catch {
     return { status: 'error' };
   } finally {
     clearTimeout(timeout);
   }
+}
+
+export interface DiscoveredOnChainLock {
+  kind: 'pool_decommission' | 'delegation_unstake';
+  txHash: string;
+  outputIndex: number;
+  amountMl: number;
+  destinationAddress: string;
+  poolId: string;
+  delegationId: string | null;
+  lockType: 'ForBlockCount' | 'UntilHeight';
+  lockValue: number;
+  startHeight: number | null;
+  unlockHeight: number | null;
+  totalBlocks: number;
+  blocksRemaining: number;
+  pendingMempool: boolean;
+  startedAt: string;
+}
+
+function parseApiV2OutputTimeLock(
+  rawLock: unknown
+): { lockType: 'ForBlockCount' | 'UntilHeight'; lockValue: number } | null {
+  if (!rawLock || typeof rawLock !== 'object' || Array.isArray(rawLock)) return null;
+  const obj = rawLock as Record<string, unknown>;
+  const extractLockNumber = (
+    val: unknown,
+    keys: string[]
+  ): number | null => {
+    const direct = parsePositiveIntegerField(val);
+    if (direct !== null) return direct;
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      const rec = val as Record<string, unknown>;
+      for (const k of keys) {
+        const parsed = parsePositiveIntegerField(rec[k]);
+        if (parsed !== null) return parsed;
+      }
+    }
+    return null;
+  };
+  if (typeof obj.type === 'string') {
+    if (obj.type === 'ForBlockCount') {
+      const val = extractLockNumber(obj.content ?? obj.value ?? obj.count ?? obj.block_count, [
+        'count',
+        'block_count',
+        'blocks',
+        'value',
+      ]);
+      return val !== null ? { lockType: 'ForBlockCount', lockValue: val } : null;
+    }
+    if (obj.type === 'UntilHeight') {
+      const val = extractLockNumber(obj.content ?? obj.value ?? obj.height ?? obj.block_height, [
+        'height',
+        'block_height',
+        'value',
+      ]);
+      return val !== null ? { lockType: 'UntilHeight', lockValue: val } : null;
+    }
+  }
+  if ('ForBlockCount' in obj) {
+    const val = extractLockNumber(obj.ForBlockCount, ['count', 'block_count', 'blocks', 'value']);
+    return val !== null ? { lockType: 'ForBlockCount', lockValue: val } : null;
+  }
+  if ('UntilHeight' in obj) {
+    const val = extractLockNumber(obj.UntilHeight, ['height', 'block_height', 'value']);
+    return val !== null ? { lockType: 'UntilHeight', lockValue: val } : null;
+  }
+  return null;
+}
+
+function extractCoinAmountMlFromApiV2Value(rawValue: unknown): number | null {
+  if (rawValue === null || rawValue === undefined) return null;
+  if (typeof rawValue === 'object' && !Array.isArray(rawValue)) {
+    const obj = rawValue as Record<string, unknown>;
+    const valueType = typeof obj.type === 'string' ? obj.type.toLowerCase() : '';
+    if (
+      (valueType && valueType !== 'coin') ||
+      'token_id' in obj ||
+      'TokenV1' in obj ||
+      'Token' in obj
+    ) {
+      return null;
+    }
+    const candidate = obj.amount ?? obj.Coin ?? obj.coin ?? obj;
+    const atoms = parseDecimalToAtoms(candidate);
+    if (atoms === null || atoms <= 0n) return null;
+    return atomsToMlNumberExact(atoms, 6);
+  }
+  const atoms = parseDecimalToAtoms(rawValue);
+  if (atoms === null || atoms <= 0n) return null;
+  return atomsToMlNumberExact(atoms, 6);
+}
+
+function classifyTxOriginFromInputs(inputs: unknown[] | undefined): {
+  kind: 'pool_decommission' | 'delegation_unstake';
+  poolId: string;
+  delegationId: string | null;
+} {
+  if (!Array.isArray(inputs) || inputs.length === 0) {
+    return { kind: 'delegation_unstake', poolId: '', delegationId: null };
+  }
+  let foundDelegationId: string | null = null;
+  let foundPoolId = '';
+  let isPoolDecomm = false;
+
+  for (const rawItem of inputs) {
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue;
+    const item = rawItem as Record<string, unknown>;
+    const inp =
+      item.input && typeof item.input === 'object' && !Array.isArray(item.input)
+        ? (item.input as Record<string, unknown>)
+        : item;
+    const spentUtxo =
+      item.utxo && typeof item.utxo === 'object' && !Array.isArray(item.utxo)
+        ? (item.utxo as Record<string, unknown>)
+        : null;
+
+    const spentType = typeof spentUtxo?.type === 'string' ? spentUtxo.type : '';
+    if (
+      spentType === 'CreateStakePool' ||
+      spentType === 'ProduceBlockFromStake' ||
+      (spentUtxo && ('CreateStakePool' in spentUtxo || 'ProduceBlockFromStake' in spentUtxo))
+    ) {
+      isPoolDecomm = true;
+      const nested =
+        (spentUtxo?.CreateStakePool as Record<string, unknown> | undefined) ??
+        (spentUtxo?.ProduceBlockFromStake as Record<string, unknown> | undefined) ??
+        spentUtxo;
+      const candPool = String(
+        nested?.pool_id ?? nested?.poolId ?? inp.pool_id ?? inp.poolId ?? ''
+      ).trim();
+      if (candPool && validateMintlayerAddress(candPool, ['mpool']).valid) {
+        foundPoolId = candPool;
+      }
+    }
+
+    const acctType = typeof inp.account_type === 'string' ? inp.account_type : '';
+    const nestedDelg =
+      inp.DelegationBalance && typeof inp.DelegationBalance === 'object'
+        ? (inp.DelegationBalance as Record<string, unknown>)
+        : null;
+    if (acctType === 'DelegationBalance' || nestedDelg !== null || typeof inp.delegation_id === 'string') {
+      const candDelg = String(
+        inp.delegation_id ?? inp.delegationId ?? nestedDelg?.delegation_id ?? nestedDelg?.delegationId ?? ''
+      ).trim();
+      if (candDelg && validateMintlayerAddress(candDelg, ['mdelg']).valid) {
+        foundDelegationId = candDelg;
+      }
+    }
+  }
+
+  if (isPoolDecomm) {
+    return { kind: 'pool_decommission', poolId: foundPoolId, delegationId: foundDelegationId };
+  }
+  return { kind: 'delegation_unstake', poolId: foundPoolId, delegationId: foundDelegationId };
+}
+
+export async function discoverOnChainUnbondingLocks(
+  addresses: string[],
+  currentTipHeight: number,
+  opts: {
+    baseUrl?: string;
+    fetchImpl?: typeof fetch;
+    maxAddresses?: number;
+    maxTransactions?: number;
+    pacingMs?: number;
+  } = {}
+): Promise<{
+  ok: boolean;
+  locks: DiscoveredOnChainLock[];
+  queriedAddresses: number;
+  queriedTransactions: number;
+  skippedOffline?: boolean;
+  rateLimited?: boolean;
+}> {
+  const baseUrl = resolveIndexerBaseUrl(opts.baseUrl, Boolean(opts.fetchImpl));
+  if (!baseUrl) {
+    return {
+      ok: false,
+      locks: [],
+      queriedAddresses: 0,
+      queriedTransactions: 0,
+      skippedOffline: true,
+    };
+  }
+
+  const maxAddresses = Math.max(1, Math.min(32, opts.maxAddresses ?? 16));
+  const maxTransactions = Math.max(1, Math.min(64, opts.maxTransactions ?? 64));
+  const pacingMs =
+    typeof opts.pacingMs === 'number' && Number.isFinite(opts.pacingMs) && opts.pacingMs >= 0
+      ? opts.pacingMs
+      : isLoopbackHttpUrl(baseUrl)
+        ? 0
+        : 100;
+
+  const uniqueAddresses: string[] = [];
+  const seenAddr = new Set<string>();
+  for (const rawAddr of addresses || []) {
+    const clean = (rawAddr || '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seenAddr.has(key)) continue;
+    if (!validateMintlayerAddress(clean, ['mtc']).valid) continue;
+    seenAddr.add(key);
+    uniqueAddresses.push(clean);
+    if (uniqueAddresses.length >= maxAddresses) break;
+  }
+
+  if (uniqueAddresses.length === 0) {
+    return { ok: true, locks: [], queriedAddresses: 0, queriedTransactions: 0 };
+  }
+
+  const sleep = (ms: number) =>
+    ms <= 0
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, ms);
+          t.unref?.();
+        });
+
+  interface RawLockedUtxo {
+    txId: string;
+    outputIndex: number;
+    amountMl: number;
+    destinationAddress: string;
+    lockType: 'ForBlockCount' | 'UntilHeight';
+    lockValue: number;
+  }
+
+  const candidateUtxos: RawLockedUtxo[] = [];
+  const seenOutpoints = new Set<string>();
+  let rateLimited = false;
+  let anyAddressOk = false;
+
+  const addrConcurrency = 3;
+  for (let i = 0; i < uniqueAddresses.length; i += addrConcurrency) {
+    if (i > 0 && pacingMs > 0) await sleep(pacingMs);
+    const batch = uniqueAddresses.slice(i, i + addrConcurrency);
+    const batchRes = await Promise.all(
+      batch.map(async (addr) => ({
+        addr,
+        res: await probeMainnetAddressIndexer(addr, {
+          endpoint: 'all-utxos',
+          baseUrl,
+          fetchImpl: opts.fetchImpl,
+        }),
+      }))
+    );
+    for (const { addr, res } of batchRes) {
+      if (res.status === 'rate_limited') {
+        rateLimited = true;
+        continue;
+      }
+      if (res.status !== 'ok') continue;
+      anyAddressOk = true;
+      for (const rawEntry of res.items) {
+        if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue;
+        const entry = rawEntry as Record<string, unknown>;
+        const outpoint =
+          entry.outpoint && typeof entry.outpoint === 'object' && !Array.isArray(entry.outpoint)
+            ? (entry.outpoint as Record<string, unknown>)
+            : null;
+        const rawUtxo =
+          entry.utxo && typeof entry.utxo === 'object' && !Array.isArray(entry.utxo)
+            ? (entry.utxo as Record<string, unknown>)
+            : entry;
+        const lockedBody =
+          rawUtxo.type === 'LockThenTransfer'
+            ? rawUtxo
+            : rawUtxo.LockThenTransfer &&
+                typeof rawUtxo.LockThenTransfer === 'object' &&
+                !Array.isArray(rawUtxo.LockThenTransfer)
+              ? (rawUtxo.LockThenTransfer as Record<string, unknown>)
+              : null;
+        if (!lockedBody) continue;
+
+        const sourceType = String(outpoint?.source_type ?? 'Transaction').trim().toLowerCase();
+        if (sourceType && sourceType !== 'transaction') continue;
+
+        const txId = String(
+          outpoint?.source_id ?? outpoint?.tx_id ?? entry.tx_id ?? entry.transaction_id ?? ''
+        )
+          .trim()
+          .toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(txId)) continue;
+
+        const rawIdx = Number(outpoint?.index ?? outpoint?.vout ?? entry.output_index ?? 0);
+        const outputIndex = Number.isInteger(rawIdx) && rawIdx >= 0 ? rawIdx : 0;
+
+        const outpointKey = `${txId}:${outputIndex}`;
+        if (seenOutpoints.has(outpointKey)) continue;
+
+        const parsedLock = parseApiV2OutputTimeLock(lockedBody.lock ?? lockedBody.timelock);
+        if (!parsedLock) continue;
+
+        const amountMl = extractCoinAmountMlFromApiV2Value(lockedBody.value ?? lockedBody.amount);
+        if (amountMl === null || amountMl <= 0) continue;
+
+        const rawDest = String(lockedBody.destination ?? '').trim();
+        const destinationAddress =
+          rawDest && validateMintlayerAddress(rawDest, ['mtc']).valid ? rawDest : addr;
+
+        seenOutpoints.add(outpointKey);
+        candidateUtxos.push({
+          txId,
+          outputIndex,
+          amountMl,
+          destinationAddress,
+          lockType: parsedLock.lockType,
+          lockValue: parsedLock.lockValue,
+        });
+      }
+    }
+    if (rateLimited) break;
+  }
+
+  // Deduplicate unique txIds across all discovered LockThenTransfer UTXOs (max 64 unique txs per pass)
+  const uniqueTxIds: string[] = [];
+  const seenTx = new Set<string>();
+  for (const u of candidateUtxos) {
+    if (!seenTx.has(u.txId)) {
+      seenTx.add(u.txId);
+      uniqueTxIds.push(u.txId);
+      if (uniqueTxIds.length >= maxTransactions) break;
+    }
+  }
+
+  const txDetailsById = new Map<string, MainnetTransactionIndexerResult>();
+  const txConcurrency = 3;
+  for (let i = 0; i < uniqueTxIds.length; i += txConcurrency) {
+    if (i > 0 && pacingMs > 0) await sleep(pacingMs);
+    const batch = uniqueTxIds.slice(i, i + txConcurrency);
+    const batchRes = await Promise.all(
+      batch.map(async (txId) => ({
+        txId,
+        info: await probeMainnetTransactionIndexer(txId, {
+          baseUrl,
+          fetchImpl: opts.fetchImpl,
+        }),
+      }))
+    );
+    for (const { txId, info } of batchRes) {
+      if (info.http429) {
+        rateLimited = true;
+      }
+      txDetailsById.set(txId, info);
+    }
+    if (rateLimited) break;
+  }
+
+  const tip =
+    typeof currentTipHeight === 'number' && Number.isFinite(currentTipHeight) && currentTipHeight > 0
+      ? Math.round(currentTipHeight)
+      : 0;
+  const locks: DiscoveredOnChainLock[] = [];
+
+  for (const u of candidateUtxos) {
+    const txInfo = txDetailsById.get(u.txId);
+    const txBlockHeight =
+      typeof txInfo?.blockHeight === 'number' &&
+      Number.isFinite(txInfo.blockHeight) &&
+      txInfo.blockHeight > 0
+        ? Math.round(txInfo.blockHeight)
+        : null;
+    const txBlockId = txInfo?.blockId ?? null;
+    const txConfirmations = txInfo?.confirmations ?? null;
+    const pendingMempool =
+      txBlockHeight === null && !txBlockId && txConfirmations === 0;
+    const origin = classifyTxOriginFromInputs(txInfo?.inputs);
+
+    let startHeight: number | null = null;
+    let unlockHeight: number | null = null;
+    let totalBlocks = 7200;
+    let blocksRemaining = 7200;
+
+    if (u.lockType === 'ForBlockCount') {
+      totalBlocks = Math.max(1, u.lockValue);
+      startHeight = !pendingMempool && txBlockHeight !== null ? txBlockHeight : null;
+      unlockHeight = startHeight !== null ? startHeight + totalBlocks : null;
+      blocksRemaining = pendingMempool
+        ? totalBlocks
+        : unlockHeight !== null && tip > 0
+          ? Math.max(0, unlockHeight - tip)
+          : totalBlocks;
+    } else {
+      unlockHeight = Math.max(1, u.lockValue);
+      startHeight = !pendingMempool && txBlockHeight !== null ? txBlockHeight : null;
+      totalBlocks =
+        startHeight !== null && unlockHeight > startHeight
+          ? unlockHeight - startHeight
+          : 7200;
+      blocksRemaining = pendingMempool
+        ? totalBlocks
+        : tip > 0
+          ? Math.max(0, unlockHeight - tip)
+          : totalBlocks;
+    }
+
+    const startedAt =
+      typeof txInfo?.timestamp === 'number' &&
+      Number.isFinite(txInfo.timestamp) &&
+      txInfo.timestamp > 1_600_000_000
+        ? new Date(txInfo.timestamp * 1000).toISOString()
+        : new Date().toISOString();
+
+    locks.push({
+      kind: origin.kind,
+      txHash: u.txId,
+      outputIndex: u.outputIndex,
+      amountMl: u.amountMl,
+      destinationAddress: u.destinationAddress,
+      poolId: origin.poolId,
+      delegationId: origin.delegationId,
+      lockType: u.lockType,
+      lockValue: u.lockValue,
+      startHeight,
+      unlockHeight,
+      totalBlocks,
+      blocksRemaining,
+      pendingMempool,
+      startedAt,
+    });
+  }
+
+  return {
+    ok: anyAddressOk || !rateLimited,
+    locks,
+    queriedAddresses: uniqueAddresses.length,
+    queriedTransactions: txDetailsById.size,
+    ...(rateLimited ? { rateLimited: true } : {}),
+  };
 }
 
 export async function probeMintlayerMainnetIndexer(): Promise<{

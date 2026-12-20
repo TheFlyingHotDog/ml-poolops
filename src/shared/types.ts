@@ -100,6 +100,8 @@ export type UnbondingLockKind =
 
 export type UnbondingLockStatus = 'UNBONDING_LOCK' | 'MATURED';
 
+export type UnbondingLockSource = 'local_action' | 'onchain_utxo' | 'ledger_backfill';
+
 export interface UnbondingMaturityLock {
   id: string;
   kind: UnbondingLockKind;
@@ -110,6 +112,8 @@ export interface UnbondingMaturityLock {
   amountMl: number;
   destinationAddress: string;
   txHash: string;
+  outputIndex?: number;
+  source?: UnbondingLockSource;
   startHeight: number | null;
   totalBlocks: number;
   blocksRemaining: number;

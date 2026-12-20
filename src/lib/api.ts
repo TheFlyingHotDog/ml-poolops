@@ -606,20 +606,17 @@ export function formatUnbondingCountdown(params: {
   blocksRemaining: number;
   totalBlocks?: number | null;
   startHeight?: number | null;
+  unlockHeight?: number | null;
   currentHeight?: number | null;
   blockTimeSeconds?: number | null;
   elapsedSinceAnchorSec?: number;
+  anchorMs?: number;
   nowMs?: number;
   isMaturedOverride?: boolean;
   pendingMempool?: boolean;
 }): UnbondingCountdownView {
   const safeTotal = Math.max(1, Math.round(Number(params.totalBlocks) || 7200));
   const isPending = params.pendingMempool === true && !params.isMaturedOverride;
-  const remBlocks = params.isMaturedOverride
-    ? 0
-    : isPending
-      ? Math.max(1, Math.round(Number(params.blocksRemaining) || safeTotal))
-      : Math.max(0, Math.round(Number(params.blocksRemaining) || 0));
   const startH =
     !isPending &&
     typeof params.startHeight === 'number' &&
@@ -627,19 +624,42 @@ export function formatUnbondingCountdown(params: {
     params.startHeight > 0
       ? Math.round(params.startHeight)
       : null;
+  const explicitUnlockH =
+    !isPending &&
+    typeof params.unlockHeight === 'number' &&
+    Number.isFinite(params.unlockHeight) &&
+    params.unlockHeight > 0
+      ? Math.round(params.unlockHeight)
+      : null;
   const curH =
     typeof params.currentHeight === 'number' &&
     Number.isFinite(params.currentHeight) &&
     params.currentHeight > 0
       ? Math.round(params.currentHeight)
       : null;
+  const rawStoredBlocks = params.isMaturedOverride
+    ? 0
+    : isPending
+      ? Math.max(1, Math.round(Number(params.blocksRemaining) || safeTotal))
+      : Math.max(0, Math.round(Number(params.blocksRemaining) || 0));
   const unlockHeight = isPending
     ? null
-    : startH !== null
-      ? startH + safeTotal
-      : curH !== null && remBlocks > 0
-        ? curH + remBlocks
-        : null;
+    : explicitUnlockH !== null
+      ? explicitUnlockH
+      : startH !== null
+        ? startH + safeTotal
+        : curH !== null && rawStoredBlocks > 0
+          ? curH + rawStoredBlocks
+          : null;
+  // BUG 11: When both unlockHeight and currentHeight are known (and confirmed), derive remainingBlocks
+  // directly from unlockHeight - currentHeight so Unlock Block # and remaining blocks never contradict.
+  const remBlocks = params.isMaturedOverride
+    ? 0
+    : isPending
+      ? rawStoredBlocks
+      : unlockHeight !== null && curH !== null
+        ? Math.max(0, unlockHeight - curH)
+        : rawStoredBlocks;
 
   if (!isPending && (params.isMaturedOverride || remBlocks <= 0)) {
     return {
@@ -689,9 +709,15 @@ export function formatUnbondingCountdown(params: {
         Math.min(100, Math.max(0, ((safeTotal - remBlocks) / safeTotal) * 100)).toFixed(1)
       );
   const baseNowMs = typeof params.nowMs === 'number' && Number.isFinite(params.nowMs) ? params.nowMs : Date.now();
+  // BUG 9: Anchor Est. unlock date to (anchorMs ?? baseNowMs) + rawSeconds * 1000 so slow blocks (>120s)
+  // never cause the estimated unlock timestamp to drift forward into the future.
+  const baseAnchorMs =
+    typeof params.anchorMs === 'number' && Number.isFinite(params.anchorMs)
+      ? params.anchorMs
+      : baseNowMs;
   const unlockDateLabel = isPending
     ? null
-    : new Date(baseNowMs + remainingSeconds * 1000).toLocaleString(undefined, {
+    : new Date(baseAnchorMs + rawSeconds * 1000).toLocaleString(undefined, {
         month: 'short',
         day: 'numeric',
         hour: 'numeric',

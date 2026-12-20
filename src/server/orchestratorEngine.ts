@@ -38,6 +38,7 @@ import {
 import { type PoolOpsSseEventV1 } from './companionInterop.ts';
 import {
   buildDefaultBenchmark,
+  type DiscoveredOnChainLock,
   MAINNET_V150_UPGRADE_BLOCK_HEIGHT,
   type MintlayerRpcMethod,
   probeLiveMlUsdPrice,
@@ -163,6 +164,7 @@ export class OrchestratorEngine {
   };
   private operatorPausedMainnetStaking = false;
   private hasConfirmedMainnetTipHeight = false;
+  private lastAdvancedUnbondingTipHeight = 0;
   private mainnetAccountTotalBlocksProduced = 0;
   private liveWalletRpcConnected = false;
   private readonly engineStartedAtMs = Date.now();
@@ -279,11 +281,16 @@ export class OrchestratorEngine {
       rollbackEvictedHarvestTaxEvent: (opts) => {
         this.rollbackEvictedHarvestTaxEvent(opts);
       },
-      confirmDelegationUnbondingLock: (opts) => {
-        this.confirmDelegationUnbondingLock(opts);
-      },
+      confirmDelegationUnbondingLock: (opts) =>
+        this.confirmDelegationUnbondingLock(opts),
+      removeEvictedUnbondingLock: (txHash) =>
+        this.removeEvictedUnbondingLock(txHash),
       advanceUnbondingLocksForHeight: (liveTipHeight) =>
         this.advanceUnbondingLocksForHeight(liveTipHeight),
+      advanceAllUnbondingCountdownsForHeight: (liveTipHeight) =>
+        this.advanceAllUnbondingCountdownsForHeight(liveTipHeight),
+      reconcileDiscoveredOnChainUnbondingLocks: (discovered, currentTipHeight) =>
+        this.reconcileDiscoveredOnChainUnbondingLocks(discovered, currentTipHeight),
       hasDeferredColdSweep: (poolId) => this.coldDecommissionService.hasDeferredSweep(poolId),
       executeDeferredSelfDelegationSweepForPool: (pool, reasonPrefix) =>
         this.executeDeferredSelfDelegationSweepForPool(pool, reasonPrefix),
@@ -291,6 +298,7 @@ export class OrchestratorEngine {
         this.callLocalMintlayerRpc(target, method, params, timeoutOverrideMs),
       probeLiveDaemonWallet: () => this.probeLiveDaemonWallet(),
       checkPendingTxStatus: (txId) => this.checkPendingTxStatus(txId),
+      checkPendingTxDetails: (txId) => this.checkPendingTxDetails(txId),
       ensureMainnetStakingStarted: () => this.ensureMainnetStakingStarted(),
       advancePendingMainnetSelfDelegation: (pool) => this.advancePendingMainnetSelfDelegation(pool),
       getNextPoolNumber: () => this.getNextPoolNumber(),
@@ -494,8 +502,10 @@ export class OrchestratorEngine {
               ? this.state.benchmark.liveChainHeight
               : 0;
           if (isInitialBlockDownload === false || (prevTip > 0 && roundedHeight > prevTip)) {
-            this.state.benchmark.liveChainHeight = Math.max(roundedHeight, prevTip);
+            const nextTip = Math.max(roundedHeight, prevTip);
+            this.state.benchmark.liveChainHeight = nextTip;
             this.hasConfirmedMainnetTipHeight = true;
+            this.advanceAllUnbondingCountdownsForHeight(nextTip);
           }
         }
       },
@@ -612,10 +622,96 @@ export class OrchestratorEngine {
     );
     const initialMainnetPools = this.userDataStore.loadMainnetPools();
     const initialUnbondingLocks = this.userDataStore.loadUnbondingLocks();
+    const knownMainnetHeight = initialBenchmark.liveChainHeight ?? 0;
+    // Backfill recent Mainnet reward_harvest ledger rows into unbondingLocks on boot if not already tracked
+    {
+      const existingTxSet = new Set<string>();
+      for (const lk of initialUnbondingLocks) {
+        const cleanTx = (lk.txHash || '').trim().toLowerCase();
+        if (/^[0-9a-f]{64}$/.test(cleanTx)) existingTxSet.add(cleanTx);
+      }
+      let latestKnownHeight = knownMainnetHeight > 0 ? knownMainnetHeight : 0;
+      for (const ev of this.allMainnetTaxLedger) {
+        if (typeof ev.blockHeight === 'number' && Number.isFinite(ev.blockHeight) && ev.blockHeight > latestKnownHeight) {
+          latestKnownHeight = Math.round(ev.blockHeight);
+        }
+      }
+      for (const p of initialMainnetPools) {
+        if (
+          typeof p.unbondingStartHeight === 'number' &&
+          Number.isFinite(p.unbondingStartHeight) &&
+          p.unbondingStartHeight > latestKnownHeight
+        ) {
+          latestKnownHeight = Math.round(p.unbondingStartHeight);
+        }
+      }
+      for (const lk of initialUnbondingLocks) {
+        if (typeof lk.startHeight === 'number' && Number.isFinite(lk.startHeight) && lk.startHeight > latestKnownHeight) {
+          latestKnownHeight = Math.round(lk.startHeight);
+        }
+      }
+      const bootNowMs = Date.now();
+      const elevenDaysMs = 11 * 86_400_000;
+      let backfilledAny = false;
+      for (const ev of this.allMainnetTaxLedger) {
+        if (initialUnbondingLocks.length >= 200) break;
+        if (ev.eventType !== 'reward_harvest') continue;
+        const cleanTx = (ev.txHash || '').trim().toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(cleanTx) || existingTxSet.has(cleanTx)) continue;
+        if (typeof ev.mlAmount !== 'number' || !Number.isFinite(ev.mlAmount) || ev.mlAmount <= 0) continue;
+        const evHeight =
+          typeof ev.blockHeight === 'number' && Number.isFinite(ev.blockHeight) && ev.blockHeight > 0
+            ? Math.round(ev.blockHeight)
+            : 0;
+        if (evHeight <= 0) continue;
+        const withinHeightWindow =
+          latestKnownHeight > 0
+            ? latestKnownHeight - evHeight < UNBONDING_BLOCKS
+            : true;
+        const evTsMs = Date.parse(ev.timestamp || '');
+        const withinTimeWindow =
+          knownMainnetHeight > 0
+            ? true
+            : Number.isFinite(evTsMs) && bootNowMs - evTsMs >= -300_000 && bootNowMs - evTsMs <= elevenDaysMs;
+        if (!withinHeightWindow || !withinTimeWindow) continue;
+
+        const unlockH = evHeight + UNBONDING_BLOCKS;
+        const remBlocks =
+          knownMainnetHeight > 0 ? Math.max(0, unlockH - knownMainnetHeight) : UNBONDING_BLOCKS;
+        if (remBlocks === 0) continue;
+
+        const matchedPool = initialMainnetPools.find(
+          (p) => p.label.trim().toLowerCase() === (ev.poolLabel || '').trim().toLowerCase()
+        );
+        initialUnbondingLocks.push({
+          id: `unbond-backfill-${cleanTx.slice(0, 12)}`,
+          kind: 'delegation_harvest',
+          status: 'UNBONDING_LOCK',
+          poolId: matchedPool?.poolAddress || matchedPool?.id || '',
+          poolLabel: (ev.poolLabel || matchedPool?.label || 'Staking Pool').trim() || 'Staking Pool',
+          delegationId: matchedPool?.selfDelegation?.delegationId ?? null,
+          amountMl: Number(ev.mlAmount.toFixed(6)),
+          destinationAddress: (ev.destinationAddress || '').trim(),
+          txHash: cleanTx,
+          source: 'ledger_backfill',
+          startHeight: evHeight,
+          totalBlocks: UNBONDING_BLOCKS,
+          blocksRemaining: remBlocks,
+          unlockHeight: unlockH,
+          startedAt: ev.timestamp || new Date(bootNowMs).toISOString(),
+          maturedAt: null,
+          pendingMempool: false,
+        });
+        existingTxSet.add(cleanTx);
+        backfilledAny = true;
+      }
+      if (backfilledAny) {
+        this.userDataStore.saveUnbondingLocks(initialUnbondingLocks);
+      }
+    }
     const initialActivePoolsCount = initialMainnetPools.filter(
       (p) => p.state !== 'SWEPT_COMPLETE'
     ).length;
-    const knownMainnetHeight = initialBenchmark.liveChainHeight ?? 0;
     this.hasConfirmedMainnetTipHeight = knownMainnetHeight > 0;
 
     this.state = {
@@ -1305,6 +1401,13 @@ export class OrchestratorEngine {
     return this.hotWalletRpcService.checkPendingTxStatus(txId);
   }
 
+  private async checkPendingTxDetails(txId: string): Promise<{
+    status: 'confirmed' | 'mempool' | 'not_found' | 'unknown';
+    blockHeight: number | null;
+  }> {
+    return this.hotWalletRpcService.checkPendingTxDetails(txId);
+  }
+
   private async executeDeferredSelfDelegationSweepForPool(
     pool: StakingPool,
     reasonPrefix = 'Post-decommission'
@@ -1482,6 +1585,26 @@ export class OrchestratorEngine {
     }
   }
 
+  public removeEvictedUnbondingLock(txHash: string): boolean {
+    const cleanHash = String(txHash || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(cleanHash)) return false;
+    const currentLocks = Array.isArray(this.state.unbondingLocks) ? this.state.unbondingLocks : [];
+    const nextLocks = currentLocks.filter(
+      (lk) =>
+        !(
+          lk.status === 'UNBONDING_LOCK' &&
+          lk.pendingMempool === true &&
+          (lk.txHash || '').trim().toLowerCase() === cleanHash
+        )
+    );
+    if (nextLocks.length !== currentLocks.length) {
+      this.state.unbondingLocks = nextLocks;
+      this.userDataStore.saveUnbondingLocks(nextLocks);
+      return true;
+    }
+    return false;
+  }
+
   public recordDelegationUnbondingLock(opts: {
     kind: 'delegation_unstake' | 'delegation_harvest';
     poolId: string;
@@ -1490,22 +1613,61 @@ export class OrchestratorEngine {
     amountMl: number;
     destinationAddress: string;
     txHash?: string | null;
+    outputIndex?: number;
+    source?: UnbondingMaturityLock['source'];
     pendingMempool?: boolean;
   }): UnbondingMaturityLock | null {
     if (!Number.isFinite(opts.amountMl) || opts.amountMl <= 0) return null;
     const cleanTx = String(opts.txHash || '').trim();
+    const cleanTxLower = cleanTx.toLowerCase();
+    const cleanPoolId = String(opts.poolId || '').trim();
     const cleanDelegId = opts.delegationId ? String(opts.delegationId).trim() : null;
+    const cleanAmountMl = Number(opts.amountMl.toFixed(6));
+    const hasExplicitOutIdx =
+      typeof opts.outputIndex === 'number' &&
+      Number.isInteger(opts.outputIndex) &&
+      opts.outputIndex >= 0;
+    const outputIndex = hasExplicitOutIdx ? opts.outputIndex : undefined;
     const locks = Array.isArray(this.state.unbondingLocks) ? this.state.unbondingLocks : [];
 
-    // Deduplicate by explicit txHash (real 64-hex or synthetic pending-harvest sentinel)
+    // BUG 13: Deduplicate by (txHash, outputIndex) when txHash is non-empty so multi-output
+    // unstake transactions never collide, and by (kind, poolId, delegationId, amountMl, <=60s)
+    // when txHash is empty.
     if (cleanTx) {
-      const existing = locks.find(
-        (lk) =>
+      const existing = locks.find((lk) => {
+        if ((lk.txHash || '').trim().toLowerCase() !== cleanTxLower) return false;
+        if (outputIndex !== undefined) {
+          if (lk.outputIndex !== undefined) {
+            return lk.outputIndex === outputIndex;
+          }
+          return outputIndex === 0 && lk.kind === opts.kind;
+        }
+        return (
           lk.kind === opts.kind &&
-          (lk.txHash || '').trim().toLowerCase() === cleanTx.toLowerCase() &&
           (cleanDelegId ? (lk.delegationId || '').toLowerCase() === cleanDelegId.toLowerCase() : true)
-      );
-      if (existing) return existing;
+        );
+      });
+      if (existing) {
+        if (outputIndex !== undefined && existing.outputIndex === undefined) {
+          existing.outputIndex = outputIndex;
+          this.userDataStore.saveUnbondingLocks(locks);
+        }
+        return existing;
+      }
+    } else {
+      const nowMs = Date.now();
+      const existingBlank = locks.find((lk) => {
+        if ((lk.txHash || '').trim() !== '') return false;
+        if (lk.kind !== opts.kind) return false;
+        if ((lk.poolId || '').trim().toLowerCase() !== cleanPoolId.toLowerCase()) return false;
+        if ((lk.delegationId || '').trim().toLowerCase() !== (cleanDelegId || '').toLowerCase()) {
+          return false;
+        }
+        if (Math.abs(lk.amountMl - cleanAmountMl) > 1e-5) return false;
+        const startedMs = Date.parse(lk.startedAt || '');
+        return Number.isFinite(startedMs) && Math.abs(nowMs - startedMs) <= 60_000;
+      });
+      if (existingBlank) return existingBlank;
     }
 
     const isPending = opts.pendingMempool === true;
@@ -1521,12 +1683,14 @@ export class OrchestratorEngine {
       id: `unbond-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
       kind: opts.kind,
       status: 'UNBONDING_LOCK',
-      poolId: String(opts.poolId || '').trim(),
+      poolId: cleanPoolId,
       poolLabel: String(opts.poolLabel || 'Staking Pool').trim(),
       delegationId: cleanDelegId,
-      amountMl: Number(opts.amountMl.toFixed(6)),
+      amountMl: cleanAmountMl,
       destinationAddress: String(opts.destinationAddress || '').trim(),
       txHash: cleanTx,
+      ...(outputIndex !== undefined ? { outputIndex } : {}),
+      source: opts.source ?? 'local_action',
       startHeight: confirmedTip,
       totalBlocks,
       blocksRemaining: totalBlocks,
@@ -1542,23 +1706,218 @@ export class OrchestratorEngine {
     return entry;
   }
 
+  public reconcileDiscoveredOnChainUnbondingLocks(
+    discovered: DiscoveredOnChainLock[],
+    currentTipHeight: number
+  ): boolean {
+    if (!Array.isArray(discovered) || discovered.length === 0) return false;
+    const tip =
+      typeof currentTipHeight === 'number' &&
+      Number.isFinite(currentTipHeight) &&
+      currentTipHeight > 0
+        ? Math.round(currentTipHeight)
+        : this.hasConfirmedMainnetTipHeight
+          ? this.getActiveBlockHeight()
+          : 0;
+    const locks = Array.isArray(this.state.unbondingLocks) ? this.state.unbondingLocks : [];
+    let changed = false;
+    let poolsChanged = false;
+
+    for (const item of discovered) {
+      const cleanTx = (item.txHash || '').trim().toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(cleanTx)) continue;
+      if (!Number.isFinite(item.amountMl) || item.amountMl <= 0) continue;
+      const outIdx =
+        typeof item.outputIndex === 'number' && Number.isInteger(item.outputIndex) && item.outputIndex >= 0
+          ? item.outputIndex
+          : 0;
+
+      // Resolve friendly poolId / poolLabel from known fleet pools or historical ledger
+      const matchedPool = this.state.pools.find((p) => {
+        if (item.poolId && p.poolAddress.toLowerCase() === item.poolId.toLowerCase()) return true;
+        if (item.delegationId) {
+          if (
+            p.selfDelegation.delegationId &&
+            p.selfDelegation.delegationId.toLowerCase() === item.delegationId.toLowerCase()
+          ) {
+            return true;
+          }
+          if (
+            Array.isArray(p.allDelegationIds) &&
+            p.allDelegationIds.some((d) => d.toLowerCase() === item.delegationId!.toLowerCase())
+          ) {
+            return true;
+          }
+        }
+        return false;
+      });
+      const matchedLedger = this.allMainnetTaxLedger.find(
+        (ev) => (ev.txHash || '').trim().toLowerCase() === cleanTx
+      );
+      const resolvedPoolId = item.poolId || matchedPool?.poolAddress || matchedPool?.id || '';
+      const resolvedPoolLabel =
+        matchedPool?.label ||
+        (matchedLedger?.poolLabel && matchedLedger.poolLabel.trim()) ||
+        (item.kind === 'pool_decommission' ? 'Decommissioned Pool' : 'Delegation Unstake');
+
+      // If this is a pool_decommission lock with a real startHeight and the pool is in UNBONDING_LOCK without one, anchor it
+      if (
+        item.kind === 'pool_decommission' &&
+        matchedPool &&
+        matchedPool.state === 'UNBONDING_LOCK' &&
+        item.startHeight !== null &&
+        item.startHeight > 0 &&
+        (matchedPool.unbondingStartHeight == null || matchedPool.unbondingStartHeight <= 0)
+      ) {
+        const total = matchedPool.unbondingTotalBlocks > 0 ? matchedPool.unbondingTotalBlocks : UNBONDING_BLOCKS;
+        matchedPool.unbondingStartHeight = item.startHeight;
+        matchedPool.unbondingBlocksRemaining =
+          tip > 0 ? Math.max(0, item.startHeight + total - tip) : total;
+        poolsChanged = true;
+      }
+
+      // Match existing lock:
+      // 1) Exact (txHash, outputIndex)
+      // 2) Local/backfilled lock with same txHash and undefined outputIndex (upgrade in-place)
+      // 3) Pending synthetic/blank local lock with same delegationId and matching amount
+      let existing = locks.find(
+        (lk) =>
+          (lk.txHash || '').trim().toLowerCase() === cleanTx &&
+          lk.outputIndex === outIdx
+      );
+      if (!existing) {
+        existing = locks.find(
+          (lk) =>
+            (lk.txHash || '').trim().toLowerCase() === cleanTx &&
+            lk.outputIndex === undefined
+        );
+      }
+      if (!existing && item.delegationId) {
+        existing = locks.find((lk) => {
+          const lkTx = (lk.txHash || '').trim();
+          const isSyntheticOrBlank = lkTx === '' || lkTx.startsWith('pending-harvest-');
+          return (
+            isSyntheticOrBlank &&
+            lk.pendingMempool === true &&
+            (lk.delegationId || '').trim().toLowerCase() === item.delegationId!.toLowerCase() &&
+            Math.abs(lk.amountMl - item.amountMl) <= 0.05
+          );
+        });
+      }
+
+      const computedRem = item.pendingMempool
+        ? item.totalBlocks
+        : item.unlockHeight !== null && tip > 0
+          ? Math.max(0, item.unlockHeight - tip)
+          : item.blocksRemaining;
+      const computedStatus =
+        !item.pendingMempool && computedRem === 0 ? ('MATURED' as const) : ('UNBONDING_LOCK' as const);
+
+      if (existing) {
+        if (existing.outputIndex === undefined) {
+          existing.outputIndex = outIdx;
+          changed = true;
+        }
+        if ((existing.txHash || '').trim().toLowerCase() !== cleanTx) {
+          existing.txHash = cleanTx;
+          changed = true;
+        }
+        if (item.delegationId && !existing.delegationId) {
+          existing.delegationId = item.delegationId;
+          changed = true;
+        }
+        if (resolvedPoolId && !existing.poolId) {
+          existing.poolId = resolvedPoolId;
+          changed = true;
+        }
+        if (
+          resolvedPoolLabel &&
+          (existing.poolLabel === 'Staking Pool' || existing.poolLabel === 'Delegation Unstake')
+        ) {
+          existing.poolLabel = resolvedPoolLabel;
+          changed = true;
+        }
+        if (!item.pendingMempool && item.unlockHeight !== null) {
+          if (
+            existing.pendingMempool === true ||
+            existing.startHeight !== item.startHeight ||
+            existing.unlockHeight !== item.unlockHeight ||
+            existing.totalBlocks !== item.totalBlocks ||
+            existing.blocksRemaining !== computedRem
+          ) {
+            existing.pendingMempool = false;
+            existing.startHeight = item.startHeight;
+            existing.unlockHeight = item.unlockHeight;
+            existing.totalBlocks = item.totalBlocks;
+            existing.blocksRemaining = computedRem;
+            changed = true;
+          }
+          if (computedStatus === 'MATURED' && existing.status !== 'MATURED') {
+            existing.status = 'MATURED';
+            existing.maturedAt = existing.maturedAt || new Date().toISOString();
+            changed = true;
+          }
+        }
+      } else {
+        const entry: UnbondingMaturityLock = {
+          id: `unbond-onchain-${cleanTx.slice(0, 12)}-${outIdx}`,
+          kind: item.kind,
+          status: computedStatus,
+          poolId: resolvedPoolId,
+          poolLabel: resolvedPoolLabel,
+          delegationId: item.delegationId,
+          amountMl: Number(item.amountMl.toFixed(6)),
+          destinationAddress: item.destinationAddress,
+          txHash: cleanTx,
+          outputIndex: outIdx,
+          source: 'onchain_utxo',
+          startHeight: item.startHeight,
+          totalBlocks: item.totalBlocks,
+          blocksRemaining: computedRem,
+          unlockHeight: item.unlockHeight,
+          startedAt: item.startedAt,
+          maturedAt: computedStatus === 'MATURED' ? new Date().toISOString() : null,
+          pendingMempool: item.pendingMempool,
+        };
+        locks.unshift(entry);
+        changed = true;
+      }
+    }
+
+    if (locks.length > 200) {
+      locks.length = 200;
+      changed = true;
+    }
+    if (changed) {
+      this.state.unbondingLocks = locks;
+      this.userDataStore.saveUnbondingLocks(locks);
+    }
+    if (poolsChanged) {
+      this.persistMainnetPoolsSafe();
+    }
+    return changed || poolsChanged;
+  }
+
   public confirmDelegationUnbondingLock(opts: {
     txHash?: string | null;
     poolId?: string | null;
     delegationId?: string | null;
     confirmedHeight: number | null;
-  }): void {
+  }): boolean {
     const locks = Array.isArray(this.state.unbondingLocks) ? this.state.unbondingLocks : [];
-    if (locks.length === 0) return;
-    const cleanTx = String(opts.txHash || '').trim().toLowerCase();
-    const cleanPool = String(opts.poolId || '').trim().toLowerCase();
-    const cleanDeleg = String(opts.delegationId || '').trim().toLowerCase();
+    if (locks.length === 0) return false;
     const height =
       typeof opts.confirmedHeight === 'number' &&
       Number.isFinite(opts.confirmedHeight) &&
       opts.confirmedHeight > 0
         ? Math.round(opts.confirmedHeight)
         : null;
+    // BUG 5: Never clear pendingMempool without a real confirmed block height (> 0)
+    if (height === null) return false;
+
+    const cleanTx = String(opts.txHash || '').trim().toLowerCase();
+    const cleanPool = String(opts.poolId || '').trim().toLowerCase();
+    const cleanDeleg = String(opts.delegationId || '').trim().toLowerCase();
 
     const isRealTxHash = /^[0-9a-f]{64}$/.test(cleanTx);
     const hasExactTxMatch =
@@ -1569,6 +1928,8 @@ export class OrchestratorEngine {
           (lk.txHash || '').trim().toLowerCase() === cleanTx
       );
 
+    const activeTip = this.hasConfirmedMainnetTipHeight ? this.getActiveBlockHeight() : 0;
+    const currentTip = Math.max(height, activeTip, this.lastAdvancedUnbondingTipHeight);
     let changed = false;
     for (const lock of locks) {
       if (lock.status !== 'UNBONDING_LOCK') continue;
@@ -1596,25 +1957,33 @@ export class OrchestratorEngine {
         lock.txHash = cleanTx;
         changed = true;
       }
-      if (
-        height !== null &&
-        (lock.startHeight === null || !Number.isFinite(lock.startHeight) || lock.startHeight <= 0)
-      ) {
+      if (lock.startHeight === null || !Number.isFinite(lock.startHeight) || lock.startHeight <= 0) {
         const total = lock.totalBlocks > 0 ? lock.totalBlocks : UNBONDING_BLOCKS;
+        const unlockH = height + total;
+        const elapsed = Math.max(0, currentTip - height);
+        const rem = Math.max(0, total - elapsed);
         lock.startHeight = height;
-        lock.unlockHeight = height + total;
-        lock.blocksRemaining = total;
+        lock.unlockHeight = unlockH;
+        lock.blocksRemaining = rem;
+        if (rem === 0) {
+          lock.status = 'MATURED';
+          lock.maturedAt = new Date().toISOString();
+        }
         changed = true;
       }
     }
     if (changed) {
       this.userDataStore.saveUnbondingLocks(locks);
     }
+    return changed;
   }
 
   public advanceUnbondingLocksForHeight(liveTipHeight: number): boolean {
     if (!Number.isFinite(liveTipHeight) || liveTipHeight <= 0) return false;
     const tip = Math.round(liveTipHeight);
+    if (tip > this.lastAdvancedUnbondingTipHeight) {
+      this.lastAdvancedUnbondingTipHeight = tip;
+    }
     const locks = Array.isArray(this.state.unbondingLocks) ? this.state.unbondingLocks : [];
     if (locks.length === 0) return false;
 
@@ -1630,10 +1999,49 @@ export class OrchestratorEngine {
         lock.startHeight > 0
           ? Math.round(lock.startHeight)
           : null;
-      const startH = preservedStart ?? tip;
-      const unlockH = startH + total;
-      const elapsed = Math.max(0, tip - startH);
-      const nextRemaining = Math.max(0, total - elapsed);
+      const preservedUnlock =
+        typeof lock.unlockHeight === 'number' &&
+        Number.isFinite(lock.unlockHeight) &&
+        lock.unlockHeight > 0
+          ? Math.round(lock.unlockHeight)
+          : null;
+
+      let startH: number | null;
+      let unlockH: number | null;
+      let nextRemaining: number;
+
+      if (preservedStart !== null) {
+        startH = preservedStart;
+        unlockH =
+          preservedUnlock !== null && preservedUnlock >= startH
+            ? preservedUnlock
+            : startH + total;
+        nextRemaining = Math.max(0, unlockH - tip);
+      } else if (preservedUnlock !== null) {
+        // BUG 8: Preserve explicit unlockHeight (e.g. UntilHeight lock) without fabricating startHeight = tip
+        startH = null;
+        unlockH = preservedUnlock;
+        nextRemaining = Math.max(0, unlockH - tip);
+      } else if (lock.source === 'onchain_utxo') {
+        // Wait for authoritative on-chain block height instead of fabricating startHeight = tip
+        continue;
+      } else {
+        startH = tip;
+        unlockH = tip + total;
+        nextRemaining = total;
+      }
+
+      // Never regress a confirmed lock's blocksRemaining backwards on a lagged tip observation
+      if (
+        (preservedStart !== null || preservedUnlock !== null) &&
+        typeof lock.blocksRemaining === 'number' &&
+        Number.isFinite(lock.blocksRemaining) &&
+        lock.blocksRemaining >= 0 &&
+        lock.blocksRemaining <= total &&
+        nextRemaining > lock.blocksRemaining
+      ) {
+        nextRemaining = lock.blocksRemaining;
+      }
 
       if (
         lock.startHeight !== startH ||
@@ -1665,6 +2073,93 @@ export class OrchestratorEngine {
       this.userDataStore.saveUnbondingLocks(locks);
     }
     return changed;
+  }
+
+  public advanceAllUnbondingCountdownsForHeight(liveTipHeight: number): boolean {
+    if (!Number.isFinite(liveTipHeight) || liveTipHeight <= 0) return false;
+    const tip = Math.round(liveTipHeight);
+    if (tip > this.lastAdvancedUnbondingTipHeight) {
+      this.lastAdvancedUnbondingTipHeight = tip;
+    }
+
+    let poolsChanged = false;
+    const locks = Array.isArray(this.state.unbondingLocks) ? this.state.unbondingLocks : [];
+    for (const pool of this.state.pools) {
+      if (pool.state !== 'UNBONDING_LOCK') continue;
+      const total = pool.unbondingTotalBlocks > 0 ? pool.unbondingTotalBlocks : UNBONDING_BLOCKS;
+      const preservedStartH =
+        typeof pool.unbondingStartHeight === 'number' &&
+        Number.isFinite(pool.unbondingStartHeight) &&
+        pool.unbondingStartHeight > 0
+          ? Math.round(pool.unbondingStartHeight)
+          : null;
+      let startH = preservedStartH;
+      if (startH === null) {
+        const matchingDecommLock = locks.find(
+          (lk) =>
+            lk.kind === 'pool_decommission' &&
+            lk.startHeight !== null &&
+            lk.startHeight > 0 &&
+            lk.poolId.trim().toLowerCase() === pool.poolAddress.trim().toLowerCase()
+        );
+        startH = matchingDecommLock?.startHeight ?? tip;
+      }
+      const elapsed = Math.max(0, tip - startH);
+      let nextRemaining = Math.max(0, total - elapsed);
+      if (
+        preservedStartH !== null &&
+        typeof pool.unbondingBlocksRemaining === 'number' &&
+        Number.isFinite(pool.unbondingBlocksRemaining) &&
+        pool.unbondingBlocksRemaining >= 0 &&
+        pool.unbondingBlocksRemaining <= total &&
+        nextRemaining > pool.unbondingBlocksRemaining
+      ) {
+        nextRemaining = pool.unbondingBlocksRemaining;
+      }
+
+      if (
+        pool.unbondingStartHeight !== startH ||
+        pool.unbondingBlocksRemaining !== nextRemaining ||
+        pool.unbondingTotalBlocks !== total
+      ) {
+        pool.unbondingStartHeight = startH;
+        pool.unbondingTotalBlocks = total;
+        pool.unbondingBlocksRemaining = nextRemaining;
+        poolsChanged = true;
+      }
+
+      if (nextRemaining === 0) {
+        pool.state = 'SWEPT_COMPLETE';
+        poolsChanged = true;
+        const unlockedTotal = atomsToMlNumberFloor(
+          mlToAtomsFloor(pool.pledgeMl) + mlToAtomsFloor(pool.compoundedPledgeRewardsMl),
+          6
+        );
+        this.recordTaxEvent(
+          'unbonding_maturity_sweep',
+          pool.label,
+          unlockedTotal,
+          0,
+          pool.coldDecommissionAddress,
+          'Live Mainnet 7,200-block unbonding matured — unlocked pledge + compounded rewards spendable in Cold Decommission Vault',
+          ''
+        );
+        this.appendLog(
+          'lifecycle',
+          `${pool.label} finished 7,200-block unbonding on Mainnet — ${unlockedTotal.toLocaleString()} ML unlocked in Cold Vault`,
+          `Matured at block #${tip.toLocaleString()} -> ${pool.coldDecommissionAddress}.`,
+          'success',
+          undefined,
+          pool.id
+        );
+      }
+    }
+
+    if (poolsChanged) {
+      this.persistMainnetPoolsSafe();
+    }
+    const locksChanged = this.advanceUnbondingLocksForHeight(tip);
+    return poolsChanged || locksChanged;
   }
 
   private readInstalledArchiveSha256(): string | null {
@@ -1895,6 +2390,7 @@ export class OrchestratorEngine {
       // M6: NEVER overwrite local sharedNodeDaemon.chainHeight with remote public indexer height!
       if (this.state.mode === 'mainnet' && bestH > 0) {
         this.hasConfirmedMainnetTipHeight = true;
+        this.advanceAllUnbondingCountdownsForHeight(bestH);
       }
     }
 
@@ -2063,6 +2559,12 @@ export class OrchestratorEngine {
 
   private recomputeDerivedState(): void {
     this.syncDynamicConfigIntoState();
+    if (this.state.mode === 'mainnet' && this.hasConfirmedMainnetTipHeight) {
+      const tip = this.getActiveBlockHeight();
+      if (tip > 0 && tip >= this.lastAdvancedUnbondingTipHeight) {
+        this.advanceAllUnbondingCountdownsForHeight(tip);
+      }
+    }
     const activePoolCount = this.state.pools.filter(
       (p) => p.state !== 'SWEPT_COMPLETE'
     ).length;
@@ -2463,6 +2965,7 @@ export class OrchestratorEngine {
     // M6: Keep sharedNodeDaemon.chainHeight strictly bound to local node-daemon height
     if (effectiveHeight && effectiveHeight > 0 && this.state.mode === 'mainnet') {
       this.hasConfirmedMainnetTipHeight = true;
+      this.advanceAllUnbondingCountdownsForHeight(effectiveHeight);
     }
     if (probe.chainHeight && probe.tipTimestamp) {
       const tsSec = Math.floor(Date.parse(probe.tipTimestamp) / 1000);

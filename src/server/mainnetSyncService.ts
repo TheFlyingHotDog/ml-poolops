@@ -14,12 +14,15 @@ import type {
 } from '../shared/types.ts';
 import type { LocalRpcTelemetrySnapshot } from './hotWalletRpcService.ts';
 import {
+  discoverOnChainUnbondingLocks,
+  type DiscoveredOnChainLock,
   type MintlayerRpcMethod,
   parseDecimalToAtoms,
   parseMarginRatioPct,
   parseOptionalDecimal,
   probeMainnetPoolAndDelegationIndexer,
   RECOMMENDED_CORE_VERSION,
+  resolveIndexerBaseUrl,
 } from './mintlayerRpc.ts';
 import {
   atomsToMlNumberFloor,
@@ -104,8 +107,14 @@ export interface MainnetSyncHost {
     poolId?: string | null;
     delegationId?: string | null;
     confirmedHeight: number | null;
-  }) => void;
+  }) => boolean | void;
+  removeEvictedUnbondingLock?: (txHash: string) => boolean;
   advanceUnbondingLocksForHeight?: (liveTipHeight: number) => boolean;
+  advanceAllUnbondingCountdownsForHeight?: (liveTipHeight: number) => boolean;
+  reconcileDiscoveredOnChainUnbondingLocks?: (
+    discovered: DiscoveredOnChainLock[],
+    currentTipHeight: number
+  ) => boolean;
   hasDeferredColdSweep: (poolId: string) => boolean;
   executeDeferredSelfDelegationSweepForPool: (
     pool: StakingPool,
@@ -125,6 +134,10 @@ export interface MainnetSyncHost {
   checkPendingTxStatus: (
     txId: string
   ) => Promise<'confirmed' | 'mempool' | 'not_found' | 'unknown'>;
+  checkPendingTxDetails?: (txId: string) => Promise<{
+    status: 'confirmed' | 'mempool' | 'not_found' | 'unknown';
+    blockHeight: number | null;
+  }>;
   ensureMainnetStakingStarted: () => Promise<boolean>;
   advancePendingMainnetSelfDelegation: (pool: StakingPool) => Promise<boolean>;
   getNextPoolNumber: () => number;
@@ -181,6 +194,9 @@ export class MainnetSyncService {
   private lastBlockTimestampIso: string | null = null;
   private readonly blockTipSamples: Array<{ height: number; timestampSec: number }> = [];
   private lastObservedCreatedBlockCount: number | null = null;
+  private lastOnChainLockDiscoveryAtMs = 0;
+  private onChainLockDiscoveryInFlight = false;
+  private static readonly ONCHAIN_LOCK_DISCOVERY_INTERVAL_MS = 5 * 60_000;
   private readonly lastObservedDelgAtomsByPool = new Map<
     string,
     { atoms: bigint; observedAtMs: number; blockHeight: number }
@@ -942,6 +958,175 @@ export class MainnetSyncService {
     return resultMap;
   }
 
+  private async checkPendingTxWithHeight(txId: string): Promise<{
+    status: 'confirmed' | 'mempool' | 'not_found' | 'unknown';
+    blockHeight: number | null;
+  }> {
+    if (this.host.checkPendingTxDetails) {
+      return this.host.checkPendingTxDetails(txId);
+    }
+    const status = await this.host.checkPendingTxStatus(txId);
+    return { status, blockHeight: null };
+  }
+
+  private async reconcilePendingUnbondingLocks(isEpochStale: () => boolean): Promise<void> {
+    const state = this.host.getState();
+    const pendingLocks = (state.unbondingLocks || []).filter(
+      (lk) =>
+        lk.status === 'UNBONDING_LOCK' &&
+        lk.pendingMempool === true &&
+        typeof lk.txHash === 'string' &&
+        /^[0-9a-f]{64}$/i.test(lk.txHash.trim())
+    );
+    if (pendingLocks.length === 0) return;
+
+    const checkedByTx = new Map<
+      string,
+      { status: 'confirmed' | 'mempool' | 'not_found' | 'unknown'; blockHeight: number | null }
+    >();
+    let uniqueChecked = 0;
+
+    for (const lock of pendingLocks) {
+      if (isEpochStale()) return;
+      const cleanTx = lock.txHash.trim().toLowerCase();
+      let details = checkedByTx.get(cleanTx);
+      if (!details) {
+        if (uniqueChecked >= 24) continue;
+        uniqueChecked += 1;
+        details = await this.checkPendingTxWithHeight(cleanTx);
+        if (isEpochStale()) return;
+        checkedByTx.set(cleanTx, details);
+      }
+
+      if (details.status === 'confirmed') {
+        const confirmedHeight =
+          details.blockHeight !== null && details.blockHeight > 0
+            ? details.blockHeight
+            : this.host.hasConfirmedMainnetTipHeight() && this.host.getActiveBlockHeight() > 0
+              ? this.host.getActiveBlockHeight()
+              : null;
+        this.host.confirmDelegationUnbondingLock?.({
+          txHash: cleanTx,
+          poolId: lock.poolId,
+          delegationId: lock.delegationId,
+          confirmedHeight,
+        });
+      } else if (details.status === 'not_found') {
+        if (lock.kind === 'delegation_harvest') {
+          this.host.rollbackEvictedHarvestTaxEvent?.({
+            txHash: cleanTx,
+            poolLabel: lock.poolLabel,
+            amountMl: lock.amountMl,
+            lastHarvestAt: lock.startedAt,
+          });
+        } else {
+          const removed = this.host.removeEvictedUnbondingLock?.(cleanTx);
+          if (removed) {
+            this.host.appendLog(
+              'lifecycle',
+              `Removed evicted unbonding lock on ${lock.poolLabel} (${lock.amountMl.toLocaleString()} ML)`,
+              `Transaction ${cleanTx.slice(0, 12)}… was evicted / not found in local wallet-rpc-daemon or Mainnet indexer.`,
+              'warning',
+              undefined,
+              lock.poolId
+            );
+          }
+        }
+      }
+    }
+  }
+
+  private async maybeDiscoverOnChainUnbondingLocks(
+    quiet: boolean,
+    isEpochStale: () => boolean
+  ): Promise<void> {
+    const state = this.host.getState();
+    if (state.mode !== 'mainnet' || this.onChainLockDiscoveryInFlight) return;
+    if (resolveIndexerBaseUrl() === null) return;
+
+    const nowMs = Date.now();
+    const due =
+      !quiet ||
+      this.lastOnChainLockDiscoveryAtMs === 0 ||
+      nowMs - this.lastOnChainLockDiscoveryAtMs >= MainnetSyncService.ONCHAIN_LOCK_DISCOVERY_INTERVAL_MS;
+    if (!due) return;
+
+    const candidateAddresses: string[] = [];
+    if (state.vault.mainWalletDepositAddress) {
+      candidateAddresses.push(state.vault.mainWalletDepositAddress);
+    }
+    if (state.vault.coldDecommissionAddress) {
+      candidateAddresses.push(state.vault.coldDecommissionAddress);
+    }
+    if (state.liveDaemonWallet.primaryDepositAddress) {
+      candidateAddresses.push(state.liveDaemonWallet.primaryDepositAddress);
+    }
+    if (state.liveDaemonWallet.delegationOwnerAddress) {
+      candidateAddresses.push(state.liveDaemonWallet.delegationOwnerAddress);
+    }
+    for (const addr of state.liveDaemonWallet.accountAddresses || []) {
+      if (addr) candidateAddresses.push(addr);
+    }
+    for (const p of state.pools) {
+      if (p.coldDecommissionAddress) candidateAddresses.push(p.coldDecommissionAddress);
+    }
+    if (candidateAddresses.length === 0) return;
+
+    this.onChainLockDiscoveryInFlight = true;
+    try {
+      const tipHeight = this.host.hasConfirmedMainnetTipHeight()
+        ? this.host.getActiveBlockHeight()
+        : 0;
+      const res = await discoverOnChainUnbondingLocks(candidateAddresses, tipHeight);
+      if (isEpochStale()) return;
+      if (!res.skippedOffline) {
+        this.lastOnChainLockDiscoveryAtMs = Date.now();
+      }
+      if (res.locks.length > 0) {
+        this.host.reconcileDiscoveredOnChainUnbondingLocks?.(res.locks, tipHeight);
+      }
+    } finally {
+      this.onChainLockDiscoveryInFlight = false;
+    }
+  }
+
+  private async resolveStartHeightForDecommPool(
+    pool: StakingPool,
+    broadcastTxId: string | null,
+    fallbackTipHeight: number
+  ): Promise<number | null> {
+    if (
+      typeof pool.unbondingStartHeight === 'number' &&
+      Number.isFinite(pool.unbondingStartHeight) &&
+      pool.unbondingStartHeight > 0
+    ) {
+      return Math.round(pool.unbondingStartHeight);
+    }
+    const state = this.host.getState();
+    const poolAddrLower = (pool.poolAddress || '').trim().toLowerCase();
+    if (poolAddrLower) {
+      const matchingLock = (state.unbondingLocks || []).find(
+        (lk) =>
+          lk.kind === 'pool_decommission' &&
+          typeof lk.startHeight === 'number' &&
+          Number.isFinite(lk.startHeight) &&
+          lk.startHeight > 0 &&
+          (lk.poolId || '').trim().toLowerCase() === poolAddrLower
+      );
+      if (matchingLock && matchingLock.startHeight !== null) {
+        return Math.round(matchingLock.startHeight);
+      }
+    }
+    const cleanTx = (broadcastTxId || '').trim().toLowerCase();
+    if (/^[0-9a-f]{64}$/.test(cleanTx)) {
+      const txDetails = await this.checkPendingTxWithHeight(cleanTx);
+      if (txDetails.status === 'confirmed' && txDetails.blockHeight !== null && txDetails.blockHeight > 0) {
+        return Math.round(txDetails.blockHeight);
+      }
+    }
+    return fallbackTipHeight > 0 ? Math.round(fallbackTipHeight) : null;
+  }
+
   public async syncLiveMainnetFromWalletRpc(quiet = false): Promise<{
     ok: boolean;
     stakingEnabled?: boolean;
@@ -1083,7 +1268,29 @@ export class MainnetSyncService {
       );
     }
 
+    // BUG 3: Advance countdowns as soon as confirmed tip height is known — EVEN if wallet-rpc-daemon is offline/unloaded!
+    const earlyTipHeight = this.host.hasConfirmedMainnetTipHeight()
+      ? this.host.getActiveBlockHeight()
+      : 0;
+    if (earlyTipHeight > 0) {
+      this.host.advanceAllUnbondingCountdownsForHeight?.(earlyTipHeight);
+    }
+
     if ((!walletProbe.ok || !state.liveDaemonWallet.walletOpen) && !poolsRpc.ok && !delgsRpc.ok) {
+      await this.reconcilePendingUnbondingLocks(isEpochStale);
+      if (isEpochStale()) {
+        return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+      }
+      await this.maybeDiscoverOnChainUnbondingLocks(quiet, isEpochStale);
+      if (isEpochStale()) {
+        return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+      }
+      const postEarlyTip = this.host.hasConfirmedMainnetTipHeight()
+        ? this.host.getActiveBlockHeight()
+        : 0;
+      if (postEarlyTip > 0) {
+        this.host.advanceAllUnbondingCountdownsForHeight?.(postEarlyTip);
+      }
       this.host.recomputeDerivedState();
       return {
         ok: false,
@@ -1566,6 +1773,21 @@ export class MainnetSyncService {
 
             if (balanceConfirmedDropped) {
               const confirmedPendingTxId = existing.selfDelegation.pendingHarvestTxId;
+              let resolvedConfirmHeight: number | null = this.host.hasConfirmedMainnetTipHeight()
+                ? this.host.getActiveBlockHeight()
+                : null;
+              if (/^[0-9a-f]{64}$/i.test(confirmedPendingTxId.trim())) {
+                const txDetails = await this.checkPendingTxWithHeight(confirmedPendingTxId);
+                if (isEpochStale()) {
+                  return {
+                    ok: false,
+                    error: 'Aborted Live Mainnet sync due to operating mode change.',
+                  };
+                }
+                if (txDetails.blockHeight !== null && txDetails.blockHeight > 0) {
+                  resolvedConfirmHeight = txDetails.blockHeight;
+                }
+              }
               existing.selfDelegation.pendingHarvestTxId = null;
               existing.selfDelegation.preHarvestBalanceMl = null;
               existing.selfDelegation.pendingHarvestAmountMl = null;
@@ -1575,16 +1797,15 @@ export class MainnetSyncService {
                 txHash: confirmedPendingTxId,
                 poolId: existing.poolAddress || existing.id,
                 delegationId: existing.selfDelegation.delegationId,
-                confirmedHeight: this.host.hasConfirmedMainnetTipHeight()
-                  ? this.host.getActiveBlockHeight()
-                  : null,
+                confirmedHeight: resolvedConfirmHeight,
               });
             } else if (harvestElapsedMs > 1_800_000) {
               const pendingTxId = existing.selfDelegation.pendingHarvestTxId;
               const isSyntheticSentinel = pendingTxId.startsWith('pending-harvest-');
-              const txStatus = isSyntheticSentinel
-                ? 'not_found'
-                : await this.host.checkPendingTxStatus(pendingTxId);
+              const txDetails = isSyntheticSentinel
+                ? { status: 'not_found' as const, blockHeight: null }
+                : await this.checkPendingTxWithHeight(pendingTxId);
+              const txStatus = txDetails.status;
               if (isEpochStale()) {
                 return {
                   ok: false,
@@ -1625,13 +1846,17 @@ export class MainnetSyncService {
                   }
                 }
                 if (txStatus === 'confirmed') {
+                  const confirmedHeight =
+                    txDetails.blockHeight !== null && txDetails.blockHeight > 0
+                      ? txDetails.blockHeight
+                      : this.host.hasConfirmedMainnetTipHeight()
+                        ? this.host.getActiveBlockHeight()
+                        : null;
                   this.host.confirmDelegationUnbondingLock?.({
                     txHash: pendingTxId,
                     poolId: existing.poolAddress || existing.id,
                     delegationId: existing.selfDelegation.delegationId,
-                    confirmedHeight: this.host.hasConfirmedMainnetTipHeight()
-                      ? this.host.getActiveBlockHeight()
-                      : null,
+                    confirmedHeight,
                   });
                 }
                 existing.selfDelegation.pendingHarvestTxId = null;
@@ -1703,8 +1928,19 @@ export class MainnetSyncService {
               : null;
           if (existing.state !== 'UNBONDING_LOCK' && existing.state !== 'SWEPT_COMPLETE') {
             const broadcastMeta = this.host.getBroadcastColdDecommMeta?.(poolId) ?? null;
+            const resolvedStartH = await this.resolveStartHeightForDecommPool(
+              existing,
+              broadcastMeta?.txId ?? null,
+              tipH
+            );
+            if (isEpochStale()) {
+              return {
+                ok: false,
+                error: 'Aborted Live Mainnet sync due to operating mode change.',
+              };
+            }
             existing.state = 'UNBONDING_LOCK';
-            existing.unbondingStartHeight = preservedStartH ?? (tipH > 0 ? tipH : null);
+            existing.unbondingStartHeight = resolvedStartH;
             existing.unbondingTotalBlocks = UNBONDING_BLOCKS;
             existing.unbondingBlocksRemaining =
               tipH > 0 && existing.unbondingStartHeight !== null
@@ -1830,9 +2066,16 @@ export class MainnetSyncService {
           const tipH = this.host.hasConfirmedMainnetTipHeight()
             ? this.host.getActiveBlockHeight()
             : 0;
-          created.unbondingStartHeight = tipH > 0 ? tipH : null;
-          created.unbondingBlocksRemaining = UNBONDING_BLOCKS;
+          const resolvedStartH = await this.resolveStartHeightForDecommPool(created, null, tipH);
+          if (isEpochStale()) {
+            return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+          }
+          created.unbondingStartHeight = resolvedStartH;
           created.unbondingTotalBlocks = UNBONDING_BLOCKS;
+          created.unbondingBlocksRemaining =
+            tipH > 0 && created.unbondingStartHeight !== null
+              ? Math.max(0, UNBONDING_BLOCKS - Math.max(0, tipH - created.unbondingStartHeight))
+              : UNBONDING_BLOCKS;
         }
         if (confirmedTotalStakeMl !== null) {
           created.lastSaturationConfirmedAtMs = syncNowMs;
@@ -1873,7 +2116,17 @@ export class MainnetSyncService {
       return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
     }
 
-    // Reconcile DECOMMISSIONING pools broadcast directly to Mainnet (e.g. from Mintlayer AIO offline-PC mode)
+    // Independent pending-mempool lock reconciliation (BUG 4 & 5) + throttled on-chain UTXO lock discovery (BUG 1)
+    await this.reconcilePendingUnbondingLocks(isEpochStale);
+    if (isEpochStale()) {
+      return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+    }
+    await this.maybeDiscoverOnChainUnbondingLocks(quiet, isEpochStale);
+    if (isEpochStale()) {
+      return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+    }
+
+    // Reconcile DECOMMISSIONING & externally decommissioned pools broadcast directly to Mainnet
     // and advance real-block 7,200-block UNBONDING_LOCK countdowns ONLY when confirmed Mainnet height is known.
     const liveTipHeight = this.host.hasConfirmedMainnetTipHeight()
       ? this.host.getActiveBlockHeight()
@@ -1883,24 +2136,46 @@ export class MainnetSyncService {
         return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
       }
       const broadcastMeta = this.host.getBroadcastColdDecommMeta?.(pool.poolAddress) ?? null;
+      let externallyDecommissioned = false;
+      if (
+        poolsRpc.ok &&
+        !onChainPoolIds.has(pool.poolAddress) &&
+        broadcastMeta === null &&
+        (pool.state === 'STAKING_ACTIVE' ||
+          pool.state === 'PAUSED_MAINTENANCE' ||
+          pool.state === 'OVERSATURATED_HOLD') &&
+        validateMintlayerAddress(pool.poolAddress, ['mpool']).valid &&
+        resolveIndexerBaseUrl() !== null
+      ) {
+        const poolIdx = await probeMainnetPoolAndDelegationIndexer(pool.poolAddress);
+        if (isEpochStale()) {
+          return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+        }
+        if (poolIdx.decommissioned === true) {
+          externallyDecommissioned = true;
+        }
+      }
       const isDecommissionedMissingPool =
         poolsRpc.ok &&
         !onChainPoolIds.has(pool.poolAddress) &&
         (pool.state === 'DECOMMISSIONING' ||
+          externallyDecommissioned ||
           (broadcastMeta !== null &&
             pool.state !== 'UNBONDING_LOCK' &&
             pool.state !== 'SWEPT_COMPLETE' &&
             pool.state !== 'CREATING_POOL'));
 
       if (isDecommissionedMissingPool) {
-        const preservedStartH =
-          typeof pool.unbondingStartHeight === 'number' &&
-          Number.isFinite(pool.unbondingStartHeight) &&
-          pool.unbondingStartHeight > 0
-            ? pool.unbondingStartHeight
-            : null;
+        const resolvedStartH = await this.resolveStartHeightForDecommPool(
+          pool,
+          broadcastMeta?.txId ?? null,
+          liveTipHeight
+        );
+        if (isEpochStale()) {
+          return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+        }
         pool.state = 'UNBONDING_LOCK';
-        pool.unbondingStartHeight = preservedStartH ?? (liveTipHeight > 0 ? liveTipHeight : null);
+        pool.unbondingStartHeight = resolvedStartH;
         pool.unbondingTotalBlocks = UNBONDING_BLOCKS;
         pool.unbondingBlocksRemaining =
           liveTipHeight > 0 && pool.unbondingStartHeight !== null
@@ -1976,50 +2251,15 @@ export class MainnetSyncService {
             );
           }
         }
-      } else if (
-        pool.state === 'UNBONDING_LOCK' &&
-        this.host.hasConfirmedMainnetTipHeight() &&
-        liveTipHeight > 0
-      ) {
-        const preservedStartH =
-          typeof pool.unbondingStartHeight === 'number' &&
-          Number.isFinite(pool.unbondingStartHeight) &&
-          pool.unbondingStartHeight > 0
-            ? pool.unbondingStartHeight
-            : null;
-        const startH = preservedStartH ?? liveTipHeight;
-        pool.unbondingStartHeight = startH;
-        const elapsed = Math.max(0, liveTipHeight - startH);
-        pool.unbondingBlocksRemaining = Math.max(0, UNBONDING_BLOCKS - elapsed);
-        if (pool.unbondingBlocksRemaining === 0) {
-          pool.state = 'SWEPT_COMPLETE';
-          const unlockedTotal = atomsToMlNumberFloor(
-            mlToAtomsFloor(pool.pledgeMl) + mlToAtomsFloor(pool.compoundedPledgeRewardsMl),
-            6
-          );
-          this.host.recordTaxEvent(
-            'unbonding_maturity_sweep',
-            pool.label,
-            unlockedTotal,
-            0,
-            pool.coldDecommissionAddress,
-            'Live Mainnet 7,200-block unbonding matured — unlocked pledge + compounded rewards spendable in Cold Decommission Vault',
-            ''
-          );
-          this.host.appendLog(
-            'lifecycle',
-            `${pool.label} finished 7,200-block unbonding on Mainnet — ${unlockedTotal.toLocaleString()} ML unlocked in Cold Vault`,
-            `Matured at block #${liveTipHeight.toLocaleString()} -> ${pool.coldDecommissionAddress}.`,
-            'success',
-            undefined,
-            pool.id
-          );
-        }
       }
     }
 
     if (this.host.hasConfirmedMainnetTipHeight() && liveTipHeight > 0) {
-      this.host.advanceUnbondingLocksForHeight?.(liveTipHeight);
+      if (this.host.advanceAllUnbondingCountdownsForHeight) {
+        this.host.advanceAllUnbondingCountdownsForHeight(liveTipHeight);
+      } else {
+        this.host.advanceUnbondingLocksForHeight?.(liveTipHeight);
+      }
     }
 
     if (isEpochStale()) {

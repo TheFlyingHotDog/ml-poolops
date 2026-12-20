@@ -835,6 +835,7 @@ export class LocalUserDataStore {
       if (!parsed || parsed.schemaVersion !== 1 || !Array.isArray(parsed.locks)) return [];
       const validKinds = new Set(['pool_decommission', 'delegation_unstake', 'delegation_harvest']);
       const validStatuses = new Set(['UNBONDING_LOCK', 'MATURED']);
+      const validSources = new Set(['local_action', 'onchain_utxo', 'ledger_backfill']);
       const sanitized: UnbondingMaturityLock[] = [];
       for (const item of parsed.locks) {
         if (sanitized.length >= 200) break;
@@ -853,9 +854,15 @@ export class LocalUserDataStore {
           continue;
         }
         const totalBlocks = Math.max(1, Math.round(lock.totalBlocks));
-        const pendingMempool = lock.status === 'MATURED' ? false : lock.pendingMempool === true;
-        const blocksRemaining =
+        const rawPending = lock.status === 'MATURED' ? false : lock.pendingMempool === true;
+        const rawRemaining =
           lock.status === 'MATURED' ? 0 : Math.max(0, Math.round(lock.blocksRemaining));
+        const normalizedStatus =
+          lock.status === 'UNBONDING_LOCK' && !rawPending && rawRemaining === 0
+            ? ('MATURED' as const)
+            : lock.status;
+        const pendingMempool = normalizedStatus === 'MATURED' ? false : rawPending;
+        const blocksRemaining = normalizedStatus === 'MATURED' ? 0 : rawRemaining;
         const startHeight =
           !pendingMempool &&
           typeof lock.startHeight === 'number' &&
@@ -872,10 +879,28 @@ export class LocalUserDataStore {
             : startHeight !== null
               ? startHeight + totalBlocks
               : null;
+        const outputIndex =
+          typeof lock.outputIndex === 'number' &&
+          Number.isInteger(lock.outputIndex) &&
+          lock.outputIndex >= 0
+            ? lock.outputIndex
+            : undefined;
+        const source =
+          typeof lock.source === 'string' && validSources.has(lock.source)
+            ? (lock.source as UnbondingMaturityLock['source'])
+            : undefined;
+        const maturedAt =
+          normalizedStatus === 'MATURED'
+            ? typeof lock.maturedAt === 'string' && lock.maturedAt.trim()
+              ? lock.maturedAt
+              : new Date().toISOString()
+            : typeof lock.maturedAt === 'string'
+              ? lock.maturedAt
+              : null;
         sanitized.push({
           id: lock.id.trim(),
           kind: lock.kind,
-          status: lock.status,
+          status: normalizedStatus,
           poolId: typeof lock.poolId === 'string' ? lock.poolId.trim() : '',
           poolLabel:
             typeof lock.poolLabel === 'string' && lock.poolLabel.trim()
@@ -889,12 +914,14 @@ export class LocalUserDataStore {
           destinationAddress:
             typeof lock.destinationAddress === 'string' ? lock.destinationAddress.trim() : '',
           txHash: typeof lock.txHash === 'string' ? lock.txHash.trim() : '',
+          ...(outputIndex !== undefined ? { outputIndex } : {}),
+          ...(source !== undefined ? { source } : {}),
           startHeight,
           totalBlocks,
           blocksRemaining,
           unlockHeight,
           startedAt: typeof lock.startedAt === 'string' ? lock.startedAt : '',
-          maturedAt: typeof lock.maturedAt === 'string' ? lock.maturedAt : null,
+          maturedAt,
           pendingMempool,
         });
       }
@@ -946,6 +973,12 @@ export class LocalUserDataStore {
           fileName: 'rpc/node-rpc-cookie & wallet-rpc-cookie',
           purpose:
             'Auto-rotated local 127.0.0.1 daemon credentials isolated per Windows user account.',
+        },
+        {
+          label: 'Unbonding & Unstaking Maturity Locks',
+          fileName: 'unbonding-locks.json',
+          purpose:
+            'Persisted 7,200-block maturity lock timers across decommissioned pools, withdrawn delegations, and on-chain LockThenTransfer UTXOs.',
         },
       ],
     };
