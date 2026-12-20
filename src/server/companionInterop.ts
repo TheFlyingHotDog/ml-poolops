@@ -3617,14 +3617,17 @@ export class PoolOpsCompanionService {
         ? Math.round(st.sharedNodeDaemon.chainHeight)
         : 0;
     const activeHeight = Math.max(benchHeight, indexerHeight, nodeHeight);
-    const rawObservedBlockSec = dt.networkPulse.observedAvgBlockTimeSeconds;
+    // Anchor multi-day unbonding maturity ETAs (and Companion /pools block-time multiplier) to Mintlayer's
+    // protocol target (120s/block): difficulty retargeting pulls long-horizon block production back to 120s,
+    // whereas extrapolating a short-term observed streak across thousands of blocks skews ETAs by days.
+    const rawTargetBlockSec = dt.networkPulse.targetBlockTimeSeconds;
     const effectiveBlockTimeSec =
-      typeof rawObservedBlockSec === 'number' &&
-      Number.isFinite(rawObservedBlockSec) &&
-      rawObservedBlockSec >= 30 &&
-      rawObservedBlockSec <= 600
-        ? rawObservedBlockSec
-        : dt.networkPulse.targetBlockTimeSeconds || 120;
+      typeof rawTargetBlockSec === 'number' &&
+      Number.isFinite(rawTargetBlockSec) &&
+      rawTargetBlockSec >= 30 &&
+      rawTargetBlockSec <= 600
+        ? rawTargetBlockSec
+        : 120;
     const blockSubsidyMl = getBlockRewardMl(activeHeight);
     // Report the actual staking operator address (hot staking key), NEVER mainWalletDepositAddress (harvest payout destination)
     const harvestDestLower = (st.vault.mainWalletDepositAddress || '').trim().toLowerCase();

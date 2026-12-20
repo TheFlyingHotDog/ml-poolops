@@ -821,10 +821,10 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
     state.benchmark.liveChainHeight ??
     state.configSync.indexer.liveChainHeight ??
     state.sharedNodeDaemon.chainHeight;
+  // Anchor multi-day unbonding countdowns to Mintlayer's protocol target (120s/block) so
+  // short-term PoS block-time streaks never skew 7,200-block maturity ETAs by days.
   const registryObservedBlockTimeSec =
-    state.dashboardTelemetry.networkPulse.observedAvgBlockTimeSeconds ??
-    state.dashboardTelemetry.networkPulse.targetBlockTimeSeconds ??
-    120;
+    state.dashboardTelemetry.networkPulse.targetBlockTimeSeconds ?? 120;
   const registryUnbondingAnchorKey = `${registryUnbondingEntries
     .map((item) => `${item.poolId}=${item.remBlocks}`)
     .join(',')}:${activeVaultUnbondingLocks

@@ -115,10 +115,10 @@ export function AuditLogs({ state }: AuditLogsProps) {
         lk.blocksRemaining > 0 &&
         lk.blocksRemaining <= 30
     );
+  // Anchor multi-day unbonding countdowns to Mintlayer's protocol target (120s/block) so
+  // short-term PoS block-time streaks never skew 7,200-block maturity ETAs by days.
   const observedBlockTimeSec =
-    state.dashboardTelemetry.networkPulse.observedAvgBlockTimeSeconds ??
-    state.dashboardTelemetry.networkPulse.targetBlockTimeSeconds ??
-    120;
+    state.dashboardTelemetry.networkPulse.targetBlockTimeSeconds ?? 120;
   const countdownAnchorKey = `${unbondingPools
     .map((p) => `${p.id}=${p.unbondingBlocksRemaining}`)
     .join(',')}:${unbondingDelegations
@@ -413,7 +413,7 @@ export function AuditLogs({ state }: AuditLogsProps) {
                         ? 'Unlocked & Swept to Cold'
                         : cd.isMatured
                           ? 'Matured · Ready to Spend (0 blocks)'
-                          : `${cd.etaShort} left · ${cd.remainingBlocks.toLocaleString()} / ${cd.totalBlocks.toLocaleString()} blocks`}
+                          : `${cd.etaShort} left · ${cd.remainingBlocks.toLocaleString()} of ${cd.totalBlocks.toLocaleString()} blocks left`}
                     </span>
                   </div>
                   <div
@@ -505,7 +505,7 @@ export function AuditLogs({ state }: AuditLogsProps) {
                         ? 'Matured · Spendable'
                         : lk.pendingMempool
                           ? `Mempool · ~${cd.etaShort} (${cd.totalBlocks.toLocaleString()} blocks)`
-                          : `${cd.etaShort} left · ${cd.remainingBlocks.toLocaleString()} / ${cd.totalBlocks.toLocaleString()} blocks`}
+                          : `${cd.etaShort} left · ${cd.remainingBlocks.toLocaleString()} of ${cd.totalBlocks.toLocaleString()} blocks left`}
                     </span>
                   </div>
                   <div

@@ -793,12 +793,13 @@ async function main(): Promise<void> {
       );
       assert.ok(vaultHtml.includes('3,600 blks'), 'WalletsVault must display inline unbonding countdown');
 
-      // 4b. Verify observedBlockTimeSec consistency between CommandCenter traffic-light badge & countdown card,
-      //     +N more truncation indicators (>3 per pool card and >6 in overview), and WalletsVault live ticker hygiene.
+      // 4b. Verify protocol-target (120s/block) anchoring across CommandCenter, AuditLogs & WalletsVault
+      //     even when short-term observedAvgBlockTimeSeconds dips to 67.5s, +N more truncation indicators,
+      //     clarified remaining-blocks wording, and WalletsVault live ticker hygiene.
       const customState = structuredClone(state);
-      customState.dashboardTelemetry.networkPulse.observedAvgBlockTimeSeconds = 100;
+      customState.dashboardTelemetry.networkPulse.observedAvgBlockTimeSeconds = 67.5;
       customState.pools[0].unbondingStartHeight = 803_600 - (7200 - 36); // unlock at 803,636 -> 36 blocks remaining
-      customState.pools[0].unbondingBlocksRemaining = 36; // 36 * 100s = 3600s = 1h 0m (vs 120s -> 1h 12m)
+      customState.pools[0].unbondingBlocksRemaining = 36; // 36 * 120s = 4320s = 1h 12m (MUST NOT skew to 40m 30s at 67.5s!)
       customState.poolWalletRegistry.pools[0].unbondingStartHeight = 803_600 - (7200 - 36);
       customState.poolWalletRegistry.pools[0].unbondingBlocksRemaining = 36;
       const delgAddr2 = generateDeterministicMintlayerAddress('mdelg', 'ssr-delg-2');
@@ -812,10 +813,10 @@ async function main(): Promise<void> {
         amountMl: 100 + idx * 10,
         destinationAddress: mainAddr,
         txHash: `${String(idx + 1).padStart(2, '0')}`.repeat(32),
-        startHeight: 800_100 + idx * 10,
+        startHeight: 803_600 - (7200 - 5649) + idx * 10,
         totalBlocks: 7200,
-        blocksRemaining: 3700 + idx * 10,
-        unlockHeight: 807_300 + idx * 10,
+        blocksRemaining: 5649 + idx * 10,
+        unlockHeight: 803_600 + 5649 + idx * 10,
         startedAt: new Date().toISOString(),
         maturedAt: null,
         pendingMempool: false,
@@ -843,17 +844,39 @@ async function main(): Promise<void> {
         })
       );
       assert.ok(
-        ccCustomHtml.includes('Unbonding: ~1h 0m left (36 blocks)'),
-        'CommandCenter traffic-light badge must use observedAvgBlockTimeSeconds (1h 0m, not hardcoded 120s 1h 12m)'
+        ccCustomHtml.includes('Unbonding: ~1h 12m left (36 blocks)'),
+        'CommandCenter traffic-light badge must anchor unbonding ETA to protocol 120s/block (1h 12m, not 40m 30s)'
       );
       assert.ok(
-        ccCustomHtml.includes('1h 0m remaining'),
-        'CommandCenter countdown card must match traffic-light badge (1h 0m)'
+        ccCustomHtml.includes('1h 12m remaining'),
+        'CommandCenter countdown card must anchor unbonding ETA to protocol 120s/block (1h 12m)'
+      );
+      assert.ok(
+        ccCustomHtml.includes('7d 20h 18m'),
+        'CommandCenter 5,649-block delegation countdown must show protocol 7d 20h 18m (NOT 4d 9h 55m from 67.5s streak)'
       );
       assert.equal(
-        ccCustomHtml.includes('1h 12m'),
+        ccCustomHtml.includes('4d 9h 55m'),
         false,
-        'CommandCenter must NOT fall back to hardcoded 120s block time when observedAvgBlockTimeSeconds is 100s'
+        'CommandCenter must NEVER extrapolate noisy 67.5s/block streak into a 4d 9h 55m ETA for 5,649 blocks'
+      );
+      assert.ok(
+        ccCustomHtml.includes('36 of 7,200 blocks left'),
+        'CommandCenter must clearly label remaining blocks as "X of Y blocks left"'
+      );
+      const auditCustomHtml = renderToStaticMarkup(React.createElement(AuditLogs, { state: customState }));
+      assert.ok(
+        auditCustomHtml.includes('7d 20h 18m left'),
+        'AuditLogs 5,649-block delegation countdown must show protocol 7d 20h 18m left'
+      );
+      assert.equal(
+        auditCustomHtml.includes('4d 9h 55m'),
+        false,
+        'AuditLogs must NEVER extrapolate noisy 67.5s/block streak into 4d 9h 55m'
+      );
+      assert.ok(
+        auditCustomHtml.includes('5,649 of 7,200 blocks left'),
+        'AuditLogs must clearly label remaining blocks as "5,649 of 7,200 blocks left"'
       );
       assert.ok(
         ccCustomHtml.includes('+2 more active delegation locks'),
@@ -914,8 +937,12 @@ async function main(): Promise<void> {
         React.createElement(WalletsVault, { state: customState, onStateChange: () => {} })
       );
       assert.ok(
-        vaultCustomHtml.includes('1h 0m · 36 blks'),
-        'WalletsVault registry countdown must respect observedAvgBlockTimeSeconds'
+        vaultCustomHtml.includes('1h 12m · 36 blks'),
+        'WalletsVault registry countdown must anchor to protocol 120s/block (1h 12m, not noisy observed streak)'
+      );
+      assert.ok(
+        vaultCustomHtml.includes('7d 20h 18m · 5,649 blks'),
+        'WalletsVault delegation lock countdown must show protocol 7d 20h 18m for 5,649 blocks'
       );
       assert.ok(
         vaultCustomHtml.includes('Active Delegation Unstaking &amp; Harvest Locks (10)'),
@@ -925,8 +952,8 @@ async function main(): Promise<void> {
         React.createElement(WalletsVault, { state: staleRegistryState, onStateChange: () => {} })
       );
       assert.ok(
-        vaultLiveOverrideHtml.includes('1m 40s · 1 blk'),
-        'WalletsVault must prefer live state.pools unbondingBlocksRemaining (1 blk @ 100s = 1m 40s) over stale registry snapshot (3600)'
+        vaultLiveOverrideHtml.includes('2m 0s · 1 blk'),
+        'WalletsVault must prefer live state.pools unbondingBlocksRemaining (1 blk @ 120s = 2m 0s) over stale registry snapshot (3600)'
       );
       assert.equal(
         vaultLiveOverrideHtml.includes('3,600 blks'),
@@ -1871,6 +1898,169 @@ async function main(): Promise<void> {
       else process.env.MINTLAYER_INDEXER_URL = prevIdxUrl;
       if (prevOffline === undefined) delete process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
       else process.env.ML_POOLOPS_OFFLINE_TEST_MODE = prevOffline;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // 8. Protocol-anchored unbonding ETA (Companion + Network Pulse 30-block minimum / 180-sample buffer)
+  await runTest('Unbonding ETA Protocol-Target Anchoring & Network Pulse Sample Stability', () => {
+    const tmpDir = makeTempDir('ml-unbond-blocktime-');
+    const prevUserDir = process.env.ML_POOLOPS_USER_DATA_DIR;
+    const prevOffline = process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
+    const prevNodeUrl = process.env.MINTLAYER_NODE_RPC_URL;
+    const prevWalletUrl = process.env.MINTLAYER_WALLET_RPC_URL;
+    let eng: OrchestratorEngine | null = null;
+    try {
+      process.env.ML_POOLOPS_USER_DATA_DIR = tmpDir;
+      process.env.ML_POOLOPS_OFFLINE_TEST_MODE = '1';
+      process.env.MINTLAYER_NODE_RPC_URL = 'http://127.0.0.1:1';
+      process.env.MINTLAYER_WALLET_RPC_URL = 'http://127.0.0.1:1';
+
+      eng = new OrchestratorEngine();
+      const syncSvc = (eng as any).mainnetSyncService;
+
+      // 8a. Replay exact live Mainnet 10-block fast streak (#754,691 -> #754,701 = 675s = 67.5s/block)
+      //     Must NOT publish a noisy observedAvgBlockTimeSeconds before >= 30 blocks are observed!
+      const baseTs = 1_797_731_000;
+      const fastDeltas = [169, 9, 56, 19, 87, 95, 70, 113, 50, 7]; // sum = 675s across 10 blocks
+      let ts = baseTs;
+      syncSvc.recordBlockTipObservation(754_691, ts);
+      for (let i = 0; i < fastDeltas.length; i += 1) {
+        ts += fastDeltas[i];
+        syncSvc.recordBlockTipObservation(754_692 + i, ts);
+      }
+      const pulseAfter10 = eng.getState().dashboardTelemetry.networkPulse;
+      assert.equal(
+        pulseAfter10.observedAvgBlockTimeSeconds,
+        null,
+        `Short 10-block streak (67.5s/block) must NOT publish noisy observedAvgBlockTimeSeconds (got ${pulseAfter10.observedAvgBlockTimeSeconds})`
+      );
+
+      // 8b. Feed 40 steady blocks (~118s/block) -> sample buffer holds >10 samples and reports accurate observed avg
+      for (let i = 1; i <= 40; i += 1) {
+        ts += 118;
+        syncSvc.recordBlockTipObservation(754_701 + i, ts);
+      }
+      const pulseAfter50 = eng.getState().dashboardTelemetry.networkPulse;
+      assert.ok(
+        pulseAfter50.sampleCount >= 50,
+        `blockTipSamples ring buffer must retain >10 samples for stable cadence (got ${pulseAfter50.sampleCount})`
+      );
+      assert.ok(
+        pulseAfter50.observedAvgBlockTimeSeconds !== null &&
+          pulseAfter50.observedAvgBlockTimeSeconds >= 100 &&
+          pulseAfter50.observedAvgBlockTimeSeconds <= 120,
+        `50-block span should report stabilized observedAvgBlockTimeSeconds (~107.9s), got ${pulseAfter50.observedAvgBlockTimeSeconds}`
+      );
+
+      // 8c. Companion /api/poolops/v1/pools must anchor multi-day unbonding ETAs & observed_avg_block_time_sec
+      //     to protocol 120s/block even when networkPulse.observedAvgBlockTimeSeconds is skewed to 67.5s!
+      const poolAddr = generateDeterministicMintlayerAddress('mpool', 'eta-proto-pool');
+      const delgAddr = generateDeterministicMintlayerAddress('mdelg', 'eta-proto-delg');
+      const mainAddr = generateDeterministicMintlayerAddress('mtc', 'eta-proto-main');
+      const mockState = structuredClone(eng.getState());
+      mockState.benchmark.liveChainHeight = 754_701;
+      mockState.sharedNodeDaemon.chainHeight = 754_701;
+      mockState.dashboardTelemetry.networkPulse.targetBlockTimeSeconds = 120;
+      mockState.dashboardTelemetry.networkPulse.observedAvgBlockTimeSeconds = 67.5;
+      mockState.pools = [
+        {
+          id: 'p-proto-eta',
+          label: 'Pool #308',
+          poolAddress: poolAddr,
+          state: 'UNBONDING_LOCK',
+          pledgeMl: 40_000,
+          compoundedPledgeRewardsMl: 0,
+          selfDelegation: {
+            enabled: false,
+            delegationId: delgAddr,
+            stakedMl: 0,
+            pendingRewardsMl: 0,
+            totalHarvestedMl: 0,
+            lastHarvestAt: null,
+          },
+          externalDelegatedMl: 0,
+          totalStakeMl: 40_000,
+          effectiveBalanceMl: 40_000,
+          costPerBlockMl: 2,
+          marginRatioPct: 5,
+          saturationPct: 6.7,
+          yieldDilutionPct: 0,
+          oversaturationThresholdPct: 105,
+          holdPolicy: { type: 'days', days: 3 },
+          oversaturatedSinceWallMs: null,
+          oversaturationDeadlineMs: null,
+          holdRemainingSeconds: null,
+          unbondingStartHeight: 753_150,
+          unbondingBlocksRemaining: 5649,
+          unbondingTotalBlocks: 7200,
+          blocksSigned: 10,
+          coldDecommissionAddress: mainAddr,
+          createdAt: new Date().toISOString(),
+          lastUpdatedAt: new Date().toISOString(),
+        },
+      ];
+      mockState.unbondingLocks = [
+        {
+          id: 'lk-proto-308',
+          kind: 'delegation_unstake',
+          status: 'UNBONDING_LOCK',
+          poolId: poolAddr,
+          poolLabel: 'Mainnet Staking Pool #308',
+          delegationId: delgAddr,
+          amountMl: 540_729.9235,
+          destinationAddress: mainAddr,
+          txHash: 'ab'.repeat(32),
+          startHeight: 753_150,
+          totalBlocks: 7200,
+          blocksRemaining: 5649,
+          unlockHeight: 760_350,
+          startedAt: new Date().toISOString(),
+          maturedAt: null,
+          pendingMempool: false,
+        },
+      ];
+      const fakeEngine = {
+        getState: () => mockState,
+        getActiveBlockHeightSnapshot: () => 754_701,
+      } as unknown as OrchestratorEngine;
+      const companion = new PoolOpsCompanionService(fakeEngine, 39996);
+      try {
+        const poolsPayload = (companion as any).buildPoolsPayload() as {
+          observed_avg_block_time_sec: number;
+          pools: Array<{ unbonding_blocks_remaining: number; unbonding_eta_seconds: number }>;
+          unbonding_delegations: Array<{ blocks_remaining: number; eta_seconds: number }>;
+        };
+        assert.equal(
+          poolsPayload.observed_avg_block_time_sec,
+          120,
+          'Companion /pools observed_avg_block_time_sec must anchor to protocol 120s/block so mobile multi-day ETAs do not skew by days'
+        );
+        assert.equal(
+          poolsPayload.pools[0].unbonding_eta_seconds,
+          5649 * 120,
+          'Companion pool unbonding_eta_seconds must equal 5,649 * 120s = 677,880s (~7d 20h 18m)'
+        );
+        assert.equal(
+          poolsPayload.unbonding_delegations[0].eta_seconds,
+          5649 * 120,
+          'Companion delegation eta_seconds must equal 5,649 * 120s = 677,880s (~7d 20h 18m, not 381,308s)'
+        );
+      } finally {
+        companion.dispose();
+      }
+
+      return 'Verified 30-block minimum span & 180-sample buffer for Network Pulse observed block time, and protocol 120s/block anchoring across Companion & desktop multi-day unbonding ETAs.';
+    } finally {
+      eng?.dispose();
+      if (prevUserDir === undefined) delete process.env.ML_POOLOPS_USER_DATA_DIR;
+      else process.env.ML_POOLOPS_USER_DATA_DIR = prevUserDir;
+      if (prevOffline === undefined) delete process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
+      else process.env.ML_POOLOPS_OFFLINE_TEST_MODE = prevOffline;
+      if (prevNodeUrl === undefined) delete process.env.MINTLAYER_NODE_RPC_URL;
+      else process.env.MINTLAYER_NODE_RPC_URL = prevNodeUrl;
+      if (prevWalletUrl === undefined) delete process.env.MINTLAYER_WALLET_RPC_URL;
+      else process.env.MINTLAYER_WALLET_RPC_URL = prevWalletUrl;
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

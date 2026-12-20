@@ -241,10 +241,10 @@ export function CommandCenter({
     state.benchmark.liveChainHeight ??
     state.configSync.indexer.liveChainHeight ??
     state.sharedNodeDaemon.chainHeight;
+  // Anchor multi-day unbonding countdowns to Mintlayer's protocol target (120s/block) so
+  // short-term PoS block-time streaks never skew 7,200-block maturity ETAs by days.
   const observedBlockTimeSec =
-    state.dashboardTelemetry.networkPulse.observedAvgBlockTimeSeconds ??
-    state.dashboardTelemetry.networkPulse.targetBlockTimeSeconds ??
-    120;
+    state.dashboardTelemetry.networkPulse.targetBlockTimeSeconds ?? 120;
   const unbondingAnchorKey = `${unbondingPools
     .map((p) => `${p.id}=${p.unbondingBlocksRemaining}`)
     .join(',')}:${activeUnbondingDelegations
@@ -1211,7 +1211,7 @@ export function CommandCenter({
                       </div>
                       <div className="mt-2 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-300 tabular-nums">
                         <span>
-                          {cd.remainingBlocks.toLocaleString()} / {cd.totalBlocks.toLocaleString()} blocks ({cd.progressPct.toFixed(1)}%)
+                          {cd.remainingBlocks.toLocaleString()} of {cd.totalBlocks.toLocaleString()} blocks left ({cd.progressPct.toFixed(1)}%)
                         </span>
                         <span>
                           {cd.unlockHeight !== null ? `Unlock #${cd.unlockHeight.toLocaleString()}` : '7,200-block lock'}
@@ -1474,7 +1474,7 @@ export function CommandCenter({
                     <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1 font-mono text-[11px] text-slate-300 tabular-nums">
                       <span>{formatMl(pool.pledgeMl + pool.compoundedPledgeRewardsMl, state.mode, 2)}</span>
                       <span>
-                        {cd.remainingBlocks.toLocaleString()} / {cd.totalBlocks.toLocaleString()} blocks
+                        {cd.remainingBlocks.toLocaleString()} of {cd.totalBlocks.toLocaleString()} blocks left
                         {cd.unlockDateLabel ? ` · Est. ${cd.unlockDateLabel}` : ''}
                       </span>
                     </div>
@@ -1547,7 +1547,7 @@ export function CommandCenter({
                     <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1 font-mono text-[11px] text-slate-300 tabular-nums">
                       <span>{formatMl(lk.amountMl, state.mode, 2)}</span>
                       <span>
-                        {cd.remainingBlocks.toLocaleString()} / {cd.totalBlocks.toLocaleString()} blocks
+                        {cd.remainingBlocks.toLocaleString()} of {cd.totalBlocks.toLocaleString()} blocks left
                         {!lk.pendingMempool && cd.unlockDateLabel ? ` · Est. ${cd.unlockDateLabel}` : ''}
                       </span>
                     </div>

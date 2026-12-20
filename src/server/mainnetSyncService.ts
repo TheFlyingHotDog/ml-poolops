@@ -223,7 +223,8 @@ export class MainnetSyncService {
       const last = this.blockTipSamples[this.blockTipSamples.length - 1];
       if (!last || roundedHeight > last.height) {
         this.blockTipSamples.push({ height: roundedHeight, timestampSec });
-        if (this.blockTipSamples.length > 10) {
+        // Retain up to 180 samples (~6h of blocks) so observed cadence isn't dominated by 10-block Poisson streaks
+        if (this.blockTipSamples.length > 180) {
           this.blockTipSamples.shift();
         }
       }
@@ -363,13 +364,15 @@ export class MainnetSyncService {
     const walletDaemonReachable = lw.daemonReachable || this.host.isLiveWalletRpcConnected();
 
     // 2. Network Pulse (observed average block time from passive tip ring buffer)
+    // Require at least 6 samples spanning >= 30 blocks (~1h) so short PoS Poisson streaks
+    // (e.g. 10 fast blocks averaging 67.5s) never distort live cadence telemetry.
     let observedAvgBlockTimeSeconds: number | null = null;
-    if (this.blockTipSamples.length >= 2) {
+    if (this.blockTipSamples.length >= 6) {
       const first = this.blockTipSamples[0];
       const last = this.blockTipSamples[this.blockTipSamples.length - 1];
       const deltaBlocks = last.height - first.height;
       const deltaSec = last.timestampSec - first.timestampSec;
-      if (deltaBlocks > 0 && deltaSec > 0) {
+      if (deltaBlocks >= 30 && deltaSec > 0) {
         const avg = deltaSec / deltaBlocks;
         if (avg >= 10 && avg <= 1200) {
           observedAvgBlockTimeSeconds = Number(avg.toFixed(1));
