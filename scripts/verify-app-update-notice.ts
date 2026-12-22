@@ -1308,21 +1308,21 @@ async function runAppUpdateNoticeSuite(): Promise<void> {
       fs.mkdirSync(distDir, { recursive: true });
       fs.writeFileSync(path.join(distDir, 'index.html'), '<!doctype html><title>ML-PoolOps</title>', 'utf8');
 
-      // Seed dynamic-config.json with a cached v1.6.9 update so /api/state exposes it deterministically offline
+      // Seed dynamic-config.json with a cached v1.9.9 update so /api/state exposes it deterministically offline
       fs.mkdirSync(liveUserData, { recursive: true });
       fs.writeFileSync(
         path.join(liveUserData, 'dynamic-config.json'),
         JSON.stringify({
           appUpdater: {
             lastCheckedAt: new Date().toISOString(),
-            cachedLatestVersion: 'v1.6.9',
-            cachedReleaseName: 'ML-PoolOps v1.6.9',
-            cachedReleaseUrl: 'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.6.9',
+            cachedLatestVersion: 'v1.9.9',
+            cachedReleaseName: 'ML-PoolOps v1.9.9',
+            cachedReleaseUrl: 'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.9.9',
             cachedReleaseSummary: 'Deterministic HTTP integration test release.',
-            cachedInstallerAssetName: 'ML-PoolOps-Setup-1.6.9-x64.exe',
+            cachedInstallerAssetName: 'ML-PoolOps-Setup-1.9.9-x64.exe',
             cachedChecksumAssetName: 'SHA256SUMS.txt',
             cachedChecksumAssetUrl:
-              'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.6.9/SHA256SUMS.txt',
+              'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.9.9/SHA256SUMS.txt',
             cachedExpectedInstallerSha256: 'd'.repeat(64),
             cachedChecksumSource: 'sha256sums_and_digest',
             cachedChecksumMismatchDetected: false,
@@ -1365,7 +1365,7 @@ async function runAppUpdateNoticeSuite(): Promise<void> {
         assert.equal(stateRes.status, 200);
         const bootState = (await stateRes.json()) as { configSync: { appUpdater: AppReleaseStatus } };
         assert.equal(bootState.configSync.appUpdater.installedVersion, expectedInstalledTag);
-        assert.equal(bootState.configSync.appUpdater.latestVersion, 'v1.6.9');
+        assert.equal(bootState.configSync.appUpdater.latestVersion, 'v1.9.9');
         assert.equal(bootState.configSync.appUpdater.updateAvailable, true);
         assert.equal(bootState.configSync.appUpdater.expectedInstallerSha256, 'd'.repeat(64));
 
@@ -1373,14 +1373,14 @@ async function runAppUpdateNoticeSuite(): Promise<void> {
         const noAuthDismiss = await fetch(`http://127.0.0.1:${port}/api/app-update/dismiss`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-PoolOps-HUD': '1' },
-          body: JSON.stringify({ version: 'v1.6.9' }),
+          body: JSON.stringify({ version: 'v1.9.9' }),
         });
         assert.equal(noAuthDismiss.status, 401);
 
         const noCsrfDismiss = await fetch(`http://127.0.0.1:${port}/api/app-update/dismiss`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-PoolOps-Desktop-Token': desktopToken },
-          body: JSON.stringify({ version: 'v1.6.9' }),
+          body: JSON.stringify({ version: 'v1.9.9' }),
         });
         assert.equal(noCsrfDismiss.status, 403);
 
@@ -1393,12 +1393,12 @@ async function runAppUpdateNoticeSuite(): Promise<void> {
 
         // 4c. Input validation (400 on invalid, installed, older, or mismatched future versions / payloads)
         for (const badBody of [
-          { version: 'v1.6.9-rc1' },
+          { version: 'v1.9.9-rc1' },
           { version: '../evil' },
           { version: expectedInstalledTag },
           { version: 'v1.0.0' },
           { version: 'v99.0.0' },
-          { version: 'v01.6.9' },
+          { version: 'v01.9.9' },
           { version: 123 },
           ['bad'],
         ]) {
@@ -1421,13 +1421,13 @@ async function runAppUpdateNoticeSuite(): Promise<void> {
         const dismissRes = await fetch(`http://127.0.0.1:${port}/api/app-update/dismiss`, {
           method: 'POST',
           headers: authHeaders,
-          body: JSON.stringify({ version: 'v1.6.9' }),
+          body: JSON.stringify({ version: 'v1.9.9' }),
         });
         assert.equal(dismissRes.status, 200);
         const dismissedState = (await dismissRes.json()) as {
           configSync: { appUpdater: AppReleaseStatus };
         };
-        assert.equal(dismissedState.configSync.appUpdater.dismissedVersion, 'v1.6.9');
+        assert.equal(dismissedState.configSync.appUpdater.dismissedVersion, 'v1.9.9');
 
         // 4e. M10: POST /api/app-update/check clears dismissedVersion deterministically offline (zero live GitHub calls)
         const checkStartMs = Date.now();
@@ -1446,7 +1446,7 @@ async function runAppUpdateNoticeSuite(): Promise<void> {
           configSync: { appUpdater: AppReleaseStatus };
         };
         assert.equal(checkedState.configSync.appUpdater.dismissedVersion, null);
-        assert.equal(checkedState.configSync.appUpdater.latestVersion, 'v1.6.9');
+        assert.equal(checkedState.configSync.appUpdater.latestVersion, 'v1.9.9');
         assert.equal(checkedState.configSync.appUpdater.source, 'official_cache');
 
         // 4f. Removed bloat endpoint /api/updates/status must STILL return 404

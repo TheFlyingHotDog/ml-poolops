@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   BatteryCharging,
+  BookOpen,
   CheckCircle2,
   Circle,
   Compass,
@@ -21,6 +22,7 @@ import { CommandCenter } from './components/CommandCenter';
 import { TopSummaryRibbon } from './components/TopSummaryRibbon';
 import { api } from './lib/api';
 import { detectSecretClipboardPayload, formatAddressPreviewEnds } from './shared/clipboardSecurity';
+import type { OperatorGuideTopic } from './shared/overviewClarity';
 import type {
   DesktopPowerEventPayload,
   DesktopPowerEventType,
@@ -50,6 +52,9 @@ const SystemSettings = lazy(() =>
 const OnboardingModal = lazy(() =>
   import('./components/OnboardingModal').then((m) => ({ default: m.OnboardingModal }))
 );
+const OperatorGuideModal = lazy(() =>
+  import('./components/OperatorGuideModal').then((m) => ({ default: m.OperatorGuideModal }))
+);
 
 const NAV_TABS: Array<{ id: HudTabId; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
@@ -64,6 +69,10 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<HudTabId>('overview');
   const [advancedMode, setAdvancedMode] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [operatorGuide, setOperatorGuide] = useState<{
+    open: boolean;
+    topic: OperatorGuideTopic | 'all';
+  }>({ open: false, topic: 'all' });
   const [connectError, setConnectError] = useState<{
     kind: 'auth_401' | 'unreachable';
     message: string;
@@ -536,18 +545,21 @@ export default function App() {
     selfDelegationMl?: number;
     costPerBlockMl?: number;
     marginRatioPct?: number;
-  }): Promise<boolean> => {
+  }): Promise<{ ok: boolean; error?: string }> => {
     const lockKey = 'create_mainnet_pool_confirmed';
-    if (inFlightKeysRef.current.has(lockKey)) return false;
+    if (inFlightKeysRef.current.has(lockKey)) {
+      return { ok: false, error: 'A Mainnet pool deployment is already in progress.' };
+    }
     inFlightKeysRef.current.add(lockKey);
     pollEpochRef.current += 1;
     try {
       const next = await api.createMainnetPoolConfirmed(opts);
       applyMutationState(next);
-      return true;
+      return { ok: true };
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err || 'Mainnet pool deployment failed.');
       showError(err);
-      return false;
+      return { ok: false, error: message };
     } finally {
       inFlightKeysRef.current.delete(lockKey);
     }
@@ -579,18 +591,21 @@ export default function App() {
     }
   };
 
-  const handleLaunchReadyPool = async (): Promise<boolean> => {
+  const handleLaunchReadyPool = async (): Promise<{ ok: boolean; error?: string }> => {
     const lockKey = 'launch_ready_pool';
-    if (inFlightKeysRef.current.has(lockKey)) return false;
+    if (inFlightKeysRef.current.has(lockKey)) {
+      return { ok: false, error: 'A Mainnet pool launch is already in progress.' };
+    }
     inFlightKeysRef.current.add(lockKey);
     pollEpochRef.current += 1;
     try {
       const next = await api.launchReadyPool();
       applyMutationState(next);
-      return true;
+      return { ok: true };
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err || 'Mainnet pool launch failed.');
       showError(err);
-      return false;
+      return { ok: false, error: message };
     } finally {
       inFlightKeysRef.current.delete(lockKey);
     }
@@ -863,13 +878,21 @@ export default function App() {
             ))}
           </ul>
 
-          <div className="mt-3.5 border-t border-slate-800/80 pt-3">
+          <div className="mt-3.5 space-y-2 border-t border-slate-800/80 pt-3">
+            <button
+              type="button"
+              onClick={() => setOperatorGuide({ open: true, topic: 'all' })}
+              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20"
+            >
+              <BookOpen className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+              <span>Operator Guide</span>
+            </button>
             <button
               type="button"
               onClick={() => setOnboardingOpen(true)}
               className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/70 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
             >
-              <Compass className="h-3.5 w-3.5 text-sky-400" />
+              <Compass className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
               <span>Open Setup Guide</span>
             </button>
           </div>
@@ -888,7 +911,17 @@ export default function App() {
             </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2.5">
+            {/* In-App Operator Guide / Quick Reference */}
+            <button
+              type="button"
+              onClick={() => setOperatorGuide({ open: true, topic: 'all' })}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#090d16] px-2.5 py-1.5 text-xs font-medium text-slate-200 whitespace-nowrap transition-colors hover:border-sky-500/60 hover:text-sky-200"
+            >
+              <BookOpen className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+              <span>Operator Guide</span>
+            </button>
+
             {/* Simple | Advanced Toggle */}
             <div
               role="group"
@@ -1361,6 +1394,9 @@ export default function App() {
               onStopCore={handleStopCore}
               onRestartCore={handleRestartCore}
               onNavigateTab={(tab) => setActiveTab(tab)}
+              onOpenGuide={(topic) =>
+                setOperatorGuide({ open: true, topic: topic ?? 'all' })
+              }
             />
           )}
 
@@ -1412,6 +1448,20 @@ export default function App() {
             onClose={() => setOnboardingOpen(false)}
             onNavigateTab={(tab) => setActiveTab(tab)}
             onStateChange={(next) => applyMutationState(next)}
+          />
+        </Suspense>
+      )}
+
+      {/* Ongoing In-App Operator Guide / Quick Reference */}
+      {operatorGuide.open && (
+        <Suspense fallback={null}>
+          <OperatorGuideModal
+            open={operatorGuide.open}
+            state={state}
+            initialTopic={operatorGuide.topic}
+            onClose={() => setOperatorGuide((prev) => ({ ...prev, open: false }))}
+            onNavigateTab={(tab) => setActiveTab(tab)}
+            onOpenSetupWizard={() => setOnboardingOpen(true)}
           />
         </Suspense>
       )}

@@ -74,3 +74,19 @@
 input[type="range"] {
   accent-color: #10b981;
 }
+
+/* Native modal <dialog> scroll containment and backdrop */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background: rgb(0 0 0 / 0.75);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Subtle invalid feedback after user interaction (Modern Web Guidance) */
+input:user-invalid {
+  border-color: rgb(244 63 94 / 0.75);
+}
