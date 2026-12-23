@@ -45,7 +45,7 @@ jobs:
       - name: Verify npm test contract includes verify-clock-drift-guard.ts
         run: node -e "const pkg = require('./package.json'); if (!String(pkg.scripts?.test || '').includes('scripts/verify-clock-drift-guard.ts')) { throw new Error('npm test must execute scripts/verify-clock-drift-guard.ts'); }"
 
-      - name: Run TypeScript type-check & full 17-suite security/regression test pipeline
+      - name: Run TypeScript type-check & full 18-suite security/regression test pipeline
         run: npm test
 
       - name: Build unpacked Windows Electron app

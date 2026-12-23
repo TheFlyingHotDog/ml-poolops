@@ -1,6 +1,14 @@
 export type OperatingMode = 'mainnet';
 
-export type RewardStrategyMode = 'sweep_to_wallet' | 'hold_and_accumulate';
+export type RewardStrategyMode = 'sweep_to_wallet' | 'hold_and_accumulate' | 'auto_fill_pools';
+
+export type AutoFillPoolSelection = 'lowest_saturation' | 'selected_pool';
+
+export type AutoFillPhase =
+  | 'filling_pool'
+  | 'accumulating_next_pool'
+  | 'awaiting_pool_or_funds'
+  | 'saturated_at_cap';
 
 export type PoolLaunchBehavior = 'auto_launch' | 'manual_hold';
 
@@ -62,6 +70,20 @@ export interface RewardStrategyState {
   autoFallbackReason: string | null;
   lastStrategySwitchAt: string | null;
   autoSpawnBlockedReason: string | null;
+  autoFillTargetSaturationPct: number; // 50..100% (default 100% -> ~599,990 ML optimal cap)
+  autoFillPoolSelection: AutoFillPoolSelection; // 'lowest_saturation' | 'selected_pool'
+  autoFillTargetPoolId: string | null; // explicit pool id/address when 'selected_pool'
+  autoFillMinBatchMl: number; // >= 1 ML minimum spendable batch before auto-staking (default 100 ML)
+  autoFillTargetCapMl: number; // derived ML cap for target saturation % (e.g. 599,990 ML at 100%)
+  autoFillActivePoolId: string | null; // resolved active target pool id (null when all target pools full)
+  autoFillActivePoolLabel: string | null; // resolved active target pool label
+  autoFillActivePoolSaturationPct: number | null; // resolved active target pool saturation %
+  autoFillRemainingToTargetMl: number; // ML needed to fill resolved target pool to cap
+  autoFillTotalFleetRemainingMl: number; // ML needed to fill all eligible target pool(s) to cap
+  autoFillPhase: AutoFillPhase; // current phase of Auto-Fill Existing Pools
+  autoFillStatusSummary: string; // plain-English summary of Auto-Fill progress / status
+  autoFillLastStakedAt: string | null; // ISO timestamp of last autonomous auto-fill delegation_stake
+  autoFillTotalStakedMl: number; // cumulative ML auto-staked via Auto-Fill Existing Pools
 }
 
 export type PoolLifecycleState =
@@ -310,6 +332,7 @@ export type TaxEventType =
   | 'reward_harvest'
   | 'reward_sweep'
   | 'pool_creation'
+  | 'delegation_stake'
   | 'pool_decommission'
   | 'unbonding_maturity_sweep';
 

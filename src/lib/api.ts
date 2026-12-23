@@ -192,7 +192,7 @@ export const api = {
   applyFairMarketPreset: () =>
     requestJson<OrchestratorState>('/api/config/apply-fair-market', { method: 'POST' }),
   updateRewardStrategy: (partial: {
-    mode?: 'sweep_to_wallet' | 'hold_and_accumulate';
+    mode?: 'sweep_to_wallet' | 'hold_and_accumulate' | 'auto_fill_pools';
     maxPoolCap?: number;
     sweepThresholdMl?: number;
     harvestThresholdMl?: number;
@@ -205,6 +205,10 @@ export const api = {
     launchBehavior?: 'auto_launch' | 'manual_hold';
     autoAdjustWithPrice?: boolean;
     baseMlUsdPrice?: number;
+    autoFillTargetSaturationPct?: number;
+    autoFillPoolSelection?: 'lowest_saturation' | 'selected_pool';
+    autoFillTargetPoolId?: string | null;
+    autoFillMinBatchMl?: number;
   }) =>
     requestJson<OrchestratorState>('/api/reward-strategy', {
       method: 'POST',
@@ -243,6 +247,18 @@ export const api = {
     requestJson<OrchestratorState>(`/api/pools/${encodeURIComponent(poolId)}/action`, {
       method: 'POST',
       body: JSON.stringify({ action }),
+    }),
+  topUpPoolSelfDelegation: (poolId: string, amountMl: number) =>
+    requestJson<{
+      ok: boolean;
+      txId?: string | null;
+      deferred?: boolean;
+      message?: string | null;
+      error?: string;
+      state: OrchestratorState;
+    }>(`/api/pools/${encodeURIComponent(poolId)}/top-up-self-delegation`, {
+      method: 'POST',
+      body: JSON.stringify({ amountMl, confirmTopUp: true }),
     }),
   syncMainnetWalletRpc: () =>
     requestJson<{

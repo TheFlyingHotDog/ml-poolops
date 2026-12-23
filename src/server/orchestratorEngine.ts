@@ -9,6 +9,7 @@ import {
 import {
   MAX_GLOBAL_FLEET_POOLS,
   type AuditLogEntry,
+  type AutoFillPoolSelection,
   type DashboardTelemetryState,
   type DesktopPowerEventPayload,
   type HarvestThresholdPreset,
@@ -63,15 +64,23 @@ import {
 } from './userDataStore.ts';
 
 import {
+  AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS,
   ATOMS_PER_ML,
   atomsToFixedDecimal,
   atomsToMlNumberFloor,
+  AUTO_FILL_DEFAULT_MIN_BATCH_ML,
+  AUTO_FILL_DEFAULT_TARGET_SATURATION_PCT,
+  AUTO_FILL_MAX_MIN_BATCH_ML,
+  AUTO_FILL_MAX_TARGET_SATURATION_PCT,
+  AUTO_FILL_MIN_TARGET_SATURATION_PCT,
   AUTOPILOT_HARVEST_PACING_MS,
   AUTOPILOT_MAX_HARVESTS_PER_TICK,
   BLOCK_TIME_SECONDS,
+  computeAutoFillCapMlForPool,
   computeEffectivePoolBalanceAtoms,
   computeEffectivePoolBalanceMl,
   computeEffectiveYieldEfficiencyRatio,
+  computePoolFillHeadroomAtoms,
   computePoolSaturationPercent,
   ESTIMATED_NETWORK_FEE_ML,
   extractRpcTransactionFeeMl,
@@ -80,6 +89,7 @@ import {
   INDEXER_MAX_POOLS_PER_TICK,
   MAINNET_FINAL_SUPPLY_ATOMS,
   MAINNET_FINAL_SUPPLY_ML,
+  MANUAL_TOPUP_GAS_RESERVE_ML,
   MIN_PLEDGE_ML,
   ML_ATOM_DECIMALS,
   mlToAtomsFloor,
@@ -93,13 +103,21 @@ import {
 
 export {
   ATOMS_PER_ML,
+  AUTO_FILL_DEFAULT_MIN_BATCH_ML,
+  AUTO_FILL_DEFAULT_TARGET_SATURATION_PCT,
+  AUTO_FILL_MAX_MIN_BATCH_ML,
+  AUTO_FILL_MAX_TARGET_SATURATION_PCT,
+  AUTO_FILL_MIN_TARGET_SATURATION_PCT,
+  computeAutoFillCapMlForPool,
   computeEffectivePoolBalanceAtoms,
   computeEffectivePoolBalanceMl,
   computeEffectiveYieldEfficiencyRatio,
+  computePoolFillHeadroomAtoms,
   computePoolSaturationPercent,
   extractRpcTransactionFeeMl,
   MAINNET_FINAL_SUPPLY_ATOMS,
   MAINNET_FINAL_SUPPLY_ML,
+  MANUAL_TOPUP_GAS_RESERVE_ML,
   ML_ATOM_DECIMALS,
   OPTIMAL_POOL_SATURATION_CAP_ML,
   PLEDGE_INFLUENCE_DEN,
@@ -163,6 +181,7 @@ export class OrchestratorEngine {
     ibdSyncStalled: false,
   };
   private operatorPausedMainnetStaking = false;
+  private deferAutoFillFallbackUntilMs = 0;
   private hasConfirmedMainnetTipHeight = false;
   private lastAdvancedUnbondingTipHeight = 0;
   private mainnetAccountTotalBlocksProduced = 0;
@@ -268,10 +287,14 @@ export class OrchestratorEngine {
         peerFirewallState.peerCountError = error;
       },
       getAutopilotTelemetry: () => this.mainnetAutopilotService.getAutopilotTelemetry(),
+      createAutoHarvestableAtomsResolver: () =>
+        this.mainnetAutopilotService.createAutoHarvestableAtomsResolver(),
       getPendingSelfDelegationTx: (poolId) =>
         this.mainnetAutopilotService.getPendingSelfDelegationTx(poolId),
-      deletePendingSelfDelegationTx: (poolId) => {
-        this.mainnetAutopilotService.deletePendingSelfDelegationTx(poolId);
+      deletePendingSelfDelegationTx: (poolId) =>
+        this.mainnetAutopilotService.deletePendingSelfDelegationTx(poolId),
+      rollbackEvictedSelfDelegationStake: (opts) => {
+        this.rollbackEvictedSelfDelegationStake(opts);
       },
       clearPendingColdRequest: (poolId) => this.coldDecommissionService.clearPendingRequest(poolId),
       getBroadcastColdDecommMeta: (poolId) =>
@@ -346,12 +369,16 @@ export class OrchestratorEngine {
       createMainnetPoolObject: (opts) => this.createMainnetPoolObject(opts),
       recalcPoolMetrics: (pool) => this.recalcPoolMetrics(pool),
       persistMainnetPoolsSafe: (expectedEpoch) => this.persistMainnetPoolsSafe(expectedEpoch),
+      persistLocalUserProfile: () => this.persistLocalUserProfile(),
       recomputeDerivedState: () => this.recomputeDerivedState(),
       withMainnetTxLock: (fn) => this.withMainnetTxLock(fn),
       recordTaxEvent: (eventType, poolLabel, mlAmount, feeMl, destinationAddress, notes, txHash) =>
         this.recordTaxEvent(eventType, poolLabel, mlAmount, feeMl, destinationAddress, notes, txHash),
       recordDelegationUnbondingLock: (opts) => {
         this.recordDelegationUnbondingLock(opts);
+      },
+      rollbackEvictedSelfDelegationStake: (opts) => {
+        this.rollbackEvictedSelfDelegationStake(opts);
       },
       appendLog: (category, summary, detail, severity, rpcMethod, poolId) =>
         this.appendLog(category, summary, detail, severity, rpcMethod, poolId),
@@ -795,6 +822,20 @@ export class OrchestratorEngine {
         autoFallbackReason: null,
         lastStrategySwitchAt: null,
         autoSpawnBlockedReason: null,
+        autoFillTargetSaturationPct: AUTO_FILL_DEFAULT_TARGET_SATURATION_PCT,
+        autoFillPoolSelection: 'lowest_saturation',
+        autoFillTargetPoolId: null,
+        autoFillMinBatchMl: AUTO_FILL_DEFAULT_MIN_BATCH_ML,
+        autoFillTargetCapMl: computeAutoFillCapMlForPool(AUTO_FILL_DEFAULT_TARGET_SATURATION_PCT),
+        autoFillActivePoolId: null,
+        autoFillActivePoolLabel: null,
+        autoFillActivePoolSaturationPct: null,
+        autoFillRemainingToTargetMl: 0,
+        autoFillTotalFleetRemainingMl: 0,
+        autoFillPhase: 'accumulating_next_pool',
+        autoFillStatusSummary: 'No active pools yet — accumulating Staging reserve toward Pool #1.',
+        autoFillLastStakedAt: null,
+        autoFillTotalStakedMl: 0,
       },
       globalConfig: {
         targetPoolCount: Math.max(1, initialActivePoolsCount),
@@ -1010,6 +1051,51 @@ export class OrchestratorEngine {
         this.state.rewardStrategy.baseMlUsdPrice = savedProfile.manualBaseMlUsdPrice;
         this.state.rewardStrategy.priceFeedStatus = 'manual';
         this.state.rewardStrategy.priceFeedSourceLabel = 'Manual ML/USD reference price';
+      }
+      if (
+        typeof savedProfile.autoFillTargetSaturationPct === 'number' &&
+        Number.isFinite(savedProfile.autoFillTargetSaturationPct)
+      ) {
+        this.state.rewardStrategy.autoFillTargetSaturationPct =
+          Math.round(
+            Math.max(
+              AUTO_FILL_MIN_TARGET_SATURATION_PCT,
+              Math.min(AUTO_FILL_MAX_TARGET_SATURATION_PCT, savedProfile.autoFillTargetSaturationPct)
+            ) * 10
+          ) / 10;
+      }
+      if (
+        savedProfile.autoFillPoolSelection === 'lowest_saturation' ||
+        savedProfile.autoFillPoolSelection === 'selected_pool'
+      ) {
+        this.state.rewardStrategy.autoFillPoolSelection = savedProfile.autoFillPoolSelection;
+      }
+      if (
+        savedProfile.autoFillTargetPoolId === null ||
+        (typeof savedProfile.autoFillTargetPoolId === 'string' &&
+          savedProfile.autoFillTargetPoolId.trim().length > 0)
+      ) {
+        this.state.rewardStrategy.autoFillTargetPoolId = savedProfile.autoFillTargetPoolId
+          ? savedProfile.autoFillTargetPoolId.trim()
+          : null;
+      }
+      if (
+        typeof savedProfile.autoFillMinBatchMl === 'number' &&
+        Number.isFinite(savedProfile.autoFillMinBatchMl)
+      ) {
+        this.state.rewardStrategy.autoFillMinBatchMl = Math.max(
+          1,
+          Math.min(AUTO_FILL_MAX_MIN_BATCH_ML, this.roundCleanMl(savedProfile.autoFillMinBatchMl, 1))
+        );
+      }
+      if (
+        typeof savedProfile.autoFillTotalStakedMl === 'number' &&
+        Number.isFinite(savedProfile.autoFillTotalStakedMl) &&
+        savedProfile.autoFillTotalStakedMl >= 0
+      ) {
+        this.state.rewardStrategy.autoFillTotalStakedMl = Number(
+          savedProfile.autoFillTotalStakedMl.toFixed(6)
+        );
       }
       if (savedProfile.globalConfigDefaults) {
         const g = savedProfile.globalConfigDefaults;
@@ -1582,6 +1668,36 @@ export class OrchestratorEngine {
         this.state.unbondingLocks = nextLocks;
         this.userDataStore.saveUnbondingLocks(nextLocks);
       }
+    }
+  }
+
+  private rollbackEvictedSelfDelegationStake(opts: {
+    txHash?: string | null;
+    targetAtoms: bigint;
+    source?: 'auto_fill' | 'manual_topup' | 'policy_update' | 'pool_creation';
+  }): void {
+    if (opts.source === 'auto_fill' && opts.targetAtoms > 0n) {
+      const rs = this.state.rewardStrategy;
+      const prevAutoAtoms = mlToAtomsFloor(rs.autoFillTotalStakedMl);
+      rs.autoFillTotalStakedMl = atomsToMlNumberFloor(
+        prevAutoAtoms > opts.targetAtoms ? prevAutoAtoms - opts.targetAtoms : 0n,
+        6
+      );
+      if (!this.isHydratingBootState) {
+        this.persistLocalUserProfile();
+      }
+    }
+    const cleanHash = (opts.txHash || '').trim().toLowerCase();
+    if (/^[0-9a-f]{64}$/.test(cleanHash)) {
+      this.userDataStore.removeEvictedStakeTaxEvent(cleanHash);
+      const keepRow = (ev: TaxLedgerEvent) =>
+        !(
+          ev.eventType === 'delegation_stake' &&
+          (ev.txHash || '').trim().toLowerCase() === cleanHash
+        );
+      this.allMainnetTaxLedger = this.allMainnetTaxLedger.filter(keepRow);
+      this.state.taxLedger = this.allMainnetTaxLedger.slice(0, 500);
+      this.safeguards.syncDerived(this.getAllTaxLedgerEvents());
     }
   }
 
@@ -2202,6 +2318,11 @@ export class OrchestratorEngine {
       launchBehavior: rs.launchBehavior,
       autoAdjustWithPrice: rs.autoAdjustWithPrice,
       manualBaseMlUsdPrice: rs.priceFeedStatus === 'manual' ? rs.baseMlUsdPrice : null,
+      autoFillTargetSaturationPct: rs.autoFillTargetSaturationPct,
+      autoFillPoolSelection: rs.autoFillPoolSelection,
+      autoFillTargetPoolId: rs.autoFillTargetPoolId,
+      autoFillMinBatchMl: rs.autoFillMinBatchMl,
+      autoFillTotalStakedMl: rs.autoFillTotalStakedMl,
       globalConfigDefaults: {
         defaultPledgeMl: cfg.defaultPledgeMl,
         defaultSelfDelegationMl: cfg.defaultSelfDelegationMl,
@@ -2602,9 +2723,24 @@ export class OrchestratorEngine {
     const plan = this.computeLaunchPlan(rs.customLaunchThresholdMl, activePoolCount);
     rs.launchPlanSummary = plan.summary;
 
+    // Evaluate Auto-Fill Existing Pools target & phase before readyToLaunchPool / auto-fallback
+    const afStatus = this.mainnetAutopilotService.evaluateAutoFillStatus();
+    rs.autoFillTargetCapMl = afStatus.targetCapMl;
+    rs.autoFillActivePoolId = afStatus.activePool?.id ?? null;
+    rs.autoFillActivePoolLabel = afStatus.activePool?.label ?? null;
+    rs.autoFillActivePoolSaturationPct =
+      afStatus.activePool !== null ? afStatus.activePool.saturationPct : null;
+    rs.autoFillRemainingToTargetMl = afStatus.remainingToTargetMl;
+    rs.autoFillTotalFleetRemainingMl = afStatus.totalFleetRemainingMl;
+    rs.autoFillPhase = afStatus.phase;
+    rs.autoFillStatusSummary = afStatus.statusSummary;
+
     const remainingCap = Math.max(0, rs.maxPoolCap - activePoolCount);
     const hasEnoughForThreshold = rs.nextPoolReserveMl >= rs.customLaunchThresholdMl;
-    if (rs.mode === 'hold_and_accumulate' && remainingCap > 0 && hasEnoughForThreshold) {
+    const modeAllowsNextPoolLaunch =
+      rs.mode === 'hold_and_accumulate' ||
+      (rs.mode === 'auto_fill_pools' && afStatus.phase === 'accumulating_next_pool');
+    if (modeAllowsNextPoolLaunch && remainingCap > 0 && hasEnoughForThreshold) {
       const guardCheck = this.pcResourceGuard.canScalePoolsTo(
         activePoolCount + 1,
         activePoolCount
@@ -2627,16 +2763,37 @@ export class OrchestratorEngine {
       }
     }
 
-    // Auto-Fallback Rule: once active pools reach user's Max Pool Cap, automatically flip back to Sweep Mode
-    if (rs.mode === 'hold_and_accumulate' && activePoolCount >= rs.maxPoolCap) {
+    if (
+      rs.mode !== 'auto_fill_pools' ||
+      afStatus.phase !== 'saturated_at_cap' ||
+      activePoolCount < rs.maxPoolCap
+    ) {
+      this.deferAutoFillFallbackUntilMs = 0;
+    }
+    const autoFillFallbackDeferred = this.deferAutoFillFallbackUntilMs > Date.now();
+
+    // Auto-Fallback Rule: once active pools reach user's Max Pool Cap (and for Auto-Fill, once target
+    // pool(s) have ALSO reached their target saturation cap), flip back to Sweep Mode so rewards never sit idle.
+    const shouldAutoFallback =
+      (rs.mode === 'hold_and_accumulate' && activePoolCount >= rs.maxPoolCap) ||
+      (!autoFillFallbackDeferred &&
+        rs.mode === 'auto_fill_pools' &&
+        activePoolCount >= rs.maxPoolCap &&
+        afStatus.phase === 'saturated_at_cap');
+    if (shouldAutoFallback) {
+      const wasAutoFill = rs.mode === 'auto_fill_pools';
       rs.mode = 'sweep_to_wallet';
       rs.readyToLaunchPool = false;
       rs.readyPoolsCount = 0;
       rs.autoFallbackTriggeredAt = new Date().toISOString();
-      rs.autoFallbackReason = `Active pools reached your Max Pool Cap (${activePoolCount}/${rs.maxPoolCap}) — automatically switched to Sweep to Main Wallet so excess rewards never sit idle.`;
+      rs.autoFallbackReason = wasAutoFill
+        ? `Target pool(s) reached your ${rs.autoFillTargetSaturationPct}% Auto-Fill cap and active pools reached Max Pool Cap (${activePoolCount}/${rs.maxPoolCap}) — automatically switched to Sweep to Main Wallet so excess rewards never sit idle.`
+        : `Active pools reached your Max Pool Cap (${activePoolCount}/${rs.maxPoolCap}) — automatically switched to Sweep to Main Wallet so excess rewards never sit idle.`;
       this.appendLog(
         'lifecycle',
-        `Fleet cap reached (${activePoolCount}/${rs.maxPoolCap} pools) — switched to Sweep to Main Wallet`,
+        wasAutoFill
+          ? `Pools filled to ${rs.autoFillTargetSaturationPct}% cap & fleet cap reached (${activePoolCount}/${rs.maxPoolCap}) — switched to Sweep to Main Wallet`
+          : `Fleet cap reached (${activePoolCount}/${rs.maxPoolCap} pools) — switched to Sweep to Main Wallet`,
         rs.autoFallbackReason,
         'success'
       );
@@ -3342,6 +3499,10 @@ export class OrchestratorEngine {
       }
     }
     this.state.autopilotEnabled = enabled;
+    if (enabled && this.deferAutoFillFallbackUntilMs > Date.now() + 60_000) {
+      this.deferAutoFillFallbackUntilMs = 0;
+      this.recomputeDerivedState();
+    }
     this.appendLog(
       'lifecycle',
       enabled ? 'Autopilot Enabled — hands-off lifecycle active' : 'Autopilot Paused — manual control active',
@@ -3632,6 +3793,10 @@ export class OrchestratorEngine {
     launchBehavior?: PoolLaunchBehavior;
     autoAdjustWithPrice?: boolean;
     baseMlUsdPrice?: number;
+    autoFillTargetSaturationPct?: number;
+    autoFillPoolSelection?: AutoFillPoolSelection;
+    autoFillTargetPoolId?: string | null;
+    autoFillMinBatchMl?: number;
   }): { ok: boolean; error?: string } {
     const rs = this.state.rewardStrategy;
     const prevMode = rs.mode;
@@ -3827,10 +3992,153 @@ export class OrchestratorEngine {
       );
     }
 
+    // 6. Auto-Fill Existing Pools Settings
+    if (partial.autoFillTargetSaturationPct !== undefined) {
+      const sat = parseStrictNumber(partial.autoFillTargetSaturationPct);
+      if (
+        sat === null ||
+        sat < AUTO_FILL_MIN_TARGET_SATURATION_PCT ||
+        sat > AUTO_FILL_MAX_TARGET_SATURATION_PCT
+      ) {
+        return {
+          ok: false,
+          error: `autoFillTargetSaturationPct must be a finite number between ${AUTO_FILL_MIN_TARGET_SATURATION_PCT} and ${AUTO_FILL_MAX_TARGET_SATURATION_PCT}%.`,
+        };
+      }
+      rs.autoFillTargetSaturationPct = Math.round(sat * 10) / 10;
+      changedSummaryParts.push(
+        `Auto-Fill cap: ${rs.autoFillTargetSaturationPct}% (~${computeAutoFillCapMlForPool(rs.autoFillTargetSaturationPct).toLocaleString()} ML)`
+      );
+    }
+
+    if (partial.autoFillMinBatchMl !== undefined) {
+      const batch = parseStrictNumber(partial.autoFillMinBatchMl);
+      if (batch === null || batch < 1 || batch > AUTO_FILL_MAX_MIN_BATCH_ML) {
+        return {
+          ok: false,
+          error: `autoFillMinBatchMl must be a finite number between 1 and ${AUTO_FILL_MAX_MIN_BATCH_ML.toLocaleString()} ML.`,
+        };
+      }
+      rs.autoFillMinBatchMl = Math.min(AUTO_FILL_MAX_MIN_BATCH_ML, this.roundCleanMl(batch, 1));
+      changedSummaryParts.push(`Auto-Fill min batch: ${rs.autoFillMinBatchMl.toLocaleString()} ML`);
+    }
+
+    let validatedAutoFillTargetPool: StakingPool | null | undefined = undefined;
+    if (partial.autoFillTargetPoolId !== undefined) {
+      if (partial.autoFillTargetPoolId === null || partial.autoFillTargetPoolId === '') {
+        validatedAutoFillTargetPool = null;
+      } else {
+        if (
+          typeof partial.autoFillTargetPoolId !== 'string' ||
+          partial.autoFillTargetPoolId.trim().length > 128 ||
+          /[\x00-\x1f\x7f]/.test(partial.autoFillTargetPoolId)
+        ) {
+          return { ok: false, error: 'Invalid autoFillTargetPoolId.' };
+        }
+        const cleanId = partial.autoFillTargetPoolId.trim();
+        const matchedPool = this.state.pools.find(
+          (p) => p.id === cleanId || p.poolAddress === cleanId
+        );
+        if (!matchedPool) {
+          return {
+            ok: false,
+            error: `Selected Auto-Fill pool "${cleanId}" was not found in your active fleet.`,
+          };
+        }
+        if (
+          matchedPool.state === 'DECOMMISSIONING' ||
+          matchedPool.state === 'UNBONDING_LOCK' ||
+          matchedPool.state === 'SWEPT_COMPLETE'
+        ) {
+          return {
+            ok: false,
+            error: `Cannot select ${matchedPool.label} for Auto-Fill because it is ${matchedPool.state.replace(/_/g, ' ')}.`,
+          };
+        }
+        validatedAutoFillTargetPool = matchedPool;
+      }
+    }
+
+    if (partial.autoFillPoolSelection !== undefined) {
+      if (
+        partial.autoFillPoolSelection !== 'lowest_saturation' &&
+        partial.autoFillPoolSelection !== 'selected_pool'
+      ) {
+        return {
+          ok: false,
+          error: 'autoFillPoolSelection must be "lowest_saturation" or "selected_pool".',
+        };
+      }
+      rs.autoFillPoolSelection = partial.autoFillPoolSelection;
+      if (
+        partial.autoFillPoolSelection === 'selected_pool' &&
+        partial.autoFillTargetPoolId === undefined
+      ) {
+        const currentTargetKey = (rs.autoFillTargetPoolId || '').trim();
+        const existingTarget = currentTargetKey
+          ? this.state.pools.find(
+              (p) =>
+                (p.id === currentTargetKey || p.poolAddress === currentTargetKey) &&
+                p.state !== 'DECOMMISSIONING' &&
+                p.state !== 'UNBONDING_LOCK' &&
+                p.state !== 'SWEPT_COMPLETE'
+            )
+          : undefined;
+        if (!existingTarget) {
+          // Prefer lowest-saturation unfilled STAKING_ACTIVE pool so switching to Selected Pool
+          // never auto-selects an already-full pool when unfilled pools exist.
+          const lowestUnfilled = this.state.pools
+            .filter((p) => p.state === 'STAKING_ACTIVE')
+            .map((pool) => ({
+              pool,
+              headroom: computePoolFillHeadroomAtoms(
+                pool.totalStakeMl,
+                rs.autoFillTargetSaturationPct,
+                pool.oversaturationThresholdPct,
+                this.mainnetAutopilotService.getQueuedSelfDelegationAtomsForPool(pool)
+              ),
+            }))
+            .filter((entry) => entry.headroom.remainingAtoms >= ATOMS_PER_ML)
+            .sort(
+              (a, b) =>
+                a.pool.saturationPct - b.pool.saturationPct ||
+                a.pool.totalStakeMl - b.pool.totalStakeMl ||
+                a.pool.createdAt.localeCompare(b.pool.createdAt) ||
+                a.pool.id.localeCompare(b.pool.id)
+            )[0]?.pool;
+          const fallbackActive = this.state.pools.find(
+            (p) => p.state === 'STAKING_ACTIVE' || p.state === 'PAUSED_MAINTENANCE'
+          );
+          const chosenDefault = lowestUnfilled ?? fallbackActive;
+          if (chosenDefault) {
+            rs.autoFillTargetPoolId = chosenDefault.id;
+          }
+        }
+      }
+      changedSummaryParts.push(
+        `Auto-Fill target rule: ${partial.autoFillPoolSelection === 'selected_pool' ? 'Selected Pool' : 'Lowest Saturation'}`
+      );
+    }
+
+    if (validatedAutoFillTargetPool !== undefined) {
+      if (validatedAutoFillTargetPool === null) {
+        rs.autoFillTargetPoolId = null;
+        changedSummaryParts.push('Auto-Fill target pool: Cleared');
+      } else {
+        rs.autoFillTargetPoolId = validatedAutoFillTargetPool.id;
+        changedSummaryParts.push(`Auto-Fill target pool: ${validatedAutoFillTargetPool.label}`);
+      }
+    }
+
     if (partial.mode !== undefined && partial.mode !== prevMode) {
       const activeCount = this.state.pools.filter((p) => p.state !== 'SWEPT_COMPLETE').length;
       if (partial.mode === 'hold_and_accumulate' && activeCount >= rs.maxPoolCap) {
         rs.maxPoolCap = Math.min(MAX_GLOBAL_FLEET_POOLS, activeCount + 1);
+      } else if (partial.mode === 'auto_fill_pools') {
+        const previewAf = this.mainnetAutopilotService.evaluateAutoFillStatus();
+        if (activeCount >= rs.maxPoolCap && previewAf.phase === 'saturated_at_cap') {
+          rs.maxPoolCap = Math.min(MAX_GLOBAL_FLEET_POOLS, activeCount + 1);
+        }
       }
 
       rs.mode = partial.mode;
@@ -3845,6 +4153,15 @@ export class OrchestratorEngine {
           `Future withdrawable delegation rewards >= ${rs.sweepThresholdMl} ML will sweep directly to ${this.getEffectiveMainWalletForDisplay()}. Existing hot-wallet ML was NOT auto-swept.`,
           'success'
         );
+      } else if (partial.mode === 'auto_fill_pools') {
+        rs.pendingUnlockedSweepMl = 0;
+        const capMl = computeAutoFillCapMlForPool(rs.autoFillTargetSaturationPct);
+        this.appendLog(
+          'lifecycle',
+          `Switched to Auto-Fill Existing Pools (Target ${rs.autoFillTargetSaturationPct}% / ~${capMl.toLocaleString()} ML cap)`,
+          `Unfilled target pool(s) compound rewards in-place with zero 10-day harvest lockup; excess rewards from saturated or non-target pools (>= ${rs.harvestThresholdMl.toLocaleString()} ML) harvest to PC Staging Wallet and confirmed spendable ML (>= ${rs.autoFillMinBatchMl.toLocaleString()} ML batch) auto-stakes via delegation_stake into your ${rs.autoFillPoolSelection === 'selected_pool' ? 'selected pool' : 'lowest-saturation active pool'} until full, then accumulates toward Pool #${rs.nextPoolNumber} (Notify & Hold).`,
+          'info'
+        );
       } else {
         rs.pendingUnlockedSweepMl = 0;
         this.appendLog(
@@ -3857,15 +4174,465 @@ export class OrchestratorEngine {
     } else if (changedSummaryParts.length > 0) {
       this.appendLog(
         'lifecycle',
-        `Updated Auto-Grow settings (${changedSummaryParts.join(' · ')})`,
+        `Updated Reward Strategy settings (${changedSummaryParts.join(' · ')})`,
         `Protocol pledge floor: 40,000 ML + ${FEE_BUFFER_PER_POOL_ML} fee · Effective ML price: $${rs.effectiveMlUsdPrice.toFixed(4)} USD. Changes apply immediately without restarting pools.`,
         'info'
       );
     }
 
+    // Avoid kicking the operator out of Auto-Fill into Sweep Mode synchronously while they are
+    // interactively selecting a pool or adjusting target saturation % in the Auto-Fill UI.
+    if (partial.mode !== undefined || partial.maxPoolCap !== undefined) {
+      this.deferAutoFillFallbackUntilMs = 0;
+    } else if (
+      rs.mode === 'auto_fill_pools' &&
+      (partial.autoFillPoolSelection !== undefined ||
+        partial.autoFillTargetPoolId !== undefined ||
+        partial.autoFillTargetSaturationPct !== undefined)
+    ) {
+      this.deferAutoFillFallbackUntilMs = this.state.autopilotEnabled
+        ? Date.now() + 60_000
+        : Number.POSITIVE_INFINITY;
+    }
+
     this.recomputeDerivedState();
     this.persistLocalUserProfile();
     return { ok: true };
+  }
+
+  /**
+   * Shared hardened Mainnet self-delegation top-up executor (MUST be called inside mainnetTxLock).
+   * Enforces pool lifecycle eligibility, wallet unlock, spendable + gas reserve balance,
+   * concurrent pending-tx / ambiguous-timeout reconciliation (H9), Bech32m validation,
+   * and optional delegation_create -> delegation_stake.
+   */
+  private async stakeSelfDelegationDeltaUnlocked(
+    pool: StakingPool,
+    deltaAtoms: bigint,
+    opts: {
+      source: 'manual_topup' | 'policy_update';
+      deferOnNewSlotUnconfirmed: boolean;
+    }
+  ): Promise<{ ok: boolean; error?: string; txId?: string | null; deferred?: boolean; message?: string }> {
+    const epoch = this.modeEpoch;
+    if (
+      pool.state !== 'STAKING_ACTIVE' &&
+      pool.state !== 'PAUSED_MAINTENANCE' &&
+      pool.state !== 'OVERSATURATED_HOLD'
+    ) {
+      return {
+        ok: false,
+        error: `Cannot top up self-delegation while ${pool.label} is in state ${pool.state.replace(/_/g, ' ')}.`,
+      };
+    }
+    const poolIdCheck = validateMintlayerAddress(pool.poolAddress, ['mpool']);
+    if (!poolIdCheck.valid) {
+      return {
+        ok: false,
+        error: `Invalid Pool ID (mpool1...) for self-delegation: ${poolIdCheck.error}`,
+      };
+    }
+    if ((pool.pendingSelfDelegationTargetMl ?? 0) > 0) {
+      return {
+        ok: false,
+        error: `${pool.label} already has a queued self-delegation top-up (+${pool.pendingSelfDelegationTargetMl?.toLocaleString()} ML) awaiting confirmation. Wait for confirmation before topping up again.`,
+      };
+    }
+    if (pool.selfDelegation.pendingHarvestTxId) {
+      return {
+        ok: false,
+        error: `A reward harvest withdrawal for ${pool.label} is currently confirming in the mempool. Wait for block confirmation (~2 min) before topping up self-delegation.`,
+      };
+    }
+
+    const deltaDecimal = atomsToFixedDecimal(deltaAtoms, 6);
+    const flooredDeltaAtoms = mlToAtomsFloor(deltaDecimal);
+    const deltaMl = Number(deltaDecimal);
+    if (flooredDeltaAtoms <= 0n || !Number.isFinite(deltaMl) || deltaMl <= 0) {
+      return { ok: false, error: 'Self-delegation top-up amount must be greater than 0 ML.' };
+    }
+
+    await this.probeLiveDaemonWallet();
+    if (this.state.mode !== 'mainnet' || this.modeEpoch !== epoch) {
+      return { ok: false, error: 'Operating mode changed during self-delegation top-up.' };
+    }
+    const lw = this.state.liveDaemonWallet;
+    if (!lw.daemonReachable || !lw.walletOpen) {
+      return {
+        ok: false,
+        error: 'Local wallet-rpc-daemon is unreachable or no hot wallet is open.',
+      };
+    }
+    if (this.walletLockState !== 'unlocked' || lw.walletLocked) {
+      return {
+        ok: false,
+        error: `Hot staking wallet lock state is "${this.walletLockState}". Unlock wallet-rpc-daemon before staking self-delegation.`,
+      };
+    }
+
+    const gasReserveAtoms = mlToAtomsFloor(MANUAL_TOPUP_GAS_RESERVE_ML);
+    let otherQueuedAtoms = this.mainnetAutopilotService.getAmbiguousPendingSelfDelegationAtomsExcludingPool(
+      pool.poolAddress
+    );
+    for (const p of this.state.pools) {
+      if (p.id !== pool.id && p.state !== 'SWEPT_COMPLETE' && (p.pendingSelfDelegationTargetMl ?? 0) > 0) {
+        otherQueuedAtoms += mlToAtomsFloor(p.pendingSelfDelegationTargetMl ?? 0);
+      }
+    }
+    const spendableAtoms =
+      this.confirmedSpendableAtoms > 0n
+        ? this.confirmedSpendableAtoms
+        : mlToAtomsFloor(lw.confirmedSpendableMl);
+    const requiredAtoms = flooredDeltaAtoms + gasReserveAtoms + otherQueuedAtoms;
+    if (spendableAtoms < requiredAtoms) {
+      const maxSafeAtoms =
+        spendableAtoms > gasReserveAtoms + otherQueuedAtoms
+          ? spendableAtoms - gasReserveAtoms - otherQueuedAtoms
+          : 0n;
+      return {
+        ok: false,
+        error: `Insufficient confirmed spendable balance (${atomsToFixedDecimal(spendableAtoms, 6)} ML). Keep at least ${MANUAL_TOPUP_GAS_RESERVE_ML} ML for transaction fees${otherQueuedAtoms > 0n ? ` plus ${atomsToFixedDecimal(otherQueuedAtoms, 6)} ML reserved for pending stakes` : ''} (max safe top-up: ${atomsToFixedDecimal(maxSafeAtoms, 6)} ML).`,
+      };
+    }
+
+    // H9: Query live delegation_list_ids BEFORE delegation_create/delegation_stake so we
+    // reuse any existing on-chain delegation slot AND capture real live balance (including rewards!)
+    // as baselineBalanceAtoms so pre-existing rewards are NEVER mistaken for a confirmed top-up.
+    let delegationId = pool.selfDelegation.delegationId;
+    let baselineAtoms = mlToAtomsFloor(pool.selfDelegation.stakedMl);
+    let liveDelgAtoms = baselineAtoms + mlToAtomsFloor(Math.max(0, pool.selfDelegation.pendingRewardsMl));
+    const liveDelgsRpc = await this.callLocalMintlayerRpc('wallet', 'delegation_list_ids', {
+      account: 0,
+    });
+    if (this.state.mode !== 'mainnet' || this.modeEpoch !== epoch) {
+      return { ok: false, error: 'Operating mode changed during self-delegation top-up.' };
+    }
+    if (liveDelgsRpc.ok && Array.isArray(liveDelgsRpc.result)) {
+      for (const item of liveDelgsRpc.result) {
+        if (!item || typeof item !== 'object') continue;
+        const d = item as Record<string, unknown>;
+        const dPool = String(d.pool_id || d.poolId || '').trim();
+        const dId = String(d.delegation_id || d.delegationId || '').trim();
+        if (!delegationId && dPool === pool.poolAddress && validateMintlayerAddress(dId, ['mdelg']).valid) {
+          delegationId = dId;
+          pool.selfDelegation.delegationId = dId;
+          const existingIds = new Set(pool.allDelegationIds || []);
+          existingIds.add(dId);
+          pool.allDelegationIds = Array.from(existingIds);
+          this.mainnetAutopilotService.clearPendingDelegationCreateTimeout(pool.poolAddress);
+        }
+        if (delegationId && dId === delegationId) {
+          const balObj = d.balance as { decimal?: string } | undefined;
+          const rawBal =
+            balObj?.decimal ??
+            (typeof d.balance === 'string' || typeof d.balance === 'number' ? d.balance : 0);
+          liveDelgAtoms = mlToAtomsFloor(rawBal);
+          break;
+        }
+      }
+    }
+
+    // Reconcile or block on any existing in-flight or timed-out pending delegation_stake for this pool
+    const priorPending = this.mainnetAutopilotService.getPendingSelfDelegationTx(pool.poolAddress);
+    if (priorPending) {
+      if (
+        delegationId &&
+        priorPending.delegationId === delegationId &&
+        liveDelgAtoms >= priorPending.baselineBalanceAtoms + priorPending.targetAtoms
+      ) {
+        const expectedPrincipalAtoms =
+          priorPending.basePrincipalAtoms !== undefined
+            ? priorPending.basePrincipalAtoms + priorPending.targetAtoms
+            : priorPending.principalAlreadyCredited
+              ? mlToAtomsFloor(pool.selfDelegation.stakedMl)
+              : mlToAtomsFloor(pool.selfDelegation.stakedMl) + priorPending.targetAtoms;
+        const boundedPrincipalAtoms =
+          expectedPrincipalAtoms <= liveDelgAtoms ? expectedPrincipalAtoms : liveDelgAtoms;
+        pool.selfDelegation.stakedMl = atomsToMlNumberFloor(boundedPrincipalAtoms, 6);
+        pool.selfDelegation.enabled = true;
+        baselineAtoms = boundedPrincipalAtoms;
+        this.mainnetAutopilotService.deletePendingSelfDelegationTx(pool.poolAddress);
+        this.recalcPoolMetrics(pool);
+        this.persistMainnetPoolsSafe(epoch);
+      } else if (priorPending.txId) {
+        const txStatus = await this.checkPendingTxStatus(priorPending.txId);
+        if (this.state.mode !== 'mainnet' || this.modeEpoch !== epoch) {
+          return { ok: false, error: 'Operating mode changed during self-delegation top-up.' };
+        }
+        if (txStatus !== 'not_found') {
+          const statusLabel =
+            txStatus === 'mempool'
+              ? 'in the mempool'
+              : txStatus === 'confirmed'
+                ? 'awaiting wallet balance sync'
+                : 'pending confirmation';
+          return {
+            ok: false,
+            error: `A prior self-delegation stake transaction (${priorPending.txId.slice(0, 12)}…) is still ${statusLabel}. Wait for block confirmation (~2 min) before topping up again.`,
+          };
+        }
+        const currentPending = this.mainnetAutopilotService.getPendingSelfDelegationTx(
+          pool.poolAddress
+        );
+        if (
+          currentPending &&
+          currentPending.txId === priorPending.txId &&
+          this.mainnetAutopilotService.deletePendingSelfDelegationTx(pool.poolAddress)
+        ) {
+          if (priorPending.principalAlreadyCredited && priorPending.basePrincipalAtoms !== undefined) {
+            pool.selfDelegation.stakedMl = atomsToMlNumberFloor(priorPending.basePrincipalAtoms, 6);
+            baselineAtoms = priorPending.basePrincipalAtoms;
+            this.recalcPoolMetrics(pool);
+            this.persistMainnetPoolsSafe(epoch);
+          }
+          this.rollbackEvictedSelfDelegationStake({
+            txHash: priorPending.txId,
+            targetAtoms: priorPending.targetAtoms,
+            source: priorPending.source,
+          });
+        }
+      } else if (priorPending.ambiguousTimeout) {
+        return {
+          ok: false,
+          error: `A prior delegation_stake on ${pool.label} timed out without a tx_id and has not confirmed yet. Sync your wallet and inspect your on-chain delegation balance before topping up again (prevents double-staking).`,
+        };
+      }
+    }
+
+    let createdNewDelegationSlot = false;
+    if (!delegationId) {
+      if (this.mainnetAutopilotService.hasPendingDelegationCreateTimeout(pool.poolAddress)) {
+        return {
+          ok: false,
+          error: `Hold-off active on ${pool.label} after a prior delegation_create RPC timeout. Wait for wallet sync to check for any in-flight CreateDelegationId before retrying.`,
+        };
+      }
+      const ownerRes = await this.ensureDaemonDelegationOwnerAddress();
+      if (this.state.mode !== 'mainnet' || this.modeEpoch !== epoch) {
+        return { ok: false, error: 'Operating mode changed during self-delegation top-up.' };
+      }
+      if (!ownerRes.ok || !ownerRes.address) {
+        return {
+          ok: false,
+          error:
+            ownerRes.error ||
+            'Unable to resolve wallet-rpc-daemon account 0 owner address for delegation_create.',
+        };
+      }
+      const delgCreateRpc = await this.callLocalMintlayerRpc('wallet', 'delegation_create', {
+        account: 0,
+        address: ownerRes.address,
+        pool_id: pool.poolAddress,
+        options: {},
+      });
+      if (this.state.mode !== 'mainnet' || this.modeEpoch !== epoch) {
+        return { ok: false, error: 'Operating mode changed during self-delegation top-up.' };
+      }
+      if (!delgCreateRpc.ok) {
+        if (/timed out|timeout|abort|socket|econnreset/i.test(delgCreateRpc.error || '')) {
+          this.mainnetAutopilotService.recordPendingDelegationCreateTimeout(pool.poolAddress);
+        }
+        return { ok: false, error: delgCreateRpc.error || 'delegation_create failed.' };
+      }
+      const delgRes = (delgCreateRpc.result ?? {}) as { delegation_id?: string; delegationId?: string };
+      delegationId = String(delgRes.delegation_id || delgRes.delegationId || '').trim() || null;
+      if (!delegationId || !validateMintlayerAddress(delegationId, ['mdelg']).valid) {
+        return { ok: false, error: 'wallet-rpc-daemon did not return a valid mdelg1... delegation_id.' };
+      }
+      this.mainnetAutopilotService.clearPendingDelegationCreateTimeout(pool.poolAddress);
+      pool.selfDelegation.delegationId = delegationId;
+      const existingIds = new Set(pool.allDelegationIds || []);
+      existingIds.add(delegationId);
+      pool.allDelegationIds = Array.from(existingIds);
+      liveDelgAtoms = 0n;
+      createdNewDelegationSlot = true;
+      this.persistMainnetPoolsSafe(epoch);
+    } else if (!validateMintlayerAddress(delegationId, ['mdelg']).valid) {
+      return {
+        ok: false,
+        error: `Stored self-delegation ID (${delegationId}) failed strict mdelg1... Bech32m validation.`,
+      };
+    }
+
+    const stakeRpc = await this.callLocalMintlayerRpc('wallet', 'delegation_stake', {
+      account: 0,
+      amount: { decimal: deltaDecimal },
+      delegation_id: delegationId,
+      options: {},
+    });
+    if (this.state.mode !== 'mainnet' || this.modeEpoch !== epoch) {
+      return { ok: false, error: 'Operating mode changed during self-delegation top-up.' };
+    }
+    if (!stakeRpc.ok) {
+      const errText = stakeRpc.error || 'Local wallet-rpc-daemon rejected delegation_stake.';
+      const isTimeout = /timed out|timeout|abort|socket|econnreset/i.test(errText);
+      if (isTimeout) {
+        this.mainnetAutopilotService.setPendingSelfDelegationTx(pool.poolAddress, {
+          delegationId,
+          txId: null,
+          baselineBalanceAtoms: liveDelgAtoms,
+          basePrincipalAtoms: baselineAtoms,
+          targetAtoms: flooredDeltaAtoms,
+          dispatchedAtMs: Date.now(),
+          ambiguousTimeout: true,
+          principalAlreadyCredited: false,
+          source: opts.source,
+        });
+        if (opts.source === 'policy_update') {
+          pool.pendingSelfDelegationTargetMl = deltaMl;
+        }
+        this.persistMainnetPoolsSafe(epoch);
+        return {
+          ok: false,
+          error: `Delegation slot ${delegationId} saved; delegation_stake (${deltaDecimal} ML) timed out — paused to prevent double-staking until balance reconciles: ${errText}`,
+        };
+      }
+      const isWalletLockErr = /locked|decrypt|passphrase/i.test(errText);
+      const isInsufficientFundsErr = /insufficient|not enough|balance/i.test(errText);
+      if (isWalletLockErr) {
+        this.setWalletLockState('locked');
+        lw.encryptionEnabled = true;
+      }
+      if (
+        createdNewDelegationSlot &&
+        opts.deferOnNewSlotUnconfirmed &&
+        !isWalletLockErr &&
+        !isInsufficientFundsErr
+      ) {
+        pool.pendingSelfDelegationTargetMl = deltaMl;
+        this.persistMainnetPoolsSafe(epoch);
+        this.recomputeDerivedState();
+        this.appendLog(
+          'rpc',
+          `Created self-delegation slot for ${pool.label} — queued +${deltaMl.toLocaleString()} ML stake`,
+          `Delegation ID ${delegationId} created on Mainnet; staking +${deltaDecimal} ML will complete automatically once confirmed in the next block (~2 min).`,
+          'info',
+          'delegation_create',
+          pool.id
+        );
+        return {
+          ok: true,
+          deferred: true,
+          txId: null,
+          message: `Created self-delegation slot ${delegationId}; staking +${deltaDecimal} ML is queued and will complete automatically on the next block (~2 min).`,
+        };
+      }
+      if (opts.source === 'policy_update') {
+        pool.pendingSelfDelegationTargetMl = deltaMl;
+        this.persistMainnetPoolsSafe(epoch);
+        return {
+          ok: false,
+          error: `Delegation slot ${delegationId} saved; delegation_stake (${deltaDecimal} ML) deferred until confirmation: ${errText}`,
+        };
+      }
+      this.appendLog(
+        'rpc',
+        `Manual self-delegation top-up failed for ${pool.label}`,
+        errText,
+        'warning',
+        'delegation_stake',
+        pool.id
+      );
+      return {
+        ok: false,
+        error: createdNewDelegationSlot
+          ? `Created self-delegation slot ${delegationId}, but delegation_stake failed: ${errText}`
+          : errText,
+      };
+    }
+
+    const stakeTxId =
+      String((stakeRpc.result as Record<string, unknown> | undefined)?.tx_id || '').trim() || null;
+    this.mainnetAutopilotService.setPendingSelfDelegationTx(pool.poolAddress, {
+      delegationId,
+      txId: stakeTxId,
+      baselineBalanceAtoms: liveDelgAtoms,
+      basePrincipalAtoms: baselineAtoms,
+      targetAtoms: flooredDeltaAtoms,
+      dispatchedAtMs: Date.now(),
+      ambiguousTimeout: false,
+      principalAlreadyCredited: true,
+      source: opts.source,
+    });
+    pool.selfDelegation.delegationId = delegationId;
+    pool.selfDelegation.enabled = true;
+    pool.selfDelegation.stakedMl = atomsToMlNumberFloor(baselineAtoms + flooredDeltaAtoms, 6);
+    pool.pendingSelfDelegationTargetMl = null;
+    this.mainnetSyncService.deleteIndexerCacheEntry(pool.poolAddress);
+    this.recalcPoolMetrics(pool);
+    this.persistMainnetPoolsSafe(epoch);
+    this.recordTaxEvent(
+      'delegation_stake',
+      pool.label,
+      deltaMl,
+      await this.resolveActualMainnetTxFeeMl(stakeRpc.result, stakeTxId),
+      delegationId,
+      opts.source === 'manual_topup'
+        ? `Manual Live Mainnet self-delegation top-up (+${deltaDecimal} ML -> ${delegationId})`
+        : `Live Mainnet self-delegation stake (${deltaDecimal} ML -> ${delegationId})`,
+      stakeTxId || ''
+    );
+    this.appendLog(
+      'rpc',
+      `Topped up ${pool.label} self-delegation by +${deltaMl.toLocaleString()} ML (${pool.saturationPct.toFixed(1)}% sat.)`,
+      `Executed delegation_stake (${delegationId}) via local wallet-rpc-daemon${stakeTxId ? ` (tx ${stakeTxId})` : ''}.`,
+      'success',
+      'delegation_stake',
+      pool.id
+    );
+    await this.probeLiveDaemonWallet();
+    this.recomputeDerivedState();
+    return { ok: true, txId: stakeTxId };
+  }
+
+  /**
+   * Explicit, operator-confirmed manual self-delegation top-up (POST /api/pools/:poolId/top-up-self-delegation).
+   * Takes an exact additive `amountMl` so background principal reconciliations can never shift the stake size.
+   */
+  public async topUpPoolSelfDelegation(
+    poolId: string,
+    amountMl: number
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    txId?: string | null;
+    deferred?: boolean;
+    message?: string;
+    state: OrchestratorState;
+  }> {
+    if (
+      typeof amountMl !== 'number' ||
+      !Number.isFinite(amountMl) ||
+      amountMl < 1 ||
+      amountMl > MAINNET_FINAL_SUPPLY_ML
+    ) {
+      return {
+        ok: false,
+        error: `Top-up amount must be a finite number between 1 and ${MAINNET_FINAL_SUPPLY_ML.toLocaleString()} ML.`,
+        state: this.getState(),
+      };
+    }
+    const cleanKey = String(poolId || '').trim();
+    const deltaAtoms = mlToAtomsFloor(amountMl);
+    if (deltaAtoms < ATOMS_PER_ML) {
+      return {
+        ok: false,
+        error: 'Top-up amount must be at least 1 ML.',
+        state: this.getState(),
+      };
+    }
+
+    const res = await this.withMainnetTxLock(async () => {
+      const pool = this.state.pools.find((p) => p.id === cleanKey || p.poolAddress === cleanKey);
+      if (!pool) {
+        return { ok: false, error: 'Pool not found.' };
+      }
+      return this.stakeSelfDelegationDeltaUnlocked(pool, deltaAtoms, {
+        source: 'manual_topup',
+        deferOnNewSlotUnconfirmed: true,
+      });
+    });
+    return { ...res, state: this.getState() };
   }
 
   public async updatePoolPolicy(
@@ -3912,13 +4679,6 @@ export class OrchestratorEngine {
           : 0;
       if (this.state.mode === 'mainnet') {
         const stakeRes = await this.withMainnetTxLock(async () => {
-          const poolIdCheck = validateMintlayerAddress(pool.poolAddress, ['mpool']);
-          if (!poolIdCheck.valid) {
-            return {
-              ok: false,
-              error: `Invalid Pool ID (mpool1...) for self-delegation: ${poolIdCheck.error}`,
-            };
-          }
           const baselineAtoms = mlToAtomsFloor(pool.selfDelegation.stakedMl);
           const nextSelfAtoms = mlToAtomsFloor(nextSelf);
           if (nextSelfAtoms < baselineAtoms) {
@@ -3930,126 +4690,10 @@ export class OrchestratorEngine {
           }
           const deltaAtoms = nextSelfAtoms - baselineAtoms;
           if (deltaAtoms > 0n) {
-            const deltaDecimal = atomsToFixedDecimal(deltaAtoms, 6);
-            const deltaMl = Number(deltaDecimal);
-            let delegationId = pool.selfDelegation.delegationId;
-            // H9: Query live delegation_list_ids BEFORE delegation_create/delegation_stake so we
-            // reuse any existing on-chain delegation slot AND capture real live balance (including rewards!)
-            // as baselineBalanceAtoms so pre-existing rewards are NEVER mistaken for a confirmed top-up.
-            let liveDelgAtoms = baselineAtoms + mlToAtomsFloor(pool.selfDelegation.pendingRewardsMl);
-            const liveDelgsRpc = await this.callLocalMintlayerRpc('wallet', 'delegation_list_ids', {
-              account: 0,
+            return await this.stakeSelfDelegationDeltaUnlocked(pool, deltaAtoms, {
+              source: 'policy_update',
+              deferOnNewSlotUnconfirmed: false,
             });
-            if (liveDelgsRpc.ok && Array.isArray(liveDelgsRpc.result)) {
-              for (const item of liveDelgsRpc.result) {
-                if (!item || typeof item !== 'object') continue;
-                const d = item as Record<string, unknown>;
-                const dPool = String(d.pool_id || d.poolId || '').trim();
-                const dId = String(d.delegation_id || d.delegationId || '').trim();
-                if (!delegationId && dPool === pool.poolAddress && validateMintlayerAddress(dId, ['mdelg']).valid) {
-                  delegationId = dId;
-                  pool.selfDelegation.delegationId = dId;
-                }
-                if (delegationId && dId === delegationId) {
-                  const balObj = d.balance as { decimal?: string } | undefined;
-                  const rawBal =
-                    balObj?.decimal ??
-                    (typeof d.balance === 'string' || typeof d.balance === 'number' ? d.balance : 0);
-                  liveDelgAtoms = mlToAtomsFloor(rawBal);
-                  break;
-                }
-              }
-            }
-            if (!delegationId) {
-              const ownerRes = await this.ensureDaemonDelegationOwnerAddress();
-              if (!ownerRes.ok || !ownerRes.address) {
-                return {
-                  ok: false,
-                  error:
-                    ownerRes.error ||
-                    'Unable to resolve wallet-rpc-daemon account 0 owner address for delegation_create.',
-                };
-              }
-              const delgCreateRpc = await this.callLocalMintlayerRpc('wallet', 'delegation_create', {
-                account: 0,
-                address: ownerRes.address,
-                pool_id: pool.poolAddress,
-                options: {},
-              });
-              if (!delgCreateRpc.ok) {
-                return { ok: false, error: delgCreateRpc.error };
-              }
-              const delgRes = (delgCreateRpc.result ?? {}) as { delegation_id?: string; delegationId?: string };
-              delegationId = String(delgRes.delegation_id || delgRes.delegationId || '').trim() || null;
-              if (!delegationId || !validateMintlayerAddress(delegationId, ['mdelg']).valid) {
-                return { ok: false, error: 'wallet-rpc-daemon did not return a valid mdelg1... delegation_id.' };
-              }
-              pool.selfDelegation.delegationId = delegationId;
-              pool.pendingSelfDelegationTargetMl = deltaMl;
-              const existingIds = new Set(pool.allDelegationIds || []);
-              existingIds.add(delegationId);
-              pool.allDelegationIds = Array.from(existingIds);
-              liveDelgAtoms = 0n;
-              this.userDataStore.saveMainnetPools(this.state.pools);
-            } else if (!validateMintlayerAddress(delegationId, ['mdelg']).valid) {
-              return {
-                ok: false,
-                error: `Stored self-delegation ID (${delegationId}) failed strict mdelg1... Bech32m validation.`,
-              };
-            }
-            const stakeRpc = await this.callLocalMintlayerRpc('wallet', 'delegation_stake', {
-              account: 0,
-              amount: { decimal: deltaDecimal },
-              delegation_id: delegationId,
-              options: {},
-            });
-            if (!stakeRpc.ok) {
-              pool.pendingSelfDelegationTargetMl = deltaMl;
-              if (/timed out|timeout|abort|socket|econnreset/i.test(stakeRpc.error || '')) {
-                this.mainnetAutopilotService.setPendingSelfDelegationTx(pool.poolAddress, {
-                  delegationId,
-                  txId: null,
-                  baselineBalanceAtoms: liveDelgAtoms,
-                  basePrincipalAtoms: baselineAtoms,
-                  targetAtoms: deltaAtoms,
-                  dispatchedAtMs: Date.now(),
-                  ambiguousTimeout: true,
-                  principalAlreadyCredited: false,
-                });
-              }
-              this.persistMainnetPoolsSafe();
-              return {
-                ok: false,
-                error: `Delegation slot ${delegationId} saved; delegation_stake (${deltaDecimal} ML) deferred until confirmation: ${stakeRpc.error}`,
-              };
-            }
-            const stakeTxId =
-              String((stakeRpc.result as Record<string, unknown> | undefined)?.tx_id || '').trim() ||
-              null;
-            this.mainnetAutopilotService.setPendingSelfDelegationTx(pool.poolAddress, {
-              delegationId,
-              txId: stakeTxId,
-              baselineBalanceAtoms: liveDelgAtoms,
-              basePrincipalAtoms: baselineAtoms,
-              targetAtoms: deltaAtoms,
-              dispatchedAtMs: Date.now(),
-              ambiguousTimeout: false,
-              principalAlreadyCredited: true,
-            });
-            pool.selfDelegation.delegationId = delegationId;
-            pool.selfDelegation.enabled = true;
-            pool.selfDelegation.stakedMl = atomsToMlNumberFloor(nextSelfAtoms, 6);
-            pool.pendingSelfDelegationTargetMl = null;
-            this.persistMainnetPoolsSafe();
-            this.recordTaxEvent(
-              'delegation_stake',
-              pool.label,
-              deltaMl,
-              await this.resolveActualMainnetTxFeeMl(stakeRpc.result, stakeTxId),
-              delegationId,
-              `Live Mainnet self-delegation stake (${deltaDecimal} ML -> ${delegationId})`,
-              stakeTxId || ''
-            );
           }
           return { ok: true };
         });
@@ -4258,6 +4902,20 @@ export class OrchestratorEngine {
                 ok: false,
                 error:
                   'A reward withdrawal for this pool is still awaiting on-chain confirmation in the mempool. Wait for confirmation before harvesting again.',
+              };
+            }
+            const pendingStake = this.mainnetAutopilotService.getPendingSelfDelegationTx(
+              pool.poolAddress
+            );
+            if (
+              pendingStake &&
+              (!pendingStake.ambiguousTimeout ||
+                Date.now() - pendingStake.dispatchedAtMs < AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS)
+            ) {
+              return {
+                ok: false,
+                error:
+                  'A self-delegation stake transaction for this pool is currently confirming in the mempool. Wait for confirmation before harvesting rewards.',
               };
             }
             const lastMs = pool.selfDelegation.lastHarvestAt

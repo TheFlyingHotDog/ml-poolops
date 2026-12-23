@@ -20,10 +20,11 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { AppUpdateNoticeBanner } from './components/AppUpdateNoticeBanner';
 import { CommandCenter } from './components/CommandCenter';
 import { TopSummaryRibbon } from './components/TopSummaryRibbon';
-import { api } from './lib/api';
+import { ApiError, api } from './lib/api';
 import { detectSecretClipboardPayload, formatAddressPreviewEnds } from './shared/clipboardSecurity';
 import type { OperatorGuideTopic } from './shared/overviewClarity';
 import type {
+  AutoFillPoolSelection,
   DesktopPowerEventPayload,
   DesktopPowerEventType,
   HarvestThresholdPreset,
@@ -579,6 +580,10 @@ export default function App() {
     launchBehavior?: PoolLaunchBehavior;
     autoAdjustWithPrice?: boolean;
     baseMlUsdPrice?: number;
+    autoFillTargetSaturationPct?: number;
+    autoFillPoolSelection?: AutoFillPoolSelection;
+    autoFillTargetPoolId?: string | null;
+    autoFillMinBatchMl?: number;
   }): Promise<boolean> => {
     pollEpochRef.current += 1;
     try {
@@ -671,6 +676,38 @@ export default function App() {
     } catch (err) {
       showError(err);
       return false;
+    } finally {
+      inFlightKeysRef.current.delete(lockKey);
+    }
+  };
+
+  const handleTopUpPoolSelfDelegation = async (
+    poolId: string,
+    amountMl: number
+  ): Promise<{ ok: boolean; error?: string; deferred?: boolean; message?: string | null }> => {
+    const lockKey = `pool:${poolId}:top_up`;
+    if (inFlightKeysRef.current.has(lockKey)) {
+      return { ok: false, error: 'A self-delegation top-up for this pool is already in progress.' };
+    }
+    inFlightKeysRef.current.add(lockKey);
+    pollEpochRef.current += 1;
+    try {
+      const res = await api.topUpPoolSelfDelegation(poolId, amountMl);
+      if (res.state) {
+        applyMutationState(res.state);
+      }
+      return { ok: true, deferred: Boolean(res.deferred), message: res.message ?? null };
+    } catch (err) {
+      if (err instanceof ApiError && err.data && typeof err.data === 'object') {
+        const errState = (err.data as { state?: OrchestratorState }).state;
+        if (errState && typeof errState === 'object') {
+          applyMutationState(errState);
+        }
+      }
+      const message =
+        err instanceof Error ? err.message : String(err || 'Self-delegation top-up failed.');
+      showError(err);
+      return { ok: false, error: message };
     } finally {
       inFlightKeysRef.current.delete(lockKey);
     }
@@ -1389,6 +1426,7 @@ export default function App() {
               onApplyFairMarketPreset={handleApplyFairMarket}
               onUpdatePoolPolicy={handleUpdatePoolPolicy}
               onPoolAction={handlePoolAction}
+              onTopUpPoolSelfDelegation={handleTopUpPoolSelfDelegation}
               onInstallCore={handleInstallCore}
               onStartCore={handleStartCore}
               onStopCore={handleStopCore}
@@ -1486,11 +1524,38 @@ export default function App() {
                     • <strong className="text-white">Active Strategy:</strong>{' '}
                     {state.rewardStrategy.mode === 'sweep_to_wallet'
                       ? `Sweep rewards >= ${state.rewardStrategy.sweepThresholdMl} ML to ${formatAddressPreviewEnds(state.vault.mainWalletDepositAddress || 'Main Wallet')}`
-                      : `Compound & Grow (Notify & Hold at ${state.rewardStrategy.customLaunchThresholdMl.toLocaleString()} ML, cap ${state.rewardStrategy.maxPoolCap} pools)`}
+                      : state.rewardStrategy.mode === 'auto_fill_pools'
+                        ? `Auto-Fill Existing Pools (stake spendable Staging ML >= ${state.rewardStrategy.autoFillMinBatchMl.toLocaleString()} ML via delegation_stake up to ${state.rewardStrategy.autoFillTargetSaturationPct}% / ~${state.rewardStrategy.autoFillTargetCapMl.toLocaleString()} ML cap, then Notify & Hold at ${state.rewardStrategy.customLaunchThresholdMl.toLocaleString()} ML)`
+                        : `Compound & Grow (Notify & Hold at ${state.rewardStrategy.customLaunchThresholdMl.toLocaleString()} ML, cap ${state.rewardStrategy.maxPoolCap} pools)`}
                   </li>
+                  {state.rewardStrategy.mode === 'auto_fill_pools' && (
+                    <li>
+                      • <strong className="text-white">Auto-Fill Self-Delegation Stakes:</strong> Automatically calls{' '}
+                      <span className="font-mono">delegation_stake</span> (and{' '}
+                      <span className="font-mono">delegation_create</span> if needed) from PC Staging Wallet into your{' '}
+                      {state.rewardStrategy.autoFillPoolSelection === 'selected_pool'
+                        ? 'selected pool'
+                        : 'lowest-saturation active pool'}{' '}
+                      while preserving dynamic gas reserves.
+                    </li>
+                  )}
                   <li>
-                    • <strong className="text-white">Self-Delegation Harvests:</strong> Automatically calls{' '}
-                    <span className="font-mono">delegation_withdraw</span> (7,200-block maturity lock) once rewards reach threshold.
+                    • <strong className="text-white">Self-Delegation Harvests:</strong>{' '}
+                    {state.rewardStrategy.mode === 'auto_fill_pools' ? (
+                      <>
+                        Leaves unfilled target pool rewards compounding in-place (zero 10-day lockup); calls{' '}
+                        <span className="font-mono">delegation_withdraw</span> (7,200-block maturity lock) on{' '}
+                        {state.rewardStrategy.autoFillPoolSelection === 'selected_pool'
+                          ? 'non-target pools (and excess rewards above cap on the selected pool once full)'
+                          : 'excess rewards above cap on saturated pools (preserving cap-holding stake)'}{' '}
+                        once harvestable rewards reach threshold.
+                      </>
+                    ) : (
+                      <>
+                        Automatically calls <span className="font-mono">delegation_withdraw</span>{' '}
+                        (7,200-block maturity lock) once rewards reach threshold.
+                      </>
+                    )}
                   </li>
                   <li>
                     • <strong className="text-white">Oversaturation Guard:</strong> Prepares Cold Decommission requests if a pool exceeds its hold grace timer.

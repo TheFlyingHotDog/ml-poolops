@@ -25,6 +25,7 @@ import {
   resolveIndexerBaseUrl,
 } from './mintlayerRpc.ts';
 import {
+  AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS,
   atomsToMlNumberFloor,
   AUTOPILOT_HARVEST_PACING_MS,
   AUTOPILOT_MAX_HARVESTS_PER_TICK,
@@ -78,16 +79,26 @@ export interface MainnetSyncHost {
     lastHarvestBatchDispatched: number;
     lastHarvestBatchRunAt: string | null;
   };
+  createAutoHarvestableAtomsResolver?: () => (pool: StakingPool) => bigint;
   getPendingSelfDelegationTx: (poolId: string) =>
     | {
         delegationId: string;
+        txId?: string | null;
         baselineBalanceAtoms: bigint;
         basePrincipalAtoms?: bigint;
         targetAtoms: bigint;
+        dispatchedAtMs?: number;
+        ambiguousTimeout?: boolean;
         principalAlreadyCredited?: boolean;
+        source?: 'auto_fill' | 'manual_topup' | 'policy_update' | 'pool_creation';
       }
     | undefined;
-  deletePendingSelfDelegationTx: (poolId: string) => void;
+  deletePendingSelfDelegationTx: (poolId: string) => boolean | void;
+  rollbackEvictedSelfDelegationStake?: (opts: {
+    txHash?: string | null;
+    targetAtoms: bigint;
+    source?: 'auto_fill' | 'manual_topup' | 'policy_update' | 'pool_creation';
+  }) => void;
   clearPendingColdRequest: (poolId: string) => void;
   getBroadcastColdDecommMeta?: (poolId: string) => {
     txId: string | null;
@@ -440,7 +451,14 @@ export class MainnetSyncService {
 
     // 4. Autopilot & Harvest Queue
     const activeHarvestTriggerMl =
-      rs.mode === 'hold_and_accumulate' ? rs.harvestThresholdMl : rs.sweepThresholdMl;
+      rs.mode === 'hold_and_accumulate' || rs.mode === 'auto_fill_pools'
+        ? rs.harvestThresholdMl
+        : rs.sweepThresholdMl;
+    const activeHarvestTriggerAtoms = mlToAtomsFloor(activeHarvestTriggerMl);
+    const resolveHarvestableAtoms = this.host.createAutoHarvestableAtomsResolver
+      ? this.host.createAutoHarvestableAtomsResolver()
+      : (pool: StakingPool) =>
+          mlToAtomsFloor(Math.max(0, pool.selfDelegation.pendingRewardsMl || 0));
     let eligiblePoolCount = 0;
     let inMempoolCooldownCount = 0;
     let latestHarvestMs = 0;
@@ -461,14 +479,22 @@ export class MainnetSyncService {
       const lastMs = pool.selfDelegation.lastHarvestAt
         ? Date.parse(pool.selfDelegation.lastHarvestAt)
         : 0;
+      const pendingStake = this.host.getPendingSelfDelegationTx(pool.poolAddress);
+      const hasInFlightStake = Boolean(
+        pendingStake &&
+          (!pendingStake.ambiguousTimeout ||
+            (typeof pendingStake.dispatchedAtMs === 'number' &&
+              nowMs - pendingStake.dispatchedAtMs < AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS))
+      );
       const inCooldown =
         Boolean(pool.selfDelegation.pendingHarvestTxId) ||
+        hasInFlightStake ||
         (Number.isFinite(lastMs) && lastMs > 0 && nowMs - lastMs < 300_000);
       if (inCooldown) {
         inMempoolCooldownCount += 1;
         continue;
       }
-      if (pool.selfDelegation.pendingRewardsMl >= activeHarvestTriggerMl) {
+      if (resolveHarvestableAtoms(pool) >= activeHarvestTriggerAtoms) {
         eligiblePoolCount += 1;
       }
     }
@@ -1661,6 +1687,76 @@ export class MainnetSyncService {
             existing.pendingSelfDelegationTargetMl = null;
             this.host.deletePendingSelfDelegationTx(poolId);
             reconciledPendingStakeThisSync = true;
+          } else if (
+            pendingStakeRec &&
+            pendingStakeRec.delegationId === delg.delegationId &&
+            !pendingStakeRec.ambiguousTimeout &&
+            pendingStakeRec.txId &&
+            typeof pendingStakeRec.dispatchedAtMs === 'number' &&
+            syncNowMs - pendingStakeRec.dispatchedAtMs > 180_000
+          ) {
+            const txStatus = await this.host.checkPendingTxStatus(pendingStakeRec.txId);
+            if (isEpochStale()) {
+              return {
+                ok: false,
+                error: 'Aborted Live Mainnet sync due to operating mode change.',
+              };
+            }
+            if (txStatus === 'not_found') {
+              const currentPending = this.host.getPendingSelfDelegationTx(poolId);
+              if (
+                currentPending &&
+                currentPending.txId === pendingStakeRec.txId &&
+                this.host.deletePendingSelfDelegationTx(poolId) !== false
+              ) {
+                if (
+                  pendingStakeRec.principalAlreadyCredited &&
+                  pendingStakeRec.basePrincipalAtoms !== undefined
+                ) {
+                  existing.selfDelegation.stakedMl = atomsToMlNumberFloor(
+                    pendingStakeRec.basePrincipalAtoms,
+                    6
+                  );
+                }
+                this.host.rollbackEvictedSelfDelegationStake?.({
+                  txHash: pendingStakeRec.txId,
+                  targetAtoms: pendingStakeRec.targetAtoms,
+                  source: pendingStakeRec.source,
+                });
+                this.host.appendLog(
+                  'rpc',
+                  `Cleared evicted delegation_stake tx on ${existing.label}`,
+                  `Transaction ${pendingStakeRec.txId.slice(0, 14)}… was not found in mempool or chain after 3m; rolled back optimistic self-delegation principal to ${existing.selfDelegation.stakedMl.toLocaleString()} ML.`,
+                  'warning',
+                  'delegation_stake',
+                  existing.id
+                );
+              }
+            } else if (txStatus === 'confirmed') {
+              const expectedPrincipalAtoms =
+                pendingStakeRec.basePrincipalAtoms !== undefined
+                  ? pendingStakeRec.basePrincipalAtoms + pendingStakeRec.targetAtoms
+                  : pendingStakeRec.principalAlreadyCredited
+                    ? mlToAtomsFloor(existing.selfDelegation.stakedMl)
+                    : mlToAtomsFloor(existing.selfDelegation.stakedMl) + pendingStakeRec.targetAtoms;
+              // Guard against external-indexer confirmation while local wallet-rpc-daemon is still 1 block behind:
+              // only reconcile early when local delegation_list_ids already reflects >= expectedPrincipalAtoms
+              // (e.g., concurrent harvest lowered total balance below baseline+target while principal is intact),
+              // or after a 30-minute safety window if an external withdrawal genuinely reduced principal.
+              if (
+                effectiveDelgAtoms >= expectedPrincipalAtoms ||
+                syncNowMs - pendingStakeRec.dispatchedAtMs > 1_800_000
+              ) {
+                const boundedPrincipalAtoms =
+                  expectedPrincipalAtoms <= effectiveDelgAtoms
+                    ? expectedPrincipalAtoms
+                    : effectiveDelgAtoms;
+                existing.selfDelegation.stakedMl = atomsToMlNumberFloor(boundedPrincipalAtoms, 6);
+                existing.pendingSelfDelegationTargetMl = null;
+                this.host.deletePendingSelfDelegationTx(poolId);
+                reconciledPendingStakeThisSync = true;
+              }
+            }
           }
 
           let baseStakeAtoms =
@@ -1729,7 +1825,10 @@ export class MainnetSyncService {
               const maxPlausibleRewardMl = maxPlausibleBlocks * blockRewardMl;
               if (deltaAtoms > mlToAtomsFloor(maxPlausibleRewardMl)) {
                 const topUpMl = atomsToMlNumberFloor(deltaAtoms, 6);
-                baseStakeAtoms += deltaAtoms;
+                baseStakeAtoms =
+                  baseStakeAtoms + deltaAtoms > effectiveDelgAtoms
+                    ? effectiveDelgAtoms
+                    : baseStakeAtoms + deltaAtoms;
                 existing.selfDelegation.stakedMl = atomsToMlNumberFloor(baseStakeAtoms, 6);
                 this.host.appendLog(
                   'harvest',
@@ -1777,12 +1876,51 @@ export class MainnetSyncService {
                 effectiveDelgAtoms <= preBalAtoms - minDropAtoms) ||
               rawPendingAtoms < minDropAtoms;
 
-            if (balanceConfirmedDropped) {
-              const confirmedPendingTxId = existing.selfDelegation.pendingHarvestTxId;
+            const pendingHarvestTxId = existing.selfDelegation.pendingHarvestTxId;
+            const isSyntheticPendingHarvest = pendingHarvestTxId.startsWith('pending-harvest-');
+            let earlyConfirmedTxDetails: {
+              status: 'confirmed' | 'mempool' | 'not_found' | 'unknown';
+              blockHeight: number | null;
+            } | null = null;
+            if (
+              !balanceConfirmedDropped &&
+              !isSyntheticPendingHarvest &&
+              harvestElapsedMs >= 120_000 &&
+              harvestElapsedMs <= 1_800_000
+            ) {
+              const checked = await this.checkPendingTxWithHeight(pendingHarvestTxId);
+              if (isEpochStale()) {
+                return {
+                  ok: false,
+                  error: 'Aborted Live Mainnet sync due to operating mode change.',
+                };
+              }
+              const localBalanceOrChainCaughtUp =
+                preBalAtoms === null ||
+                effectiveDelgAtoms !== preBalAtoms ||
+                (checked.blockHeight !== null &&
+                  checked.blockHeight > 0 &&
+                  state.sharedNodeDaemon.chainHeight >= checked.blockHeight);
+              if (checked.status === 'confirmed' && localBalanceOrChainCaughtUp) {
+                earlyConfirmedTxDetails = checked;
+              }
+            }
+
+            if (balanceConfirmedDropped || earlyConfirmedTxDetails) {
+              const confirmedPendingTxId = pendingHarvestTxId;
               let resolvedConfirmHeight: number | null = this.host.hasConfirmedMainnetTipHeight()
                 ? this.host.getActiveBlockHeight()
                 : null;
-              if (/^[0-9a-f]{64}$/i.test(confirmedPendingTxId.trim())) {
+              if (
+                earlyConfirmedTxDetails?.blockHeight !== null &&
+                earlyConfirmedTxDetails?.blockHeight !== undefined &&
+                earlyConfirmedTxDetails.blockHeight > 0
+              ) {
+                resolvedConfirmHeight = earlyConfirmedTxDetails.blockHeight;
+              } else if (
+                !earlyConfirmedTxDetails &&
+                /^[0-9a-f]{64}$/i.test(confirmedPendingTxId.trim())
+              ) {
                 const txDetails = await this.checkPendingTxWithHeight(confirmedPendingTxId);
                 if (isEpochStale()) {
                   return {
@@ -1883,30 +2021,98 @@ export class MainnetSyncService {
                   existing.id
                 );
               } else {
-                // Still in mempool or status unverifiable: keep pendingHarvestTxId set and pendingRewardsMl = 0
-                existing.selfDelegation.pendingRewardsMl = 0;
+                // Still in mempool or status unverifiable: keep pendingHarvestTxId set and deduct only pending harvest amount
+                existing.selfDelegation.pendingRewardsMl =
+                  pendingAmtAtoms > 0n && rawPendingAtoms > pendingAmtAtoms
+                    ? atomsToMlNumberFloor(rawPendingAtoms - pendingAmtAtoms, 6)
+                    : 0;
               }
             } else {
-              // Still confirming in mempool — keep pendingRewardsMl = 0 to prevent duplicate harvest
-              existing.selfDelegation.pendingRewardsMl = 0;
+              // Still confirming in mempool — deduct only pending harvest amount so cap-preserving compounded rewards stay visible
+              existing.selfDelegation.pendingRewardsMl =
+                pendingAmtAtoms > 0n && rawPendingAtoms > pendingAmtAtoms
+                  ? atomsToMlNumberFloor(rawPendingAtoms - pendingAmtAtoms, 6)
+                  : 0;
             }
-          } else if (harvestElapsedMs < 300_000) {
-            existing.selfDelegation.pendingRewardsMl = 0;
           } else {
             existing.selfDelegation.pendingRewardsMl = rawPending;
           }
-          existing.selfDelegation.enabled = effectiveDelgAtoms > 0n;
+          existing.selfDelegation.enabled =
+            effectiveDelgAtoms > 0n || (Boolean(activePendingStake) && baseStakeAtoms > 0n);
+        } else {
+          // Handle mempool eviction rollback when a brand-new delegation slot has not appeared in delegation_list_ids yet
+          const pendingStakeRec = this.host.getPendingSelfDelegationTx(poolId);
+          if (
+            pendingStakeRec &&
+            !pendingStakeRec.ambiguousTimeout &&
+            pendingStakeRec.txId &&
+            typeof pendingStakeRec.dispatchedAtMs === 'number' &&
+            syncNowMs - pendingStakeRec.dispatchedAtMs > 180_000
+          ) {
+            const txStatus = await this.host.checkPendingTxStatus(pendingStakeRec.txId);
+            if (isEpochStale()) {
+              return {
+                ok: false,
+                error: 'Aborted Live Mainnet sync due to operating mode change.',
+              };
+            }
+            if (txStatus === 'not_found') {
+              const currentPending = this.host.getPendingSelfDelegationTx(poolId);
+              if (
+                currentPending &&
+                currentPending.txId === pendingStakeRec.txId &&
+                this.host.deletePendingSelfDelegationTx(poolId) !== false
+              ) {
+                if (
+                  pendingStakeRec.principalAlreadyCredited &&
+                  pendingStakeRec.basePrincipalAtoms !== undefined
+                ) {
+                  existing.selfDelegation.stakedMl = atomsToMlNumberFloor(
+                    pendingStakeRec.basePrincipalAtoms,
+                    6
+                  );
+                  existing.selfDelegation.enabled = pendingStakeRec.basePrincipalAtoms > 0n;
+                }
+                this.host.rollbackEvictedSelfDelegationStake?.({
+                  txHash: pendingStakeRec.txId,
+                  targetAtoms: pendingStakeRec.targetAtoms,
+                  source: pendingStakeRec.source,
+                });
+                this.host.appendLog(
+                  'rpc',
+                  `Cleared evicted delegation_stake tx on ${existing.label}`,
+                  `Transaction ${pendingStakeRec.txId.slice(0, 14)}… was not found in mempool or chain after 3m; rolled back optimistic self-delegation principal to ${existing.selfDelegation.stakedMl.toLocaleString()} ML.`,
+                  'warning',
+                  'delegation_stake',
+                  existing.id
+                );
+              }
+            }
+          }
         }
         if (confirmedTotalStakeAtoms !== null) {
           const trackedSelfAtoms =
             mlToAtomsFloor(existing.selfDelegation.stakedMl) +
             mlToAtomsFloor(existing.selfDelegation.pendingRewardsMl);
+          // Exclude unconfirmed mempool optimistic self-delegation credit from confirmed owned stake
+          // so confirmed externalDelegatedMl is never falsely reduced while a top-up is in mempool.
+          const unconfirmedPendingRec = this.host.getPendingSelfDelegationTx(poolId);
+          const unconfirmedCreditAtoms =
+            unconfirmedPendingRec &&
+            !unconfirmedPendingRec.ambiguousTimeout &&
+            unconfirmedPendingRec.principalAlreadyCredited
+              ? unconfirmedPendingRec.targetAtoms
+              : 0n;
+          const confirmedTrackedSelfAtoms =
+            trackedSelfAtoms > unconfirmedCreditAtoms
+              ? trackedSelfAtoms - unconfirmedCreditAtoms
+              : 0n;
           let totalOwnedSelfAtoms =
             effectiveDelgAtoms > combinedOwnedDelgAtoms
               ? effectiveDelgAtoms
               : combinedOwnedDelgAtoms;
-          if (trackedSelfAtoms > totalOwnedSelfAtoms) {
-            totalOwnedSelfAtoms = trackedSelfAtoms;
+          if (confirmedTrackedSelfAtoms > totalOwnedSelfAtoms) {
+            totalOwnedSelfAtoms = confirmedTrackedSelfAtoms;
           }
           const operatorOwnedAtoms = effectivePledgeAtoms + totalOwnedSelfAtoms;
           const externalAtoms =

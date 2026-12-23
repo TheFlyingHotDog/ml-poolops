@@ -1,4 +1,4 @@
-import type { OrchestratorState } from './types';
+import type { OrchestratorState, StakingPool } from './types';
 
 export const PROTOCOL_MIN_PLEDGE_ML = 40_000;
 export const PROTOCOL_DEFAULT_FEE_BUFFER_ML = 25;
@@ -10,6 +10,14 @@ export const MAX_CONFIG_STAKE_ML = 100_000_000;
 export const MIN_HARVEST_THRESHOLD_ML = 1;
 export const MIN_BASE_ML_USD_PRICE = 0.0001;
 export const MAX_BASE_ML_USD_PRICE = 100_000;
+export const OPTIMAL_POOL_SATURATION_CAP_ML_UI = 599_990.8;
+export const MIN_AUTO_FILL_SATURATION_PCT = 50;
+export const MAX_AUTO_FILL_SATURATION_PCT = 100;
+export const MIN_AUTO_FILL_BATCH_ML = 1;
+export const MAX_AUTO_FILL_BATCH_ML = 599_990;
+export const MANUAL_TOPUP_MIN_ML = 1;
+export const MANUAL_TOPUP_MAX_ML = 599_990_800;
+export const MANUAL_TOPUP_GAS_RESERVE_ML_UI = 0.5;
 
 export type OperatorGuideTopic =
   | 'strategies'
@@ -548,5 +556,245 @@ export function getHundredPercentMarginHarvestNote(
     affectedActivePoolCount: 0,
     headline: '',
     detail: '',
+  };
+}
+
+/**
+ * Mirrors backend `computeAutoFillCapMlForPool` (using z = 599,990.8 ML) for UI previews
+ * so client-side cap projections match backend BigInt-atom caps to the ML.
+ */
+export function computeAutoFillCapMlClient(
+  targetSaturationPct: number,
+  oversaturationThresholdPct?: number | null
+): number {
+  const safeTarget = Number.isFinite(targetSaturationPct)
+    ? Math.max(
+        MIN_AUTO_FILL_SATURATION_PCT,
+        Math.min(MAX_AUTO_FILL_SATURATION_PCT, targetSaturationPct)
+      )
+    : MAX_AUTO_FILL_SATURATION_PCT;
+  const hasOversat =
+    typeof oversaturationThresholdPct === 'number' &&
+    Number.isFinite(oversaturationThresholdPct) &&
+    oversaturationThresholdPct > 0;
+  const effectivePct = hasOversat ? Math.min(safeTarget, oversaturationThresholdPct) : safeTarget;
+  if (effectivePct <= 0) return 0;
+  const zAtoms = 59_999_080_000_000_000n;
+  const scaledBp = BigInt(Math.round(effectivePct * 100));
+  const rawCapAtoms = (zAtoms * scaledBp) / 10_000n;
+  let capMl = Number(rawCapAtoms / 100_000_000_000n);
+  const satPctOf = (ml: number) =>
+    Number(((BigInt(ml) * 100_000_000_000n * 10_000n) / zAtoms)) / 100;
+  while (capMl > 0 && satPctOf(capMl) >= 100) {
+    capMl -= 1;
+  }
+  if (hasOversat) {
+    while (capMl > 0 && satPctOf(capMl) >= oversaturationThresholdPct) {
+      capMl -= 1;
+    }
+  }
+  return Math.max(0, capMl);
+}
+
+export function validateAutoFillTargetSaturationInput(
+  rawText: string,
+  savedPct: number
+): NumericValidationResult {
+  const trimmed = rawText.trim();
+  const savedLabel = `${savedPct}%`;
+  if (trimmed === '') {
+    return {
+      ok: false,
+      reason: 'empty',
+      message: `Not saved — enter a target saturation between ${MIN_AUTO_FILL_SATURATION_PCT}% and ${MAX_AUTO_FILL_SATURATION_PCT}%. Kept saved value: ${savedLabel}.`,
+      suggestedValue: MAX_AUTO_FILL_SATURATION_PCT,
+    };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) {
+    return {
+      ok: false,
+      reason: 'not_finite',
+      message: `Not saved — enter a valid percentage (${MIN_AUTO_FILL_SATURATION_PCT}–${MAX_AUTO_FILL_SATURATION_PCT}%). Kept saved value: ${savedLabel}.`,
+      suggestedValue: MAX_AUTO_FILL_SATURATION_PCT,
+    };
+  }
+  if (parsed < MIN_AUTO_FILL_SATURATION_PCT) {
+    return {
+      ok: false,
+      reason: 'below_min',
+      message: `Not saved — minimum target saturation is ${MIN_AUTO_FILL_SATURATION_PCT}%. Kept saved value: ${savedLabel}.`,
+      suggestedValue: MIN_AUTO_FILL_SATURATION_PCT,
+    };
+  }
+  if (parsed > MAX_AUTO_FILL_SATURATION_PCT) {
+    return {
+      ok: false,
+      reason: 'above_max',
+      message: `Not saved — maximum target saturation is ${MAX_AUTO_FILL_SATURATION_PCT}% (~599,990 ML optimal cap to prevent yield dilution). Kept saved value: ${savedLabel}.`,
+      suggestedValue: MAX_AUTO_FILL_SATURATION_PCT,
+    };
+  }
+  const rounded = Math.round(parsed * 10) / 10;
+  return { ok: true, value: rounded };
+}
+
+export function validateAutoFillMinBatchInput(
+  rawText: string,
+  savedMl: number
+): NumericValidationResult {
+  const trimmed = rawText.trim();
+  const savedLabel = `${savedMl.toLocaleString()} ML`;
+  if (trimmed === '') {
+    return {
+      ok: false,
+      reason: 'empty',
+      message: `Not saved — enter at least ${MIN_AUTO_FILL_BATCH_ML} ML. Kept saved value: ${savedLabel}.`,
+      suggestedValue: MIN_AUTO_FILL_BATCH_ML,
+    };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) {
+    return {
+      ok: false,
+      reason: 'not_finite',
+      message: `Not saved — enter a valid ML amount (${MIN_AUTO_FILL_BATCH_ML}–${MAX_AUTO_FILL_BATCH_ML.toLocaleString()} ML). Kept saved value: ${savedLabel}.`,
+      suggestedValue: MIN_AUTO_FILL_BATCH_ML,
+    };
+  }
+  if (parsed < MIN_AUTO_FILL_BATCH_ML) {
+    return {
+      ok: false,
+      reason: 'below_min',
+      message: `Not saved — minimum auto-fill batch is ${MIN_AUTO_FILL_BATCH_ML} ML. Kept saved value: ${savedLabel}.`,
+      suggestedValue: MIN_AUTO_FILL_BATCH_ML,
+    };
+  }
+  if (parsed > MAX_AUTO_FILL_BATCH_ML) {
+    return {
+      ok: false,
+      reason: 'above_max',
+      message: `Not saved — maximum auto-fill batch is ${MAX_AUTO_FILL_BATCH_ML.toLocaleString()} ML. Kept saved value: ${savedLabel}.`,
+      suggestedValue: MAX_AUTO_FILL_BATCH_ML,
+    };
+  }
+  const normalized = parsed >= 10 ? Math.round(parsed) : Number(parsed.toFixed(2));
+  return { ok: true, value: normalized };
+}
+
+export interface TopUpSelfDelegationPreview {
+  addAmountMl: number;
+  maxSafeTopUpMl: number;
+  optimalCapMl: number;
+  remainingToOptimalCapMl: number;
+  currentSelfDelegationMl: number;
+  projectedSelfDelegationMl: number;
+  currentTotalStakeMl: number;
+  projectedTotalStakeMl: number;
+  currentSaturationPct: number;
+  projectedSaturationPct: number;
+  willExceedOptimalCap: boolean;
+  willTripOversaturationThreshold: boolean;
+  exceedsSafeSpendable: boolean;
+}
+
+export function computeMaxSafeTopUpMl(confirmedSpendableMl: number): number {
+  if (!Number.isFinite(confirmedSpendableMl) || confirmedSpendableMl <= MANUAL_TOPUP_GAS_RESERVE_ML_UI) {
+    return 0;
+  }
+  const raw = Math.max(0, confirmedSpendableMl - MANUAL_TOPUP_GAS_RESERVE_ML_UI);
+  return Math.floor(raw * 1_000_000) / 1_000_000;
+}
+
+export function validateTopUpAmountInput(
+  rawText: string,
+  maxSafeTopUpMl: number
+): NumericValidationResult {
+  const trimmed = rawText.trim();
+  if (trimmed === '') {
+    return {
+      ok: false,
+      reason: 'empty',
+      message: `Enter an amount to stake (minimum ${MANUAL_TOPUP_MIN_ML} ML).`,
+    };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) {
+    return {
+      ok: false,
+      reason: 'not_finite',
+      message: 'Enter a valid numeric ML amount.',
+    };
+  }
+  if (parsed < MANUAL_TOPUP_MIN_ML) {
+    return {
+      ok: false,
+      reason: 'below_min',
+      message: `Minimum manual top-up is ${MANUAL_TOPUP_MIN_ML} ML.`,
+      suggestedValue: MANUAL_TOPUP_MIN_ML,
+    };
+  }
+  if (parsed > MANUAL_TOPUP_MAX_ML) {
+    return {
+      ok: false,
+      reason: 'above_max',
+      message: `Amount cannot exceed Mainnet supply (${MANUAL_TOPUP_MAX_ML.toLocaleString()} ML).`,
+      suggestedValue: Math.min(maxSafeTopUpMl, MANUAL_TOPUP_MAX_ML),
+    };
+  }
+  const floored = Math.floor(parsed * 1_000_000) / 1_000_000;
+  const maxSafeFloored = Math.floor(Math.max(0, maxSafeTopUpMl) * 1_000_000) / 1_000_000;
+  if (floored > maxSafeFloored) {
+    return {
+      ok: false,
+      reason: 'above_max',
+      message:
+        maxSafeFloored >= MANUAL_TOPUP_MIN_ML
+          ? `Exceeds spendable PC Staging Wallet balance after ${MANUAL_TOPUP_GAS_RESERVE_ML_UI} ML gas reserve (max safe: ${maxSafeFloored.toLocaleString(undefined, { maximumFractionDigits: 4 })} ML).`
+          : `Insufficient spendable balance in PC Staging Wallet (need at least ${(MANUAL_TOPUP_MIN_ML + MANUAL_TOPUP_GAS_RESERVE_ML_UI).toFixed(1)} ML including ${MANUAL_TOPUP_GAS_RESERVE_ML_UI} ML gas reserve).`,
+      suggestedValue:
+        maxSafeFloored >= MANUAL_TOPUP_MIN_ML ? Math.floor(maxSafeFloored * 100) / 100 : undefined,
+    };
+  }
+  return { ok: true, value: floored };
+}
+
+export function buildTopUpSelfDelegationPreview(
+  pool: Pick<
+    StakingPool,
+    'totalStakeMl' | 'saturationPct' | 'oversaturationThresholdPct' | 'selfDelegation'
+  >,
+  addAmountMl: number,
+  confirmedSpendableMl: number
+): TopUpSelfDelegationPreview {
+  const safeAdd = Number.isFinite(addAmountMl) && addAmountMl > 0 ? addAmountMl : 0;
+  const maxSafeTopUpMl = computeMaxSafeTopUpMl(confirmedSpendableMl);
+  const optimalCapMl = computeAutoFillCapMlClient(100, pool.oversaturationThresholdPct);
+  const currentTotalStakeMl = Number.isFinite(pool.totalStakeMl) ? Math.max(0, pool.totalStakeMl) : 0;
+  const currentSelfDelegationMl = Number.isFinite(pool.selfDelegation?.stakedMl)
+    ? Math.max(0, pool.selfDelegation.stakedMl)
+    : 0;
+  const rawRem = Math.max(0, optimalCapMl - currentTotalStakeMl);
+  const remainingToOptimalCapMl = rawRem >= 1 ? Math.floor(rawRem * 100) / 100 : 0;
+  const projectedSelfDelegationMl = Number((currentSelfDelegationMl + safeAdd).toFixed(6));
+  const projectedTotalStakeMl = Number((currentTotalStakeMl + safeAdd).toFixed(6));
+  const projectedSaturationPct =
+    Math.floor((projectedTotalStakeMl / OPTIMAL_POOL_SATURATION_CAP_ML_UI) * 10_000) / 100;
+  return {
+    addAmountMl: safeAdd,
+    maxSafeTopUpMl,
+    optimalCapMl,
+    remainingToOptimalCapMl,
+    currentSelfDelegationMl,
+    projectedSelfDelegationMl,
+    currentTotalStakeMl,
+    projectedTotalStakeMl,
+    currentSaturationPct: Number.isFinite(pool.saturationPct) ? pool.saturationPct : 0,
+    projectedSaturationPct,
+    willExceedOptimalCap: projectedTotalStakeMl > OPTIMAL_POOL_SATURATION_CAP_ML_UI,
+    willTripOversaturationThreshold:
+      projectedSaturationPct >= (pool.oversaturationThresholdPct || 100),
+    exceedsSafeSpendable:
+      Math.floor(safeAdd * 1_000_000) > Math.floor(maxSafeTopUpMl * 1_000_000),
   };
 }

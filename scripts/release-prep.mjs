@@ -25,6 +25,7 @@ const VERIFICATION_SCRIPTS = [
   'scripts/verify-unbonding-countdown.ts',
   'scripts/verify-daemon-isolation-and-indexer.ts',
   'scripts/verify-overview-clarity.ts',
+  'scripts/verify-autofill-and-topup.ts',
 ];
 
 function runStep(label, command, args) {

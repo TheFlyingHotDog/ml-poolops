@@ -23,6 +23,12 @@ export const AUTOPILOT_HARVEST_PACING_MS = 250;
 export const SELF_DELEGATION_MAX_ADVANCES_PER_TICK = 4;
 export const SELF_DELEGATION_PACING_MS = 150;
 export const AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS = 10 * 60_000;
+export const AUTO_FILL_MIN_TARGET_SATURATION_PCT = 50;
+export const AUTO_FILL_MAX_TARGET_SATURATION_PCT = 100;
+export const AUTO_FILL_DEFAULT_TARGET_SATURATION_PCT = 100;
+export const AUTO_FILL_DEFAULT_MIN_BATCH_ML = 100;
+export const AUTO_FILL_MAX_MIN_BATCH_ML = 599_990;
+export const MANUAL_TOPUP_GAS_RESERVE_ML = 0.5;
 
 /**
  * Exact Mintlayer Core `consensus/src/pos/effective_pool_balance.rs` pledge-weighted
@@ -102,6 +108,84 @@ export function computeEffectiveYieldEfficiencyRatio(
   // Scale by 1,000,000 in BigInt for 6-decimal precision without losing safe integer range
   const ratioScaled = (effectiveAtoms * 1_000_000n) / totalAtoms;
   return Math.max(0, Math.min(1, Number(ratioScaled) / 1_000_000));
+}
+
+/**
+ * Computes the whole-ML auto-fill stake ceiling for a pool given target saturation % (50..100%)
+ * and the pool's oversaturationThresholdPct, anchored to Mintlayer Core's optimal cap
+ * z = final_supply / 1000 (599,990.8 ML on Mainnet -> 599,990 ML at 100% = 99.99%).
+ * Strictly stays below 100% optimal dilution and below the pool's oversaturation trigger.
+ */
+export function computeAutoFillCapMlForPool(
+  targetSaturationPct: number,
+  oversaturationThresholdPct?: number | null,
+  finalSupplyAtoms: bigint = MAINNET_FINAL_SUPPLY_ATOMS
+): number {
+  if (finalSupplyAtoms <= 0n) return 0;
+  const zAtoms = finalSupplyAtoms / POOL_SATURATION_K;
+  if (zAtoms <= 0n) return 0;
+  const safeTarget = Number.isFinite(targetSaturationPct)
+    ? Math.max(
+        AUTO_FILL_MIN_TARGET_SATURATION_PCT,
+        Math.min(AUTO_FILL_MAX_TARGET_SATURATION_PCT, targetSaturationPct)
+      )
+    : AUTO_FILL_DEFAULT_TARGET_SATURATION_PCT;
+  const hasOversat =
+    typeof oversaturationThresholdPct === 'number' &&
+    Number.isFinite(oversaturationThresholdPct) &&
+    oversaturationThresholdPct > 0;
+  const effectivePct = hasOversat ? Math.min(safeTarget, oversaturationThresholdPct) : safeTarget;
+  if (effectivePct <= 0) return 0;
+  const scaledPctBp = BigInt(Math.round(effectivePct * 100));
+  const rawCapAtoms = (zAtoms * scaledPctBp) / 10_000n;
+  let capMl = Math.floor(atomsToMlNumberFloor(rawCapAtoms, 6));
+  while (capMl > 0 && computePoolSaturationPercent(capMl, finalSupplyAtoms) >= 100) {
+    capMl -= 1;
+  }
+  if (hasOversat) {
+    while (
+      capMl > 0 &&
+      computePoolSaturationPercent(capMl, finalSupplyAtoms) >= oversaturationThresholdPct
+    ) {
+      capMl -= 1;
+    }
+  }
+  return Math.max(0, capMl);
+}
+
+/**
+ * Computes remaining BigInt-atom headroom below a pool's auto-fill saturation cap,
+ * accounting for any already-queued or uncredited pending self-delegation target atoms.
+ * Remaining headroom under 1 ML is treated as 0 (effectively filled; avoids dust txs).
+ */
+export function computePoolFillHeadroomAtoms(
+  poolTotalStakeMl: number,
+  targetSaturationPct: number,
+  oversaturationThresholdPct?: number | null,
+  queuedAdditionalAtoms: bigint = 0n,
+  finalSupplyAtoms: bigint = MAINNET_FINAL_SUPPLY_ATOMS
+): {
+  capMl: number;
+  capAtoms: bigint;
+  remainingAtoms: bigint;
+  remainingMl: number;
+} {
+  const capMl = computeAutoFillCapMlForPool(
+    targetSaturationPct,
+    oversaturationThresholdPct,
+    finalSupplyAtoms
+  );
+  const capAtoms = mlToAtomsFloor(capMl);
+  const currentAtoms = mlToAtomsFloor(poolTotalStakeMl);
+  const projectedAtoms = currentAtoms + (queuedAdditionalAtoms > 0n ? queuedAdditionalAtoms : 0n);
+  const rawRemaining = capAtoms > projectedAtoms ? capAtoms - projectedAtoms : 0n;
+  const remainingAtoms = rawRemaining >= ATOMS_PER_ML ? rawRemaining : 0n;
+  return {
+    capMl,
+    capAtoms,
+    remainingAtoms,
+    remainingMl: atomsToMlNumberFloor(remainingAtoms, 6),
+  };
 }
 
 export function extractRpcTransactionFeeMl(rpcResult: unknown): number | null {

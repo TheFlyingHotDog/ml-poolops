@@ -2,7 +2,7 @@
 
 > **Independent Project Notice:** ML-PoolOps is an independent, community-built open-source Windows desktop application. It is not affiliated with, sponsored by, or officially endorsed by Mintlayer or RBB S.r.l.
 
-This document describes ML-PoolOps's **v1.6.9** security architecture, threat model, defense-in-depth controls, explicit operational boundaries, and automated verification suite.
+This document describes ML-PoolOps's **v1.7.0** security architecture, threat model, defense-in-depth controls, explicit operational boundaries, and automated verification suite.
 
 ---
 
@@ -81,7 +81,7 @@ This document describes ML-PoolOps's **v1.6.9** security architecture, threat mo
 
 ## 4. Automated Security & Regression Verification Suite
 
-Run the complete verification pipeline locally via `npm test` (which executes `tsc --noEmit`, `npm run build:electron`, and all 17 isolated verification scripts with zero mutations to host Windows settings):
+Run the complete verification pipeline locally via `npm test` (which executes `tsc --noEmit`, `npm run build:electron`, and all 18 isolated verification scripts with zero mutations to host Windows settings):
 
 | Script | Coverage |
 |---|---|
@@ -102,6 +102,7 @@ Run the complete verification pipeline locally via `npm test` (which executes `t
 | `scripts/verify-unbonding-countdown.ts` | Live 7,200-block unbonding & unstaking countdown math, mempool gating, multi-pending-tx isolation, persistence & eviction rollback, Companion API v1 payload parity, and React SSR + `useEffect` interval hygiene |
 | `scripts/verify-daemon-isolation-and-indexer.ts` | Isolated `ConfigUpdateEngine` / `HotWalletRpcService` cookie & dataDir containment, live-server test RPC isolation guard, and public Indexer API transient-blip hysteresis & honest recovery logs |
 | `scripts/verify-overview-clarity.ts` | Overview Launch Ready vs. Deploy Mainnet Pool pre-broadcast breakdowns, threshold/calculator validation parity with `server.ts`, 100%-margin harvest advisories, Operator Guide SSR, and Mainnet safety invariants |
+| `scripts/verify-autofill-and-topup.ts` | Manual per-pool Top Up Self-Delegation (`delegation_stake` + HTTP `200`/`400`/`409`/`429`, H9 double-stake/eviction rollback), Strategy #3 Auto-Fill Existing Pools (BigInt saturation cap math, zero-churn cap-preserving harvesting, Phase B transition, dynamic gas reserve, modal disclosures, and LF/no-BOM hygiene) |
 
 ---
 
@@ -110,10 +111,10 @@ Run the complete verification pipeline locally via `npm test` (which executes `t
 Always download Windows installers from the [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases) section of this GitHub repository and verify the SHA-256 hash against the `SHA256SUMS.txt` attached to the release before running it:
 
 ```powershell
-Get-FileHash .\ML-PoolOps-Setup-1.6.9-x64.exe -Algorithm SHA256
+Get-FileHash .\ML-PoolOps-Setup-1.7.0-x64.exe -Algorithm SHA256
 ```
 
-*(Replace `1.6.9` with the exact release version you downloaded.)*
+*(Replace `1.7.0` with the exact release version you downloaded.)*
 
 ---
 

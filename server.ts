@@ -173,6 +173,12 @@ const enforcePoolDecommActionRateLimit = createRouteRateLimiter({
   label: 'permanent pool decommission',
 });
 
+const enforceTopUpRateLimit = createRouteRateLimiter({
+  maxRequests: 10,
+  windowMs: 60_000,
+  label: 'self-delegation top-up',
+});
+
 // Rate limiter for OS-process-spawning & external-probe routes (M16)
 const enforceOsProbeRateLimit = createRouteRateLimiter({
   maxRequests: 10,
@@ -780,7 +786,7 @@ async function startServer() {
       return Number.isFinite(n) ? n : null;
     };
     const partial: {
-      mode?: 'sweep_to_wallet' | 'hold_and_accumulate';
+      mode?: 'sweep_to_wallet' | 'hold_and_accumulate' | 'auto_fill_pools';
       maxPoolCap?: number;
       sweepThresholdMl?: number;
       harvestThresholdMl?: number;
@@ -793,12 +799,21 @@ async function startServer() {
       launchBehavior?: 'auto_launch' | 'manual_hold';
       autoAdjustWithPrice?: boolean;
       baseMlUsdPrice?: number;
+      autoFillTargetSaturationPct?: number;
+      autoFillPoolSelection?: 'lowest_saturation' | 'selected_pool';
+      autoFillTargetPoolId?: string | null;
+      autoFillMinBatchMl?: number;
     } = {};
 
     if (body.mode !== undefined) {
-      if (body.mode !== 'sweep_to_wallet' && body.mode !== 'hold_and_accumulate') {
+      if (
+        body.mode !== 'sweep_to_wallet' &&
+        body.mode !== 'hold_and_accumulate' &&
+        body.mode !== 'auto_fill_pools'
+      ) {
         res.status(400).json({
-          error: 'Invalid reward strategy mode. Allowed: "sweep_to_wallet" or "hold_and_accumulate".',
+          error:
+            'Invalid reward strategy mode. Allowed: "sweep_to_wallet", "hold_and_accumulate", or "auto_fill_pools".',
         });
         return;
       }
@@ -922,6 +937,56 @@ async function startServer() {
         return;
       }
       partial.baseMlUsdPrice = p;
+    }
+
+    if (body.autoFillTargetSaturationPct !== undefined) {
+      const sat = parseStrictNumeric(body.autoFillTargetSaturationPct);
+      if (sat === null || sat < 50 || sat > 100) {
+        res.status(400).json({
+          error: 'autoFillTargetSaturationPct must be a finite number between 50 and 100%.',
+        });
+        return;
+      }
+      partial.autoFillTargetSaturationPct = sat;
+    }
+
+    if (body.autoFillPoolSelection !== undefined) {
+      if (
+        body.autoFillPoolSelection !== 'lowest_saturation' &&
+        body.autoFillPoolSelection !== 'selected_pool'
+      ) {
+        res.status(400).json({
+          error: 'autoFillPoolSelection must be "lowest_saturation" or "selected_pool".',
+        });
+        return;
+      }
+      partial.autoFillPoolSelection = body.autoFillPoolSelection;
+    }
+
+    if (body.autoFillTargetPoolId !== undefined) {
+      if (body.autoFillTargetPoolId === null || body.autoFillTargetPoolId === '') {
+        partial.autoFillTargetPoolId = null;
+      } else if (
+        typeof body.autoFillTargetPoolId === 'string' &&
+        body.autoFillTargetPoolId.trim().length <= 128 &&
+        !/[\x00-\x1f\x7f]/.test(body.autoFillTargetPoolId)
+      ) {
+        partial.autoFillTargetPoolId = body.autoFillTargetPoolId.trim();
+      } else {
+        res.status(400).json({ error: 'autoFillTargetPoolId must be a valid pool ID string or null.' });
+        return;
+      }
+    }
+
+    if (body.autoFillMinBatchMl !== undefined) {
+      const batch = parseStrictNumeric(body.autoFillMinBatchMl);
+      if (batch === null || batch < 1 || batch > 599_990) {
+        res.status(400).json({
+          error: 'autoFillMinBatchMl must be a finite number between 1 and 599,990 ML.',
+        });
+        return;
+      }
+      partial.autoFillMinBatchMl = batch;
     }
 
     const result = engine.updateRewardStrategy(partial);
@@ -1055,6 +1120,68 @@ async function startServer() {
         return;
       }
       res.json(engine.getState());
+    })
+  );
+
+  app.post(
+    '/api/pools/:poolId/top-up-self-delegation',
+    enforceTopUpRateLimit,
+    asyncHandler(async (req, res) => {
+      const { poolId } = req.params;
+      const body = req.body;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ error: 'Request body must be a JSON object.' });
+        return;
+      }
+      if (body.confirmTopUp !== true) {
+        res.status(400).json({
+          error:
+            'Explicit operator confirmation (confirmTopUp: true) is required to stake self-delegation on Live Mainnet.',
+        });
+        return;
+      }
+      const rawAmt = body.amountMl;
+      if (
+        rawAmt === null ||
+        rawAmt === '' ||
+        typeof rawAmt === 'boolean' ||
+        Array.isArray(rawAmt) ||
+        typeof rawAmt === 'object'
+      ) {
+        res.status(400).json({ error: 'amountMl must be a finite number >= 1 ML.' });
+        return;
+      }
+      const amountMl = Number(rawAmt);
+      if (!Number.isFinite(amountMl) || amountMl < 1 || amountMl > 599_990_800) {
+        res.status(400).json({
+          error: 'amountMl must be a finite number between 1 and 599,990,800 ML.',
+        });
+        return;
+      }
+
+      const result = await engine.topUpPoolSelfDelegation(poolId, amountMl);
+      if (!result.ok) {
+        const statusCode =
+          result.error &&
+          /locked|mempool|confirming|pending confirmation|awaiting wallet balance sync|timed out|queued|hold-off|in state|already in progress|busy/i.test(
+            result.error
+          )
+            ? 409
+            : 400;
+        res.status(statusCode).json({
+          ok: false,
+          error: result.error || 'Self-delegation top-up failed.',
+          state: result.state,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        txId: result.txId ?? null,
+        deferred: Boolean(result.deferred),
+        message: result.message ?? null,
+        state: result.state,
+      });
     })
   );
 

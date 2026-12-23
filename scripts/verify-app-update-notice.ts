@@ -886,15 +886,15 @@ async function runAppUpdateNoticeSuite(): Promise<void> {
           if (url === APP_GITHUB_LATEST_API_URL) {
             return new Response(
               JSON.stringify({
-                tag_name: 'v1.6.9',
-                name: 'ML-PoolOps v1.6.9',
-                html_url: 'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.6.9',
+                tag_name: 'v1.9.9',
+                name: 'ML-PoolOps v1.9.9',
+                html_url: 'https://github.com/TheFlyingHotDog/ml-poolops/releases/tag/v1.9.9',
                 assets: [
-                  { name: 'ML-PoolOps-Setup-1.6.9-x64.exe' },
+                  { name: 'ML-PoolOps-Setup-1.9.9-x64.exe' },
                   {
                     name: 'SHA256SUMS.txt',
                     browser_download_url:
-                      'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.6.9/SHA256SUMS.txt',
+                      'https://github.com/TheFlyingHotDog/ml-poolops/releases/download/v1.9.9/SHA256SUMS.txt',
                   },
                 ],
               }),

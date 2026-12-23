@@ -5,6 +5,7 @@ import os from 'os';
 import path from 'path';
 import {
   MAX_GLOBAL_FLEET_POOLS,
+  type AutoFillPoolSelection,
   type HarvestThresholdPreset,
   type HoldDurationOption,
   type LaunchThresholdPreset,
@@ -12,6 +13,7 @@ import {
   type PersistedSafeguardsPreferences,
   type PoolWalletRegistryState,
   type ResourceGuardScalingTier,
+  type RewardStrategyMode,
   type StakingPool,
   type StorageIsolationInfo,
   type UnbondingMaturityLock,
@@ -276,7 +278,7 @@ export interface PersistedUserProfile {
   updatedAt: string;
   mainWalletDepositAddress: string;
   coldDecommissionAddress: string;
-  rewardStrategyMode?: 'sweep_to_wallet' | 'hold_and_accumulate';
+  rewardStrategyMode?: RewardStrategyMode;
   maxPoolCap?: number;
   sweepThresholdMl?: number;
   harvestThresholdMl?: number;
@@ -289,6 +291,11 @@ export interface PersistedUserProfile {
   launchBehavior?: 'auto_launch' | 'manual_hold';
   autoAdjustWithPrice?: boolean;
   manualBaseMlUsdPrice?: number | null;
+  autoFillTargetSaturationPct?: number;
+  autoFillPoolSelection?: AutoFillPoolSelection;
+  autoFillTargetPoolId?: string | null;
+  autoFillMinBatchMl?: number;
+  autoFillTotalStakedMl?: number;
   globalConfigDefaults?: {
     defaultPledgeMl?: number;
     defaultSelfDelegationMl?: number;
@@ -609,6 +616,55 @@ export class LocalUserDataStore {
 
   public removeTaxLedgerEventByTxHash(txHash: string): boolean {
     return this.removeEvictedHarvestTaxEvent({ txHash });
+  }
+
+  public removeEvictedStakeTaxEvent(txHash: string | null | undefined): boolean {
+    if (!this.isOutsideAppDir) return false;
+    const cleanHash = (txHash || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(cleanHash)) return false;
+    let tmpPath: string | null = null;
+    try {
+      const filePath = this.getLedgerFilePath();
+      if (!fs.existsSync(filePath)) return false;
+      const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter(Boolean);
+      const kept: string[] = [];
+      const nextIds = new Set<string>();
+      let removed = false;
+      for (const line of lines) {
+        try {
+          const parsed = JSON.parse(line) as Record<string, unknown>;
+          const rowHash = typeof parsed?.txHash === 'string' ? parsed.txHash.trim().toLowerCase() : '';
+          if (rowHash === cleanHash && parsed?.eventType === 'delegation_stake') {
+            removed = true;
+            continue;
+          }
+          if (typeof parsed?.id === 'string') nextIds.add(parsed.id);
+          kept.push(line);
+        } catch {
+          // Drop unparseable corrupt lines during compaction
+        }
+      }
+      if (!removed) return false;
+      tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+      fs.writeFileSync(tmpPath, kept.length > 0 ? `${kept.join('\n')}\n` : '', {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      fs.renameSync(tmpPath, filePath);
+      tmpPath = null;
+      this.persistedLedgerIds = nextIds;
+      this.persistedLedgerPath = filePath;
+      return true;
+    } catch {
+      if (tmpPath) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore
+        }
+      }
+      return false;
+    }
   }
 
   public removeEvictedHarvestTaxEvent(opts: {
@@ -1013,7 +1069,8 @@ export class LocalUserDataStore {
             : '',
         rewardStrategyMode:
           parsed.rewardStrategyMode === 'sweep_to_wallet' ||
-          parsed.rewardStrategyMode === 'hold_and_accumulate'
+          parsed.rewardStrategyMode === 'hold_and_accumulate' ||
+          parsed.rewardStrategyMode === 'auto_fill_pools'
             ? parsed.rewardStrategyMode
             : undefined,
         maxPoolCap: finiteNum(parsed.maxPoolCap),
@@ -1051,6 +1108,23 @@ export class LocalUserDataStore {
             : undefined,
         manualBaseMlUsdPrice:
           parsed.manualBaseMlUsdPrice === null ? null : finiteNum(parsed.manualBaseMlUsdPrice),
+        autoFillTargetSaturationPct: finiteNum(parsed.autoFillTargetSaturationPct),
+        autoFillPoolSelection:
+          parsed.autoFillPoolSelection === 'lowest_saturation' ||
+          parsed.autoFillPoolSelection === 'selected_pool'
+            ? parsed.autoFillPoolSelection
+            : undefined,
+        autoFillTargetPoolId:
+          parsed.autoFillTargetPoolId === null
+            ? null
+            : typeof parsed.autoFillTargetPoolId === 'string' &&
+                parsed.autoFillTargetPoolId.trim().length > 0 &&
+                parsed.autoFillTargetPoolId.trim().length <= 128 &&
+                !/[\x00-\x1f\x7f]/.test(parsed.autoFillTargetPoolId)
+              ? parsed.autoFillTargetPoolId.trim()
+              : undefined,
+        autoFillMinBatchMl: finiteNum(parsed.autoFillMinBatchMl),
+        autoFillTotalStakedMl: finiteNum(parsed.autoFillTotalStakedMl),
         globalConfigDefaults: (() => {
           const rawCfg = parsed.globalConfigDefaults;
           if (!rawCfg || typeof rawCfg !== 'object' || Array.isArray(rawCfg)) return undefined;

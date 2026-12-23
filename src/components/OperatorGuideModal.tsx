@@ -186,15 +186,14 @@ export function OperatorGuideModal({
               <div className="flex items-center gap-2">
                 <TrendingUp className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
                 <h2 className="font-display text-sm font-semibold text-white">
-                  1. Sweep to Main Wallet vs. Compound &amp; Auto-Grow
+                  1. Sweep to Main Wallet vs. Compound &amp; Auto-Grow &amp; Auto-Fill Existing Pools
                 </h2>
               </div>
               <p className="text-slate-300">
                 You can switch strategies at any time without restarting or interrupting your active staking pools.
-                Both strategies only act on <strong className="text-white">earned delegation rewards</strong> — never
-                on your locked pool pledges.
+                All three strategies preserve your locked pool pledges and never deploy new Mainnet pools autonomously.
               </p>
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
                 <div className="rounded-lg border border-sky-500/30 bg-sky-950/20 p-3">
                   <div className="font-semibold text-sky-300">Sweep to Main Wallet (Take Profit)</div>
                   <ul className="mt-1.5 list-disc space-y-1 pl-4 text-slate-300">
@@ -225,6 +224,25 @@ export function OperatorGuideModal({
                     <li>
                       Once active pools reach <span className="font-mono text-white">Max Pool Cap ({rs.maxPoolCap})</span>,
                       ML-PoolOps automatically switches back to Sweep mode so rewards do not sit idle.
+                    </li>
+                  </ul>
+                </div>
+                <div className="rounded-lg border border-violet-500/30 bg-violet-950/20 p-3">
+                  <div className="font-semibold text-violet-300">Auto-Fill Existing Pools (Max Own Yield)</div>
+                  <ul className="mt-1.5 list-disc space-y-1 pl-4 text-slate-300">
+                    <li>
+                      Unfilled target pool(s) keep their own rewards compounding in-place (zero 10-day lockup and zero fees).
+                      Harvested rewards (&gt;= <span className="font-mono text-white">{rs.harvestThresholdMl.toLocaleString()} ML</span>) from
+                      saturated or non-target pools route to your PC Staging Wallet, and spendable ML above your gas reserve automatically stakes via{' '}
+                      <span className="font-mono text-slate-200">delegation_stake</span> into your lowest-saturation or selected active pool.
+                    </li>
+                    <li>
+                      Stops strictly at your target saturation cap ({rs.autoFillTargetSaturationPct}% /{' '}
+                      <span className="font-mono text-white">~{rs.autoFillTargetCapMl.toLocaleString()} ML</span>) so it never dilutes yield or trips your oversaturation hold timer.
+                    </li>
+                    <li>
+                      Once filled, reserve accumulates toward <span className="font-mono text-white">{rs.customLaunchThresholdMl.toLocaleString()} ML</span>{' '}
+                      to unlock manual <strong className="text-emerald-300">Launch Ready Pool</strong> (or flips to Sweep if at Max Pool Cap).
                     </li>
                   </ul>
                 </div>
@@ -266,8 +284,10 @@ export function OperatorGuideModal({
                     <tr>
                       <th scope="row" className="px-3 py-2 font-medium text-slate-200">When visible</th>
                       <td className="px-3 py-2">
-                        Only in <strong className="text-white">Compound &amp; Auto-Grow</strong> once Staging Vault reserve
-                        meets <span className="font-mono">New Pool Launch Threshold</span> and active pools &lt; Max Pool Cap.
+                        In <strong className="text-white">Compound &amp; Auto-Grow</strong>, or in{' '}
+                        <strong className="text-white">Auto-Fill Existing Pools</strong> (once target pool(s) reach
+                        your saturation cap) — when Staging Vault reserve meets{' '}
+                        <span className="font-mono">New Pool Launch Threshold</span> and active pools &lt; Max Pool Cap.
                       </td>
                       <td className="px-3 py-2">
                         <strong className="text-white">Always available</strong> in Active Staking Pools, regardless of
@@ -363,7 +383,7 @@ export function OperatorGuideModal({
                     </li>
                     <li>
                       <strong className="text-white">Min Harvest Threshold:</strong> Minimum earned <em>delegation rewards</em>{' '}
-                      required before Autopilot auto-harvests in Auto-Grow mode (unrelated to launch/self-delegation size).
+                      required before Autopilot auto-harvests in Auto-Grow and Auto-Fill modes (unrelated to launch/self-delegation size; unfilled Auto-Fill target pools compound in-place without triggering a 10-day harvest lock).
                     </li>
                     <li>
                       <strong className="text-white">Base ML Price (USD):</strong> Reference rate for USD estimates and USD presets.
@@ -432,6 +452,14 @@ export function OperatorGuideModal({
                   <span className="font-mono text-white">0 ML</span>) sends 100% of rewards into compounded pledge, leaving{' '}
                   <span className="font-mono text-white">0 ML</span> in harvestable delegation rewards — so Autopilot&apos;s
                   Min Harvest Threshold will not trigger on that pool.
+                </li>
+                <li>
+                  <strong className="text-white">Manual Top Up Self-Delegation:</strong> On any active pool card you can click{' '}
+                  <strong className="text-violet-300">Top Up Self-Delegation</strong> to stake confirmed spendable ML from your PC
+                  Staging Wallet directly into that pool&apos;s <span className="font-mono text-sky-300">mdelg1…</span> slot via{' '}
+                  <span className="font-mono text-slate-200">delegation_stake</span> (auto-creating the slot via{' '}
+                  <span className="font-mono text-slate-200">delegation_create</span> if it was launched with 0 ML self-delegation),
+                  raising your ownership share toward the 599,990.8 ML optimal cap without restarting staking.
                 </li>
                 <li>
                   <strong className="text-white">On-chain immutability:</strong> Cost per Block and Margin Ratio are locked

@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
+  Layers,
   ShieldAlert,
   TrendingUp,
   Wallet,
@@ -220,6 +221,13 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
                 <Wallet className="h-3.5 w-3.5 text-sky-400" />
                 <span>SWEEP TO WALLET</span>
               </>
+            ) : rs.mode === 'auto_fill_pools' ? (
+              <>
+                <Layers className="h-3.5 w-3.5 text-violet-400" />
+                <span>
+                  AUTO-FILL POOLS ({rs.autoFillTargetSaturationPct}% Cap)
+                </span>
+              </>
             ) : (
               <>
                 <TrendingUp className="h-3.5 w-3.5 text-emerald-400" />
@@ -309,7 +317,13 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
           <div className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums">
             {rs.mode === 'hold_and_accumulate'
               ? `Next pool: ${rs.nextPoolProgressPct.toFixed(0)}% (${Math.round(rs.nextPoolReserveMl).toLocaleString()} ML)`
-              : `Auto-sweep >= ${rs.sweepThresholdMl} ML`}
+              : rs.mode === 'auto_fill_pools'
+                ? rs.autoFillPhase === 'filling_pool' && rs.autoFillActivePoolLabel
+                  ? `Filling ${rs.autoFillActivePoolLabel} (${(rs.autoFillActivePoolSaturationPct ?? 0).toFixed(1)}% -> ${rs.autoFillTargetSaturationPct}%)`
+                  : rs.autoFillPhase === 'accumulating_next_pool'
+                    ? `Filled · Next pool: ${rs.nextPoolProgressPct.toFixed(0)}% (${Math.round(rs.nextPoolReserveMl).toLocaleString()} ML)`
+                    : `Auto-fill target: ${rs.autoFillTargetSaturationPct}% (~${rs.autoFillTargetCapMl.toLocaleString()} ML)`
+                : `Auto-sweep >= ${rs.sweepThresholdMl} ML`}
           </div>
         </div>
 
