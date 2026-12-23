@@ -28,6 +28,8 @@ import {
 import { writeJsonAtomically } from './userDataStore.ts';
 
 const PENDING_COLD_DECOMM_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours for unbroadcast pending requests/nonces
+const DEFERRED_SWEEP_BASE_BACKOFF_MS = 60_000; // 1 min base exponential backoff on transient RPC failure
+const DEFERRED_SWEEP_MAX_BACKOFF_MS = 10 * 60_000; // 10 min max backoff cap
 
 export interface PersistedColdDecommMeta {
   poolId: string;
@@ -51,6 +53,8 @@ export interface ColdDecommissionHost {
   getUserDataDir: () => string;
   isOutsideAppDir: () => boolean;
   getModeEpoch: () => number;
+  getWalletLockState?: () => 'unlocked' | 'locked' | 'unknown';
+  setWalletLockState?: (next: 'unlocked' | 'locked' | 'unknown') => void;
   hasConfirmedMainnetTipHeight: () => boolean;
   getActiveBlockHeight: () => number;
   getEffectiveMainWalletForDisplay: () => string;
@@ -109,9 +113,46 @@ export class ColdDecommissionService {
   private readonly host: ColdDecommissionHost;
   private readonly pendingColdDecommMeta = new Map<string, PersistedColdDecommMeta>();
   private readonly deferredSelfDelegationSweepPoolIds = new Set<string>();
+  private readonly deferredSweepRetryStateByPool = new Map<
+    string,
+    { failCount: number; nextRetryAtMs: number }
+  >();
 
   constructor(host: ColdDecommissionHost) {
     this.host = host;
+  }
+
+  public resetDeferredSweepRetryBackoff(poolId?: string): void {
+    if (poolId) {
+      this.deferredSweepRetryStateByPool.delete(poolId);
+    } else {
+      this.deferredSweepRetryStateByPool.clear();
+    }
+  }
+
+  public clearDeferredSweepTracking(poolId: string): void {
+    this.deferredSelfDelegationSweepPoolIds.delete(poolId);
+    this.deferredSweepRetryStateByPool.delete(poolId);
+  }
+
+  public canRetryDeferredSweepNow(poolId: string, nowMs = Date.now()): boolean {
+    const rec = this.deferredSweepRetryStateByPool.get(poolId);
+    if (!rec) return true;
+    return nowMs >= rec.nextRetryAtMs;
+  }
+
+  private recordDeferredSweepRetryFailure(poolId: string, nowMs = Date.now()): number {
+    const prev = this.deferredSweepRetryStateByPool.get(poolId);
+    const failCount = (prev?.failCount ?? 0) + 1;
+    const delayMs = Math.min(
+      DEFERRED_SWEEP_MAX_BACKOFF_MS,
+      DEFERRED_SWEEP_BASE_BACKOFF_MS * Math.pow(2, Math.min(4, failCount - 1))
+    );
+    this.deferredSweepRetryStateByPool.set(poolId, {
+      failCount,
+      nextRetryAtMs: nowMs + delayMs,
+    });
+    return delayMs;
   }
 
   private getPendingColdDecommFilePath(): string {
@@ -140,16 +181,23 @@ export class ColdDecommissionService {
     state.pendingColdDecommissionRequest = entries[0];
   }
 
-  public clearPendingRequest(poolId: string): void {
+  public clearPendingRequest(
+    poolId: string,
+    opts: { preserveDeferredSweep?: boolean } = {}
+  ): void {
     const state = this.host.getState();
+    const preserveDeferred = opts.preserveDeferredSweep === true;
     const hadAny =
       Boolean(state.pendingColdDecommissionRequests[poolId]) ||
       this.pendingColdDecommMeta.has(poolId) ||
-      this.deferredSelfDelegationSweepPoolIds.has(poolId);
+      (!preserveDeferred && this.deferredSelfDelegationSweepPoolIds.has(poolId));
     if (hadAny) {
       delete state.pendingColdDecommissionRequests[poolId];
       this.pendingColdDecommMeta.delete(poolId);
-      this.deferredSelfDelegationSweepPoolIds.delete(poolId);
+      if (!preserveDeferred) {
+        this.deferredSelfDelegationSweepPoolIds.delete(poolId);
+        this.deferredSweepRetryStateByPool.delete(poolId);
+      }
       this.syncLegacyPendingColdDecommissionPointer();
       this.persistPendingColdDecommStore();
     }
@@ -622,15 +670,47 @@ export class ColdDecommissionService {
 
   public async executeDeferredSelfDelegationSweepForPool(
     pool: StakingPool,
-    reasonPrefix = 'Post-decommission'
+    reasonPrefix = 'Post-decommission',
+    opts: {
+      respectBackoff?: boolean;
+      liveDelegationBalanceAtoms?: bigint | null;
+    } = {}
   ): Promise<boolean> {
     const state = this.host.getState();
-    const hasSelfDelegation =
-      pool.selfDelegation.enabled &&
-      Boolean(pool.selfDelegation.delegationId) &&
-      (pool.selfDelegation.stakedMl > 0 || pool.selfDelegation.pendingRewardsMl > 0);
+    if (pool.selfDelegation.pendingUnstakeTxId || pool.selfDelegation.pendingHarvestTxId) {
+      return false;
+    }
+    const localStakedAtoms = mlToAtomsFloor(pool.selfDelegation.stakedMl);
+    const localRewardsAtoms = mlToAtomsFloor(Math.max(0, pool.selfDelegation.pendingRewardsMl || 0));
+    const totalBalanceAtoms =
+      typeof opts.liveDelegationBalanceAtoms === 'bigint' && opts.liveDelegationBalanceAtoms >= 0n
+        ? opts.liveDelegationBalanceAtoms
+        : localStakedAtoms + localRewardsAtoms;
+    const hasSelfDelegation = Boolean(pool.selfDelegation.delegationId) && totalBalanceAtoms > 0n;
     if (!hasSelfDelegation || !pool.selfDelegation.delegationId) {
-      this.deferredSelfDelegationSweepPoolIds.delete(pool.poolAddress);
+      this.clearDeferredSweepTracking(pool.poolAddress);
+      return false;
+    }
+
+    const nowMs = Date.now();
+    if (opts.respectBackoff && !this.canRetryDeferredSweepNow(pool.poolAddress, nowMs)) {
+      return false;
+    }
+
+    const lw = state.liveDaemonWallet;
+    const walletLockState = this.host.getWalletLockState ? this.host.getWalletLockState() : 'unlocked';
+    if (walletLockState === 'locked' || lw.walletLocked) {
+      this.deferredSelfDelegationSweepPoolIds.add(pool.poolAddress);
+      if (!opts.respectBackoff) {
+        this.host.appendLog(
+          'rpc',
+          `Post-decommission self-delegation sweep paused for ${pool.label} — hot wallet is locked`,
+          `Remaining self-delegation (${atomsToMlNumberFloor(totalBalanceAtoms, 6).toLocaleString()} ML) will auto-retry once you unlock wallet-rpc-daemon, or you can click "Sweep Self-Delegation" on the pool card.`,
+          'warning',
+          'staking_sweep_delegation',
+          pool.id
+        );
+      }
       return false;
     }
 
@@ -650,28 +730,92 @@ export class ColdDecommissionService {
     const mainDest = state.vault.mainWalletDepositAddress.trim();
     const mainCheck = validateMintlayerAddress(mainDest, ['mtc']);
     if (!mainCheck.valid) {
-      this.host.appendLog(
-        'rpc',
-        `Deferred self-delegation sweep skipped for ${pool.label} — invalid Main Wallet address`,
-        mainCheck.error || 'Main Wallet destination is invalid.',
-        'warning',
-        'staking_sweep_delegation',
-        pool.id
-      );
+      this.deferredSelfDelegationSweepPoolIds.add(pool.poolAddress);
+      if (!opts.respectBackoff) {
+        this.host.appendLog(
+          'rpc',
+          `Deferred self-delegation sweep skipped for ${pool.label} — invalid Main Wallet address`,
+          mainCheck.error || 'Main Wallet destination is invalid.',
+          'warning',
+          'staking_sweep_delegation',
+          pool.id
+        );
+      }
+      this.recordDeferredSweepRetryFailure(pool.poolAddress, nowMs);
       return false;
     }
+
+    const epoch = this.host.getModeEpoch();
+    const preStakedAtoms =
+      localStakedAtoms > 0n && localStakedAtoms <= totalBalanceAtoms
+        ? localStakedAtoms
+        : localStakedAtoms === 0n && localRewardsAtoms > 0n
+          ? 0n
+          : totalBalanceAtoms;
+    const pendingRewardsAtoms =
+      totalBalanceAtoms > preStakedAtoms ? totalBalanceAtoms - preStakedAtoms : 0n;
+    const preStakedMl = atomsToMlNumberFloor(preStakedAtoms, 6);
+    const pendingRewards = atomsToMlNumberFloor(pendingRewardsAtoms, 6);
+    const sweptSelf = atomsToMlNumberFloor(totalBalanceAtoms, 6);
+    const sweptDelegationId = pool.selfDelegation.delegationId;
 
     const sweepRpc = await this.host.callLocalMintlayerRpc('wallet', 'staking_sweep_delegation', {
       account: 0,
       destination_address: mainDest,
-      delegation_id: pool.selfDelegation.delegationId,
+      delegation_id: sweptDelegationId,
       options: {},
     });
+    if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) {
+      return false;
+    }
     if (!sweepRpc.ok) {
+      const errText = sweepRpc.error || 'Local daemon error.';
+      this.deferredSelfDelegationSweepPoolIds.add(pool.poolAddress);
+      if (/locked|decrypt|passphrase/i.test(errText)) {
+        this.host.setWalletLockState?.('locked');
+        lw.encryptionEnabled = true;
+        this.host.appendLog(
+          'rpc',
+          `Post-decommission self-delegation sweep deferred for ${pool.label} — hot wallet locked`,
+          `${errText} Unlock wallet-rpc-daemon for automatic retry, or sweep manually from Overview.`,
+          'warning',
+          'staking_sweep_delegation',
+          pool.id
+        );
+        return false;
+      }
+      if (/timed out|timeout|abort|socket|econnreset/i.test(errText)) {
+        const timeoutNowIso = new Date().toISOString();
+        pool.selfDelegation.pendingUnstakeTxId = `ambiguous-unstake-${Date.now()}`;
+        pool.selfDelegation.pendingUnstakeKind = 'post_decommission_sweep';
+        pool.selfDelegation.pendingUnstakeAmountMl = sweptSelf;
+        pool.selfDelegation.pendingUnstakePreBalanceMl = sweptSelf;
+        pool.selfDelegation.pendingUnstakePreStakedMl = preStakedMl;
+        pool.selfDelegation.pendingUnstakePreRewardsMl = pendingRewards;
+        pool.selfDelegation.pendingUnstakeWithdrawnRewardsMl = 0;
+        pool.selfDelegation.pendingUnstakeCountedAsSwept = false;
+        pool.selfDelegation.pendingUnstakeDestination = mainDest;
+        pool.selfDelegation.pendingUnstakeStartedAt = timeoutNowIso;
+        pool.selfDelegation.pendingUnstakeDelegationId = sweptDelegationId;
+        pool.selfDelegation.pendingUnstakeAmbiguousTimeout = true;
+        this.host.persistMainnetPoolsSafe(epoch);
+        this.host.appendLog(
+          'rpc',
+          `Post-decommission staking_sweep_delegation timed out for ${pool.label} — paused auto-retry`,
+          `${errText} Holding retry until delegation_list_ids reconciles to prevent duplicate sweeps.`,
+          'warning',
+          'staking_sweep_delegation',
+          pool.id
+        );
+        return false;
+      }
+      const nextBackoffSec = Math.round(
+        this.recordDeferredSweepRetryFailure(pool.poolAddress, Date.now()) / 1000
+      );
       this.host.appendLog(
         'rpc',
         `Deferred Live Mainnet staking_sweep_delegation failed for ${pool.label}`,
-        sweepRpc.error || 'Local daemon error.',
+        `${errText} Will auto-retry in ~${nextBackoffSec}s (or click "Sweep Self-Delegation" on the pool card).`,
         'warning',
         'staking_sweep_delegation',
         pool.id
@@ -683,13 +827,12 @@ export class ColdDecommissionService {
     const sweepTxId = String(
       (sweepRpc.result as Record<string, unknown> | undefined)?.tx_id || ''
     ).trim();
-    const sweptDelegationId = pool.selfDelegation.delegationId;
-    const pendingRewardsAtoms = mlToAtomsFloor(pool.selfDelegation.pendingRewardsMl);
-    const pendingRewards = atomsToMlNumberFloor(pendingRewardsAtoms, 6);
-    const sweptSelf = atomsToMlNumberFloor(
-      mlToAtomsFloor(pool.selfDelegation.stakedMl) + pendingRewardsAtoms,
-      6
-    );
+    const pendingUnstakeLockId = sweepTxId || `pending-unstake-${Date.now()}`;
+    const actualSweepFeeMl = await this.host.resolveActualMainnetTxFeeMl(sweepRpc.result, sweepTxId);
+    if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) {
+      return false;
+    }
+
     pool.selfDelegation.totalHarvestedMl = atomsToMlNumberFloor(
       mlToAtomsFloor(pool.selfDelegation.totalHarvestedMl) + pendingRewardsAtoms,
       6
@@ -702,8 +845,8 @@ export class ColdDecommissionService {
         delegationId: sweptDelegationId,
         amountMl: sweptSelf,
         destinationAddress: mainDest,
-        txHash: sweepTxId,
-        pendingMempool: Boolean(sweepTxId),
+        txHash: sweepTxId || pendingUnstakeLockId,
+        pendingMempool: true,
       });
     }
     if (pendingRewards > 0) {
@@ -715,9 +858,20 @@ export class ColdDecommissionService {
         'reward_harvest',
         pool.label,
         pendingRewards,
-        await this.host.resolveActualMainnetTxFeeMl(sweepRpc.result, sweepTxId),
+        actualSweepFeeMl,
         mainDest,
         `${reasonPrefix} self-delegation reward sweep for ${pool.label}`,
+        sweepTxId || ''
+      );
+    }
+    if (preStakedMl > 0) {
+      this.host.recordTaxEvent(
+        'delegation_unstake',
+        pool.label,
+        preStakedMl,
+        pendingRewards > 0 ? 0 : actualSweepFeeMl,
+        mainDest,
+        `${reasonPrefix} self-delegation principal sweep for ${pool.label} (${sweptDelegationId})`,
         sweepTxId || ''
       );
     }
@@ -728,14 +882,27 @@ export class ColdDecommissionService {
     pool.selfDelegation.pendingHarvestTxId = null;
     pool.selfDelegation.preHarvestBalanceMl = null;
     pool.selfDelegation.pendingHarvestAmountMl = null;
-    this.deferredSelfDelegationSweepPoolIds.delete(pool.poolAddress);
+    pool.selfDelegation.pendingHarvestCountedAsSwept = null;
+    pool.selfDelegation.pendingUnstakeTxId = pendingUnstakeLockId;
+    pool.selfDelegation.pendingUnstakeKind = 'post_decommission_sweep';
+    pool.selfDelegation.pendingUnstakeAmountMl = sweptSelf;
+    pool.selfDelegation.pendingUnstakePreBalanceMl = sweptSelf;
+    pool.selfDelegation.pendingUnstakePreStakedMl = preStakedMl;
+    pool.selfDelegation.pendingUnstakePreRewardsMl = pendingRewards;
+    pool.selfDelegation.pendingUnstakeWithdrawnRewardsMl = pendingRewards;
+    pool.selfDelegation.pendingUnstakeCountedAsSwept = pendingRewards > 0;
+    pool.selfDelegation.pendingUnstakeDestination = mainDest;
+    pool.selfDelegation.pendingUnstakeStartedAt = now;
+    pool.selfDelegation.pendingUnstakeDelegationId = sweptDelegationId;
+    pool.selfDelegation.pendingUnstakeAmbiguousTimeout = false;
+    this.clearDeferredSweepTracking(pool.poolAddress);
     this.host.deleteIndexerCacheEntry(pool.poolAddress);
     this.host.recalcPoolMetrics(pool);
-    this.host.persistMainnetPoolsSafe();
+    this.host.persistMainnetPoolsSafe(epoch);
     this.host.appendLog(
       'rpc',
       `${reasonPrefix} swept self-delegation (${sweptSelf} ML) for ${pool.label}`,
-      `Executed staking_sweep_delegation (${pool.selfDelegation.delegationId}) -> ${mainDest}${sweepTxId ? ` (tx ${sweepTxId})` : ''}.`,
+      `Executed staking_sweep_delegation (${sweptDelegationId}) -> ${mainDest}${sweepTxId ? ` (tx ${sweepTxId})` : ''}.`,
       'success',
       'staking_sweep_delegation',
       pool.id
@@ -753,6 +920,21 @@ export class ColdDecommissionService {
     pendingColdDecommission?: PendingColdDecommissionRequest;
   }> {
     const state = this.host.getState();
+    if (
+      pool.selfDelegation.pendingUnstakeTxId &&
+      pool.selfDelegation.pendingUnstakeKind !== 'post_decommission_sweep'
+    ) {
+      return {
+        ok: false,
+        error: `A self-delegation unstake/sweep for ${pool.label} is currently confirming in the mempool. Wait for block confirmation (~2 min) before decommissioning the pool.`,
+      };
+    }
+    if (pool.selfDelegation.pendingHarvestTxId) {
+      return {
+        ok: false,
+        error: `A reward harvest withdrawal for ${pool.label} is currently confirming in the mempool. Wait for block confirmation (~2 min) before decommissioning the pool.`,
+      };
+    }
     const now = new Date().toISOString();
     const hasSelfDelegation =
       pool.selfDelegation.enabled &&
@@ -766,18 +948,18 @@ export class ColdDecommissionService {
       if (selfDelegationAlreadyRecorded || !hasSelfDelegation) return;
       selfDelegationAlreadyRecorded = true;
       const sweptDelegationId = pool.selfDelegation.delegationId;
+      const preStakedAtoms = mlToAtomsFloor(pool.selfDelegation.stakedMl);
+      const preStakedMl = atomsToMlNumberFloor(preStakedAtoms, 6);
       const pendingRewardsAtoms = mlToAtomsFloor(pool.selfDelegation.pendingRewardsMl);
       const pendingRewards = atomsToMlNumberFloor(pendingRewardsAtoms, 6);
-      const sweptSelf = atomsToMlNumberFloor(
-        mlToAtomsFloor(pool.selfDelegation.stakedMl) + pendingRewardsAtoms,
-        6
-      );
+      const sweptSelf = atomsToMlNumberFloor(preStakedAtoms + pendingRewardsAtoms, 6);
+      const cleanSweepTx = (txId || '').trim();
+      const pendingUnstakeLockId = cleanSweepTx || `pending-unstake-${Date.now()}`;
       pool.selfDelegation.totalHarvestedMl = atomsToMlNumberFloor(
         mlToAtomsFloor(pool.selfDelegation.totalHarvestedMl) + pendingRewardsAtoms,
         6
       );
       if (sweptSelf > 0) {
-        const cleanSweepTx = (txId || '').trim();
         this.host.recordDelegationUnbondingLock?.({
           kind: 'delegation_unstake',
           poolId: pool.poolAddress || pool.id,
@@ -785,8 +967,8 @@ export class ColdDecommissionService {
           delegationId: sweptDelegationId,
           amountMl: sweptSelf,
           destinationAddress: mainDest,
-          txHash: cleanSweepTx,
-          pendingMempool: Boolean(cleanSweepTx),
+          txHash: cleanSweepTx || pendingUnstakeLockId,
+          pendingMempool: true,
         });
       }
       if (pendingRewards > 0) {
@@ -801,7 +983,18 @@ export class ColdDecommissionService {
           actualFeeMl ?? 0,
           mainDest,
           `Pre-decommission self-delegation reward sweep for ${pool.label}`,
-          txId || ''
+          cleanSweepTx
+        );
+      }
+      if (preStakedMl > 0) {
+        this.host.recordTaxEvent(
+          'delegation_unstake',
+          pool.label,
+          preStakedMl,
+          pendingRewards > 0 ? 0 : (actualFeeMl ?? 0),
+          mainDest,
+          `Pre-decommission self-delegation principal sweep for ${pool.label}`,
+          cleanSweepTx
         );
       }
       pool.selfDelegation.pendingRewardsMl = 0;
@@ -811,6 +1004,19 @@ export class ColdDecommissionService {
       pool.selfDelegation.pendingHarvestTxId = null;
       pool.selfDelegation.preHarvestBalanceMl = null;
       pool.selfDelegation.pendingHarvestAmountMl = null;
+      pool.selfDelegation.pendingHarvestCountedAsSwept = null;
+      pool.selfDelegation.pendingUnstakeTxId = pendingUnstakeLockId;
+      pool.selfDelegation.pendingUnstakeKind = 'active_unstake';
+      pool.selfDelegation.pendingUnstakeAmountMl = sweptSelf;
+      pool.selfDelegation.pendingUnstakePreBalanceMl = sweptSelf;
+      pool.selfDelegation.pendingUnstakePreStakedMl = preStakedMl;
+      pool.selfDelegation.pendingUnstakePreRewardsMl = pendingRewards;
+      pool.selfDelegation.pendingUnstakeWithdrawnRewardsMl = pendingRewards;
+      pool.selfDelegation.pendingUnstakeCountedAsSwept = pendingRewards > 0;
+      pool.selfDelegation.pendingUnstakeDestination = mainDest;
+      pool.selfDelegation.pendingUnstakeStartedAt = now;
+      pool.selfDelegation.pendingUnstakeDelegationId = sweptDelegationId;
+      pool.selfDelegation.pendingUnstakeAmbiguousTimeout = false;
       this.host.deleteIndexerCacheEntry(pool.poolAddress);
       this.host.appendLog(
         'rpc',
@@ -1471,8 +1677,7 @@ export class ColdDecommissionService {
           if (
             matchedPool &&
             (this.deferredSelfDelegationSweepPoolIds.has(candidatePoolId) ||
-              (matchedPool.selfDelegation.enabled &&
-                matchedPool.selfDelegation.delegationId &&
+              (matchedPool.selfDelegation.delegationId &&
                 (matchedPool.selfDelegation.stakedMl > 0 ||
                   matchedPool.selfDelegation.pendingRewardsMl > 0)))
           ) {
@@ -1491,8 +1696,7 @@ export class ColdDecommissionService {
           const shouldDeferSweep = Boolean(
             matchedPool &&
               (this.deferredSelfDelegationSweepPoolIds.has(candidatePoolId) ||
-                (matchedPool.selfDelegation.enabled &&
-                  matchedPool.selfDelegation.delegationId &&
+                (matchedPool.selfDelegation.delegationId &&
                   (matchedPool.selfDelegation.stakedMl > 0 ||
                     matchedPool.selfDelegation.pendingRewardsMl > 0)))
           );

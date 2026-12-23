@@ -667,6 +667,89 @@ export class LocalUserDataStore {
     }
   }
 
+  public removeEvictedUnstakeTaxEvent(opts: {
+    txHash?: string | null;
+    poolLabel?: string;
+    amountMl?: number;
+    startedAt?: string | null;
+  }): boolean {
+    if (!this.isOutsideAppDir) return false;
+    const cleanHash = (opts.txHash || '').trim().toLowerCase();
+    const hasValidHash = /^[0-9a-f]{64}$/.test(cleanHash);
+    const hasSentinelMatcher =
+      !hasValidHash &&
+      typeof opts.poolLabel === 'string' &&
+      opts.poolLabel.trim().length > 0 &&
+      typeof opts.amountMl === 'number' &&
+      Number.isFinite(opts.amountMl) &&
+      opts.amountMl > 0;
+    if (!hasValidHash && !hasSentinelMatcher) return false;
+    const targetMs = opts.startedAt ? Date.parse(opts.startedAt) : NaN;
+    let tmpPath: string | null = null;
+    try {
+      const filePath = this.getLedgerFilePath();
+      if (!fs.existsSync(filePath)) return false;
+      const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter(Boolean);
+      const kept: string[] = [];
+      const nextIds = new Set<string>();
+      let removed = false;
+      for (const line of lines) {
+        try {
+          const parsed = JSON.parse(line) as Record<string, unknown>;
+          const rowHash = typeof parsed?.txHash === 'string' ? parsed.txHash.trim().toLowerCase() : '';
+          if (hasValidHash && rowHash === cleanHash && parsed?.eventType === 'delegation_unstake') {
+            removed = true;
+            continue;
+          }
+          if (
+            !removed &&
+            hasSentinelMatcher &&
+            parsed?.eventType === 'delegation_unstake' &&
+            rowHash === '' &&
+            typeof parsed?.poolLabel === 'string' &&
+            parsed.poolLabel.trim() === opts.poolLabel!.trim() &&
+            typeof parsed?.mlAmount === 'number' &&
+            Number.isFinite(parsed.mlAmount) &&
+            Math.abs(parsed.mlAmount - opts.amountMl!) < 1e-5
+          ) {
+            const rowTsMs = typeof parsed.timestamp === 'string' ? Date.parse(parsed.timestamp) : NaN;
+            if (
+              !Number.isFinite(targetMs) ||
+              (Number.isFinite(rowTsMs) && Math.abs(rowTsMs - targetMs) <= 120_000)
+            ) {
+              removed = true;
+              continue;
+            }
+          }
+          if (typeof parsed?.id === 'string') nextIds.add(parsed.id);
+          kept.push(line);
+        } catch {
+          // Drop unparseable corrupt lines during compaction
+        }
+      }
+      if (!removed) return false;
+      tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+      fs.writeFileSync(tmpPath, kept.length > 0 ? `${kept.join('\n')}\n` : '', {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      fs.renameSync(tmpPath, filePath);
+      tmpPath = null;
+      this.persistedLedgerIds = nextIds;
+      this.persistedLedgerPath = filePath;
+      return true;
+    } catch {
+      if (tmpPath) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore
+        }
+      }
+      return false;
+    }
+  }
+
   public removeEvictedHarvestTaxEvent(opts: {
     txHash?: string | null;
     poolLabel?: string;

@@ -462,6 +462,16 @@ export function OperatorGuideModal({
                   raising your ownership share toward the 599,990.8 ML optimal cap without restarting staking.
                 </li>
                 <li>
+                  <strong className="text-white">Unstake Self-Delegation &amp; Post-Decommission Sweep:</strong> On any active pool
+                  with self-delegation you can click <strong className="text-amber-300">Unstake Self-Delegation</strong> to withdraw
+                  a partial amount (<span className="font-mono text-slate-200">delegation_withdraw</span>) or sweep the full slot
+                  (<span className="font-mono text-slate-200">staking_sweep_delegation</span>) to your Main Wallet or PC Staging Wallet
+                  without decommissioning the pool (triggers Mintlayer&apos;s 7,200-block / ~10-day maturity lock). When a pool is
+                  decommissioned, ML-PoolOps automatically sweeps remaining self-delegation (with automatic retry once your hot wallet
+                  is unlocked) and also exposes a manual <strong className="text-amber-300">Sweep Self-Delegation</strong> button on
+                  decommissioned pool cards if any balance remains unswept.
+                </li>
+                <li>
                   <strong className="text-white">On-chain immutability:</strong> Cost per Block and Margin Ratio are locked
                   permanently when a pool is created on Mintlayer. Changing defaults only affects future pools.
                 </li>

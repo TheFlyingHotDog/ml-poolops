@@ -26,6 +26,7 @@ const VERIFICATION_SCRIPTS = [
   'scripts/verify-daemon-isolation-and-indexer.ts',
   'scripts/verify-overview-clarity.ts',
   'scripts/verify-autofill-and-topup.ts',
+  'scripts/verify-self-delegation-unstake.ts',
 ];
 
 function runStep(label, command, args) {

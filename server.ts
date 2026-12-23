@@ -116,7 +116,10 @@ function createRouteRateLimiter(opts: {
     const normalizedPath = rawRoutePath
       .toLowerCase()
       .replace(/\/+$/, '')
-      .replace(/\/api\/pools\/[^/]+\/(action|policy)$/, '/api/pools/:poolid/$1');
+      .replace(
+        /\/api\/pools\/[^/]+\/(action|policy|top-up-self-delegation|unstake-self-delegation)$/,
+        '/api/pools/:poolid/$1'
+      );
     const key = `${req.socket.remoteAddress || 'local'}:${opts.label}:${normalizedPath || '/'}`;
     const now = Date.now();
     if (buckets.size >= MAX_BUCKETS) {
@@ -177,6 +180,12 @@ const enforceTopUpRateLimit = createRouteRateLimiter({
   maxRequests: 10,
   windowMs: 60_000,
   label: 'self-delegation top-up',
+});
+
+const enforceUnstakeRateLimit = createRouteRateLimiter({
+  maxRequests: 10,
+  windowMs: 60_000,
+  label: 'self-delegation unstake',
 });
 
 // Rate limiter for OS-process-spawning & external-probe routes (M16)
@@ -1180,6 +1189,95 @@ async function startServer() {
         txId: result.txId ?? null,
         deferred: Boolean(result.deferred),
         message: result.message ?? null,
+        state: result.state,
+      });
+    })
+  );
+
+  app.post(
+    '/api/pools/:poolId/unstake-self-delegation',
+    enforceUnstakeRateLimit,
+    asyncHandler(async (req, res) => {
+      const { poolId } = req.params;
+      const body = req.body;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ error: 'Request body must be a JSON object.' });
+        return;
+      }
+      if (body.confirmUnstake !== true) {
+        res.status(400).json({
+          error:
+            'Explicit operator confirmation (confirmUnstake: true) is required to unstake or sweep self-delegation on Live Mainnet.',
+        });
+        return;
+      }
+      const mode = body.mode;
+      if (mode !== 'partial' && mode !== 'full') {
+        res.status(400).json({ error: 'mode must be "partial" or "full".' });
+        return;
+      }
+      const destination = body.destination === undefined ? 'main_wallet' : body.destination;
+      if (destination !== 'main_wallet' && destination !== 'staging_wallet') {
+        res.status(400).json({
+          error: 'destination must be "main_wallet" or "staging_wallet".',
+        });
+        return;
+      }
+      let amountMl: number | undefined;
+      if (mode === 'partial') {
+        const rawAmt = body.amountMl;
+        if (
+          rawAmt === null ||
+          rawAmt === undefined ||
+          rawAmt === '' ||
+          typeof rawAmt === 'boolean' ||
+          Array.isArray(rawAmt) ||
+          typeof rawAmt === 'object'
+        ) {
+          res.status(400).json({
+            error: 'amountMl must be a finite number >= 1 ML for partial unstaking.',
+          });
+          return;
+        }
+        const parsed = Number(rawAmt);
+        if (!Number.isFinite(parsed) || parsed < 1 || parsed > 599_990_800) {
+          res.status(400).json({
+            error: 'amountMl must be a finite number between 1 and 599,990,800 ML.',
+          });
+          return;
+        }
+        amountMl = parsed;
+      }
+
+      const result = await engine.unstakePoolSelfDelegation(poolId, {
+        mode,
+        amountMl,
+        destination,
+      });
+      if (!result.ok) {
+        const statusCode =
+          result.error &&
+          /locked|unreachable|no hot wallet|mempool|confirming|pending confirmation|timed out|queued|hold-off|in state|already in progress|busy/i.test(
+            result.error
+          )
+            ? 409
+            : 400;
+        res.status(statusCode).json({
+          ok: false,
+          error: result.error || 'Self-delegation unstake failed.',
+          state: result.state,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        txId: result.txId ?? null,
+        mode: result.mode ?? mode,
+        rpcMethod: result.rpcMethod ?? null,
+        unstakedMl: result.unstakedMl ?? 0,
+        withdrawnPrincipalMl: result.withdrawnPrincipalMl ?? 0,
+        withdrawnRewardsMl: result.withdrawnRewardsMl ?? 0,
+        destinationAddress: result.destinationAddress ?? null,
         state: result.state,
       });
     })

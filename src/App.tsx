@@ -34,6 +34,8 @@ import type {
   OrchestratorState,
   PoolLaunchBehavior,
   RewardStrategyMode,
+  UnstakeSelfDelegationDestination,
+  UnstakeSelfDelegationMode,
   WalletRpcAuthMode,
 } from './shared/types';
 import type { DesktopPreferencesPayload } from './types/electron';
@@ -706,6 +708,58 @@ export default function App() {
       }
       const message =
         err instanceof Error ? err.message : String(err || 'Self-delegation top-up failed.');
+      showError(err);
+      return { ok: false, error: message };
+    } finally {
+      inFlightKeysRef.current.delete(lockKey);
+    }
+  };
+
+  const handleUnstakePoolSelfDelegation = async (
+    poolId: string,
+    opts: {
+      mode: UnstakeSelfDelegationMode;
+      amountMl?: number;
+      destination?: UnstakeSelfDelegationDestination;
+    }
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    txId?: string | null;
+    unstakedMl?: number;
+    rpcMethod?: 'delegation_withdraw' | 'staking_sweep_delegation' | null;
+    destinationAddress?: string | null;
+  }> => {
+    const lockKey = `pool:${poolId}:unstake`;
+    if (inFlightKeysRef.current.has(lockKey)) {
+      return {
+        ok: false,
+        error: 'A self-delegation unstake or sweep for this pool is already in progress.',
+      };
+    }
+    inFlightKeysRef.current.add(lockKey);
+    pollEpochRef.current += 1;
+    try {
+      const res = await api.unstakePoolSelfDelegation(poolId, opts);
+      if (res.state) {
+        applyMutationState(res.state);
+      }
+      return {
+        ok: true,
+        txId: res.txId ?? null,
+        unstakedMl: res.unstakedMl,
+        rpcMethod: res.rpcMethod ?? null,
+        destinationAddress: res.destinationAddress ?? null,
+      };
+    } catch (err) {
+      if (err instanceof ApiError && err.data && typeof err.data === 'object') {
+        const errState = (err.data as { state?: OrchestratorState }).state;
+        if (errState && typeof errState === 'object') {
+          applyMutationState(errState);
+        }
+      }
+      const message =
+        err instanceof Error ? err.message : String(err || 'Self-delegation unstake failed.');
       showError(err);
       return { ok: false, error: message };
     } finally {
@@ -1427,6 +1481,7 @@ export default function App() {
               onUpdatePoolPolicy={handleUpdatePoolPolicy}
               onPoolAction={handlePoolAction}
               onTopUpPoolSelfDelegation={handleTopUpPoolSelfDelegation}
+              onUnstakePoolSelfDelegation={handleUnstakePoolSelfDelegation}
               onInstallCore={handleInstallCore}
               onStartCore={handleStartCore}
               onStopCore={handleStopCore}

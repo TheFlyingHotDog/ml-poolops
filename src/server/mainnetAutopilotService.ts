@@ -1553,6 +1553,8 @@ export class MainnetAutopilotService {
     if (
       !pool.poolAddress ||
       pool.poolAddress.startsWith('pending-tx:') ||
+      (pool.selfDelegation.pendingUnstakeTxId &&
+        pool.selfDelegation.pendingUnstakeKind !== 'post_decommission_sweep') ||
       pool.state === 'CREATING_POOL' ||
       pool.state === 'DECOMMISSIONING' ||
       pool.state === 'UNBONDING_LOCK' ||
@@ -2078,6 +2080,14 @@ export class MainnetAutopilotService {
         // to a higher-saturation pool.
         return { ok: true, skippedReason: 'target_harvest_in_flight' };
       }
+      if (
+        pool.selfDelegation.pendingUnstakeTxId &&
+        pool.selfDelegation.pendingUnstakeKind !== 'post_decommission_sweep'
+      ) {
+        // Wait ~1 block for the target pool's in-flight self-delegation unstake/sweep to confirm
+        // rather than racing delegation_withdraw/staking_sweep_delegation + delegation_stake.
+        return { ok: true, skippedReason: 'target_unstake_in_flight' };
+      }
       if ((pool.pendingSelfDelegationTargetMl ?? 0) > 0) continue;
       if (this.pendingSelfDelegationTxByPool.has(pool.poolAddress)) continue;
       if (this.hasPendingDelegationCreateTimeout(pool.poolAddress, tickNowMs)) continue;
@@ -2116,6 +2126,8 @@ export class MainnetAutopilotService {
         !state.pools.includes(chosenPool) ||
         chosenPool.state !== 'STAKING_ACTIVE' ||
         chosenPool.selfDelegation.pendingHarvestTxId ||
+        (chosenPool.selfDelegation.pendingUnstakeTxId &&
+          chosenPool.selfDelegation.pendingUnstakeKind !== 'post_decommission_sweep') ||
         (chosenPool.pendingSelfDelegationTargetMl ?? 0) > 0 ||
         this.pendingSelfDelegationTxByPool.has(chosenPool.poolAddress)
       ) {
@@ -2514,7 +2526,13 @@ export class MainnetAutopilotService {
           if (!validateMintlayerAddress(pool.selfDelegation.delegationId, ['mdelg']).valid) {
             continue;
           }
-          if (pool.selfDelegation.pendingHarvestTxId) continue;
+          if (
+            pool.selfDelegation.pendingHarvestTxId ||
+            (pool.selfDelegation.pendingUnstakeTxId &&
+              pool.selfDelegation.pendingUnstakeKind !== 'post_decommission_sweep')
+          ) {
+            continue;
+          }
           const pendingStake = this.pendingSelfDelegationTxByPool.get(pool.poolAddress);
           if (
             pendingStake &&

@@ -102,6 +102,10 @@ export type HoldDurationOption =
   | { type: 'days'; days: number }
   | { type: 'indefinite' };
 
+export type UnstakeSelfDelegationMode = 'partial' | 'full';
+
+export type UnstakeSelfDelegationDestination = 'main_wallet' | 'staging_wallet';
+
 export interface SelfDelegationSlot {
   enabled: boolean;
   delegationId: string | null;
@@ -113,6 +117,18 @@ export interface SelfDelegationSlot {
   preHarvestBalanceMl?: number | null;
   pendingHarvestAmountMl?: number | null;
   pendingHarvestCountedAsSwept?: boolean | null;
+  pendingUnstakeTxId?: string | null;
+  pendingUnstakeKind?: 'active_unstake' | 'post_decommission_sweep' | null;
+  pendingUnstakeAmountMl?: number | null;
+  pendingUnstakePreBalanceMl?: number | null;
+  pendingUnstakePreStakedMl?: number | null;
+  pendingUnstakePreRewardsMl?: number | null;
+  pendingUnstakeWithdrawnRewardsMl?: number | null;
+  pendingUnstakeCountedAsSwept?: boolean | null;
+  pendingUnstakeDestination?: string | null;
+  pendingUnstakeStartedAt?: string | null;
+  pendingUnstakeDelegationId?: string | null;
+  pendingUnstakeAmbiguousTimeout?: boolean | null;
 }
 
 export type UnbondingLockKind =
@@ -333,6 +349,7 @@ export type TaxEventType =
   | 'reward_sweep'
   | 'pool_creation'
   | 'delegation_stake'
+  | 'delegation_unstake'
   | 'pool_decommission'
   | 'unbonding_maturity_sweep';
 

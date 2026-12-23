@@ -601,7 +601,12 @@ export class HotWalletRpcService {
     blockHeight: number | null;
   }> {
     const cleanTx = (txId || '').trim();
-    if (!cleanTx || cleanTx.startsWith('pending-harvest-')) {
+    if (
+      !cleanTx ||
+      cleanTx.startsWith('pending-harvest-') ||
+      cleanTx.startsWith('pending-unstake-') ||
+      cleanTx.startsWith('ambiguous-unstake-')
+    ) {
       return { status: 'unknown', blockHeight: null };
     }
     const parsePositiveHeight = (raw: unknown): number | null => {

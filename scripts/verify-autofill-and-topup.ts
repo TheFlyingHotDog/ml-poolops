@@ -2034,8 +2034,8 @@ async function runSuite(): Promise<void> {
       );
       const ciYmlSrc = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'ci.yml'), 'utf8');
       assert.ok(
-        ciYmlSrc.includes('18-suite'),
-        '.github/workflows/ci.yml step title must reflect the 18-suite test pipeline'
+        /\b(?:1[89]|[2-9]\d)-suite\b/.test(ciYmlSrc),
+        '.github/workflows/ci.yml step title must reflect the >=18-suite test pipeline'
       );
 
       // LF-only & UTF-8 without BOM hygiene across all modified files

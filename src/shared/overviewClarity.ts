@@ -1,4 +1,8 @@
-import type { OrchestratorState, StakingPool } from './types';
+import type {
+  OrchestratorState,
+  StakingPool,
+  UnstakeSelfDelegationMode,
+} from './types';
 
 export const PROTOCOL_MIN_PLEDGE_ML = 40_000;
 export const PROTOCOL_DEFAULT_FEE_BUFFER_ML = 25;
@@ -18,6 +22,8 @@ export const MAX_AUTO_FILL_BATCH_ML = 599_990;
 export const MANUAL_TOPUP_MIN_ML = 1;
 export const MANUAL_TOPUP_MAX_ML = 599_990_800;
 export const MANUAL_TOPUP_GAS_RESERVE_ML_UI = 0.5;
+export const MANUAL_UNSTAKE_MIN_ML = 1;
+export const MANUAL_UNSTAKE_MAX_ML = 599_990_800;
 
 export type OperatorGuideTopic =
   | 'strategies'
@@ -796,5 +802,163 @@ export function buildTopUpSelfDelegationPreview(
       projectedSaturationPct >= (pool.oversaturationThresholdPct || 100),
     exceedsSafeSpendable:
       Math.floor(safeAdd * 1_000_000) > Math.floor(maxSafeTopUpMl * 1_000_000),
+  };
+}
+
+export interface UnstakeSelfDelegationPreview {
+  mode: UnstakeSelfDelegationMode;
+  isDecommissionedPool: boolean;
+  totalDelegationBalanceMl: number;
+  currentSelfDelegationMl: number;
+  currentPendingRewardsMl: number;
+  withdrawAmountMl: number;
+  estimatedRewardsPortionMl: number;
+  estimatedPrincipalPortionMl: number;
+  projectedSelfDelegationMl: number;
+  projectedPendingRewardsMl: number;
+  currentTotalStakeMl: number;
+  projectedTotalStakeMl: number;
+  currentSaturationPct: number;
+  projectedSaturationPct: number;
+  rpcMethodLabel: 'delegation_withdraw' | 'staking_sweep_delegation';
+  exceedsAvailableBalance: boolean;
+}
+
+function floorMicroMl(raw: number | null | undefined): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return 0;
+  return Math.floor(raw * 1_000_000 + 1e-9);
+}
+
+export function getPoolSelfDelegationTotalMl(
+  pool: Pick<StakingPool, 'selfDelegation'> | null | undefined
+): number {
+  if (!pool?.selfDelegation) return 0;
+  const stakedMicro = floorMicroMl(pool.selfDelegation.stakedMl);
+  const rewardsMicro = floorMicroMl(pool.selfDelegation.pendingRewardsMl);
+  return (stakedMicro + rewardsMicro) / 1_000_000;
+}
+
+export function hasUnsweptPostDecommissionSelfDelegation(
+  pool: Pick<StakingPool, 'state' | 'selfDelegation'> | null | undefined
+): boolean {
+  if (!pool?.selfDelegation) return false;
+  if (pool.state !== 'UNBONDING_LOCK' && pool.state !== 'SWEPT_COMPLETE') return false;
+  if (pool.selfDelegation.pendingUnstakeTxId) return false;
+  if (!pool.selfDelegation.delegationId) return false;
+  return getPoolSelfDelegationTotalMl(pool) > 0;
+}
+
+export function validateUnstakeAmountInput(
+  rawText: string,
+  maxAvailableMl: number
+): NumericValidationResult {
+  const maxMicro = floorMicroMl(maxAvailableMl);
+  const maxFloored = maxMicro / 1_000_000;
+  if (maxFloored < MANUAL_UNSTAKE_MIN_ML) {
+    return {
+      ok: false,
+      reason: 'below_min',
+      message:
+        maxFloored > 0
+          ? `Remaining self-delegation balance (${maxFloored.toLocaleString(undefined, { maximumFractionDigits: 6 })} ML) is below ${MANUAL_UNSTAKE_MIN_ML} ML — use "Unstake All (Full Sweep)" instead.`
+          : 'No self-delegation balance is currently available to unstake.',
+    };
+  }
+  const trimmed = rawText.trim();
+  if (trimmed === '') {
+    return {
+      ok: false,
+      reason: 'empty',
+      message: `Enter an amount to unstake (minimum ${MANUAL_UNSTAKE_MIN_ML} ML).`,
+    };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) {
+    return {
+      ok: false,
+      reason: 'not_finite',
+      message: 'Enter a valid numeric ML amount.',
+    };
+  }
+  if (parsed < MANUAL_UNSTAKE_MIN_ML) {
+    return {
+      ok: false,
+      reason: 'below_min',
+      message: `Minimum partial unstake is ${MANUAL_UNSTAKE_MIN_ML} ML (use "Unstake All (Full Sweep)" to sweep smaller balances).`,
+      suggestedValue: MANUAL_UNSTAKE_MIN_ML,
+    };
+  }
+  if (parsed > MANUAL_UNSTAKE_MAX_ML) {
+    return {
+      ok: false,
+      reason: 'above_max',
+      message: `Amount cannot exceed Mainnet supply (${MANUAL_UNSTAKE_MAX_ML.toLocaleString()} ML).`,
+      suggestedValue: Math.min(maxFloored, MANUAL_UNSTAKE_MAX_ML),
+    };
+  }
+  const parsedMicro = floorMicroMl(parsed);
+  if (parsedMicro > maxMicro) {
+    return {
+      ok: false,
+      reason: 'above_max',
+      message: `Exceeds self-delegation balance (${maxFloored.toLocaleString(undefined, { maximumFractionDigits: 6 })} ML available).`,
+      suggestedValue: Math.floor(maxFloored * 100) / 100,
+    };
+  }
+  return { ok: true, value: parsedMicro / 1_000_000 };
+}
+
+export function buildUnstakeSelfDelegationPreview(
+  pool: Pick<
+    StakingPool,
+    'state' | 'totalStakeMl' | 'saturationPct' | 'selfDelegation'
+  >,
+  mode: UnstakeSelfDelegationMode,
+  requestedAmountMl: number
+): UnstakeSelfDelegationPreview {
+  const isDecommissionedPool =
+    pool.state === 'UNBONDING_LOCK' || pool.state === 'SWEPT_COMPLETE';
+  const effectiveMode: UnstakeSelfDelegationMode = isDecommissionedPool ? 'full' : mode;
+  const stakedMicro = floorMicroMl(pool.selfDelegation?.stakedMl);
+  const rewardsMicro = floorMicroMl(pool.selfDelegation?.pendingRewardsMl);
+  const totalDelgMicro = stakedMicro + rewardsMicro;
+  const reqMicro =
+    effectiveMode === 'full'
+      ? totalDelgMicro
+      : Math.min(floorMicroMl(requestedAmountMl), totalDelgMicro);
+  const exceedsAvailableBalance =
+    effectiveMode === 'partial' && floorMicroMl(requestedAmountMl) > totalDelgMicro;
+
+  // Rewards-first withdrawal accounting (matches backend unstakePoolSelfDelegation):
+  // accrued delegation rewards realize first, followed by staked principal.
+  const estRewardsMicro = Math.min(reqMicro, rewardsMicro);
+  const estPrincipalMicro = Math.max(0, reqMicro - estRewardsMicro);
+  const projStakedMicro = Math.max(0, stakedMicro - estPrincipalMicro);
+  const projRewardsMicro = Math.max(0, rewardsMicro - estRewardsMicro);
+
+  const currentTotalStakeMl = Number.isFinite(pool.totalStakeMl) ? Math.max(0, pool.totalStakeMl) : 0;
+  const currentTotalMicro = floorMicroMl(currentTotalStakeMl);
+  const projectedTotalStakeMl = Math.max(0, currentTotalMicro - reqMicro) / 1_000_000;
+  const projectedSaturationPct =
+    Math.floor((projectedTotalStakeMl / OPTIMAL_POOL_SATURATION_CAP_ML_UI) * 10_000) / 100;
+
+  return {
+    mode: effectiveMode,
+    isDecommissionedPool,
+    totalDelegationBalanceMl: totalDelgMicro / 1_000_000,
+    currentSelfDelegationMl: stakedMicro / 1_000_000,
+    currentPendingRewardsMl: rewardsMicro / 1_000_000,
+    withdrawAmountMl: reqMicro / 1_000_000,
+    estimatedRewardsPortionMl: estRewardsMicro / 1_000_000,
+    estimatedPrincipalPortionMl: estPrincipalMicro / 1_000_000,
+    projectedSelfDelegationMl: projStakedMicro / 1_000_000,
+    projectedPendingRewardsMl: projRewardsMicro / 1_000_000,
+    currentTotalStakeMl,
+    projectedTotalStakeMl,
+    currentSaturationPct: Number.isFinite(pool.saturationPct) ? pool.saturationPct : 0,
+    projectedSaturationPct,
+    rpcMethodLabel:
+      effectiveMode === 'full' ? 'staking_sweep_delegation' : 'delegation_withdraw',
+    exceedsAvailableBalance,
   };
 }

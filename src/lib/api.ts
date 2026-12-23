@@ -6,6 +6,8 @@ import type {
   OrchestratorState,
   SafeShutdownResult,
   ShutdownMode,
+  UnstakeSelfDelegationDestination,
+  UnstakeSelfDelegationMode,
   UpsPowerGuardConfig,
   UpsPowerStatus,
   WalletRpcAuthMode,
@@ -259,6 +261,36 @@ export const api = {
     }>(`/api/pools/${encodeURIComponent(poolId)}/top-up-self-delegation`, {
       method: 'POST',
       body: JSON.stringify({ amountMl, confirmTopUp: true }),
+    }),
+  unstakePoolSelfDelegation: (
+    poolId: string,
+    opts: {
+      mode: UnstakeSelfDelegationMode;
+      amountMl?: number;
+      destination?: UnstakeSelfDelegationDestination;
+    }
+  ) =>
+    requestJson<{
+      ok: boolean;
+      txId?: string | null;
+      mode?: UnstakeSelfDelegationMode;
+      rpcMethod?: 'delegation_withdraw' | 'staking_sweep_delegation' | null;
+      unstakedMl?: number;
+      withdrawnPrincipalMl?: number;
+      withdrawnRewardsMl?: number;
+      destinationAddress?: string | null;
+      error?: string;
+      state: OrchestratorState;
+    }>(`/api/pools/${encodeURIComponent(poolId)}/unstake-self-delegation`, {
+      method: 'POST',
+      body: JSON.stringify({
+        mode: opts.mode,
+        ...(opts.mode === 'partial' && typeof opts.amountMl === 'number'
+          ? { amountMl: opts.amountMl }
+          : {}),
+        destination: opts.destination ?? 'main_wallet',
+        confirmUnstake: true,
+      }),
     }),
   syncMainnetWalletRpc: () =>
     requestJson<{

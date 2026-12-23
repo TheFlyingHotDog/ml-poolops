@@ -31,6 +31,8 @@ import {
   type StakingPool,
   type TaxLedgerEvent,
   type UnbondingMaturityLock,
+  type UnstakeSelfDelegationDestination,
+  type UnstakeSelfDelegationMode,
   type UpsPowerGuardConfig,
   type UpsPowerStatus,
   type WalletRpcAuthMode,
@@ -222,6 +224,8 @@ export class OrchestratorEngine {
       getUserDataDir: () => this.userDataStore.userDataDir,
       isOutsideAppDir: () => this.userDataStore.isOutsideAppDir,
       getModeEpoch: () => this.modeEpoch,
+      getWalletLockState: () => this.walletLockState,
+      setWalletLockState: (next) => this.setWalletLockState(next),
       hasConfirmedMainnetTipHeight: () => this.hasConfirmedMainnetTipHeight,
       getActiveBlockHeight: () => this.getActiveBlockHeight(),
       getEffectiveMainWalletForDisplay: () => this.getEffectiveMainWalletForDisplay(),
@@ -296,7 +300,8 @@ export class OrchestratorEngine {
       rollbackEvictedSelfDelegationStake: (opts) => {
         this.rollbackEvictedSelfDelegationStake(opts);
       },
-      clearPendingColdRequest: (poolId) => this.coldDecommissionService.clearPendingRequest(poolId),
+      clearPendingColdRequest: (poolId, opts) =>
+        this.coldDecommissionService.clearPendingRequest(poolId, opts),
       getBroadcastColdDecommMeta: (poolId) =>
         this.coldDecommissionService.getBroadcastDecommMeta(poolId),
       clearBroadcastColdDecommOnEviction: (poolId) =>
@@ -304,8 +309,14 @@ export class OrchestratorEngine {
       rollbackEvictedHarvestTaxEvent: (opts) => {
         this.rollbackEvictedHarvestTaxEvent(opts);
       },
+      rollbackEvictedDelegationUnstakeTaxEvents: (opts) => {
+        this.rollbackEvictedDelegationUnstakeTaxEvents(opts);
+      },
       confirmDelegationUnbondingLock: (opts) =>
         this.confirmDelegationUnbondingLock(opts),
+      recordDelegationUnbondingLock: (opts) => {
+        this.recordDelegationUnbondingLock(opts);
+      },
       removeEvictedUnbondingLock: (txHash) =>
         this.removeEvictedUnbondingLock(txHash),
       advanceUnbondingLocksForHeight: (liveTipHeight) =>
@@ -315,8 +326,10 @@ export class OrchestratorEngine {
       reconcileDiscoveredOnChainUnbondingLocks: (discovered, currentTipHeight) =>
         this.reconcileDiscoveredOnChainUnbondingLocks(discovered, currentTipHeight),
       hasDeferredColdSweep: (poolId) => this.coldDecommissionService.hasDeferredSweep(poolId),
-      executeDeferredSelfDelegationSweepForPool: (pool, reasonPrefix) =>
-        this.executeDeferredSelfDelegationSweepForPool(pool, reasonPrefix),
+      clearDeferredSweepTracking: (poolId) =>
+        this.coldDecommissionService.clearDeferredSweepTracking(poolId),
+      executeDeferredSelfDelegationSweepForPool: (pool, reasonPrefix, opts) =>
+        this.executeDeferredSelfDelegationSweepForPool(pool, reasonPrefix, opts),
       callLocalMintlayerRpc: (target, method, params, timeoutOverrideMs) =>
         this.callLocalMintlayerRpc(target, method, params, timeoutOverrideMs),
       probeLiveDaemonWallet: () => this.probeLiveDaemonWallet(),
@@ -680,9 +693,21 @@ export class OrchestratorEngine {
       const bootNowMs = Date.now();
       const elevenDaysMs = 11 * 86_400_000;
       let backfilledAny = false;
+      // Group recent untracked reward_harvest + delegation_unstake ledger rows by 64-hex txHash so
+      // split unstakes (principal + rewards sharing one tx_id) backfill into one exact delegation_unstake lock.
+      const backfillByTx = new Map<
+        string,
+        {
+          kind: 'delegation_harvest' | 'delegation_unstake';
+          amountAtoms: bigint;
+          poolLabel: string;
+          destinationAddress: string;
+          blockHeight: number;
+          timestamp: string;
+        }
+      >();
       for (const ev of this.allMainnetTaxLedger) {
-        if (initialUnbondingLocks.length >= 200) break;
-        if (ev.eventType !== 'reward_harvest') continue;
+        if (ev.eventType !== 'reward_harvest' && ev.eventType !== 'delegation_unstake') continue;
         const cleanTx = (ev.txHash || '').trim().toLowerCase();
         if (!/^[0-9a-f]{64}$/.test(cleanTx) || existingTxSet.has(cleanTx)) continue;
         if (typeof ev.mlAmount !== 'number' || !Number.isFinite(ev.mlAmount) || ev.mlAmount <= 0) continue;
@@ -702,30 +727,53 @@ export class OrchestratorEngine {
             : Number.isFinite(evTsMs) && bootNowMs - evTsMs >= -300_000 && bootNowMs - evTsMs <= elevenDaysMs;
         if (!withinHeightWindow || !withinTimeWindow) continue;
 
-        const unlockH = evHeight + UNBONDING_BLOCKS;
+        const prev = backfillByTx.get(cleanTx);
+        const addAtoms = mlToAtomsFloor(ev.mlAmount);
+        if (prev) {
+          prev.amountAtoms += addAtoms;
+          if (ev.eventType === 'delegation_unstake') {
+            prev.kind = 'delegation_unstake';
+          }
+          if (!prev.destinationAddress && ev.destinationAddress) {
+            prev.destinationAddress = ev.destinationAddress.trim();
+          }
+        } else {
+          backfillByTx.set(cleanTx, {
+            kind: ev.eventType === 'delegation_unstake' ? 'delegation_unstake' : 'delegation_harvest',
+            amountAtoms: addAtoms,
+            poolLabel: (ev.poolLabel || '').trim(),
+            destinationAddress: (ev.destinationAddress || '').trim(),
+            blockHeight: evHeight,
+            timestamp: ev.timestamp || new Date(bootNowMs).toISOString(),
+          });
+        }
+      }
+      for (const [cleanTx, agg] of backfillByTx.entries()) {
+        if (initialUnbondingLocks.length >= 200) break;
+        const unlockH = agg.blockHeight + UNBONDING_BLOCKS;
         const remBlocks =
           knownMainnetHeight > 0 ? Math.max(0, unlockH - knownMainnetHeight) : UNBONDING_BLOCKS;
         if (remBlocks === 0) continue;
 
         const matchedPool = initialMainnetPools.find(
-          (p) => p.label.trim().toLowerCase() === (ev.poolLabel || '').trim().toLowerCase()
+          (p) => p.label.trim().toLowerCase() === agg.poolLabel.toLowerCase()
         );
         initialUnbondingLocks.push({
           id: `unbond-backfill-${cleanTx.slice(0, 12)}`,
-          kind: 'delegation_harvest',
+          kind: agg.kind,
           status: 'UNBONDING_LOCK',
           poolId: matchedPool?.poolAddress || matchedPool?.id || '',
-          poolLabel: (ev.poolLabel || matchedPool?.label || 'Staking Pool').trim() || 'Staking Pool',
+          poolLabel: (agg.poolLabel || matchedPool?.label || 'Staking Pool').trim() || 'Staking Pool',
           delegationId: matchedPool?.selfDelegation?.delegationId ?? null,
-          amountMl: Number(ev.mlAmount.toFixed(6)),
-          destinationAddress: (ev.destinationAddress || '').trim(),
+          amountMl: atomsToMlNumberFloor(agg.amountAtoms, 6),
+          destinationAddress: agg.destinationAddress,
           txHash: cleanTx,
           source: 'ledger_backfill',
-          startHeight: evHeight,
+          startHeight: agg.blockHeight,
           totalBlocks: UNBONDING_BLOCKS,
           blocksRemaining: remBlocks,
           unlockHeight: unlockH,
-          startedAt: ev.timestamp || new Date(bootNowMs).toISOString(),
+          startedAt: agg.timestamp,
           maturedAt: null,
           pendingMempool: false,
         });
@@ -1496,9 +1544,17 @@ export class OrchestratorEngine {
 
   private async executeDeferredSelfDelegationSweepForPool(
     pool: StakingPool,
-    reasonPrefix = 'Post-decommission'
+    reasonPrefix = 'Post-decommission',
+    opts?: {
+      respectBackoff?: boolean;
+      liveDelegationBalanceAtoms?: bigint | null;
+    }
   ): Promise<boolean> {
-    return this.coldDecommissionService.executeDeferredSelfDelegationSweepForPool(pool, reasonPrefix);
+    return this.coldDecommissionService.executeDeferredSelfDelegationSweepForPool(
+      pool,
+      reasonPrefix,
+      opts
+    );
   }
 
   private getEffectiveMainWalletForDisplay(): string {
@@ -1551,7 +1607,13 @@ export class OrchestratorEngine {
     const cleanMl = atomsToMlNumberFloor(mlToAtomsFloor(mlAmount), 6);
     const cleanFeeMl = atomsToMlNumberFloor(mlToAtomsFloor(feeMl), 6);
     const rawTx = typeof txHash === 'string' ? txHash.trim() : '';
-    const finalTxHash = rawTx && !rawTx.startsWith('pending-harvest-') ? rawTx : '';
+    const finalTxHash =
+      rawTx &&
+      !rawTx.startsWith('pending-harvest-') &&
+      !rawTx.startsWith('pending-unstake-') &&
+      !rawTx.startsWith('ambiguous-unstake-')
+        ? rawTx
+        : '';
     const entry: import('../shared/types.ts').TaxLedgerEvent = {
       id: `tax-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
       timestamp: new Date().toISOString(),
@@ -1699,6 +1761,129 @@ export class OrchestratorEngine {
       this.state.taxLedger = this.allMainnetTaxLedger.slice(0, 500);
       this.safeguards.syncDerived(this.getAllTaxLedgerEvents());
     }
+  }
+
+  private rollbackEvictedDelegationUnstakeTaxEvents(opts: {
+    txHash?: string | null;
+    syntheticLockId?: string | null;
+    poolLabel: string;
+    totalAmountMl: number;
+    principalAmountMl: number;
+    rewardsAmountMl: number;
+    startedAt?: string | null;
+  }): void {
+    const cleanHash = (opts.txHash || '').trim().toLowerCase();
+    const hasValidHash = /^[0-9a-f]{64}$/.test(cleanHash);
+    const cleanSynthId = (opts.syntheticLockId || '').trim();
+    const hasSynthId =
+      cleanSynthId.startsWith('pending-unstake-') || cleanSynthId.startsWith('ambiguous-unstake-');
+    if (opts.rewardsAmountMl > 0) {
+      this.rollbackEvictedHarvestTaxEvent({
+        txHash: hasValidHash ? cleanHash : null,
+        poolLabel: opts.poolLabel,
+        amountMl: opts.rewardsAmountMl,
+        lastHarvestAt: opts.startedAt,
+      });
+    }
+    if (opts.principalAmountMl > 0) {
+      this.userDataStore.removeEvictedUnstakeTaxEvent({
+        txHash: hasValidHash ? cleanHash : null,
+        poolLabel: opts.poolLabel,
+        amountMl: opts.principalAmountMl,
+        startedAt: opts.startedAt,
+      });
+      if (hasValidHash) {
+        const keepRow = (ev: TaxLedgerEvent) =>
+          !(
+            ev.eventType === 'delegation_unstake' &&
+            (ev.txHash || '').trim().toLowerCase() === cleanHash
+          );
+        this.allMainnetTaxLedger = this.allMainnetTaxLedger.filter(keepRow);
+      } else if (opts.poolLabel) {
+        const targetMs = opts.startedAt ? Date.parse(opts.startedAt) : NaN;
+        let removedOne = false;
+        this.allMainnetTaxLedger = this.allMainnetTaxLedger.filter((ev) => {
+          if (removedOne) return true;
+          if (
+            ev.eventType === 'delegation_unstake' &&
+            (ev.txHash || '').trim() === '' &&
+            (ev.poolLabel || '').trim() === opts.poolLabel.trim() &&
+            Math.abs(ev.mlAmount - opts.principalAmountMl) < 1e-5
+          ) {
+            const rowTsMs = Date.parse(ev.timestamp || '');
+            if (
+              !Number.isFinite(targetMs) ||
+              (Number.isFinite(rowTsMs) && Math.abs(rowTsMs - targetMs) <= 120_000)
+            ) {
+              removedOne = true;
+              return false;
+            }
+          }
+          return true;
+        });
+      }
+      this.state.taxLedger = this.allMainnetTaxLedger.slice(0, 500);
+    }
+
+    const currentLocks = Array.isArray(this.state.unbondingLocks) ? this.state.unbondingLocks : [];
+    if (currentLocks.length > 0) {
+      let nextLocks = currentLocks;
+      if (hasValidHash) {
+        nextLocks = currentLocks.filter(
+          (lk) =>
+            !(
+              lk.kind === 'delegation_unstake' &&
+              lk.status === 'UNBONDING_LOCK' &&
+              lk.pendingMempool === true &&
+              (lk.txHash || '').trim().toLowerCase() === cleanHash
+            )
+        );
+      } else if (hasSynthId) {
+        nextLocks = currentLocks.filter(
+          (lk) =>
+            !(
+              lk.kind === 'delegation_unstake' &&
+              lk.status === 'UNBONDING_LOCK' &&
+              lk.pendingMempool === true &&
+              (lk.txHash || '').trim() === cleanSynthId
+            )
+        );
+      } else if (opts.poolLabel && opts.totalAmountMl > 0) {
+        const targetMs = opts.startedAt ? Date.parse(opts.startedAt) : NaN;
+        let removedLock = false;
+        nextLocks = currentLocks.filter((lk) => {
+          if (removedLock) return true;
+          const lkTx = (lk.txHash || '').trim();
+          const isSynth =
+            lkTx === '' ||
+            lkTx.startsWith('pending-unstake-') ||
+            lkTx.startsWith('ambiguous-unstake-');
+          if (
+            lk.kind === 'delegation_unstake' &&
+            lk.status === 'UNBONDING_LOCK' &&
+            lk.pendingMempool === true &&
+            isSynth &&
+            (lk.poolLabel || '').trim() === opts.poolLabel.trim() &&
+            Math.abs(lk.amountMl - opts.totalAmountMl) < 1e-5
+          ) {
+            const startedMs = Date.parse(lk.startedAt || '');
+            if (
+              !Number.isFinite(targetMs) ||
+              (Number.isFinite(startedMs) && Math.abs(startedMs - targetMs) <= 120_000)
+            ) {
+              removedLock = true;
+              return false;
+            }
+          }
+          return true;
+        });
+      }
+      if (nextLocks.length !== currentLocks.length) {
+        this.state.unbondingLocks = nextLocks;
+        this.userDataStore.saveUnbondingLocks(nextLocks);
+      }
+    }
+    this.safeguards.syncDerived(this.getAllTaxLedgerEvents());
   }
 
   public removeEvictedUnbondingLock(txHash: string): boolean {
@@ -1911,10 +2096,14 @@ export class OrchestratorEngine {
       if (!existing && item.delegationId) {
         existing = locks.find((lk) => {
           const lkTx = (lk.txHash || '').trim();
-          const isSyntheticOrBlank = lkTx === '' || lkTx.startsWith('pending-harvest-');
+          const isSyntheticOrBlank =
+            lkTx === '' ||
+            lkTx.startsWith('pending-harvest-') ||
+            lkTx.startsWith('pending-unstake-') ||
+            lkTx.startsWith('ambiguous-unstake-');
           return (
             isSyntheticOrBlank &&
-            lk.pendingMempool === true &&
+            (lk.pendingMempool === true || lkTx === '') &&
             (lk.delegationId || '').trim().toLowerCase() === item.delegationId!.toLowerCase() &&
             Math.abs(lk.amountMl - item.amountMl) <= 0.05
           );
@@ -2053,7 +2242,11 @@ export class OrchestratorEngine {
       const matchesTx = cleanTx !== '' && lockTx === cleanTx;
       const lockHasDifferentRealTx =
         /^[0-9a-f]{64}$/.test(lockTx) && cleanTx !== '' && lockTx !== cleanTx;
-      const lockIsSyntheticOrBlank = lockTx === '' || lockTx.startsWith('pending-harvest-');
+      const lockIsSyntheticOrBlank =
+        lockTx === '' ||
+        lockTx.startsWith('pending-harvest-') ||
+        lockTx.startsWith('pending-unstake-') ||
+        lockTx.startsWith('ambiguous-unstake-');
       const allowTargetFallback =
         !hasExactTxMatch &&
         !lockHasDifferentRealTx &&
@@ -4244,6 +4437,15 @@ export class OrchestratorEngine {
         error: `A reward harvest withdrawal for ${pool.label} is currently confirming in the mempool. Wait for block confirmation (~2 min) before topping up self-delegation.`,
       };
     }
+    if (
+      pool.selfDelegation.pendingUnstakeTxId &&
+      pool.selfDelegation.pendingUnstakeKind !== 'post_decommission_sweep'
+    ) {
+      return {
+        ok: false,
+        error: `A self-delegation unstake/sweep for ${pool.label} is currently confirming in the mempool. Wait for block confirmation (~2 min) before topping up self-delegation.`,
+      };
+    }
 
     const deltaDecimal = atomsToFixedDecimal(deltaAtoms, 6);
     const flooredDeltaAtoms = mlToAtomsFloor(deltaDecimal);
@@ -4635,6 +4837,494 @@ export class OrchestratorEngine {
     return { ...res, state: this.getState() };
   }
 
+  /**
+   * Explicit, operator-confirmed manual self-delegation unstake / post-decommission sweep
+   * (POST /api/pools/:poolId/unstake-self-delegation).
+   * - Active / paused / oversaturated pools: supports partial (`delegation_withdraw`) or full (`staking_sweep_delegation`)
+   *   without decommissioning the pool.
+   * - Decommissioned pools (`UNBONDING_LOCK` / `SWEPT_COMPLETE`): supports full sweep (`staking_sweep_delegation`)
+   *   to recover remaining unswept self-delegation manually.
+   * - Destination strictly restricted to verified Main Wallet or local PC Staging Wallet (no arbitrary addresses).
+   */
+  public async unstakePoolSelfDelegation(
+    poolId: string,
+    opts: {
+      mode: UnstakeSelfDelegationMode;
+      amountMl?: number;
+      destination?: UnstakeSelfDelegationDestination;
+    }
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    txId?: string | null;
+    mode?: UnstakeSelfDelegationMode;
+    rpcMethod?: 'delegation_withdraw' | 'staking_sweep_delegation';
+    unstakedMl?: number;
+    withdrawnPrincipalMl?: number;
+    withdrawnRewardsMl?: number;
+    destinationAddress?: string;
+    state: OrchestratorState;
+  }> {
+    const mode = opts?.mode;
+    if (mode !== 'partial' && mode !== 'full') {
+      return {
+        ok: false,
+        error: 'mode must be "partial" or "full".',
+        state: this.getState(),
+      };
+    }
+    const destination: UnstakeSelfDelegationDestination = opts?.destination ?? 'main_wallet';
+    if (destination !== 'main_wallet' && destination !== 'staging_wallet') {
+      return {
+        ok: false,
+        error: 'destination must be "main_wallet" or "staging_wallet".',
+        state: this.getState(),
+      };
+    }
+    let requestedPartialAtoms = 0n;
+    if (mode === 'partial') {
+      const amountMl = opts?.amountMl;
+      if (
+        typeof amountMl !== 'number' ||
+        !Number.isFinite(amountMl) ||
+        amountMl < 1 ||
+        amountMl > MAINNET_FINAL_SUPPLY_ML
+      ) {
+        return {
+          ok: false,
+          error: `Partial unstake amount must be a finite number between 1 and ${MAINNET_FINAL_SUPPLY_ML.toLocaleString()} ML.`,
+          state: this.getState(),
+        };
+      }
+      const reqDecimal = atomsToFixedDecimal(mlToAtomsFloor(amountMl), 6);
+      requestedPartialAtoms = mlToAtomsFloor(reqDecimal);
+      if (requestedPartialAtoms < ATOMS_PER_ML) {
+        return {
+          ok: false,
+          error: 'Partial unstake amount must be at least 1 ML (use Full Sweep to sweep smaller balances).',
+          state: this.getState(),
+        };
+      }
+    }
+
+    const cleanKey = String(poolId || '').trim();
+    const res = await this.withMainnetTxLock(async () => {
+      const epoch = this.modeEpoch;
+      const pool = this.state.pools.find((p) => p.id === cleanKey || p.poolAddress === cleanKey);
+      if (!pool) {
+        return { ok: false, error: 'Pool not found.' };
+      }
+
+      const isActiveEligible =
+        pool.state === 'STAKING_ACTIVE' ||
+        pool.state === 'PAUSED_MAINTENANCE' ||
+        pool.state === 'OVERSATURATED_HOLD';
+      const isDecommissionedEligible =
+        pool.state === 'UNBONDING_LOCK' || pool.state === 'SWEPT_COMPLETE';
+      if (!isActiveEligible && !isDecommissionedEligible) {
+        if (pool.state === 'DECOMMISSIONING') {
+          return {
+            ok: false,
+            error: `Cannot unstake self-delegation while ${pool.label} is in state DECOMMISSIONING — once on-chain decommission confirms, self-delegation sweeps automatically or via the manual Sweep button.`,
+          };
+        }
+        return {
+          ok: false,
+          error: `Cannot unstake self-delegation while ${pool.label} is in state ${pool.state.replace(/_/g, ' ')}.`,
+        };
+      }
+      if (isDecommissionedEligible && mode === 'partial') {
+        return {
+          ok: false,
+          error: `${pool.label} is already decommissioned — use Full Sweep (mode: "full") to sweep all remaining self-delegation via staking_sweep_delegation.`,
+        };
+      }
+
+      const poolIdCheck = validateMintlayerAddress(pool.poolAddress, ['mpool']);
+      if (!poolIdCheck.valid) {
+        return {
+          ok: false,
+          error: `Invalid Pool ID (mpool1...) for self-delegation unstake: ${poolIdCheck.error}`,
+        };
+      }
+
+      if (pool.selfDelegation.pendingUnstakeTxId) {
+        if (pool.selfDelegation.pendingUnstakeAmbiguousTimeout) {
+          return {
+            ok: false,
+            error: `A prior self-delegation unstake on ${pool.label} timed out without a tx_id and has not reconciled yet. Sync your wallet and verify delegation balance before retrying.`,
+          };
+        }
+        return {
+          ok: false,
+          error: `A self-delegation unstake/sweep for ${pool.label} is already confirming in the mempool. Wait for block confirmation (~2 min) before submitting another.`,
+        };
+      }
+      if (pool.selfDelegation.pendingHarvestTxId) {
+        return {
+          ok: false,
+          error: `A reward harvest withdrawal for ${pool.label} is currently confirming in the mempool. Wait for block confirmation (~2 min) before unstaking self-delegation.`,
+        };
+      }
+      if ((pool.pendingSelfDelegationTargetMl ?? 0) > 0) {
+        return {
+          ok: false,
+          error: `${pool.label} has a queued self-delegation top-up (+${pool.pendingSelfDelegationTargetMl?.toLocaleString()} ML) awaiting confirmation. Wait for confirmation before unstaking.`,
+        };
+      }
+      const pendingStake = this.mainnetAutopilotService.getPendingSelfDelegationTx(pool.poolAddress);
+      if (
+        pendingStake &&
+        (!pendingStake.ambiguousTimeout ||
+          Date.now() - pendingStake.dispatchedAtMs < AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS)
+      ) {
+        return {
+          ok: false,
+          error: `A self-delegation stake transaction for ${pool.label} is currently confirming in the mempool. Wait for block confirmation (~2 min) before unstaking.`,
+        };
+      }
+
+      await this.probeLiveDaemonWallet();
+      if (this.state.mode !== 'mainnet' || this.modeEpoch !== epoch) {
+        return { ok: false, error: 'Operating mode changed during self-delegation unstake.' };
+      }
+      const lw = this.state.liveDaemonWallet;
+      if (!lw.daemonReachable || !lw.walletOpen) {
+        return {
+          ok: false,
+          error: 'Local wallet-rpc-daemon is unreachable or no hot wallet is open.',
+        };
+      }
+      if (this.walletLockState !== 'unlocked' || lw.walletLocked) {
+        return {
+          ok: false,
+          error: `Hot staking wallet lock state is "${this.walletLockState}". Unlock wallet-rpc-daemon before unstaking self-delegation.`,
+        };
+      }
+
+      let destAddress = '';
+      if (destination === 'main_wallet') {
+        destAddress = this.state.vault.mainWalletDepositAddress.trim();
+        const destCheck = validateMintlayerAddress(destAddress, ['mtc']);
+        if (!destCheck.valid) {
+          return {
+            ok: false,
+            error: `Configure a valid Main Wallet payout address (mtc1...) in Wallets & Custody before unstaking to Main Wallet: ${destCheck.error}`,
+          };
+        }
+      } else {
+        destAddress = (lw.primaryDepositAddress || '').trim();
+        if (!destAddress) {
+          const ownerRes = await this.ensureDaemonDelegationOwnerAddress();
+          if (this.state.mode !== 'mainnet' || this.modeEpoch !== epoch) {
+            return { ok: false, error: 'Operating mode changed during self-delegation unstake.' };
+          }
+          destAddress = (ownerRes.address || '').trim();
+        }
+        const destCheck = validateMintlayerAddress(destAddress, ['mtc']);
+        if (!destCheck.valid) {
+          return {
+            ok: false,
+            error: `Unable to resolve a valid PC Staging Wallet address (mtc1...) in wallet-rpc-daemon Account 0: ${destCheck.error}`,
+          };
+        }
+      }
+
+      // Query live delegation_list_ids inside lock so we verify authoritative on-chain balance & delegation ID
+      const liveDelgsRpc = await this.callLocalMintlayerRpc('wallet', 'delegation_list_ids', {
+        account: 0,
+      });
+      if (this.state.mode !== 'mainnet' || this.modeEpoch !== epoch) {
+        return { ok: false, error: 'Operating mode changed during self-delegation unstake.' };
+      }
+      if (!liveDelgsRpc.ok || !Array.isArray(liveDelgsRpc.result)) {
+        return {
+          ok: false,
+          error: `Unable to verify live on-chain self-delegation balance via delegation_list_ids: ${liveDelgsRpc.error || 'Local daemon error.'}`,
+        };
+      }
+
+      const matchingDelgs: Array<{ delegationId: string; balanceAtoms: bigint }> = [];
+      for (const item of liveDelgsRpc.result) {
+        if (!item || typeof item !== 'object') continue;
+        const d = item as Record<string, unknown>;
+        const dPool = String(d.pool_id || d.poolId || '').trim();
+        const dId = String(d.delegation_id || d.delegationId || '').trim();
+        if (dPool !== pool.poolAddress || !validateMintlayerAddress(dId, ['mdelg']).valid) {
+          continue;
+        }
+        const balObj = d.balance as { decimal?: string } | undefined;
+        const rawBal =
+          balObj?.decimal ??
+          (typeof d.balance === 'string' || typeof d.balance === 'number' ? d.balance : 0);
+        matchingDelgs.push({ delegationId: dId, balanceAtoms: mlToAtomsFloor(rawBal) });
+      }
+
+      const preferredId = pool.selfDelegation.delegationId;
+      const chosenDelg =
+        matchingDelgs.find((d) => d.delegationId === preferredId && d.balanceAtoms > 0n) ??
+        matchingDelgs
+          .filter((d) => d.balanceAtoms > 0n)
+          .sort((a, b) =>
+            b.balanceAtoms > a.balanceAtoms ? 1 : b.balanceAtoms < a.balanceAtoms ? -1 : 0
+          )[0];
+
+      if (!chosenDelg || chosenDelg.balanceAtoms <= 0n) {
+        if (
+          pool.selfDelegation.stakedMl > 0 ||
+          pool.selfDelegation.pendingRewardsMl > 0 ||
+          pool.selfDelegation.enabled
+        ) {
+          pool.selfDelegation.stakedMl = 0;
+          pool.selfDelegation.pendingRewardsMl = 0;
+          pool.selfDelegation.enabled = false;
+          this.recalcPoolMetrics(pool);
+          this.persistMainnetPoolsSafe(epoch);
+          this.recomputeDerivedState();
+        }
+        this.coldDecommissionService.clearDeferredSweepTracking(pool.poolAddress);
+        return {
+          ok: false,
+          error: `No confirmed on-chain self-delegation balance remains on ${pool.label}.`,
+        };
+      }
+
+      const delegationId = chosenDelg.delegationId;
+      const liveDelgAtoms = chosenDelg.balanceAtoms;
+      pool.selfDelegation.delegationId = delegationId;
+      pool.allDelegationIds = Array.from(
+        new Set([...(pool.allDelegationIds || []), ...matchingDelgs.map((d) => d.delegationId)])
+      );
+
+      const localStakedAtoms = mlToAtomsFloor(pool.selfDelegation.stakedMl);
+      const localRewardsAtoms = mlToAtomsFloor(Math.max(0, pool.selfDelegation.pendingRewardsMl || 0));
+      const preStakedAtoms =
+        localStakedAtoms > 0n && localStakedAtoms <= liveDelgAtoms
+          ? localStakedAtoms
+          : localStakedAtoms === 0n && localRewardsAtoms > 0n
+            ? 0n
+            : liveDelgAtoms;
+      const preRewardsAtoms =
+        liveDelgAtoms > preStakedAtoms ? liveDelgAtoms - preStakedAtoms : 0n;
+
+      const rpcMethod: 'delegation_withdraw' | 'staking_sweep_delegation' =
+        mode === 'full' ? 'staking_sweep_delegation' : 'delegation_withdraw';
+      let withdrawAtoms = liveDelgAtoms;
+      let withdrawDecimal = atomsToFixedDecimal(liveDelgAtoms, 6);
+      if (mode === 'partial') {
+        if (requestedPartialAtoms > liveDelgAtoms) {
+          return {
+            ok: false,
+            error: `Requested unstake (${atomsToFixedDecimal(requestedPartialAtoms, 6)} ML) exceeds live on-chain self-delegation balance (${atomsToFixedDecimal(liveDelgAtoms, 6)} ML).`,
+          };
+        }
+        withdrawAtoms = requestedPartialAtoms;
+        withdrawDecimal = atomsToFixedDecimal(requestedPartialAtoms, 6);
+      }
+
+      // Rewards-first accounting: accrued delegation rewards realize first, then principal.
+      const withdrawnRewardsAtoms =
+        withdrawAtoms < preRewardsAtoms ? withdrawAtoms : preRewardsAtoms;
+      const withdrawnPrincipalAtoms = withdrawAtoms - withdrawnRewardsAtoms;
+      const postStakedAtoms =
+        preStakedAtoms > withdrawnPrincipalAtoms ? preStakedAtoms - withdrawnPrincipalAtoms : 0n;
+      const postRewardsAtoms =
+        preRewardsAtoms > withdrawnRewardsAtoms ? preRewardsAtoms - withdrawnRewardsAtoms : 0n;
+
+      const withdrawMl = atomsToMlNumberFloor(withdrawAtoms, 6);
+      const withdrawnPrincipalMl = atomsToMlNumberFloor(withdrawnPrincipalAtoms, 6);
+      const withdrawnRewardsMl = atomsToMlNumberFloor(withdrawnRewardsAtoms, 6);
+      const preBalanceMl = atomsToMlNumberFloor(liveDelgAtoms, 6);
+      const preStakedMl = atomsToMlNumberFloor(preStakedAtoms, 6);
+      const preRewardsMl = atomsToMlNumberFloor(preRewardsAtoms, 6);
+
+      const rpc =
+        rpcMethod === 'staking_sweep_delegation'
+          ? await this.callLocalMintlayerRpc('wallet', 'staking_sweep_delegation', {
+              account: 0,
+              destination_address: destAddress,
+              delegation_id: delegationId,
+              options: {},
+            })
+          : await this.callLocalMintlayerRpc('wallet', 'delegation_withdraw', {
+              account: 0,
+              address: destAddress,
+              amount: { decimal: withdrawDecimal },
+              delegation_id: delegationId,
+              options: {},
+            });
+
+      if (this.state.mode !== 'mainnet' || this.modeEpoch !== epoch) {
+        return { ok: false, error: 'Operating mode changed during self-delegation unstake.' };
+      }
+
+      if (!rpc.ok) {
+        const errText = rpc.error || `Local wallet-rpc-daemon rejected ${rpcMethod}.`;
+        if (/locked|decrypt|passphrase/i.test(errText)) {
+          this.setWalletLockState('locked');
+          lw.encryptionEnabled = true;
+        }
+        if (/timed out|timeout|abort|socket|econnreset/i.test(errText)) {
+          const timeoutIso = new Date().toISOString();
+          pool.selfDelegation.pendingUnstakeTxId = `ambiguous-unstake-${Date.now()}`;
+          pool.selfDelegation.pendingUnstakeKind = isDecommissionedEligible
+            ? 'post_decommission_sweep'
+            : 'active_unstake';
+          pool.selfDelegation.pendingUnstakeAmountMl = withdrawMl;
+          pool.selfDelegation.pendingUnstakePreBalanceMl = preBalanceMl;
+          pool.selfDelegation.pendingUnstakePreStakedMl = preStakedMl;
+          pool.selfDelegation.pendingUnstakePreRewardsMl = preRewardsMl;
+          pool.selfDelegation.pendingUnstakeWithdrawnRewardsMl = 0;
+          pool.selfDelegation.pendingUnstakeCountedAsSwept = false;
+          pool.selfDelegation.pendingUnstakeDestination = destAddress;
+          pool.selfDelegation.pendingUnstakeStartedAt = timeoutIso;
+          pool.selfDelegation.pendingUnstakeDelegationId = delegationId;
+          pool.selfDelegation.pendingUnstakeAmbiguousTimeout = true;
+          this.persistMainnetPoolsSafe(epoch);
+          this.recomputeDerivedState();
+          this.appendLog(
+            'rpc',
+            `Self-delegation ${rpcMethod} timed out on ${pool.label} — hold-off enabled`,
+            `${errText} Sync wallet and inspect delegation balance before retrying to prevent double-unstaking.`,
+            'warning',
+            rpcMethod,
+            pool.id
+          );
+          return {
+            ok: false,
+            error: `${rpcMethod} timed out without a tx_id — paused retries until delegation balance reconciles to prevent double-unstaking: ${errText}`,
+          };
+        }
+        this.appendLog(
+          'rpc',
+          `Manual self-delegation ${rpcMethod} failed for ${pool.label}`,
+          errText,
+          'warning',
+          rpcMethod,
+          pool.id
+        );
+        const feeHint =
+          rpcMethod === 'delegation_withdraw' && /insufficient|not enough|utxo|fee|balance/i.test(errText)
+            ? ' Tip: "Unstake All (Full Sweep)" uses staking_sweep_delegation, which deducts the fee directly from the delegation balance.'
+            : '';
+        return { ok: false, error: `${errText}${feeHint}` };
+      }
+
+      const now = new Date().toISOString();
+      const realTxId = String(
+        (rpc.result as Record<string, unknown> | undefined)?.tx_id || ''
+      ).trim();
+      const pendingUnstakeLockId = realTxId || `pending-unstake-${Date.now()}`;
+      const actualFeeMl = await this.resolveActualMainnetTxFeeMl(rpc.result, realTxId);
+      const countedAsSwept = destination === 'main_wallet' && withdrawnRewardsAtoms > 0n;
+
+      if (mode === 'full') {
+        this.coldDecommissionService.clearDeferredSweepTracking(pool.poolAddress);
+      }
+
+      pool.selfDelegation.stakedMl = atomsToMlNumberFloor(postStakedAtoms, 6);
+      pool.selfDelegation.pendingRewardsMl = atomsToMlNumberFloor(postRewardsAtoms, 6);
+      pool.selfDelegation.enabled = postStakedAtoms > 0n || postRewardsAtoms > 0n;
+      if (withdrawnRewardsAtoms > 0n) {
+        pool.selfDelegation.totalHarvestedMl = atomsToMlNumberFloor(
+          mlToAtomsFloor(pool.selfDelegation.totalHarvestedMl) + withdrawnRewardsAtoms,
+          6
+        );
+        pool.selfDelegation.lastHarvestAt = now;
+        if (countedAsSwept) {
+          this.state.rewardStrategy.totalSweptToMainWalletMl = atomsToMlNumberFloor(
+            mlToAtomsFloor(this.state.rewardStrategy.totalSweptToMainWalletMl) +
+              withdrawnRewardsAtoms,
+            6
+          );
+        }
+      }
+      pool.selfDelegation.pendingUnstakeTxId = pendingUnstakeLockId;
+      pool.selfDelegation.pendingUnstakeKind = isDecommissionedEligible
+        ? 'post_decommission_sweep'
+        : 'active_unstake';
+      pool.selfDelegation.pendingUnstakeAmountMl = withdrawMl;
+      pool.selfDelegation.pendingUnstakePreBalanceMl = preBalanceMl;
+      pool.selfDelegation.pendingUnstakePreStakedMl = preStakedMl;
+      pool.selfDelegation.pendingUnstakePreRewardsMl = preRewardsMl;
+      pool.selfDelegation.pendingUnstakeWithdrawnRewardsMl = withdrawnRewardsMl;
+      pool.selfDelegation.pendingUnstakeCountedAsSwept = countedAsSwept;
+      pool.selfDelegation.pendingUnstakeDestination = destAddress;
+      pool.selfDelegation.pendingUnstakeStartedAt = now;
+      pool.selfDelegation.pendingUnstakeDelegationId = delegationId;
+      pool.selfDelegation.pendingUnstakeAmbiguousTimeout = false;
+
+      this.mainnetSyncService.deleteIndexerCacheEntry(pool.poolAddress);
+      this.recalcPoolMetrics(pool);
+      this.persistMainnetPoolsSafe(epoch);
+
+      this.recordDelegationUnbondingLock({
+        kind: 'delegation_unstake',
+        poolId: pool.poolAddress || pool.id,
+        poolLabel: pool.label,
+        delegationId,
+        amountMl: withdrawMl,
+        destinationAddress: destAddress,
+        txHash: realTxId || pendingUnstakeLockId,
+        pendingMempool: true,
+      });
+
+      const destLabel = destination === 'staging_wallet' ? 'PC Staging Wallet' : 'Main Wallet';
+      if (withdrawnRewardsMl > 0) {
+        this.recordTaxEvent(
+          'reward_harvest',
+          pool.label,
+          withdrawnRewardsMl,
+          actualFeeMl,
+          destAddress,
+          isDecommissionedEligible
+            ? `Manual post-decommission self-delegation reward sweep to ${destLabel} (${delegationId})`
+            : `Accrued self-delegation rewards included in manual unstake to ${destLabel} (${delegationId})`,
+          realTxId
+        );
+      }
+      if (withdrawnPrincipalMl > 0) {
+        this.recordTaxEvent(
+          'delegation_unstake',
+          pool.label,
+          withdrawnPrincipalMl,
+          withdrawnRewardsMl > 0 ? 0 : actualFeeMl,
+          destAddress,
+          isDecommissionedEligible
+            ? `Manual post-decommission self-delegation principal sweep to ${destLabel} (${delegationId})`
+            : `Manual active-pool self-delegation principal unstake (${mode}) to ${destLabel} (${delegationId})`,
+          realTxId
+        );
+      }
+
+      this.appendLog(
+        'rpc',
+        isDecommissionedEligible
+          ? `Manually swept remaining self-delegation (${withdrawMl.toLocaleString()} ML) from decommissioned ${pool.label}`
+          : `Unstaked ${withdrawMl.toLocaleString()} ML self-delegation from ${pool.label} (${pool.saturationPct.toFixed(1)}% sat.)`,
+        `Executed ${rpcMethod} (${delegationId}) -> ${destLabel} ${destAddress}${realTxId ? ` (tx ${realTxId})` : ''}. 7,200-block (~10-day) maturity lock queued.${isActiveEligible ? ' Pool remains active.' : ''}`,
+        'success',
+        rpcMethod,
+        pool.id
+      );
+
+      await this.probeLiveDaemonWallet();
+      this.recomputeDerivedState();
+      return {
+        ok: true,
+        txId: realTxId || null,
+        mode,
+        rpcMethod,
+        unstakedMl: withdrawMl,
+        withdrawnPrincipalMl,
+        withdrawnRewardsMl,
+        destinationAddress: destAddress,
+      };
+    });
+
+    return { ...res, state: this.getState() };
+  }
+
   public async updatePoolPolicy(
     poolId: string,
     updates: {
@@ -4685,7 +5375,7 @@ export class OrchestratorEngine {
             return {
               ok: false,
               error:
-                'On Live Mainnet, reducing a self-delegation requires an on-chain withdrawal. Use "Harvest Now" or Permanent Decommission instead of lowering the slider.',
+                'On Live Mainnet, reducing a self-delegation requires an on-chain withdrawal. Use "Unstake Self-Delegation" on the pool card instead of lowering the slider.',
             };
           }
           const deltaAtoms = nextSelfAtoms - baselineAtoms;
@@ -4902,6 +5592,16 @@ export class OrchestratorEngine {
                 ok: false,
                 error:
                   'A reward withdrawal for this pool is still awaiting on-chain confirmation in the mempool. Wait for confirmation before harvesting again.',
+              };
+            }
+            if (
+              pool.selfDelegation.pendingUnstakeTxId &&
+              pool.selfDelegation.pendingUnstakeKind !== 'post_decommission_sweep'
+            ) {
+              return {
+                ok: false,
+                error:
+                  'A self-delegation unstake/sweep for this pool is currently confirming in the mempool. Wait for confirmation before harvesting rewards.',
               };
             }
             const pendingStake = this.mainnetAutopilotService.getPendingSelfDelegationTx(
@@ -5122,6 +5822,7 @@ export class OrchestratorEngine {
         pool.coldDecommissionAddress = coldClean;
       }
     }
+    this.coldDecommissionService.resetDeferredSweepRetryBackoff();
     this.recomputeDerivedState();
     this.persistLocalUserProfile();
     this.appendLog(
@@ -5229,7 +5930,11 @@ export class OrchestratorEngine {
   public async unlockDaemonHotWallet(
     password: string
   ): Promise<{ ok: boolean; error?: string; state: OrchestratorState }> {
-    return this.hotWalletRpcService.unlockDaemonHotWallet(password);
+    const res = await this.hotWalletRpcService.unlockDaemonHotWallet(password);
+    if (res.ok) {
+      this.coldDecommissionService.resetDeferredSweepRetryBackoff();
+    }
+    return res;
   }
 
   public async lockDaemonHotWallet(): Promise<{ ok: boolean; error?: string; state: OrchestratorState }> {

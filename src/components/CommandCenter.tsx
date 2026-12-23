@@ -13,6 +13,7 @@ import {
   Infinity as InfinityIcon,
   Layers,
   Loader2,
+  MinusCircle,
   Pause,
   Play,
   PlusCircle,
@@ -40,13 +41,17 @@ import {
   buildLaunchReadyBreakdown,
   buildManualDeployBreakdown,
   buildTopUpSelfDelegationPreview,
+  buildUnstakeSelfDelegationPreview,
   compareLaunchVsManualDeploy,
   computeAutoFillCapMlClient,
   computeMaxSafeTopUpMl,
   getHundredPercentMarginHarvestNote,
   getMinLaunchFloorMl,
+  getPoolSelfDelegationTotalMl,
+  hasUnsweptPostDecommissionSelfDelegation,
   MANUAL_TOPUP_GAS_RESERVE_ML_UI,
   MANUAL_TOPUP_MIN_ML,
+  MANUAL_UNSTAKE_MIN_ML,
   MAX_AUTO_FILL_BATCH_ML,
   MAX_AUTO_FILL_SATURATION_PCT,
   MAX_BASE_ML_USD_PRICE,
@@ -69,6 +74,7 @@ import {
   validateHarvestThresholdInput,
   validateLaunchThresholdInput,
   validateTopUpAmountInput,
+  validateUnstakeAmountInput,
   type LaunchVsManualComparison,
   type OperatorGuideTopic,
   type PoolDeployBreakdown,
@@ -85,6 +91,8 @@ import {
   type PoolLaunchBehavior,
   type RewardStrategyMode,
   type StakingPool,
+  type UnstakeSelfDelegationDestination,
+  type UnstakeSelfDelegationMode,
 } from '../shared/types';
 
 interface CommandCenterProps {
@@ -145,6 +153,25 @@ interface CommandCenterProps {
     amountMl: number
   ) => Promise<
     boolean | { ok: boolean; error?: string; deferred?: boolean; message?: string | null } | void
+  >;
+  onUnstakePoolSelfDelegation?: (
+    poolId: string,
+    opts: {
+      mode: UnstakeSelfDelegationMode;
+      amountMl?: number;
+      destination?: UnstakeSelfDelegationDestination;
+    }
+  ) => Promise<
+    | boolean
+    | {
+        ok: boolean;
+        error?: string;
+        txId?: string | null;
+        unstakedMl?: number;
+        rpcMethod?: 'delegation_withdraw' | 'staking_sweep_delegation' | null;
+        destinationAddress?: string | null;
+      }
+    | void
   >;
   onInstallCore: (autoStart?: boolean) => Promise<void>;
   onStartCore: () => Promise<void>;
@@ -606,11 +633,13 @@ export function TopUpSelfDelegationModal({
     preview.maxSafeTopUpMl >= preview.remainingToOptimalCapMl;
   const maxSafePresetMl = Math.floor(maxSafeTopUpMl * 100) / 100;
   const hasPendingHarvest = Boolean(pool.selfDelegation.pendingHarvestTxId);
+  const hasPendingUnstake = Boolean(pool.selfDelegation.pendingUnstakeTxId);
   const hasQueuedTopUp = (pool.pendingSelfDelegationTargetMl ?? 0) > 0;
   const canConfirm =
     !busy &&
     walletReady &&
     !hasPendingHarvest &&
+    !hasPendingUnstake &&
     !hasQueuedTopUp &&
     validation.ok &&
     effectiveAddMl >= MANUAL_TOPUP_MIN_ML;
@@ -799,6 +828,18 @@ export function TopUpSelfDelegationModal({
             </div>
           )}
 
+          {hasPendingUnstake && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-amber-500/45 bg-amber-950/35 px-3 py-2 text-[11px] text-amber-100"
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+              <span>
+                A self-delegation unstake/sweep for {pool.label} is currently confirming in the mempool. Wait for block confirmation (~2 min) before topping up self-delegation.
+              </span>
+            </div>
+          )}
+
           {hasQueuedTopUp && (
             <div
               role="alert"
@@ -869,6 +910,498 @@ export function TopUpSelfDelegationModal({
             : effectiveAddMl >= MANUAL_TOPUP_MIN_ML
               ? `Confirm & Stake +${effectiveAddMl.toLocaleString()} ML`
               : 'Confirm & Stake'}
+        </button>
+      </div>
+    </NativeModalDialog>
+  );
+}
+
+export interface UnstakeSelfDelegationModalProps {
+  open: boolean;
+  pool: StakingPool | null;
+  mainWalletAddress: string;
+  stagingWalletAddress: string;
+  confirmedSpendableMl: number;
+  mlUsdPrice: number;
+  walletReady: boolean;
+  walletNotReadyReason: string | null;
+  autoFillActiveWithAutopilot?: boolean;
+  busy: boolean;
+  errorMessage?: string | null;
+  initialMode?: UnstakeSelfDelegationMode;
+  initialDestination?: UnstakeSelfDelegationDestination;
+  initialAmountMl?: number | null;
+  onCancel: () => void;
+  onConfirm: (opts: {
+    mode: UnstakeSelfDelegationMode;
+    amountMl?: number;
+    destination: UnstakeSelfDelegationDestination;
+  }) => void;
+}
+
+export function UnstakeSelfDelegationModal({
+  open,
+  pool,
+  mainWalletAddress,
+  stagingWalletAddress,
+  confirmedSpendableMl,
+  mlUsdPrice,
+  walletReady,
+  walletNotReadyReason,
+  autoFillActiveWithAutopilot = false,
+  busy,
+  errorMessage = null,
+  initialMode,
+  initialDestination = 'main_wallet',
+  initialAmountMl = null,
+  onCancel,
+  onConfirm,
+}: UnstakeSelfDelegationModalProps) {
+  const isDecommissionedPool =
+    pool?.state === 'UNBONDING_LOCK' || pool?.state === 'SWEPT_COMPLETE';
+  const totalAvailableMl = getPoolSelfDelegationTotalMl(pool);
+  const canUsePartial = !isDecommissionedPool && totalAvailableMl >= MANUAL_UNSTAKE_MIN_ML;
+  const resolveDefaultMode = (): UnstakeSelfDelegationMode => {
+    if (!canUsePartial) return 'full';
+    if (initialMode === 'full' || initialMode === 'partial') return initialMode;
+    return 'partial';
+  };
+  const resolveDefaultAmount = (): string => {
+    if (typeof initialAmountMl === 'number' && Number.isFinite(initialAmountMl) && initialAmountMl >= 1) {
+      return String(initialAmountMl);
+    }
+    if (!pool || !canUsePartial) return '';
+    const half = Math.floor((totalAvailableMl / 2) * 100) / 100;
+    if (half >= 1) return String(half);
+    return String(Math.floor(totalAvailableMl * 100) / 100);
+  };
+  const resolveDefaultDestination = (): UnstakeSelfDelegationDestination => {
+    const hasMain = mainWalletAddress.trim().length > 0;
+    const hasStaging = stagingWalletAddress.trim().length > 0;
+    if (initialDestination === 'staging_wallet' && hasStaging) return 'staging_wallet';
+    if (hasMain) return 'main_wallet';
+    if (hasStaging) return 'staging_wallet';
+    return 'main_wallet';
+  };
+
+  const [mode, setMode] = useState<UnstakeSelfDelegationMode>(() => resolveDefaultMode());
+  const [destination, setDestination] = useState<UnstakeSelfDelegationDestination>(() =>
+    resolveDefaultDestination()
+  );
+  const [amountText, setAmountText] = useState<string>(() => resolveDefaultAmount());
+  const poolIdKey = pool?.id ?? null;
+
+  useEffect(() => {
+    if (open && pool) {
+      setMode(resolveDefaultMode());
+      setDestination(resolveDefaultDestination());
+      setAmountText(resolveDefaultAmount());
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, poolIdKey, isDecommissionedPool]);
+
+  if (!open || !pool) return null;
+
+  const effectiveMode: UnstakeSelfDelegationMode = canUsePartial ? mode : 'full';
+  const validation =
+    effectiveMode === 'partial'
+      ? validateUnstakeAmountInput(amountText, totalAvailableMl)
+      : totalAvailableMl > 0
+        ? ({ ok: true, value: totalAvailableMl } as const)
+        : ({
+            ok: false,
+            reason: 'below_min' as const,
+            message: 'No self-delegation balance is currently available to sweep.',
+          } as const);
+  const effectiveWithdrawMl =
+    effectiveMode === 'full'
+      ? totalAvailableMl
+      : validation.ok
+        ? validation.value
+        : 0;
+  const showInlineAmountError =
+    effectiveMode === 'partial' && !validation.ok && amountText.trim() !== '';
+  const preview = buildUnstakeSelfDelegationPreview(pool, effectiveMode, effectiveWithdrawMl);
+
+  const cleanMain = mainWalletAddress.trim();
+  const cleanStaging = stagingWalletAddress.trim();
+  const selectedDestAddr = destination === 'staging_wallet' ? cleanStaging : cleanMain;
+  const hasSelectedDest = selectedDestAddr.length > 0;
+  const hasPendingHarvest = Boolean(pool.selfDelegation.pendingHarvestTxId);
+  const hasPendingUnstake = Boolean(pool.selfDelegation.pendingUnstakeTxId);
+  const hasQueuedTopUp = (pool.pendingSelfDelegationTargetMl ?? 0) > 0;
+  const canConfirm =
+    !busy &&
+    walletReady &&
+    hasSelectedDest &&
+    !hasPendingHarvest &&
+    !hasPendingUnstake &&
+    !hasQueuedTopUp &&
+    validation.ok &&
+    effectiveWithdrawMl > 0;
+
+  return (
+    <NativeModalDialog
+      open={open}
+      labelledBy="unstake-self-delg-modal-title"
+      borderClassName="border-amber-500/45"
+      busy={busy}
+      onClose={onCancel}
+    >
+      <div className="flex items-start gap-3">
+        <MinusCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" aria-hidden="true" />
+        <div className="min-w-0 flex-1 space-y-3 text-xs text-slate-300">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200">
+              {isDecommissionedPool
+                ? 'POST-DECOMMISSION RECOVERY · STAKING_SWEEP_DELEGATION'
+                : effectiveMode === 'full'
+                  ? 'LIVE MAINNET · STAKING_SWEEP_DELEGATION'
+                  : 'LIVE MAINNET · DELEGATION_WITHDRAW'}
+            </span>
+          </div>
+          <h1
+            id="unstake-self-delg-modal-title"
+            className="font-display text-lg font-semibold text-white"
+          >
+            {isDecommissionedPool
+              ? `Sweep Remaining Self-Delegation — ${pool.label}`
+              : `Unstake Self-Delegation — ${pool.label}`}
+          </h1>
+          <p className="leading-relaxed">
+            {isDecommissionedPool ? (
+              <>
+                Sweeps all remaining self-delegated ML out of decommissioned{' '}
+                <span className="font-mono text-white">{pool.label}</span> via{' '}
+                <span className="font-mono text-slate-200">staking_sweep_delegation</span> so your
+                7,200-block (~10-day) maturity countdown begins immediately.
+              </>
+            ) : (
+              <>
+                Withdraws self-delegated ML from <span className="font-mono text-white">{pool.label}</span>{' '}
+                <strong className="text-emerald-300">without decommissioning the pool</strong> (your
+                pool stays online signing blocks). Withdrawn ML enters Mintlayer&apos;s protocol{' '}
+                <strong className="text-amber-300">7,200-block (~10-day) maturity lock</strong>{' '}
+                before becoming spendable.
+              </>
+            )}
+          </p>
+
+          {/* Mode Selector (Active Pools Only) */}
+          {!isDecommissionedPool && (
+            <div className="grid grid-cols-2 gap-2" role="group" aria-label="Unstake mode">
+              <button
+                type="button"
+                disabled={busy || !canUsePartial}
+                aria-pressed={effectiveMode === 'partial'}
+                onClick={() => setMode('partial')}
+                className={`rounded-lg border px-3 py-2 text-left transition-colors disabled:opacity-40 ${
+                  effectiveMode === 'partial'
+                    ? 'border-amber-500/70 bg-amber-500/15 text-white'
+                    : 'border-slate-700 bg-[#0b1120] text-slate-300 hover:border-slate-500'
+                }`}
+              >
+                <div className="font-semibold">Partial Unstake</div>
+                <div className="mt-0.5 font-mono text-[10px] text-slate-400">
+                  delegation_withdraw · custom ML
+                </div>
+              </button>
+              <button
+                type="button"
+                disabled={busy || totalAvailableMl <= 0}
+                aria-pressed={effectiveMode === 'full'}
+                onClick={() => setMode('full')}
+                className={`rounded-lg border px-3 py-2 text-left transition-colors disabled:opacity-40 ${
+                  effectiveMode === 'full'
+                    ? 'border-amber-500/70 bg-amber-500/15 text-white'
+                    : 'border-slate-700 bg-[#0b1120] text-slate-300 hover:border-slate-500'
+                }`}
+              >
+                <div className="font-semibold">Unstake All (Full Sweep)</div>
+                <div className="mt-0.5 font-mono text-[10px] text-slate-400">
+                  staking_sweep_delegation · 0 dust
+                </div>
+              </button>
+            </div>
+          )}
+
+          {/* Partial Amount Input + Presets */}
+          {effectiveMode === 'partial' && (
+            <div className="space-y-2 rounded-lg border border-slate-800 bg-[#0b1120] p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="unstake-amount-input" className="font-medium text-slate-200">
+                  Amount to Unstake (ML)
+                </label>
+                <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                  Available: {totalAvailableMl.toLocaleString(undefined, { maximumFractionDigits: 4 })} ML
+                </span>
+              </div>
+              <input
+                id="unstake-amount-input"
+                type="number"
+                min={MANUAL_UNSTAKE_MIN_ML}
+                step="any"
+                disabled={busy}
+                value={amountText}
+                aria-invalid={showInlineAmountError ? 'true' : 'false'}
+                aria-describedby={
+                  showInlineAmountError
+                    ? 'unstake-amount-help unstake-amount-error'
+                    : 'unstake-amount-help'
+                }
+                onChange={(e) => setAmountText(e.target.value)}
+                className={`w-full rounded-lg border bg-[#111827] px-3 py-2 font-mono text-sm text-white ${
+                  showInlineAmountError
+                    ? 'border-rose-500/80 bg-rose-950/20'
+                    : 'border-slate-700'
+                }`}
+                placeholder="e.g. 10000"
+              />
+              <div className="flex flex-wrap gap-1.5">
+                {[0.25, 0.5, 0.75].map((frac) => {
+                  const presetVal = Math.floor(totalAvailableMl * frac * 100) / 100;
+                  return (
+                    <button
+                      key={frac}
+                      type="button"
+                      disabled={busy || presetVal < MANUAL_UNSTAKE_MIN_ML}
+                      onClick={() => setAmountText(String(presetVal))}
+                      className="rounded border border-slate-700 bg-[#111827] px-2 py-1 font-mono text-[11px] text-slate-200 hover:border-amber-500/50 hover:text-white disabled:opacity-40"
+                    >
+                      {Math.round(frac * 100)}% ({presetVal.toLocaleString()} ML)
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  disabled={busy || totalAvailableMl < MANUAL_UNSTAKE_MIN_ML}
+                  onClick={() => setMode('full')}
+                  className="rounded border border-amber-500/45 bg-amber-500/15 px-2 py-1 font-mono text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+                >
+                  100% Full Sweep ({totalAvailableMl.toLocaleString(undefined, { maximumFractionDigits: 2 })} ML)
+                </button>
+              </div>
+              <p id="unstake-amount-help" className="text-[11px] text-slate-400">
+                Accrued delegation rewards realize first (logged as taxable harvest income), then staked
+                principal (non-taxable capital return). To empty 100% with 0 dust or 0 ML gas balance,
+                select Unstake All (Full Sweep).
+              </p>
+              {showInlineAmountError && !validation.ok && (
+                <p id="unstake-amount-error" className="text-[11px] text-rose-300">
+                  {validation.message}
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Destination Selector (strict verified wallet choices only) */}
+          <div className="space-y-1.5 rounded-lg border border-slate-800 bg-[#0b1120] p-3">
+            <div className="font-medium text-slate-200">
+              Payout Destination (Unlocks after 7,200 blocks / ~10 days)
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" role="group" aria-label="Unstake destination">
+              <button
+                type="button"
+                disabled={busy || !cleanMain}
+                aria-pressed={destination === 'main_wallet'}
+                onClick={() => setDestination('main_wallet')}
+                className={`rounded-lg border px-2.5 py-2 text-left transition-colors disabled:opacity-40 ${
+                  destination === 'main_wallet'
+                    ? 'border-sky-500/70 bg-sky-500/15 text-white'
+                    : 'border-slate-700 bg-[#111827] text-slate-300 hover:border-slate-500'
+                }`}
+              >
+                <div className="font-semibold">Main Wallet (Default)</div>
+                <div className="mt-0.5 font-mono text-[10px] text-sky-300">
+                  {cleanMain ? formatAddressPreviewEnds(cleanMain) : 'Not configured in Wallets'}
+                </div>
+              </button>
+              <button
+                type="button"
+                disabled={busy || !cleanStaging}
+                aria-pressed={destination === 'staging_wallet'}
+                onClick={() => setDestination('staging_wallet')}
+                className={`rounded-lg border px-2.5 py-2 text-left transition-colors disabled:opacity-40 ${
+                  destination === 'staging_wallet'
+                    ? 'border-violet-500/70 bg-violet-500/15 text-white'
+                    : 'border-slate-700 bg-[#111827] text-slate-300 hover:border-slate-500'
+                }`}
+              >
+                <div className="font-semibold">PC Staging Wallet (Re-Stake)</div>
+                <div className="mt-0.5 font-mono text-[10px] text-violet-300">
+                  {cleanStaging ? formatAddressPreviewEnds(cleanStaging) : 'Hot wallet address unavailable'}
+                </div>
+              </button>
+            </div>
+          </div>
+
+          {/* Pre-Broadcast Breakdown */}
+          <div className="space-y-1.5 rounded-lg border border-slate-800 bg-[#0b1120] p-3.5 font-mono text-[11px]">
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">Pool ID</span>
+              <span className="text-slate-200">{formatAddressPreviewEnds(pool.poolAddress)}</span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">Delegation Slot</span>
+              <span className="text-sky-300">
+                {pool.selfDelegation.delegationId
+                  ? formatAddressPreviewEnds(pool.selfDelegation.delegationId)
+                  : 'Verified via delegation_list_ids'}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">RPC Method</span>
+              <span className="text-amber-200">{preview.rpcMethodLabel}</span>
+            </div>
+            <div className="flex justify-between gap-2 border-t border-slate-800 pt-1.5">
+              <span className="text-slate-400">Amount to Unstake</span>
+              <span className="font-semibold text-amber-300">
+                -{preview.withdrawAmountMl.toLocaleString(undefined, { maximumFractionDigits: 6 })} ML (
+                {formatUsd(preview.withdrawAmountMl * mlUsdPrice)})
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">Principal / Accrued Rewards</span>
+              <span className="text-slate-200">
+                {preview.estimatedPrincipalPortionMl.toLocaleString(undefined, { maximumFractionDigits: 4 })} ML principal
+                {preview.estimatedRewardsPortionMl > 0
+                  ? ` + ${preview.estimatedRewardsPortionMl.toLocaleString(undefined, { maximumFractionDigits: 4 })} ML rewards`
+                  : ''}
+              </span>
+            </div>
+            {!isDecommissionedPool && (
+              <>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Projected Self-Delegation</span>
+                  <span className="text-white">
+                    {preview.currentSelfDelegationMl.toLocaleString(undefined, { maximumFractionDigits: 2 })} →{' '}
+                    {preview.projectedSelfDelegationMl.toLocaleString(undefined, { maximumFractionDigits: 2 })} ML
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Projected Pool Saturation</span>
+                  <span className="text-emerald-300">
+                    {preview.currentSaturationPct.toFixed(1)}% → {preview.projectedSaturationPct.toFixed(1)}%
+                  </span>
+                </div>
+              </>
+            )}
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">Protocol Maturity Lock</span>
+              <span className="text-amber-300">7,200 blocks (~10 days)</span>
+            </div>
+          </div>
+
+          {!walletReady && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-rose-500/45 bg-rose-950/35 px-3 py-2 text-[11px] text-rose-200"
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" aria-hidden="true" />
+              <span>
+                {walletNotReadyReason || 'Open and unlock your hot wallet in Wallets & Custody before unstaking.'}
+              </span>
+            </div>
+          )}
+
+          {!hasSelectedDest && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-rose-500/45 bg-rose-950/35 px-3 py-2 text-[11px] text-rose-200"
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" aria-hidden="true" />
+              <span>
+                Selected payout wallet address is not configured. Configure your Main Wallet in Wallets &amp; Custody or select PC Staging Wallet.
+              </span>
+            </div>
+          )}
+
+          {(hasPendingHarvest || hasPendingUnstake || hasQueuedTopUp) && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-amber-500/45 bg-amber-950/35 px-3 py-2 text-[11px] text-amber-100"
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+              <span>
+                {hasPendingUnstake
+                  ? `An unstake/sweep for ${pool.label} is already pending confirmation.`
+                  : hasPendingHarvest
+                    ? `A reward harvest for ${pool.label} is confirming in the mempool.`
+                    : `${pool.label} has a queued self-delegation top-up awaiting confirmation.`}{' '}
+                Wait for block confirmation (~2 min) before submitting another delegation transaction.
+              </span>
+            </div>
+          )}
+
+          {effectiveMode === 'partial' && confirmedSpendableMl < 0.05 && (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/25 px-3 py-2 text-[11px] text-amber-100">
+              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" aria-hidden="true" />
+              <span>
+                Partial <span className="font-mono">delegation_withdraw</span> pays its small network fee
+                (~0.01 ML) from PC Staging Wallet UTXOs (currently{' '}
+                {confirmedSpendableMl.toLocaleString(undefined, { maximumFractionDigits: 4 })} ML). If your
+                Staging balance is 0 ML, switch to <strong className="text-white">Unstake All (Full Sweep)</strong>,
+                which deducts the fee directly from the delegation balance.
+              </span>
+            </div>
+          )}
+
+          {autoFillActiveWithAutopilot && !isDecommissionedPool && (
+            <div className="flex items-start gap-2 rounded-lg border border-violet-500/40 bg-violet-950/25 px-3 py-2 text-[11px] text-violet-100">
+              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-violet-300" aria-hidden="true" />
+              <span>
+                <strong className="text-violet-200">Auto-Fill Existing Pools is ON:</strong>{' '}
+                Autopilot automatically re-stakes spendable PC Staging Wallet ML into unfilled target pools.
+                {destination === 'staging_wallet'
+                  ? ' Funds maturing back into PC Staging Wallet will be auto-staked again unless you switch strategy or pause Autopilot.'
+                  : ' Unstaking to your Main Wallet keeps these funds safely outside the PC Staging Wallet.'}
+              </span>
+            </div>
+          )}
+
+          {errorMessage && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-rose-500/50 bg-rose-950/45 px-3 py-2 text-[11px] text-rose-100"
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" aria-hidden="true" />
+              <span className="break-words">{errorMessage}</span>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="mt-5 flex justify-end gap-2.5">
+        <button
+          type="button"
+          autoFocus
+          disabled={busy}
+          onClick={onCancel}
+          className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          disabled={!canConfirm}
+          onClick={() => {
+            if (canConfirm) {
+              onConfirm({
+                mode: effectiveMode,
+                ...(effectiveMode === 'partial' ? { amountMl: effectiveWithdrawMl } : {}),
+                destination,
+              });
+            }
+          }}
+          className="rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-40"
+        >
+          {busy
+            ? effectiveMode === 'full'
+              ? 'Sweeping…'
+              : 'Unstaking…'
+            : effectiveMode === 'full'
+              ? `Confirm & Sweep ${effectiveWithdrawMl.toLocaleString(undefined, { maximumFractionDigits: effectiveWithdrawMl > 0 && effectiveWithdrawMl < 1 ? 6 : 2 })} ML`
+              : `Confirm & Unstake -${effectiveWithdrawMl.toLocaleString(undefined, { maximumFractionDigits: effectiveWithdrawMl > 0 && effectiveWithdrawMl < 1 ? 6 : 2 })} ML`}
         </button>
       </div>
     </NativeModalDialog>
@@ -1211,6 +1744,7 @@ export function CommandCenter({
   onUpdatePoolPolicy,
   onPoolAction,
   onTopUpPoolSelfDelegation,
+  onUnstakePoolSelfDelegation,
   onInstallCore,
   onStartCore,
   onStopCore,
@@ -1305,6 +1839,10 @@ export function CommandCenter({
   const [topUpBusy, setTopUpBusy] = useState(false);
   const [topUpError, setTopUpError] = useState<string | null>(null);
   const [topUpNoticeBanner, setTopUpNoticeBanner] = useState<string | null>(null);
+  const [unstakeTargetPoolId, setUnstakeTargetPoolId] = useState<string | null>(null);
+  const [unstakeBusy, setUnstakeBusy] = useState(false);
+  const [unstakeError, setUnstakeError] = useState<string | null>(null);
+  const [unstakeNoticeBanner, setUnstakeNoticeBanner] = useState<string | null>(null);
   const [strategyBusy, setStrategyBusy] = useState(false);
   const [launchingPool, setLaunchingPool] = useState(false);
   const [busyPoolIds, setBusyPoolIds] = useState<Record<string, boolean>>({});
@@ -1698,6 +2236,59 @@ export function CommandCenter({
       }
     } finally {
       setTopUpBusy(false);
+    }
+  };
+
+  const handleConfirmUnstakeSelfDelegation = async (opts: {
+    mode: UnstakeSelfDelegationMode;
+    amountMl?: number;
+    destination: UnstakeSelfDelegationDestination;
+  }) => {
+    if (!unstakeTargetPoolId || unstakeBusy) return;
+    const targetPool = state.pools.find((p) => p.id === unstakeTargetPoolId) ?? null;
+    if (!targetPool) {
+      setUnstakeTargetPoolId(null);
+      return;
+    }
+    setUnstakeBusy(true);
+    setUnstakeError(null);
+    try {
+      let outcome: {
+        ok: boolean;
+        error?: string;
+        unstakedMl?: number;
+        rpcMethod?: 'delegation_withdraw' | 'staking_sweep_delegation' | null;
+      };
+      if (onUnstakePoolSelfDelegation) {
+        const res = await onUnstakePoolSelfDelegation(targetPool.id, opts);
+        if (res && typeof res === 'object') {
+          outcome = res;
+        } else if (res === false) {
+          outcome = { ok: false, error: 'Self-delegation unstake failed.' };
+        } else {
+          outcome = { ok: true };
+        }
+      } else {
+        outcome = { ok: false, error: 'Unstake handler is not wired.' };
+      }
+      if (outcome.ok) {
+        const amtLabel = (
+          outcome.unstakedMl ??
+          (opts.mode === 'partial' ? (opts.amountMl ?? 0) : getPoolSelfDelegationTotalMl(targetPool))
+        ).toLocaleString(undefined, { maximumFractionDigits: 4 });
+        const destLabel = opts.destination === 'staging_wallet' ? 'PC Staging Wallet' : 'Main Wallet';
+        setUnstakeTargetPoolId(null);
+        setUnstakeError(null);
+        setUnstakeNoticeBanner(
+          opts.mode === 'full'
+            ? `Swept ${amtLabel} ML self-delegation from ${targetPool.label} -> ${destLabel} via staking_sweep_delegation (7,200-block maturity lock started).`
+            : `Unstaked ${amtLabel} ML self-delegation from ${targetPool.label} -> ${destLabel} via delegation_withdraw (7,200-block maturity lock started; pool remains active).`
+        );
+      } else {
+        setUnstakeError(outcome.error || 'Self-delegation unstake failed.');
+      }
+    } finally {
+      setUnstakeBusy(false);
     }
   };
 
@@ -2859,6 +3450,25 @@ export function CommandCenter({
           </div>
         )}
 
+        {unstakeNoticeBanner && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-950/25 px-3.5 py-2 text-xs text-amber-100"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-amber-400" aria-hidden="true" />
+              <span>{unstakeNoticeBanner}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setUnstakeNoticeBanner(null)}
+              className="rounded border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
           {state.pools.length === 0 && (
             <div className="rounded-xl border border-slate-800 bg-[#111827] p-6 text-center text-xs text-slate-400 xl:col-span-2">
@@ -2943,6 +3553,13 @@ export function CommandCenter({
                     {(pool.pendingSelfDelegationTargetMl ?? 0) > 0 && (
                       <div className="mt-1 font-mono text-[10px] text-violet-300">
                         Pending top-up: +{(pool.pendingSelfDelegationTargetMl ?? 0).toLocaleString()} {unit} awaiting confirmation
+                      </div>
+                    )}
+                    {pool.selfDelegation.pendingUnstakeTxId && (
+                      <div className="mt-1 font-mono text-[10px] text-amber-300">
+                        {pool.selfDelegation.pendingUnstakeAmbiguousTimeout
+                          ? 'Unstake timed out — sync wallet & verify balance before retrying'
+                          : `Pending unstake: -${(pool.selfDelegation.pendingUnstakeAmountMl ?? 0).toLocaleString(undefined, { maximumFractionDigits: 4 })} ${unit} awaiting confirmation`}
                       </div>
                     )}
                   </div>
@@ -3031,6 +3648,55 @@ export function CommandCenter({
                     </div>
                   );
                 })()}
+
+                {hasUnsweptPostDecommissionSelfDelegation(pool) && (() => {
+                  const unsweptTotalMl = getPoolSelfDelegationTotalMl(pool);
+                  return (
+                    <div
+                      role="alert"
+                      className="mt-3 rounded-lg border border-amber-500/50 bg-amber-950/30 p-3 text-xs"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="inline-flex items-center gap-1.5 font-semibold text-amber-200">
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+                            <span>
+                              Unswept Self-Delegation Remaining (
+                              {unsweptTotalMl.toLocaleString(undefined, { maximumFractionDigits: 4 })} {unit})
+                            </span>
+                          </div>
+                          <p className="text-[11px] leading-relaxed text-amber-100/90">
+                            This decommissioned pool earns 0% yield and your self-delegation has not entered
+                            its 7,200-block (~10-day) unbonding lock yet. ML-PoolOps retries automatically once
+                            your hot wallet is unlocked, or you can sweep it now.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={Boolean(busyPoolIds[pool.id]) || unstakeBusy}
+                          aria-label={`Sweep Self-Delegation for ${pool.label}`}
+                          onClick={() => {
+                            setUnstakeError(null);
+                            setUnstakeTargetPoolId(pool.id);
+                          }}
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-amber-500 disabled:opacity-50"
+                        >
+                          <MinusCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Sweep Self-Delegation</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {(pool.state === 'UNBONDING_LOCK' || pool.state === 'SWEPT_COMPLETE') &&
+                  pool.selfDelegation.pendingUnstakeTxId && (
+                    <div className="mt-3 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-100">
+                      {pool.selfDelegation.pendingUnstakeAmbiguousTimeout
+                        ? `Post-decommission self-delegation sweep timed out without a tx_id — sync wallet & verify balance before retrying.`
+                        : `Post-decommission self-delegation sweep (-${(pool.selfDelegation.pendingUnstakeAmountMl ?? 0).toLocaleString(undefined, { maximumFractionDigits: 4 })} ${unit}) confirming in mempool — 7,200-block unbonding lock begins on confirmation.`}
+                    </div>
+                  )}
 
                 {(() => {
                   const poolUnbondingDelgs = activeUnbondingDelegations.filter(
@@ -3205,7 +3871,8 @@ export function CommandCenter({
                         disabled={
                           Boolean(busyPoolIds[pool.id]) ||
                           topUpBusy ||
-                          (pool.pendingSelfDelegationTargetMl ?? 0) > 0
+                          (pool.pendingSelfDelegationTargetMl ?? 0) > 0 ||
+                          Boolean(pool.selfDelegation.pendingUnstakeTxId)
                         }
                         aria-label={`Top Up Self-Delegation for ${pool.label}`}
                         onClick={() => {
@@ -3218,12 +3885,43 @@ export function CommandCenter({
                         <span>Top Up Self-Delegation</span>
                       </button>
 
+                      {Boolean(pool.selfDelegation.delegationId) &&
+                        (getPoolSelfDelegationTotalMl(pool) > 0 ||
+                          Boolean(pool.selfDelegation.pendingUnstakeTxId)) && (
+                          <button
+                            type="button"
+                            disabled={
+                              Boolean(busyPoolIds[pool.id]) ||
+                              unstakeBusy ||
+                              Boolean(pool.selfDelegation.pendingUnstakeTxId) ||
+                              Boolean(pool.selfDelegation.pendingHarvestTxId) ||
+                              (pool.pendingSelfDelegationTargetMl ?? 0) > 0
+                            }
+                            aria-label={`Unstake Self-Delegation for ${pool.label}`}
+                            onClick={() => {
+                              setUnstakeError(null);
+                              setUnstakeTargetPoolId(pool.id);
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200 whitespace-nowrap hover:bg-amber-500/20 disabled:opacity-50"
+                          >
+                            <MinusCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>
+                              {pool.selfDelegation.pendingUnstakeTxId
+                                ? 'Unstaking…'
+                                : 'Unstake Self-Delegation'}
+                            </span>
+                          </button>
+                        )}
+
                       {pool.selfDelegation.enabled &&
                         (pool.state === 'STAKING_ACTIVE' ||
                           pool.state === 'OVERSATURATED_HOLD') && (
                           <button
                             type="button"
-                            disabled={Boolean(busyPoolIds[pool.id])}
+                            disabled={
+                              Boolean(busyPoolIds[pool.id]) ||
+                              Boolean(pool.selfDelegation.pendingUnstakeTxId)
+                            }
                             onClick={() => requestPoolAction(pool, 'harvest_now')}
                             className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300 whitespace-nowrap hover:bg-emerald-500/20 disabled:opacity-50"
                           >
@@ -3234,7 +3932,18 @@ export function CommandCenter({
 
                     <button
                       type="button"
-                      disabled={Boolean(busyPoolIds[pool.id])}
+                      disabled={
+                        Boolean(busyPoolIds[pool.id]) ||
+                        Boolean(pool.selfDelegation.pendingUnstakeTxId) ||
+                        Boolean(pool.selfDelegation.pendingHarvestTxId)
+                      }
+                      title={
+                        pool.selfDelegation.pendingUnstakeTxId
+                          ? 'Wait for the in-flight self-delegation unstake/sweep to confirm before decommissioning.'
+                          : pool.selfDelegation.pendingHarvestTxId
+                            ? 'Wait for the in-flight reward harvest to confirm before decommissioning.'
+                            : undefined
+                      }
                       onClick={() => setConfirmDecommissionId(pool.id)}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 whitespace-nowrap hover:bg-rose-500/20 disabled:opacity-50"
                     >
@@ -5026,6 +5735,21 @@ export function CommandCenter({
                       {formatAddressPreviewEnds(decommTarget.coldDecommissionAddress || '')}
                     </span>.
                   </p>
+                  {getPoolSelfDelegationTotalMl(decommTarget) > 0 && (
+                    <p className="rounded-lg border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-[11px] text-amber-100">
+                      Self-delegation (
+                      <span className="font-mono text-white">
+                        {getPoolSelfDelegationTotalMl(decommTarget).toLocaleString(undefined, {
+                          maximumFractionDigits: 4,
+                        })}{' '}
+                        ML
+                      </span>
+                      ) will automatically sweep to your Main Wallet via{' '}
+                      <span className="font-mono">staking_sweep_delegation</span> once decommission
+                      confirms (with automatic retry and a manual Sweep button on the pool card if your
+                      hot wallet is locked).
+                    </p>
+                  )}
                 </div>
               </div>
               <div className="mt-5 flex justify-end gap-2.5">
@@ -5149,6 +5873,45 @@ export function CommandCenter({
               setTopUpError(null);
             }}
             onConfirm={(amtMl) => void handleConfirmTopUpSelfDelegation(amtMl)}
+          />
+        );
+      })()}
+
+      {(() => {
+        const unstakePool = unstakeTargetPoolId
+          ? state.pools.find((p) => p.id === unstakeTargetPoolId) ?? null
+          : null;
+        const lw = state.liveDaemonWallet;
+        const walletReady = lw.daemonReachable && lw.walletOpen && !lw.walletLocked;
+        const walletNotReadyReason = !lw.daemonReachable
+          ? 'Local wallet-rpc-daemon is offline — start Mintlayer Core before unstaking.'
+          : !lw.walletOpen
+            ? 'No hot staking wallet is open — open or create your hot wallet in Wallets & Custody.'
+            : lw.walletLocked
+              ? 'Hot staking wallet is locked — unlock wallet-rpc-daemon in Wallets & Custody before unstaking.'
+              : null;
+        return (
+          <UnstakeSelfDelegationModal
+            open={Boolean(unstakePool)}
+            pool={unstakePool}
+            mainWalletAddress={state.vault.mainWalletDepositAddress || ''}
+            stagingWalletAddress={
+              lw.primaryDepositAddress || lw.delegationOwnerAddress || ''
+            }
+            confirmedSpendableMl={lw.confirmedSpendableMl}
+            mlUsdPrice={price}
+            walletReady={walletReady}
+            walletNotReadyReason={walletNotReadyReason}
+            autoFillActiveWithAutopilot={
+              rs.mode === 'auto_fill_pools' && state.autopilotEnabled
+            }
+            busy={unstakeBusy}
+            errorMessage={unstakeError}
+            onCancel={() => {
+              setUnstakeTargetPoolId(null);
+              setUnstakeError(null);
+            }}
+            onConfirm={(opts) => void handleConfirmUnstakeSelfDelegation(opts)}
           />
         );
       })()}

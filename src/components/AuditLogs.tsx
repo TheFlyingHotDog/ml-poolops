@@ -315,9 +315,11 @@ export function AuditLogs({ state }: AuditLogsProps) {
                               ? 'text-sky-300'
                               : ev.eventType === 'delegation_stake'
                                 ? 'text-violet-300'
-                                : ev.eventType === 'pool_decommission'
-                                  ? 'text-rose-300'
-                                  : 'text-slate-300'
+                                : ev.eventType === 'delegation_unstake'
+                                  ? 'text-amber-300'
+                                  : ev.eventType === 'pool_decommission'
+                                    ? 'text-rose-300'
+                                    : 'text-slate-300'
                         }
                       >
                         {ev.eventType || 'event'}
