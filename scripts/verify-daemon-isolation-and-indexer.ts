@@ -302,6 +302,12 @@ async function main(): Promise<void> {
           });
           throw netErr;
         }
+        // Allow local loopback RPC probes through, but block live external hosts (such as
+        // api.github.com release checks) so upstream Mintlayer Core releases cannot inject
+        // unrelated audit logs into this indexer-hysteresis test.
+        if (!/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(urlStr)) {
+          return new Response('offline in unit test', { status: 503 });
+        }
         return origFetch(input, init);
       }) as typeof fetch;
 
