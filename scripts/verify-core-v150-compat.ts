@@ -28,7 +28,9 @@ import {
   isAllowedGitHubAssetDownloadUrl,
   isCoreV150OrNewer,
   isCoreV151OrNewer,
+  isCoreV152OrNewer,
   MAINNET_V150_UPGRADE_BLOCK_HEIGHT,
+  MAX_AUDITED_CORE_VERSION,
   MAX_TESTED_CORE_VERSION_EXCLUSIVE,
   MIN_SUPPORTED_CORE_VERSION,
   NODE_DAEMON_V150_EXPLICIT_BOOL_FLAGS,
@@ -86,6 +88,23 @@ https://hub.docker.com/u/mintlayer
 File Hashes (SHA256):
 ${REAL_V151_SHA256}  ${REAL_V151_ZIP_NAME}
 2222222222222222222222222222222222222222222222222222222222222222  Mintlayer_Node_linux_1.5.1.tar.gz
+`;
+
+const REAL_V152_SHA256 = '4edd5b56d63f1cb54fe50085d3411d8d6859ffefa2036fdcf51013d5808fd35c';
+const REAL_V152_ZIP_NAME = 'Mintlayer_Node_win_1.5.2.zip';
+const REAL_V152_BOILERPLATE_RELEASE_BODY = `Release version 1.5.2
+
+Please download the appropriate package for your system.
+
+Docker Images
+Find docker images in the docker hub:
+https://hub.docker.com/u/mintlayer
+
+File Hashes (SHA256):
+\`\`\`
+${REAL_V152_SHA256}  ${REAL_V152_ZIP_NAME}
+126b951b4dff50f3336b58cbc95615ce023fc1bef72eb2034e10f90abaada5e4  Mintlayer_Node_win_1.5.2_Setup.exe
+\`\`\`
 `;
 
 function walkSourceFiles(dir: string): string[] {
@@ -389,7 +408,20 @@ async function runCoreV150CompatAudit(): Promise<void> {
       assert.equal(selected?.name, REAL_V150_ZIP_NAME);
       assert.equal(formatOfficialWindowsZipAssetName('v1.5.0'), REAL_V150_ZIP_NAME);
       assert.equal(formatOfficialWindowsZipAssetName('v1.5.1'), REAL_V151_ZIP_NAME);
-      assert.equal(formatOfficialWindowsZipAssetName(''), REAL_V151_ZIP_NAME);
+      assert.equal(formatOfficialWindowsZipAssetName('v1.5.2'), REAL_V152_ZIP_NAME);
+      assert.equal(formatOfficialWindowsZipAssetName(''), REAL_V152_ZIP_NAME);
+      assert.equal(
+        parseExpectedSha256FromReleaseText(REAL_V152_BOILERPLATE_RELEASE_BODY, REAL_V152_ZIP_NAME),
+        REAL_V152_SHA256
+      );
+      assert.deepEqual(
+        resolveExpectedAssetSha256({
+          releaseBody: REAL_V152_BOILERPLATE_RELEASE_BODY,
+          assetName: REAL_V152_ZIP_NAME,
+          assetDigest: `sha256:${REAL_V152_SHA256}`,
+        }),
+        { sha256: REAL_V152_SHA256, mismatch: false, source: 'body_and_digest' }
+      );
 
       assert.equal(
         parseExpectedSha256FromReleaseText(REAL_V150_RELEASE_BODY, REAL_V150_ZIP_NAME),
@@ -496,8 +528,8 @@ async function runCoreV150CompatAudit(): Promise<void> {
         currentBlockHeight: 742_000,
       });
       assert.equal(warnReadiness.upgradeRequired, true);
-      assert.equal(warnReadiness.targetVersion, 'v1.5.1');
-      assert.equal(warnReadiness.recommendedVersion, 'v1.5.1');
+      assert.equal(warnReadiness.targetVersion, 'v1.5.2');
+      assert.equal(warnReadiness.recommendedVersion, 'v1.5.2');
       assert.equal(warnReadiness.activationBlockHeight, MAINNET_V150_UPGRADE_BLOCK_HEIGHT);
       assert.equal(warnReadiness.blocksRemaining, 64_500);
       assert.equal(warnReadiness.severity, 'warning');
@@ -517,7 +549,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
       assert.equal(okReadiness.upgradeRequired, false);
       assert.equal(okReadiness.isCoreV150OrNewer, true);
       assert.equal(okReadiness.targetVersion, 'v1.5.0');
-      assert.equal(okReadiness.recommendedVersion, 'v1.5.1');
+      assert.equal(okReadiness.recommendedVersion, 'v1.5.2');
       assert.equal(okReadiness.severity, 'ok');
 
       const okReadinessV151 = evaluateMainnetV150UpgradeReadiness({
@@ -527,8 +559,19 @@ async function runCoreV150CompatAudit(): Promise<void> {
       assert.equal(okReadinessV151.upgradeRequired, false);
       assert.equal(okReadinessV151.isCoreV150OrNewer, true);
       assert.equal(okReadinessV151.targetVersion, 'v1.5.1');
-      assert.equal(okReadinessV151.recommendedVersion, 'v1.5.1');
+      assert.equal(okReadinessV151.recommendedVersion, 'v1.5.2');
       assert.equal(okReadinessV151.severity, 'ok');
+
+      const okReadinessV152 = evaluateMainnetV150UpgradeReadiness({
+        installedVersion: 'v1.5.2',
+        currentBlockHeight: 742_000,
+      });
+      assert.equal(okReadinessV152.upgradeRequired, false);
+      assert.equal(okReadinessV152.isCoreV150OrNewer, true);
+      assert.equal(okReadinessV152.targetVersion, 'v1.5.2');
+      assert.equal(okReadinessV152.recommendedVersion, 'v1.5.2');
+      assert.equal(okReadinessV152.severity, 'ok');
+      assert.equal(okReadinessV152.headline.includes('available'), false);
 
       const classified = classifyReleaseNotes(
         'v1.5.0',
@@ -611,8 +654,8 @@ async function runCoreV150CompatAudit(): Promise<void> {
           const healthSkew = companion.buildHealthPayload() as HealthShape;
           assert.equal(typeof healthSkew.sync.is_initial_block_download, 'boolean');
           assert.equal(healthSkew.telemetry.core_upgrade.activation_block_height, 806_500);
-          assert.equal(healthSkew.telemetry.core_upgrade.target_version, 'v1.5.1');
-          assert.equal(healthSkew.telemetry.core_upgrade.recommended_version, 'v1.5.1');
+          assert.equal(healthSkew.telemetry.core_upgrade.target_version, 'v1.5.2');
+          assert.equal(healthSkew.telemetry.core_upgrade.recommended_version, 'v1.5.2');
           assert.ok(healthSkew.telemetry.core_upgrade.status.length > 0);
           assert.ok(healthSkew.telemetry.core_upgrade.detail.length > 0);
           assert.ok(healthSkew.telemetry.core_upgrade.warning.length > 0);
@@ -620,15 +663,15 @@ async function runCoreV150CompatAudit(): Promise<void> {
           assert.equal(healthSkew.telemetry.core_upgrade.daemon_version_skew_critical, true);
           assert.equal(healthSkew.telemetry.core_upgrade.upgrade_required, true);
 
-          // Backwards-compat interop check for installed v1.5.0 (shipped AIO v2.1.6 contract)
+          // Backwards-compat interop check for installed v1.5.0 (shipped AIO contract)
           engine.configUpdateEngine.setDetectedDaemonVersions('v1.5.0', 'v1.5.0');
           const health150 = companion.buildHealthPayload() as HealthShape;
           assert.equal(health150.telemetry.core_upgrade.installed_version, 'v1.5.0');
           assert.equal(health150.telemetry.core_upgrade.target_version, 'v1.5.0');
-          assert.equal(health150.telemetry.core_upgrade.recommended_version, 'v1.5.1');
+          assert.equal(health150.telemetry.core_upgrade.recommended_version, 'v1.5.2');
           assert.equal(
             health150.telemetry.core_upgrade.status,
-            'CORE v1.5.0 COMPATIBLE (v1.5.1 AVAILABLE)'
+            'CORE v1.5.0 COMPATIBLE (v1.5.2 AVAILABLE)'
           );
           assert.equal(health150.telemetry.core_upgrade.upgrade_required, false);
           assert.ok(health150.telemetry.core_upgrade.detail.length > 0);
@@ -638,13 +681,16 @@ async function runCoreV150CompatAudit(): Promise<void> {
           );
           assert.equal(health150.telemetry.core_upgrade.warning, '');
 
-          // Check installed v1.5.1 ready contract
+          // Check installed v1.5.1 compatible contract (v1.5.2 available)
           engine.configUpdateEngine.setDetectedDaemonVersions('v1.5.1', 'v1.5.1');
           const health151 = companion.buildHealthPayload() as HealthShape;
           assert.equal(health151.telemetry.core_upgrade.installed_version, 'v1.5.1');
           assert.equal(health151.telemetry.core_upgrade.target_version, 'v1.5.1');
-          assert.equal(health151.telemetry.core_upgrade.recommended_version, 'v1.5.1');
-          assert.equal(health151.telemetry.core_upgrade.status, 'CORE v1.5.1 READY');
+          assert.equal(health151.telemetry.core_upgrade.recommended_version, 'v1.5.2');
+          assert.equal(
+            health151.telemetry.core_upgrade.status,
+            'CORE v1.5.1 COMPATIBLE (v1.5.2 AVAILABLE)'
+          );
           assert.equal(health151.telemetry.core_upgrade.upgrade_required, false);
           assert.ok(health151.telemetry.core_upgrade.detail.length > 0);
           assert.notEqual(
@@ -652,6 +698,21 @@ async function runCoreV150CompatAudit(): Promise<void> {
             health151.telemetry.core_upgrade.headline
           );
           assert.equal(health151.telemetry.core_upgrade.warning, '');
+
+          // Check installed v1.5.2 ready contract
+          engine.configUpdateEngine.setDetectedDaemonVersions('v1.5.2', 'v1.5.2');
+          const health152 = companion.buildHealthPayload() as HealthShape;
+          assert.equal(health152.telemetry.core_upgrade.installed_version, 'v1.5.2');
+          assert.equal(health152.telemetry.core_upgrade.target_version, 'v1.5.2');
+          assert.equal(health152.telemetry.core_upgrade.recommended_version, 'v1.5.2');
+          assert.equal(health152.telemetry.core_upgrade.status, 'CORE v1.5.2 READY');
+          assert.equal(health152.telemetry.core_upgrade.upgrade_required, false);
+          assert.ok(health152.telemetry.core_upgrade.detail.length > 0);
+          assert.notEqual(
+            health152.telemetry.core_upgrade.detail,
+            health152.telemetry.core_upgrade.headline
+          );
+          assert.equal(health152.telemetry.core_upgrade.warning, '');
         } finally {
           companion.dispose();
         }
@@ -1021,11 +1082,230 @@ async function runCoreV150CompatAudit(): Promise<void> {
         '2027-03-02T05:04:03Z',
         'RFC 3339 timestamp must be zero-padded YYYY-MM-DDTHH:MM:SSZ'
       );
-      assert.equal(RECOMMENDED_CORE_VERSION, 'v1.5.1');
+      assert.equal(RECOMMENDED_CORE_VERSION, 'v1.5.2');
       assert.equal(isCoreV150OrNewer('v1.5.0'), true);
       assert.equal(isCoreV150OrNewer('v1.4.5'), false);
       assert.equal(isCoreV151OrNewer('v1.5.1'), true);
       assert.equal(isCoreV151OrNewer('v1.5.0'), false);
+      assert.equal(isCoreV152OrNewer('v1.5.2'), true);
+      assert.equal(isCoreV152OrNewer('v1.5.1'), false);
+
+      // Core v1.5.2 [rpc.http_rate_limit] & [rpc.method_rate_limit] config.toml validation
+      const badRateLimitOn151 = validateNodeConfigTomlForVersion(
+        '[rpc.method_rate_limit]\nburst = 1024\nrefill_per_second = 512\n',
+        'v1.5.1'
+      );
+      assert.equal(badRateLimitOn151.ok, false);
+      assert.ok(badRateLimitOn151.warnings.some((w) => w.includes('method_rate_limit') && w.includes('v1.5.2')));
+
+      const badRateLimitZero = validateNodeConfigTomlForVersion(
+        '[rpc.http_rate_limit]\nburst = 0\nrefill_per_second = 128\n',
+        'v1.5.2'
+      );
+      assert.equal(badRateLimitZero.ok, false);
+      assert.ok(badRateLimitZero.warnings.some((w) => w.includes('positive integer')));
+
+      const badRateLimitUnknownField = validateNodeConfigTomlForVersion(
+        '[rpc.http_rate_limit]\nburst = 512\nrefill_per_second = 128\nextra = 1\n',
+        'v1.5.2'
+      );
+      assert.equal(badRateLimitUnknownField.ok, false);
+      assert.ok(badRateLimitUnknownField.warnings.some((w) => w.includes('unknown field')));
+
+      const badRaisedNonLoopback = validateNodeConfigTomlForVersion(
+        '[rpc]\nbind_address = "0.0.0.0:3030"\n[rpc.http_rate_limit]\nburst = 513\nrefill_per_second = 128\n',
+        'v1.5.2'
+      );
+      assert.equal(badRaisedNonLoopback.ok, false);
+      assert.ok(
+        badRaisedNonLoopback.warnings.some((w) =>
+          w.includes('Raised rate limits require an authenticated loopback RPC listener')
+        )
+      );
+
+      const badRaisedNoAuth = validateNodeConfigTomlForVersion(
+        '[rpc]\nbind_address = "127.0.0.1:3030"\nno_authentication = true\n[rpc.method_rate_limit]\nburst = 512\nrefill_per_second = 129\n',
+        'v1.5.2'
+      );
+      assert.equal(badRaisedNoAuth.ok, false);
+      assert.ok(
+        badRaisedNoAuth.warnings.some((w) =>
+          w.includes('Raised rate limits require an authenticated loopback RPC listener')
+        )
+      );
+
+      const okLoweredNonLoopback = validateNodeConfigTomlForVersion(
+        '[rpc]\nbind_address = "0.0.0.0:3030"\n[rpc.http_rate_limit]\nburst = 256\nrefill_per_second = 64\n',
+        'v1.5.2'
+      );
+      assert.equal(
+        okLoweredNonLoopback.ok,
+        true,
+        'Core v1.5.2 permits lowered rate limits (<=512 / <=128) on non-loopback binds'
+      );
+
+      const okRaisedLoopbackWithBatchAdvisory = validateNodeConfigTomlForVersion(
+        '[rpc]\nbind_address = "127.0.0.1:3030"\nlocal_scanner_catch_up = true\n[rpc.method_rate_limit]\nburst = 12\nrefill_per_second = 256\n',
+        'v1.5.2'
+      );
+      assert.equal(okRaisedLoopbackWithBatchAdvisory.ok, true);
+      assert.ok(
+        okRaisedLoopbackWithBatchAdvisory.advisories.some((a) => a.includes('batch size (16)')),
+        'method_rate_limit burst < 16 must emit JSON-RPC batch-size advisory'
+      );
+      assert.ok(
+        okRaisedLoopbackWithBatchAdvisory.advisories.some((a) =>
+          a.includes('overrides the local_scanner_catch_up preset')
+        ),
+        'Explicit method_rate_limit alongside local_scanner_catch_up must emit override advisory'
+      );
+
+      const okInlineTableRateLimit = validateNodeConfigTomlForVersion(
+        '[rpc]\nbind_address = "[::1]:3030"\nhttp_rate_limit = { burst = 1024, refill_per_second = 256 }\n',
+        'v1.5.2'
+      );
+      assert.equal(okInlineTableRateLimit.ok, true);
+      assert.ok(okInlineTableRateLimit.advisories.some((a) => a.includes('authenticated loopback')));
+
+      const okCommentedRateLimitOn151 = validateNodeConfigTomlForVersion(
+        '[rpc]\n# [rpc.http_rate_limit]\n# burst = 1024\n',
+        'v1.5.1'
+      );
+      assert.equal(okCommentedRateLimitOn151.ok, true, 'Commented TOML lines must not trigger false warnings');
+
+      // Audit-hardened TOML edge cases: duplicates, mixed forms, top-level dotted, quoted unknown keys,
+      // unsupported sub-tables, strict TOML integers, case sensitivity, expanded IPv6 loopback, rpc_enabled=false
+      const badDupKeyRaised = validateNodeConfigTomlForVersion(
+        '[rpc]\nbind_address = "0.0.0.0:3030"\n[rpc.http_rate_limit]\nburst = 1024\nburst = 256\nrefill_per_second = 128\n',
+        'v1.5.2'
+      );
+      assert.equal(badDupKeyRaised.ok, false);
+      assert.ok(badDupKeyRaised.warnings.some((w) => w.includes('duplicate key "burst"')));
+      assert.ok(
+        badDupKeyRaised.warnings.some((w) =>
+          w.includes('Raised rate limits require an authenticated loopback RPC listener')
+        ),
+        'Duplicate raised key followed by lower key must still flag non-loopback raised budget'
+      );
+
+      const badDupTableHeader = validateNodeConfigTomlForVersion(
+        '[rpc.http_rate_limit]\nburst = 512\nrefill_per_second = 128\n[rpc.http_rate_limit]\nburst = 512\nrefill_per_second = 128\n',
+        'v1.5.2'
+      );
+      assert.equal(badDupTableHeader.ok, false);
+      assert.ok(badDupTableHeader.warnings.some((w) => w.includes('duplicate table header')));
+
+      const badMixedForms = validateNodeConfigTomlForVersion(
+        '[rpc]\nhttp_rate_limit = { burst = 512, refill_per_second = 128 }\n[rpc.http_rate_limit]\nburst = 512\nrefill_per_second = 128\n',
+        'v1.5.2'
+      );
+      assert.equal(badMixedForms.ok, false);
+      assert.ok(badMixedForms.warnings.some((w) => w.includes('multiple table/inline/dotted forms')));
+
+      const badTopLevelDottedNonLoopback = validateNodeConfigTomlForVersion(
+        'rpc.bind_address = "0.0.0.0:3030"\nrpc.http_rate_limit.burst = 1024\nrpc.http_rate_limit.refill_per_second = 128\n',
+        'v1.5.2'
+      );
+      assert.equal(badTopLevelDottedNonLoopback.ok, false);
+      assert.ok(
+        badTopLevelDottedNonLoopback.warnings.some((w) =>
+          w.includes('Raised rate limits require an authenticated loopback RPC listener')
+        )
+      );
+
+      const badQuotedUnknownAndSubtable = validateNodeConfigTomlForVersion(
+        '[rpc.http_rate_limit]\nburst = 512\nrefill_per_second = 128\n"extra" = 1\n[rpc.http_rate_limit.sub]\nfoo = 1\n',
+        'v1.5.2'
+      );
+      assert.equal(badQuotedUnknownAndSubtable.ok, false);
+      assert.ok(badQuotedUnknownAndSubtable.warnings.some((w) => w.includes('unknown field "extra"')));
+      assert.ok(
+        badQuotedUnknownAndSubtable.warnings.some((w) =>
+          w.includes('unsupported sub-table [rpc.http_rate_limit.sub]')
+        )
+      );
+
+      for (const badInt of ['0512', '_512_', '5__12']) {
+        const res = validateNodeConfigTomlForVersion(
+          `[rpc.http_rate_limit]\nburst = ${badInt}\nrefill_per_second = 128\n`,
+          'v1.5.2'
+        );
+        assert.equal(res.ok, false, `Invalid TOML integer ${badInt} must be rejected`);
+      }
+      const okSignedUnderscoreInt = validateNodeConfigTomlForVersion(
+        '[rpc]\nbind_address = "[0::1]:3030"\n[rpc.http_rate_limit]\nburst = +1_024\nrefill_per_second = +256\n',
+        'v1.5.2'
+      );
+      assert.equal(
+        okSignedUnderscoreInt.ok,
+        true,
+        `Valid TOML +1_024 and expanded IPv6 [0::1]:3030 must pass (warnings: ${okSignedUnderscoreInt.warnings.join('; ')})`
+      );
+
+      const okFullIpv6Loopback = validateNodeConfigTomlForVersion(
+        '[rpc]\nbind_address = "[0000:0000:0000:0000:0000:0000:0000:0001]:3030"\n[rpc.method_rate_limit]\nburst = 1024\nrefill_per_second = 256\n',
+        'v1.5.2'
+      );
+      assert.equal(okFullIpv6Loopback.ok, true, 'Full expanded IPv6 loopback must be accepted');
+
+      const badUpperCaseHeaderAndBool = validateNodeConfigTomlForVersion(
+        '[RPC]\nlocal_scanner_catch_up = TRUE\n',
+        'v1.5.2'
+      );
+      assert.equal(badUpperCaseHeaderAndBool.ok, false);
+      assert.ok(badUpperCaseHeaderAndBool.warnings.some((w) => w.includes('invalid casing')));
+      assert.equal(
+        validateNodeConfigTomlForVersion('[rpc]\nlocal_scanner_catch_up = TRUE\n', 'v1.5.2').ok,
+        false,
+        'Uppercase TOML boolean TRUE must be rejected'
+      );
+
+      const okRpcDisabledNoFalseAuthWarn = validateNodeConfigTomlForVersion(
+        '[rpc]\nrpc_enabled = false\nlocal_scanner_catch_up = true\n',
+        'v1.5.2'
+      );
+      assert.equal(okRpcDisabledNoFalseAuthWarn.ok, true);
+      assert.equal(
+        okRpcDisabledNoFalseAuthWarn.warnings.some((w) => w.includes('authentication is disabled')),
+        false,
+        'rpc_enabled = false must not misreport authentication as disabled'
+      );
+      assert.ok(
+        okRpcDisabledNoFalseAuthWarn.advisories.some((a) => a.includes('RPC listener is disabled'))
+      );
+
+      // Pin SCALE Destination discriminant bytes in generateDeterministicMintlayerAddress (especially mptc [0x02, 0x00])
+      const decodeBech32mBytes = (addr: string): Uint8Array => {
+        const charset = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+        const sep = addr.lastIndexOf('1');
+        const words = addr
+          .slice(sep + 1, -6)
+          .split('')
+          .map((ch) => charset.indexOf(ch));
+        const out: number[] = [];
+        let acc = 0;
+        let bits = 0;
+        for (const w of words) {
+          acc = (acc << 5) | w;
+          bits += 5;
+          while (bits >= 8) {
+            bits -= 8;
+            out.push((acc >> bits) & 0xff);
+          }
+        }
+        return Uint8Array.from(out);
+      };
+      const mptcBytes = decodeBech32mBytes(generateDeterministicMintlayerAddress('mptc', 'v152-scale-check'));
+      assert.equal(mptcBytes.length, 35, 'mptc deterministic address must be 35 bytes');
+      assert.equal(mptcBytes[0], 0x02, 'mptc byte[0] must be 0x02 (Destination::PublicKey)');
+      assert.equal(mptcBytes[1], 0x00, 'mptc byte[1] must preserve 0x00 (Secp256k1Schnorr key kind)');
+      const mstcBytes = decodeBech32mBytes(generateDeterministicMintlayerAddress('mstc', 'v152-scale-check'));
+      assert.equal(mstcBytes.length, 33, 'mstc deterministic address must be 33 bytes');
+      assert.equal(mstcBytes[0], 0x03, 'mstc byte[0] must be 0x03 (Destination::ScriptHash)');
+      const mmtcBytes = decodeBech32mBytes(generateDeterministicMintlayerAddress('mmtc', 'v152-scale-check'));
+      assert.equal(mmtcBytes.length, 21, 'mmtc deterministic address must be 21 bytes');
+      assert.equal(mmtcBytes[0], 0x04, 'mmtc byte[0] must be 0x04 (Destination::ClassicMultisig)');
+
       assert.ok(BABBAGE_TESTNET_DATADIR_NOTE.includes('Babbage'));
       assert.ok(
         BABBAGE_TESTNET_DATADIR_NOTE.includes('v1.5.1') &&
@@ -1041,20 +1321,24 @@ async function runCoreV150CompatAudit(): Promise<void> {
     }
 
     // -------------------------------------------------------------------------
-    // SUITE 7: Option A v1.4.5 — Core Compatibility Range (>=1.5.0 <1.6.0) & Escalation
+    // SUITE 7: Audited Core Compatibility Ceiling (>=1.5.0 <=1.5.2) & Escalation
     // -------------------------------------------------------------------------
     {
       assert.equal(MIN_SUPPORTED_CORE_VERSION, 'v1.5.0');
-      assert.equal(MAX_TESTED_CORE_VERSION_EXCLUSIVE, 'v1.6.0');
-      assert.ok(SUPPORTED_CORE_RANGE_LABEL.includes('>=1.5.0 <1.6.0'));
+      assert.equal(MAX_AUDITED_CORE_VERSION, 'v1.5.2');
+      assert.equal(MAX_TESTED_CORE_VERSION_EXCLUSIVE, 'v1.5.3');
+      assert.ok(SUPPORTED_CORE_RANGE_LABEL.includes('>=1.5.0 <=1.5.2'));
 
-      // Range verdicts
-      assert.equal(evaluateCoreVersionCompatibility('v1.5.0').status, 'compatible');
-      assert.equal(evaluateCoreVersionCompatibility('v1.5.0').requiresPoolOpsUpdate, false);
-      assert.equal(evaluateCoreVersionCompatibility('v1.5.9').status, 'compatible');
+      // Range verdicts: v1.5.0..v1.5.2 compatible; v1.5.3+ blocked with requiresPoolOpsUpdate
+      for (const okVer of ['v1.5.0', 'v1.5.1', 'v1.5.2']) {
+        const v = evaluateCoreVersionCompatibility(okVer);
+        assert.equal(v.status, 'compatible', `${okVer} must be compatible`);
+        assert.equal(v.requiresPoolOpsUpdate, false);
+        assert.equal(v.maxAuditedVersion, 'v1.5.2');
+      }
       assert.equal(evaluateCoreVersionCompatibility('v1.4.5').status, 'upgrade_required_below_min');
 
-      for (const blockedVer of ['v1.6.0', 'v2.0.0']) {
+      for (const blockedVer of ['v1.5.3', 'v1.5.9', 'v1.6.0', 'v2.0.0']) {
         const verdict = evaluateCoreVersionCompatibility(blockedVer);
         assert.equal(
           verdict.status,
@@ -1068,7 +1352,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
           blockedVer,
           `Mintlayer Core ${blockedVer}`,
           'Routine performance improvements (no fork keywords in notes).',
-          'v1.5.0'
+          'v1.5.2'
         );
         assert.equal(
           notesVerdict.classification,
@@ -1089,11 +1373,49 @@ async function runCoreV150CompatAudit(): Promise<void> {
         'unsupported_minor_or_major'
       );
 
-      // End-to-end OrchestratorEngine escalation for v1.6.0 & v1.5.1-rc1
+      // End-to-end OrchestratorEngine escalation for unaudited v1.5.3, v1.6.0 & v1.5.1-rc1
       process.env.ML_POOLOPS_DATA_ROOT = path.join(tempRoot, 'orch-compat-root');
       process.env.ML_POOLOPS_USER_DATA_DIR = path.join(tempRoot, 'orch-compat-root', 'user-data');
       const compatEngine = new OrchestratorEngine();
       try {
+        // 0. Test unaudited next-patch release v1.5.3 (blocked until a new ML-PoolOps audits it)
+        compatEngine.configUpdateEngine.applyEvaluatedCoreRelease({
+          tag_name: 'v1.5.3',
+          name: 'Mintlayer Core v1.5.3',
+          body: `Routine patch release.\n0c47a5d5c1c8b6a8698bb8f9cafb5f35d5fc2b759c6a0c5b322c84f8138ec507  Mintlayer_Node_win_1.5.3.zip`,
+          html_url: 'https://github.com/mintlayer/mintlayer-core/releases/tag/v1.5.3',
+          assets: [{ name: 'Mintlayer_Node_win_1.5.3.zip' }],
+        });
+        const st153 = compatEngine.getState();
+        assert.equal(st153.configSync.coreUpdater.status, 'unsupported_newer_core');
+        assert.equal(st153.configSync.coreUpdater.coreCompatibility.requiresPoolOpsUpdate, true);
+        assert.equal(
+          st153.preFlightChecks.find((c) => c.id === 'core-compat')?.status,
+          'fail',
+          'Unaudited Core v1.5.3 must fail core-compat pre-flight check'
+        );
+        assert.ok(
+          st153.dashboardTelemetry.anomalies.some((a) => a.id === 'core-compatibility-blocked'),
+          'Unaudited Core v1.5.3 must emit core-compatibility-blocked dashboard anomaly'
+        );
+        const companion153 = new PoolOpsCompanionService(compatEngine, 39993);
+        try {
+          const health153 = companion153.buildHealthPayload() as {
+            telemetry: {
+              core_upgrade: {
+                supported_core_range?: string;
+                compatibility_status?: string;
+                requires_poolops_update?: boolean;
+              };
+            };
+          };
+          assert.equal(health153.telemetry.core_upgrade.supported_core_range, SUPPORTED_CORE_RANGE_LABEL);
+          assert.equal(health153.telemetry.core_upgrade.compatibility_status, 'unsupported_newer_core');
+          assert.equal(health153.telemetry.core_upgrade.requires_poolops_update, true);
+        } finally {
+          companion153.dispose();
+        }
+
         // 1. Test unsupported minor release v1.6.0
         compatEngine.configUpdateEngine.applyEvaluatedCoreRelease({
           tag_name: 'v1.6.0',
@@ -1142,8 +1464,8 @@ async function runCoreV150CompatAudit(): Promise<void> {
             };
           };
           assert.ok(
-            String(health160.poolops_version || '').includes('1.7.1'),
-            `Companion poolops_version must dynamically report 1.7.1 (got ${health160.poolops_version})`
+            String(health160.poolops_version || '').includes('1.7.2'),
+            `Companion poolops_version must dynamically report 1.7.2 (got ${health160.poolops_version})`
           );
           assert.equal(health160.telemetry.core_upgrade.supported_core_range, SUPPORTED_CORE_RANGE_LABEL);
           assert.equal(health160.telemetry.core_upgrade.compatibility_status, 'unsupported_newer_core');
@@ -1173,14 +1495,66 @@ async function runCoreV150CompatAudit(): Promise<void> {
           stRc.dashboardTelemetry.anomalies.some((a) => a.id === 'core-compatibility-blocked'),
           'v1.5.1-rc1 prerelease_blocked must emit core-compatibility-blocked anomaly'
         );
+        // 3. Verify releaseMonitorEnabled rename & backwards-compatible migration from legacy autoUpdateEnabled
+        assert.equal(compatEngine.getState().configSync.coreUpdater.releaseMonitorEnabled, true);
+        compatEngine.configUpdateEngine.setReleaseMonitorEnabled(false);
+        assert.equal(compatEngine.getState().configSync.coreUpdater.releaseMonitorEnabled, false);
+        const persistedCfg = JSON.parse(
+          fs.readFileSync(
+            path.join(tempRoot, 'orch-compat-root', 'user-data', 'dynamic-config.json'),
+            'utf8'
+          )
+        ) as { releaseMonitorEnabled?: boolean; autoUpdateEnabled?: boolean };
+        assert.equal(persistedCfg.releaseMonitorEnabled, false);
+        assert.equal(
+          'autoUpdateEnabled' in persistedCfg,
+          false,
+          'Persisted dynamic-config.json should write canonical releaseMonitorEnabled key'
+        );
+
+        const legacyDir = path.join(tempRoot, 'legacy-autoupdate-migration');
+        fs.mkdirSync(legacyDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(legacyDir, 'dynamic-config.json'),
+          JSON.stringify({ autoUpdateEnabled: false }),
+          'utf8'
+        );
+        const migratedCfg = new ConfigUpdateEngine(() => {}, () => {}, legacyDir);
+        try {
+          assert.equal(
+            migratedCfg.getState().coreUpdater.releaseMonitorEnabled,
+            false,
+            'Legacy autoUpdateEnabled=false in dynamic-config.json must migrate cleanly to releaseMonitorEnabled'
+          );
+        } finally {
+          migratedCfg.dispose();
+        }
+
+        const precedenceDir = path.join(tempRoot, 'release-monitor-precedence');
+        fs.mkdirSync(precedenceDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(precedenceDir, 'dynamic-config.json'),
+          JSON.stringify({ releaseMonitorEnabled: true, autoUpdateEnabled: false }),
+          'utf8'
+        );
+        const precCfg = new ConfigUpdateEngine(() => {}, () => {}, precedenceDir);
+        try {
+          assert.equal(
+            precCfg.getState().coreUpdater.releaseMonitorEnabled,
+            true,
+            'Explicit releaseMonitorEnabled must take precedence over legacy autoUpdateEnabled'
+          );
+        } finally {
+          precCfg.dispose();
+        }
       } finally {
         compatEngine.dispose();
       }
 
       results.push({
-        suite: 'V150-7 Core Compatibility Range (>=1.5.0 <1.6.0) & Pre-Flight / Anomaly Escalation',
+        suite: 'V150-7 Audited Core Ceiling (>=1.5.0 <=1.5.2), Release Monitor Rename & Escalation',
         detail:
-          'Verified v1.5.x compatibility, v1.6.0/v2.0.0/v1.5.1-rc1 blocking as unsupported_newer_core / prerelease_blocked, pre-flight + anomaly escalation, and companion core_upgrade telemetry.',
+          'Verified v1.5.0-v1.5.2 compatibility, v1.5.3/v1.5.9/v1.6.0/v2.0.0/v1.5.1-rc1 blocking as unsupported_newer_core / prerelease_blocked, releaseMonitorEnabled legacy migration, and companion core_upgrade telemetry.',
       });
     }
 
@@ -1188,7 +1562,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
     // SUITE 8: Live TheFlyingHotDog/ml-poolops GitHub Release Checker & SHA256SUMS
     // -------------------------------------------------------------------------
     {
-      assert.equal(readPoolOpsPackageVersion(), '1.7.1');
+      assert.equal(readPoolOpsPackageVersion(), '1.7.2');
 
       // URL allowlist & SSRF hardening
       assert.equal(
@@ -1271,7 +1645,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
       results.push({
         suite: 'V150-8 App Release URLs, SHA256SUMS Helpers & Zero Placeholder URLs',
         detail:
-          'Verified v1.7.1 package version, allowlisted GitHub release/asset URLs, Get-FileHash command, and zero releases.mintlayer-poolops.org references.',
+          'Verified v1.7.2 package version, allowlisted GitHub release/asset URLs, Get-FileHash command, and zero releases.mintlayer-poolops.org references.',
       });
     }
 
@@ -1326,7 +1700,8 @@ async function runCoreV150CompatAudit(): Promise<void> {
         nodeRpcBind: '127.0.0.1:3030',
         walletRpcBind: '127.0.0.1:3034',
         minSupportedCoreVersion: 'v1.5.0',
-        maxTestedCoreVersionExclusive: 'v1.6.0',
+        maxAuditedCoreVersion: 'v1.5.2',
+        maxTestedCoreVersionExclusive: 'v1.5.3',
         supportedCoreRangeLabel: SUPPORTED_CORE_RANGE_LABEL,
       });
       const watchdog = artifacts.find((a) => a.filename === 'ml-poolops-watchdog.ps1')?.content || '';
@@ -1381,7 +1756,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
         fs.writeFileSync(
           harnessPath,
           `${rangeFnMatch[0]}
-$cases = @("v1.5.0", "v1.5.1", "v1.5.99", "v1.4.5", "v1.6.0", "v2.0.0", "v1.5.1-rc1", "1.5.1-beta.1")
+$cases = @("v1.5.0", "v1.5.1", "v1.5.2", "v1.5.3", "v1.5.99", "v1.4.5", "v1.6.0", "v2.0.0", "v1.5.1-rc1", "1.5.1-beta.1")
 foreach ($c in $cases) {
   $res = Test-CoreVersionSupportedRange $c
   Write-Output "$c=$res"
@@ -1402,7 +1777,9 @@ foreach ($c in $cases) {
           [
             'v1.5.0=True',
             'v1.5.1=True',
-            'v1.5.99=True',
+            'v1.5.2=True',
+            'v1.5.3=False',
+            'v1.5.99=False',
             'v1.4.5=False',
             'v1.6.0=False',
             'v2.0.0=False',
@@ -1428,12 +1805,19 @@ foreach ($c in $cases) {
       }
 
       const readmeSrc = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
-      assert.ok(readmeSrc.includes('ML-PoolOps-Setup-1.7.1-x64.exe'), 'README.md must reference v1.7.1 installer');
+      assert.ok(readmeSrc.includes('ML-PoolOps-Setup-1.7.2-x64.exe'), 'README.md must reference v1.7.2 installer');
       assert.ok(
         readmeSrc.includes('Updates & Mintlayer Core Compatibility'),
         'README.md must include Updates & Mintlayer Core Compatibility section'
       );
-      assert.ok(readmeSrc.includes('>=1.5.0 <1.6.0'), 'README.md must document tested Core compatibility range');
+      assert.ok(
+        readmeSrc.includes('>=1.5.0 <=1.5.2'),
+        'README.md must document audited Core compatibility ceiling (>=1.5.0 <=1.5.2)'
+      );
+      assert.ok(
+        readmeSrc.includes('Release Monitor & 1-Click Core Updater'),
+        'README.md must use Release Monitor & 1-Click Core Updater terminology'
+      );
       assert.ok(
         readmeSrc.includes('https://github.com/TheFlyingHotDog/ml-poolops/releases'),
         'README.md must link to TheFlyingHotDog/ml-poolops/releases'
@@ -1453,7 +1837,7 @@ foreach ($c in $cases) {
       const pkgJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as {
         version?: string;
       };
-      assert.equal(pkgJson.version, '1.7.1', 'package.json version must be 1.7.1');
+      assert.equal(pkgJson.version, '1.7.2', 'package.json version must be 1.7.2');
 
       // Verify redundant parallel help attributes/components are removed and no HTTP 409 jargon appears in UI
       const uiSrcFiles = [
@@ -1482,7 +1866,7 @@ foreach ($c in $cases) {
       results.push({
         suite: 'V150-10 PowerShell Range Execution, Offline Boot, UTF-8 Task XML & Honest Copy',
         detail:
-          'Verified live PowerShell Test-CoreVersionSupportedRange (8 cases), local-first watchdog boot, valid UTF-8 LogonTrigger XML, removed parallel help attributes, and honest v1.7.1 UI/README copy.',
+          'Verified live PowerShell Test-CoreVersionSupportedRange (8 cases), local-first watchdog boot, valid UTF-8 LogonTrigger XML, removed parallel help attributes, and honest v1.7.2 UI/README copy.',
       });
     }
 
@@ -1569,6 +1953,7 @@ foreach ($c in $cases) {
         );
         assert.equal(clearEngine.getState().configSync.coreUpdater.sha256Verified, false);
 
+        clearEngine.configUpdateEngine.setDetectedDaemonVersions('v1.5.1', 'v1.5.1');
         clearEngine.configUpdateEngine.applyEvaluatedCoreRelease({
           tag_name: 'v1.5.2',
           name: 'Mintlayer Core v1.5.2',
@@ -1585,19 +1970,23 @@ foreach ($c in $cases) {
 
         clearEngine.configUpdateEngine.setDetectedDaemonVersions('v1.5.0', 'v1.5.0');
         clearEngine.configUpdateEngine.applyEvaluatedCoreRelease({
-          tag_name: 'v1.5.1',
-          name: 'Release v1.5.1',
-          body: REAL_V151_BOILERPLATE_RELEASE_BODY,
-          html_url: 'https://github.com/mintlayer/mintlayer-core/releases/tag/v1.5.1',
-          assets: [{ name: REAL_V151_ZIP_NAME, digest: `sha256:${REAL_V151_SHA256}` }],
+          tag_name: 'v1.5.2',
+          name: 'Release 1.5.2',
+          body: REAL_V152_BOILERPLATE_RELEASE_BODY,
+          html_url: 'https://github.com/mintlayer/mintlayer-core/releases/tag/v1.5.2',
+          assets: [{ name: REAL_V152_ZIP_NAME, digest: `sha256:${REAL_V152_SHA256}` }],
         });
         assert.equal(clearEngine.getState().configSync.coreUpdater.status, 'routine_available');
+        assert.equal(
+          clearEngine.getState().configSync.coreUpdater.expectedSha256FromRelease,
+          REAL_V152_SHA256
+        );
         assert.equal(
           /Please download|Release version/i.test(
             clearEngine.getState().configSync.coreUpdater.releaseSummary
           ),
           false,
-          'releaseSummary for v1.5.1 must filter GitHub boilerplate'
+          'releaseSummary for v1.5.2 must filter GitHub boilerplate'
         );
       } finally {
         clearEngine.dispose();
@@ -1642,8 +2031,395 @@ foreach ($c in $cases) {
       });
     }
 
+    // -------------------------------------------------------------------------
+    // SUITE 12: Core v1.5.2 Paginated Staking Block History RPC, Reorg Cursor
+    //           Reset (-32602) & Silent Legacy Fallback (-32601)
+    // -------------------------------------------------------------------------
+    {
+      const poolA = generateDeterministicMintlayerAddress('mpool', 'v152-paginated-pool-a');
+      const poolB = generateDeterministicMintlayerAddress('mpool', 'v152-paginated-pool-b');
+      const mainA = generateDeterministicMintlayerAddress('mtc', 'v152-paginated-main');
+      const coldA = generateDeterministicMintlayerAddress('mtc', 'v152-paginated-cold');
+
+      // 12a. Multi-page pagination + -32602 cursor invalidation (reorg) recovery
+      let paginatedMode:
+        | 'paginated_with_reorg'
+        | 'legacy_32601'
+        | 'malformed_page_2'
+        | 'repeating_cursor'
+        | 'always_32602' = 'paginated_with_reorg';
+      let injectedReorgOnce = false;
+      let paginatedCalls = 0;
+      let legacyCalls = 0;
+      let injectWalletErrorOnce = false;
+
+      const mockNode152 = await startLocalServer((req, res) => {
+        let body = '';
+        req.on('data', (chunk) => {
+          body += chunk;
+        });
+        req.on('end', () => {
+          const parsed = JSON.parse(body || '{}') as { id?: number; method?: string };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          if (parsed.method === 'chainstate_info') {
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: parsed.id ?? 1,
+                result: { best_block_height: 810_000, is_initial_block_download: false },
+              })
+            );
+            return;
+          }
+          if (parsed.method === 'p2p_get_peer_count') {
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id ?? 1, result: 16 }));
+            return;
+          }
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id ?? 1, result: null }));
+        });
+      });
+
+      const mockWallet152 = await startLocalServer((req, res) => {
+        let body = '';
+        req.on('data', (chunk) => {
+          body += chunk;
+        });
+        req.on('end', () => {
+          const parsed = JSON.parse(body || '{}') as {
+            id?: number;
+            method?: string;
+            params?: Record<string, unknown>;
+          };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          const id = parsed.id ?? 1;
+          switch (parsed.method) {
+            case 'wallet_sync':
+              res.end(JSON.stringify({ jsonrpc: '2.0', id, result: null }));
+              return;
+            case 'wallet_info':
+              res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { wallet_id: 'w152', account_names: ['default'] } }));
+              return;
+            case 'account_balance':
+              res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { coins: { decimal: '100' } } }));
+              return;
+            case 'address_show':
+              res.end(JSON.stringify({ jsonrpc: '2.0', id, result: [{ index: 0, address: mainA }] }));
+              return;
+            case 'staking_pool_balance':
+              res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { decimal: '40000' } }));
+              return;
+            case 'staking_list_pools':
+              res.end(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id,
+                  result: [
+                    { pool_id: poolA, pledge: { decimal: '40000' }, balance: { decimal: '40000' }, decommission_destination: coldA },
+                    { pool_id: poolB, pledge: { decimal: '40000' }, balance: { decimal: '40000' }, decommission_destination: coldA },
+                  ],
+                })
+              );
+              return;
+            case 'delegation_list_ids':
+              res.end(JSON.stringify({ jsonrpc: '2.0', id, result: [] }));
+              return;
+            case 'staking_list_created_block_ids_paginated': {
+              paginatedCalls += 1;
+              if (paginatedMode === 'legacy_32601') {
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: '2.0',
+                    id,
+                    error: { code: -32601, message: 'Method not found' },
+                  })
+                );
+                return;
+              }
+              if (paginatedMode === 'always_32602') {
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: '2.0',
+                    id,
+                    error: {
+                      code: -32602,
+                      message: 'Cursor invalidated; restart pagination',
+                    },
+                  })
+                );
+                return;
+              }
+              const cursor = parsed.params?.cursor as { id?: string; height?: number } | undefined;
+              if (paginatedMode === 'malformed_page_2') {
+                if (!cursor) {
+                  res.end(
+                    JSON.stringify({
+                      jsonrpc: '2.0',
+                      id,
+                      result: {
+                        blocks: [{ id: '11'.repeat(32), height: 809_999, pool_id: poolA }],
+                        next_cursor: { id: '11'.repeat(32), height: 809_999 },
+                      },
+                    })
+                  );
+                } else {
+                  res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { not_blocks: 'corrupt' } }));
+                }
+                return;
+              }
+              if (paginatedMode === 'repeating_cursor') {
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: '2.0',
+                    id,
+                    result: {
+                      blocks: [{ id: '22'.repeat(32), height: 809_998, pool_id: poolA }],
+                      next_cursor: { id: '22'.repeat(32), height: 809_998 },
+                    },
+                  })
+                );
+                return;
+              }
+              if (!cursor) {
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: '2.0',
+                    id,
+                    result: {
+                      blocks: [
+                        { id: 'aa'.repeat(32), height: 809_990, pool_id: poolA },
+                        { id: 'bb'.repeat(32), height: 809_980, pool_id: poolA },
+                      ],
+                      next_cursor: { id: 'bb'.repeat(32), height: 809_980 },
+                    },
+                  })
+                );
+                return;
+              }
+              if (!injectedReorgOnce) {
+                injectedReorgOnce = true;
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: '2.0',
+                    id,
+                    error: {
+                      code: -32602,
+                      message:
+                        "Cursor does not refer to a created block in this account's current history; restart pagination",
+                    },
+                  })
+                );
+                return;
+              }
+              res.end(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id,
+                  result: {
+                    blocks: [{ id: 'cc'.repeat(32), height: 809_970, pool_id: poolB }],
+                  },
+                })
+              );
+              return;
+            }
+            case 'staking_status':
+              if (injectWalletErrorOnce) {
+                injectWalletErrorOnce = false;
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: '2.0',
+                    id,
+                    error: { code: -32000, message: 'Injected real wallet error' },
+                  })
+                );
+                return;
+              }
+              res.end(JSON.stringify({ jsonrpc: '2.0', id, result: 'Staking' }));
+              return;
+            case 'staking_list_created_block_ids':
+              legacyCalls += 1;
+              res.end(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id,
+                  result: [
+                    { id: 'dd'.repeat(32), height: 809_960, pool_id: poolA },
+                    { id: 'ee'.repeat(32), height: 809_950, pool_id: poolB },
+                  ],
+                })
+              );
+              return;
+            default:
+              res.end(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id,
+                  error: { code: -32601, message: `Method not found: ${parsed.method}` },
+                })
+              );
+          }
+        });
+      });
+
+      try {
+        process.env.ML_POOLOPS_DATA_ROOT = path.join(tempRoot, 'orch-v152-paginated');
+        process.env.ML_POOLOPS_USER_DATA_DIR = path.join(tempRoot, 'orch-v152-paginated', 'user-data');
+        process.env.MINTLAYER_NODE_RPC_URL = mockNode152.url;
+        process.env.MINTLAYER_WALLET_RPC_URL = mockWallet152.url;
+
+        const engine152 = new OrchestratorEngine();
+        try {
+          assert.equal(engine152.updateWalletAddresses(mainA, coldA).ok, true);
+          engine152.configUpdateEngine.setDetectedDaemonVersions('v1.5.2', 'v1.5.2');
+          const syncRes1 = await engine152.syncLiveMainnetFromWalletRpc(true);
+          assert.equal(syncRes1.ok, true, `v1.5.2 paginated sync failed: ${syncRes1.error}`);
+          assert.equal(injectedReorgOnce, true, 'Test must exercise -32602 cursor reorg restart');
+          assert.equal(legacyCalls, 0, 'v1.5.2 daemon must not fall back to unpaginated RPC');
+          assert.ok(paginatedCalls >= 4, `Expected >=4 paginated calls (page1 + reorg-page2 + restart page1 + page2), got ${paginatedCalls}`);
+          const poolsAfter152 = engine152.getState().pools;
+          assert.equal(
+            poolsAfter152.find((p) => p.poolAddress === poolA)?.blocksSigned,
+            2,
+            'Pool A must count 2 blocks from paginated history'
+          );
+          assert.equal(
+            poolsAfter152.find((p) => p.poolAddress === poolB)?.blocksSigned,
+            1,
+            'Pool B must count 1 block from page 2 after -32602 restart'
+          );
+
+          // 12b. Core v1.5.1 legacy fallback (-32601) without inflating walletRpcErrorCount
+          paginatedMode = 'legacy_32601';
+          paginatedCalls = 0;
+          legacyCalls = 0;
+          engine152.configUpdateEngine.setDetectedDaemonVersions('v1.5.1', 'v1.5.1');
+          const errCountBeforeLegacy =
+            engine152.getState().dashboardTelemetry.rpcIndexer.walletRpcErrorCount;
+          const syncRes2 = await engine152.syncLiveMainnetFromWalletRpc(true);
+          assert.equal(syncRes2.ok, true, `v1.5.1 fallback sync failed: ${syncRes2.error}`);
+          assert.equal(paginatedCalls, 1, 'First sync on v1.5.1 probes paginated once then caches fallback');
+          assert.equal(legacyCalls, 1, 'v1.5.1 fallback must call staking_list_created_block_ids');
+          assert.equal(
+            engine152.getState().dashboardTelemetry.rpcIndexer.walletRpcErrorCount,
+            errCountBeforeLegacy,
+            'Benign -32601 fallback on v1.5.1 must NOT inflate walletRpcErrorCount'
+          );
+
+          // Second sync on same v1.5.1 wallet must use cached legacy path directly without re-probing
+          await engine152.syncLiveMainnetFromWalletRpc(true);
+          assert.equal(paginatedCalls, 1, 'Cached v1.5.1 fallback must skip re-probing paginated RPC');
+          assert.equal(legacyCalls, 2);
+
+          // 12c. Fail-closed on mid-pagination malformed page 2 & repeating cursor (existing blocksSigned preserved)
+          engine152.configUpdateEngine.setDetectedDaemonVersions('v1.5.2', 'v1.5.2');
+          const blocksABeforeMalformed =
+            engine152.getState().pools.find((p) => p.poolAddress === poolA)?.blocksSigned;
+          const blocksBBeforeMalformed =
+            engine152.getState().pools.find((p) => p.poolAddress === poolB)?.blocksSigned;
+          assert.equal(blocksABeforeMalformed, 1);
+          assert.equal(blocksBBeforeMalformed, 1);
+
+          paginatedMode = 'malformed_page_2';
+          await engine152.syncLiveMainnetFromWalletRpc(true);
+          assert.equal(
+            engine152.getState().pools.find((p) => p.poolAddress === poolA)?.blocksSigned,
+            blocksABeforeMalformed,
+            'Malformed page 2 must fail closed without overwriting Pool A blocksSigned'
+          );
+          assert.equal(
+            engine152.getState().pools.find((p) => p.poolAddress === poolB)?.blocksSigned,
+            blocksBBeforeMalformed,
+            'Malformed page 2 must fail closed without zeroing Pool B blocksSigned'
+          );
+
+          paginatedMode = 'repeating_cursor';
+          await engine152.syncLiveMainnetFromWalletRpc(true);
+          assert.equal(
+            engine152.getState().pools.find((p) => p.poolAddress === poolA)?.blocksSigned,
+            blocksABeforeMalformed,
+            'Repeating cursor must fail closed without overwriting Pool A blocksSigned'
+          );
+          assert.equal(
+            engine152.getState().pools.find((p) => p.poolAddress === poolB)?.blocksSigned,
+            blocksBBeforeMalformed,
+            'Repeating cursor must fail closed without zeroing Pool B blocksSigned'
+          );
+
+          // 12d. Neutral telemetry on -32601 / -32602 must NOT clear walletRpcLastError or advance walletRpcLastSuccessAt
+          const callRpc = (
+            engine152 as unknown as {
+              callLocalMintlayerRpc: (
+                target: 'node' | 'wallet',
+                method: string,
+                params: unknown[] | Record<string, unknown>
+              ) => Promise<{ ok: boolean; error?: string; rpcErrorCode?: number }>;
+            }
+          ).callLocalMintlayerRpc.bind(engine152);
+          injectWalletErrorOnce = true;
+          const errProbe = await callRpc('wallet', 'staking_status', []);
+          assert.equal(errProbe.ok, false);
+          const beforeNeutral = engine152.getState().dashboardTelemetry.rpcIndexer;
+          assert.ok(
+            beforeNeutral.walletRpcLastError?.includes('Injected real wallet error'),
+            'Precondition: real walletRpcLastError must be recorded'
+          );
+          const errCountBeforeNeutral = beforeNeutral.walletRpcErrorCount;
+          const lastSuccessBeforeNeutral = beforeNeutral.walletRpcLastSuccessAt;
+
+          paginatedMode = 'legacy_32601';
+          const neutral32601 = await callRpc(
+            'wallet',
+            'staking_list_created_block_ids_paginated',
+            { account: 0, limit: 1000 }
+          );
+          assert.equal(neutral32601.ok, false);
+          assert.equal(neutral32601.rpcErrorCode, -32601);
+
+          paginatedMode = 'always_32602';
+          const neutral32602 = await callRpc(
+            'wallet',
+            'staking_list_created_block_ids_paginated',
+            { account: 0, limit: 1000, cursor: { id: 'aa'.repeat(32), height: 809_990 } }
+          );
+          assert.equal(neutral32602.ok, false);
+          assert.equal(neutral32602.rpcErrorCode, -32602);
+
+          const afterNeutral = engine152.getState().dashboardTelemetry.rpcIndexer;
+          assert.equal(
+            afterNeutral.walletRpcErrorCount,
+            errCountBeforeNeutral,
+            'Neutral -32601/-32602 must not inflate walletRpcErrorCount'
+          );
+          assert.equal(
+            afterNeutral.walletRpcLastError,
+            beforeNeutral.walletRpcLastError,
+            'Neutral -32601/-32602 must not clear a prior real walletRpcLastError'
+          );
+          assert.equal(
+            afterNeutral.walletRpcLastSuccessAt,
+            lastSuccessBeforeNeutral,
+            'Neutral -32601/-32602 must not forge or overwrite walletRpcLastSuccessAt'
+          );
+        } finally {
+          engine152.dispose();
+        }
+      } finally {
+        await mockNode152.close();
+        await mockWallet152.close();
+        if (prevNodeRpc === undefined) delete process.env.MINTLAYER_NODE_RPC_URL;
+        else process.env.MINTLAYER_NODE_RPC_URL = prevNodeRpc;
+        if (prevWalletRpc === undefined) delete process.env.MINTLAYER_WALLET_RPC_URL;
+        else process.env.MINTLAYER_WALLET_RPC_URL = prevWalletRpc;
+      }
+
+      results.push({
+        suite: 'V150-12 Core v1.5.2 Paginated Staking History, -32602 Reorg Restart & Silent -32601 Fallback',
+        detail:
+          'Verified multi-page staking_list_created_block_ids_paginated cursor traversal, clean -32602 cursor-invalidation restart, and zero-error-count -32601 fallback on Core v1.5.1.',
+      });
+    }
+
     console.log('\n==================================================================');
-    console.log('  ML-PoolOps Mintlayer Core v1.5.x (v1.5.1) Compat Suite: ALL PASSED');
+    console.log('  ML-PoolOps Mintlayer Core v1.5.x (v1.5.2) Compat Suite: ALL PASSED');
     console.log('==================================================================');
     for (const r of results) {
       console.log(`  [PASS] ${r.suite}`);

@@ -296,7 +296,13 @@ export class HotWalletRpcService {
     method: MintlayerRpcMethod,
     params: Record<string, unknown> | unknown[],
     timeoutOverrideMs?: number
-  ): Promise<{ ok: boolean; result?: unknown; error?: string; rpcResponded?: boolean }> {
+  ): Promise<{
+    ok: boolean;
+    result?: unknown;
+    error?: string;
+    rpcResponded?: boolean;
+    rpcErrorCode?: number;
+  }> {
     const state = this.host.getState();
     const bindRaw =
       target === 'wallet'
@@ -347,6 +353,7 @@ export class HotWalletRpcService {
       method === 'staking_list_pools' ||
       method === 'staking_pool_balance' ||
       method === 'staking_list_created_block_ids' ||
+      method === 'staking_list_created_block_ids_paginated' ||
       method === 'delegation_list_ids' ||
       method === 'wallet_info' ||
       method === 'address_show' ||
@@ -366,7 +373,7 @@ export class HotWalletRpcService {
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
     const callStartedMs = Date.now();
     const recordRpcLatency = (
-      ok: boolean,
+      outcome: boolean | 'neutral',
       errorMsg?: string,
       nodeReachableOverride?: boolean
     ) => {
@@ -378,10 +385,10 @@ export class HotWalletRpcService {
         if (this.walletRpcLatenciesMs.length > 20) {
           this.walletRpcLatenciesMs.shift();
         }
-        if (ok) {
+        if (outcome === true) {
           this.walletRpcLastSuccessAt = new Date().toISOString();
           this.walletRpcLastError = null;
-        } else {
+        } else if (outcome === false) {
           // Do not accumulate noisy RPC error counts while Phase 1 IBD intentionally defers wallet-rpc-daemon
           const deferringWalletForPhase1Ibd =
             !state.liveDaemonWallet.daemonReachable &&
@@ -397,7 +404,7 @@ export class HotWalletRpcService {
       } else {
         this.nodeRpcLastLatencyMs = elapsedMs;
         this.host.setNodeDaemonReachable(
-          nodeReachableOverride !== undefined ? nodeReachableOverride : ok
+          nodeReachableOverride !== undefined ? nodeReachableOverride : outcome === true
         );
       }
     };
@@ -451,7 +458,7 @@ export class HotWalletRpcService {
           status === 401 || status === 403
             ? ' RPC authentication failed — verify your wallet-rpc-cookie in %LOCALAPPDATA%\\ML-PoolOps\\mainnet-ssd\\ or check RPC credentials.'
             : status === 429
-              ? ' Local daemon RPC rate limit reached (Core v1.5.x default: 512 burst / 128 req/s; v1.5.1 adds opt-in --rpc-local-scanner-catch-up true for 1024 / 512 req/s) — automatic retry backoff exhausted.'
+              ? ' Local daemon RPC rate limit reached (Core v1.5.x default: 512 burst / 128 req/s; v1.5.1 adds --rpc-local-scanner-catch-up true, v1.5.2 adds [rpc.http_rate_limit] / [rpc.method_rate_limit] in config.toml) — automatic retry backoff exhausted.'
               : '';
         const errMsg = `Local ${daemonName} at ${endpoint} returned HTTP ${status} for ${method}.${authHint}`;
         recordRpcLatency(false, errMsg, status === 429 ? true : false);
@@ -470,6 +477,7 @@ export class HotWalletRpcService {
       };
       if (json?.error) {
         if (target === 'wallet') this.host.setLiveWalletRpcConnected(true);
+        const rpcErrorCode = typeof json.error.code === 'number' ? json.error.code : undefined;
         const rawErr = sanitizeSecretErrorText(json.error.message || 'Unknown RPC error', 320) || 'Unknown RPC error';
         const isAlreadyUnlockedErr = ALREADY_UNLOCKED_ERR_RE.test(rawErr);
         const isLockedErr = !isAlreadyUnlockedErr && WALLET_LOCKED_ERR_RE.test(rawErr);
@@ -486,11 +494,31 @@ export class HotWalletRpcService {
             ? ' No wallet file is currently loaded in wallet-rpc-daemon.'
             : '';
         const errMsg = `Local ${daemonName} rejected ${method}: ${rawErr}.${plainHint}`;
-        recordRpcLatency(false, errMsg, true);
+        const isBenignPaginatedCapabilityMiss =
+          target === 'wallet' &&
+          method === 'staking_list_created_block_ids_paginated' &&
+          (rpcErrorCode === -32601 ||
+            (rpcErrorCode === undefined &&
+              (lowerErr.includes('method not found') ||
+                lowerErr.includes('unknown method') ||
+                lowerErr.includes('unknown wallet rpc'))));
+        const isRecoverablePaginatedCursorReorg =
+          target === 'wallet' &&
+          method === 'staking_list_created_block_ids_paginated' &&
+          rpcErrorCode === -32602 &&
+          lowerErr.includes('cursor') &&
+          lowerErr.includes('restart');
+        if (isBenignPaginatedCapabilityMiss || isRecoverablePaginatedCursorReorg) {
+          // Neutral telemetry: record latency without clearing a real concurrent error or forging lastSuccessAt
+          recordRpcLatency('neutral');
+        } else {
+          recordRpcLatency(false, errMsg, true);
+        }
         return {
           ok: false,
           error: errMsg,
           rpcResponded: true,
+          rpcErrorCode,
         };
       }
 

@@ -47,6 +47,7 @@ import {
   probeLiveMlUsdPrice,
   probeMintlayerMainnetIndexer,
   RECOMMENDED_CORE_VERSION,
+  SUPPORTED_CORE_RANGE_LABEL,
 } from './mintlayerRpc.ts';
 import { ColdDecommissionService } from './coldDecommissionService.ts';
 import { ConfigUpdateEngine } from './configUpdateEngine.ts';
@@ -2567,7 +2568,13 @@ export class OrchestratorEngine {
     method: MintlayerRpcMethod,
     params: Record<string, unknown> | unknown[],
     timeoutOverrideMs?: number
-  ): Promise<{ ok: boolean; result?: unknown; error?: string; rpcResponded?: boolean }> {
+  ): Promise<{
+    ok: boolean;
+    result?: unknown;
+    error?: string;
+    rpcResponded?: boolean;
+    rpcErrorCode?: number;
+  }> {
     return this.hotWalletRpcService.callLocalMintlayerRpc(target, method, params, timeoutOverrideMs);
   }
 
@@ -3103,7 +3110,7 @@ export class OrchestratorEngine {
         id: 'core-compat',
         label: 'Mintlayer Core Binaries & Compatibility Range',
         plainEnglish:
-          'Confirms node-daemon.exe and wallet-rpc-daemon.exe share matching versions within ML-PoolOps’s tested v1.5.x (>=1.5.0 <1.6.0) range and meet Mainnet Block #806,500 upgrade readiness.',
+          `Confirms node-daemon.exe and wallet-rpc-daemon.exe share matching versions within ML-PoolOps’s audited Core range (${SUPPORTED_CORE_RANGE_LABEL}) and meet Mainnet Block #806,500 upgrade readiness.`,
         status: binCheckStatus,
         detail: binCheckDetail,
       },

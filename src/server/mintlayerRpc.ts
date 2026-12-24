@@ -184,10 +184,13 @@ const ATOMS_PER_ML = 100_000_000_000n;
 const OPTIMAL_POOL_SATURATION_CAP_ML = 599_990.8;
 
 export const MINTLAYER_CORE_V150_VERSION = 'v1.5.0';
-export const RECOMMENDED_CORE_VERSION = 'v1.5.1';
+export const MINTLAYER_CORE_V151_VERSION = 'v1.5.1';
+export const MINTLAYER_CORE_V152_VERSION = 'v1.5.2';
+export const RECOMMENDED_CORE_VERSION = MINTLAYER_CORE_V152_VERSION;
 export const MIN_SUPPORTED_CORE_VERSION = 'v1.5.0';
-export const MAX_TESTED_CORE_VERSION_EXCLUSIVE = 'v1.6.0';
-export const SUPPORTED_CORE_RANGE_LABEL = 'v1.5.x (>=1.5.0 <1.6.0)';
+export const MAX_AUDITED_CORE_VERSION = RECOMMENDED_CORE_VERSION;
+export const MAX_TESTED_CORE_VERSION_EXCLUSIVE = 'v1.5.3';
+export const SUPPORTED_CORE_RANGE_LABEL = 'v1.5.0-v1.5.2 (>=1.5.0 <=1.5.2)';
 export const CORE_GITHUB_RELEASES_URL = 'https://github.com/mintlayer/mintlayer-core/releases';
 export const APP_GITHUB_REPO_SLUG = 'TheFlyingHotDog/ml-poolops';
 export const APP_GITHUB_RELEASES_URL = 'https://github.com/TheFlyingHotDog/ml-poolops/releases';
@@ -204,7 +207,7 @@ export const BABBAGE_TESTNET_DATADIR_NOTE =
  * (forwarded by Electron main for packaged builds) before reading `package.json` or fallback.
  */
 export function readPoolOpsPackageVersion(): string {
-  const fallback = '1.7.1';
+  const fallback = '1.7.2';
   const envVer = (process.env.ML_POOLOPS_APP_VERSION || '').trim().replace(/^v/i, '');
   if (/^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?$/.test(envVer)) {
     return envVer;
@@ -286,7 +289,12 @@ export function isCoreV150OrNewer(version: string | null | undefined): boolean {
 
 export function isCoreV151OrNewer(version: string | null | undefined): boolean {
   if (!version || !/\d+\.\d+\.\d+/.test(version)) return false;
-  return compareCoreSemver(version, RECOMMENDED_CORE_VERSION) >= 0;
+  return compareCoreSemver(version, MINTLAYER_CORE_V151_VERSION) >= 0;
+}
+
+export function isCoreV152OrNewer(version: string | null | undefined): boolean {
+  if (!version || !/\d+\.\d+\.\d+/.test(version)) return false;
+  return compareCoreSemver(version, MINTLAYER_CORE_V152_VERSION) >= 0;
 }
 
 export function isCorePrereleaseVersion(version: string | null | undefined): boolean {
@@ -299,9 +307,10 @@ export function isCorePrereleaseVersion(version: string | null | undefined): boo
 }
 
 /**
- * Evaluates whether a Mintlayer Core version lies inside ML-PoolOps's tested compatibility range
- * (>= v1.5.0 and < v1.6.0, stable releases only). Blocks unsupported minor/major/prerelease versions
- * so operators check ML-PoolOps GitHub Releases before upgrading Core across breaking boundaries.
+ * Evaluates whether a Mintlayer Core version lies inside ML-PoolOps's audited compatibility range
+ * (>= v1.5.0 and <= RECOMMENDED_CORE_VERSION [v1.5.2], stable releases only). Blocks any unaudited
+ * newer Core release (including v1.5.3+, v1.6.0+, v2.0.0+) and pre-releases until a new ML-PoolOps
+ * release audits and approves it.
  */
 export function evaluateCoreVersionCompatibility(
   version: string | null | undefined
@@ -320,10 +329,11 @@ export function evaluateCoreVersionCompatibility(
     return {
       status: 'prerelease_blocked',
       minSupportedVersion: MIN_SUPPORTED_CORE_VERSION,
+      maxAuditedVersion: MAX_AUDITED_CORE_VERSION,
       maxTestedVersionExclusive: MAX_TESTED_CORE_VERSION_EXCLUSIVE,
       rangeLabel: SUPPORTED_CORE_RANGE_LABEL,
       headline: `Pre-release Mintlayer Core ${displayVer} Blocked`,
-      detail: `Mintlayer Core ${displayVer} is a pre-release build and is blocked from automatic updates. ML-PoolOps supports stable releases in ${SUPPORTED_CORE_RANGE_LABEL}. Check ${APP_GITHUB_RELEASES_URL} before testing pre-release Core builds.`,
+      detail: `Mintlayer Core ${displayVer} is a pre-release build and is blocked from 1-click Core updates. ML-PoolOps supports audited stable releases in ${SUPPORTED_CORE_RANGE_LABEL}. Check ${APP_GITHUB_RELEASES_URL} before testing pre-release Core builds.`,
       requiresPoolOpsUpdate: true,
     };
   }
@@ -332,22 +342,24 @@ export function evaluateCoreVersionCompatibility(
     return {
       status: 'upgrade_required_below_min',
       minSupportedVersion: MIN_SUPPORTED_CORE_VERSION,
+      maxAuditedVersion: MAX_AUDITED_CORE_VERSION,
       maxTestedVersionExclusive: MAX_TESTED_CORE_VERSION_EXCLUSIVE,
       rangeLabel: SUPPORTED_CORE_RANGE_LABEL,
       headline: `Mintlayer Core ${displayVer} Below Minimum Supported (${MIN_SUPPORTED_CORE_VERSION})`,
-      detail: `ML-PoolOps requires Mintlayer Core ${SUPPORTED_CORE_RANGE_LABEL} for Mainnet Block #${MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()} readiness and v1.5.x CLI/RPC compatibility. Upgrade node-daemon.exe and wallet-rpc-daemon.exe together to a stable v1.5.x release.`,
+      detail: `ML-PoolOps requires Mintlayer Core ${SUPPORTED_CORE_RANGE_LABEL} for Mainnet Block #${MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()} readiness and v1.5.x CLI/RPC compatibility. Upgrade node-daemon.exe and wallet-rpc-daemon.exe together to audited ${RECOMMENDED_CORE_VERSION}.`,
       requiresPoolOpsUpdate: false,
     };
   }
 
-  if (compareCoreSemver(clean, MAX_TESTED_CORE_VERSION_EXCLUSIVE) >= 0) {
+  if (compareCoreSemver(clean, MAX_AUDITED_CORE_VERSION) > 0) {
     return {
       status: 'unsupported_newer_core',
       minSupportedVersion: MIN_SUPPORTED_CORE_VERSION,
+      maxAuditedVersion: MAX_AUDITED_CORE_VERSION,
       maxTestedVersionExclusive: MAX_TESTED_CORE_VERSION_EXCLUSIVE,
       rangeLabel: SUPPORTED_CORE_RANGE_LABEL,
-      headline: `Mintlayer Core ${displayVer} Exceeds Tested Range — Check ML-PoolOps Releases First`,
-      detail: `Mintlayer Core ${displayVer} is newer than ML-PoolOps's tested compatibility range (${SUPPORTED_CORE_RANGE_LABEL}). Minor/major Core releases can change CLI flags, JSON-RPC schemas, or consensus rules. Check ${APP_GITHUB_RELEASES_URL} for a compatible ML-PoolOps release BEFORE upgrading Mintlayer Core.`,
+      headline: `Mintlayer Core ${displayVer} Exceeds Audited Ceiling (${MAX_AUDITED_CORE_VERSION}) — Update ML-PoolOps First`,
+      detail: `Mintlayer Core ${displayVer} is newer than ML-PoolOps's audited compatibility ceiling (${SUPPORTED_CORE_RANGE_LABEL}; pinned to <= ${MAX_AUDITED_CORE_VERSION}). The Release Monitor & 1-Click Core Updater blocks unaudited Core releases until a new ML-PoolOps release audits CLI flags, JSON-RPC schemas, and consensus rules. Check ${APP_GITHUB_RELEASES_URL} first.`,
       requiresPoolOpsUpdate: true,
     };
   }
@@ -355,10 +367,11 @@ export function evaluateCoreVersionCompatibility(
   return {
     status: 'compatible',
     minSupportedVersion: MIN_SUPPORTED_CORE_VERSION,
+    maxAuditedVersion: MAX_AUDITED_CORE_VERSION,
     maxTestedVersionExclusive: MAX_TESTED_CORE_VERSION_EXCLUSIVE,
     rangeLabel: SUPPORTED_CORE_RANGE_LABEL,
-    headline: `Mintlayer Core ${displayVer} Compatible (${SUPPORTED_CORE_RANGE_LABEL})`,
-    detail: `Mintlayer Core ${displayVer} is within ML-PoolOps's tested compatibility range (${SUPPORTED_CORE_RANGE_LABEL}).`,
+    headline: `Mintlayer Core ${displayVer} Audited & Compatible (${SUPPORTED_CORE_RANGE_LABEL})`,
+    detail: `Mintlayer Core ${displayVer} is within ML-PoolOps's audited compatibility range (${SUPPORTED_CORE_RANGE_LABEL}).`,
     requiresPoolOpsUpdate: false,
   };
 }
@@ -529,7 +542,7 @@ export function buildPowerShellGetFileHashCommand(
 
 /**
  * Formats the official Windows portable ZIP filename published by `mintlayer/mintlayer-core`
- * GitHub Releases (e.g. `Mintlayer_Node_win_1.5.1.zip`).
+ * GitHub Releases (e.g. `Mintlayer_Node_win_1.5.2.zip`).
  */
 export function formatOfficialWindowsZipAssetName(versionTag: string): string {
   const clean = (versionTag || RECOMMENDED_CORE_VERSION.replace(/^v/i, ''))
@@ -756,10 +769,10 @@ export function evaluateDaemonVersionCompatibility(
 }
 
 /**
- * Evaluates Mintlayer Core v1.5.x (v1.5.1 recommended) & Mainnet Block `806,500` consensus upgrade readiness.
- * Note: `targetVersion` stays `'v1.5.0'` when an already-compatible `v1.5.0` node is detected so
- * backwards-compatible clients (such as shipped Mintlayer AIO v2.1.6) never mislabel a `v1.5.0`
- * node as `"CORE v1.5.1 READY"`, while `recommendedVersion` always exposes `'v1.5.1'`.
+ * Evaluates Mintlayer Core v1.5.x (v1.5.2 recommended) & Mainnet Block `806,500` consensus upgrade readiness.
+ * Note: `targetVersion` preserves the installed v1.5.x patch floor (`'v1.5.0'` or `'v1.5.1'`) when
+ * an already-compatible node is below `'v1.5.2'` so backwards-compatible clients never mislabel an
+ * older patch node as `"CORE v1.5.2 READY"`, while `recommendedVersion` always exposes `'v1.5.2'`.
  */
 export function evaluateMainnetV150UpgradeReadiness(opts: {
   installedVersion?: string | null;
@@ -772,6 +785,7 @@ export function evaluateMainnetV150UpgradeReadiness(opts: {
     skew.effectiveLowestVersion || opts.installedVersion?.trim() || RECOMMENDED_CORE_VERSION;
   const isV150 = isCoreV150OrNewer(effectiveVersion) && !skew.criticalCrossV150Skew;
   const isV151 = isCoreV151OrNewer(effectiveVersion) && !skew.criticalCrossV150Skew;
+  const isV152 = isCoreV152OrNewer(effectiveVersion) && !skew.criticalCrossV150Skew;
   const height =
     typeof opts.currentBlockHeight === 'number' &&
     Number.isFinite(opts.currentBlockHeight) &&
@@ -784,8 +798,12 @@ export function evaluateMainnetV150UpgradeReadiness(opts: {
     blocksRemaining !== null ? Number((blocksRemaining / BLOCKS_PER_DAY_MAINNET).toFixed(1)) : null;
 
   if (isV150) {
-    const targetVersion = isV151 ? RECOMMENDED_CORE_VERSION : MINTLAYER_CORE_V150_VERSION;
-    const patchNote = isV151
+    const targetVersion = isV152
+      ? RECOMMENDED_CORE_VERSION
+      : isV151
+        ? MINTLAYER_CORE_V151_VERSION
+        : MINTLAYER_CORE_V150_VERSION;
+    const patchNote = isV152
       ? ''
       : ` Recommended maintenance release ${RECOMMENDED_CORE_VERSION} is available on GitHub Releases.`;
     return {
@@ -797,7 +815,7 @@ export function evaluateMainnetV150UpgradeReadiness(opts: {
       isCoreV150OrNewer: true,
       upgradeRequired: false,
       severity: 'ok',
-      headline: isV151
+      headline: isV152
         ? `Mintlayer Core ${effectiveVersion} ready for Mainnet Block #${MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()} consensus rules`
         : `Mintlayer Core ${effectiveVersion} ready for Mainnet Block #${MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()} consensus rules (${RECOMMENDED_CORE_VERSION} available)`,
       detail:
@@ -837,12 +855,253 @@ export function evaluateMainnetV150UpgradeReadiness(opts: {
   };
 }
 
+const CORE_RPC_DEFAULT_RATE_LIMIT_BURST = 512;
+const CORE_RPC_DEFAULT_RATE_LIMIT_REFILL = 128;
+const CORE_RPC_MAX_BATCH_SIZE = 16;
+const MAX_U32_VALUE = 4_294_967_295;
+
+function stripTomlInlineComments(tomlContent: string): string {
+  return (tomlContent || '')
+    .split(/\r?\n/)
+    .map((line) => {
+      let inDouble = false;
+      let inSingle = false;
+      let escaped = false;
+      for (let i = 0; i < line.length; i += 1) {
+        const ch = line[i];
+        if (inDouble) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === '\\') {
+            escaped = true;
+          } else if (ch === '"') {
+            inDouble = false;
+          }
+        } else if (inSingle) {
+          if (ch === "'") inSingle = false;
+        } else if (ch === '"') {
+          inDouble = true;
+        } else if (ch === "'") {
+          inSingle = true;
+        } else if (ch === '#') {
+          return line.slice(0, i);
+        }
+      }
+      return line;
+    })
+    .join('\n');
+}
+
+function isExpandedIpv6Loopback(rawHost: string): boolean {
+  if (!rawHost.includes(':')) return false;
+  const clean = rawHost.toLowerCase().split('%')[0];
+  const doubleColonParts = clean.split('::');
+  if (doubleColonParts.length > 2) return false;
+  const left = doubleColonParts[0] ? doubleColonParts[0].split(':') : [];
+  const right =
+    doubleColonParts.length === 2 && doubleColonParts[1] ? doubleColonParts[1].split(':') : [];
+  const totalProvided = left.length + right.length;
+  if (doubleColonParts.length === 1 && totalProvided !== 8) return false;
+  if (doubleColonParts.length === 2 && totalProvided >= 8) return false;
+  const missing = 8 - totalProvided;
+  const full = [...left, ...Array<string>(missing).fill('0'), ...right];
+  if (full.length !== 8) return false;
+  for (let i = 0; i < 8; i += 1) {
+    if (!/^[0-9a-f]{1,4}$/.test(full[i])) return false;
+    const val = Number.parseInt(full[i], 16);
+    if (i < 7 && val !== 0) return false;
+    if (i === 7 && val !== 1) return false;
+  }
+  return true;
+}
+
+function isLoopbackRpcBindAddress(rawBind: string): boolean {
+  const bindVal = rawBind.trim();
+  const bracketMatch = /^\[([^\]]+)\](?::\d+)?$/.exec(bindVal);
+  let rawHost: string;
+  if (bracketMatch) {
+    rawHost = bracketMatch[1].trim().toLowerCase();
+  } else {
+    const colonCount = (bindVal.match(/:/g) || []).length;
+    rawHost = colonCount > 1 ? bindVal.toLowerCase() : bindVal.split(':')[0].trim().toLowerCase();
+  }
+  const isIpv4Loopback =
+    /^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(rawHost) &&
+    rawHost.split('.').every((octet) => Number.parseInt(octet, 10) <= 255);
+  return isIpv4Loopback || rawHost === 'localhost' || isExpandedIpv6Loopback(rawHost);
+}
+
+function parsePositiveU32TomlInt(rawVal: string): number | null {
+  const trimmed = rawVal.trim();
+  // Strict TOML decimal positive integer (no leading zeroes like 0512, no leading/trailing/double underscores)
+  if (!/^\+?[1-9](?:_?\d)*$/.test(trimmed)) return null;
+  const cleaned = trimmed.replace(/^\+/, '').replace(/_/g, '');
+  const parsed = Number(cleaned);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_U32_VALUE) return null;
+  return parsed;
+}
+
+function parseTomlDottedPath(rawPath: string): string[] | null {
+  const segments: string[] = [];
+  let i = 0;
+  const len = rawPath.length;
+  while (i < len) {
+    while (i < len && /\s/.test(rawPath[i])) i += 1;
+    if (i >= len) return null;
+    const ch = rawPath[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      let seg = '';
+      let closed = false;
+      while (i < len) {
+        if (quote === '"' && rawPath[i] === '\\' && i + 1 < len) {
+          seg += rawPath[i + 1];
+          i += 2;
+          continue;
+        }
+        if (rawPath[i] === quote) {
+          closed = true;
+          i += 1;
+          break;
+        }
+        seg += rawPath[i];
+        i += 1;
+      }
+      if (!closed) return null;
+      segments.push(seg);
+    } else {
+      const start = i;
+      while (i < len && rawPath[i] !== '.' && !/\s/.test(rawPath[i])) i += 1;
+      const seg = rawPath.slice(start, i);
+      if (!/^[A-Za-z0-9_-]+$/.test(seg)) return null;
+      segments.push(seg);
+    }
+    while (i < len && /\s/.test(rawPath[i])) i += 1;
+    if (i < len) {
+      if (rawPath[i] !== '.') return null;
+      i += 1;
+      if (i >= len) return null;
+    }
+  }
+  return segments.length > 0 ? segments : null;
+}
+
+function splitTopLevelTomlKeyValue(line: string): { keyPath: string[]; rawVal: string } | null {
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  let eqIdx = -1;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      if (ch === "'") inSingle = false;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '=') {
+      eqIdx = i;
+      break;
+    }
+  }
+  if (eqIdx <= 0) return null;
+  const keyPath = parseTomlDottedPath(line.slice(0, eqIdx).trim());
+  if (!keyPath) return null;
+  return { keyPath, rawVal: line.slice(eqIdx + 1).trim() };
+}
+
+function splitInlineTomlItems(inner: string): string[] {
+  const parts: string[] = [];
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      if (ch === "'") inSingle = false;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '{' || ch === '[') {
+      depth += 1;
+    } else if (ch === '}' || ch === ']') {
+      depth = Math.max(0, depth - 1);
+    } else if (ch === ',' && depth === 0) {
+      parts.push(inner.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = inner.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+interface ParsedTomlConfig {
+  tableCounts: Map<string, number>;
+  tableHeaders: string[][];
+  entriesByTable: Map<string, Array<{ keyPath: string[]; rawVal: string }>>;
+  syntaxErrors: string[];
+}
+
+function parseTomlDocument(content: string): ParsedTomlConfig {
+  const tableCounts = new Map<string, number>();
+  const tableHeaders: string[][] = [];
+  const entriesByTable = new Map<string, Array<{ keyPath: string[]; rawVal: string }>>();
+  const syntaxErrors: string[] = [];
+  let currentKey = '';
+  entriesByTable.set(currentKey, []);
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('[') && line.endsWith(']') && !line.startsWith('[[')) {
+      const inner = line.slice(1, -1).trim();
+      const segs = parseTomlDottedPath(inner);
+      if (!segs) {
+        syntaxErrors.push(`config.toml contains malformed table header "${line}".`);
+        continue;
+      }
+      const canonicalKey = segs.join('.');
+      tableCounts.set(canonicalKey, (tableCounts.get(canonicalKey) ?? 0) + 1);
+      tableHeaders.push(segs);
+      currentKey = canonicalKey;
+      if (!entriesByTable.has(currentKey)) {
+        entriesByTable.set(currentKey, []);
+      }
+      continue;
+    }
+    const kv = splitTopLevelTomlKeyValue(line);
+    if (kv) {
+      const list = entriesByTable.get(currentKey) ?? [];
+      list.push(kv);
+      entriesByTable.set(currentKey, list);
+    }
+  }
+  return { tableCounts, tableHeaders, entriesByTable, syntaxErrors };
+}
+
 /**
  * Validates `config.toml` version-specific keys against Mintlayer Core's strict
  * `#[serde(deny_unknown_fields)]` parsing:
  *  - `[logging]` and `[chainstate] pos_seal_activation_gate` require `>= v1.5.0`.
  *  - `[rpc] local_scanner_catch_up` requires `>= v1.5.1` (must be removed before downgrading
  *    to `v1.5.0` or `< v1.5.0`) and refuses startup unless bound to loopback with RPC auth.
+ *  - `[rpc.http_rate_limit]` and `[rpc.method_rate_limit]` require `>= v1.5.2` (must be removed
+ *    before downgrading below `v1.5.2`), require positive `burst` and `refill_per_second` values
+ *    with strict `deny_unknown_fields`, and refuse startup when raised above defaults (`512`/`128`)
+ *    unless bound to an authenticated loopback RPC listener.
  */
 export function validateNodeConfigTomlForVersion(
   tomlContent: string,
@@ -850,68 +1109,284 @@ export function validateNodeConfigTomlForVersion(
 ): { ok: boolean; warnings: string[]; advisories: string[] } {
   const warnings: string[] = [];
   const advisories: string[] = [];
-  const content = tomlContent || '';
-  const hasLoggingSection = /^\s*\[logging(?:\.[^\]]+)?\]/m.test(content);
+  const content = stripTomlInlineComments(tomlContent || '');
+  const doc = parseTomlDocument(content);
+  for (const err of doc.syntaxErrors) {
+    warnings.push(err);
+  }
+
+  // Case-sensitive table checks matching Rust serde/toml
+  for (const [tableName, count] of doc.tableCounts.entries()) {
+    if (count > 1) {
+      warnings.push(
+        `config.toml defines duplicate table header [${tableName}] (${count} times), which is invalid TOML.`
+      );
+    }
+  }
+  for (const segs of doc.tableHeaders) {
+    const joined = segs.join('.');
+    if (joined.toLowerCase() === 'rpc' && joined !== 'rpc') {
+      warnings.push(
+        `config.toml table header [${joined}] has invalid casing (expected lowercase [rpc]; NodeConfigFile uses deny_unknown_fields).`
+      );
+    }
+    if (
+      (joined.toLowerCase() === 'rpc.http_rate_limit' && joined !== 'rpc.http_rate_limit') ||
+      (joined.toLowerCase() === 'rpc.method_rate_limit' && joined !== 'rpc.method_rate_limit')
+    ) {
+      warnings.push(
+        `config.toml table header [${joined}] has invalid casing (expected lowercase [rpc.http_rate_limit] / [rpc.method_rate_limit]).`
+      );
+    }
+  }
+
+  const rootEntries = doc.entriesByTable.get('') ?? [];
+  const hasLoggingSection =
+    doc.tableHeaders.some((s) => s[0] === 'logging') ||
+    rootEntries.some((e) => e.keyPath[0] === 'logging');
   if (hasLoggingSection && !isCoreV150OrNewer(coreVersion)) {
     warnings.push(
       `config.toml contains a Mintlayer Core v1.5.0+ [logging] section, which is rejected by older node-daemon versions (${coreVersion || '< v1.5.0'}).`
     );
   }
-  const hasPosSealGate = /^\s*pos_seal_activation_gate\s*=/m.test(content);
+
+  const chainstateEntries = doc.entriesByTable.get('chainstate') ?? [];
+  const hasPosSealGate =
+    chainstateEntries.some((e) => e.keyPath.length === 1 && e.keyPath[0] === 'pos_seal_activation_gate') ||
+    rootEntries.some(
+      (e) =>
+        (e.keyPath.length === 1 && e.keyPath[0] === 'pos_seal_activation_gate') ||
+        (e.keyPath.length === 2 && e.keyPath[0] === 'chainstate' && e.keyPath[1] === 'pos_seal_activation_gate')
+    );
   if (hasPosSealGate && !isCoreV150OrNewer(coreVersion)) {
     warnings.push(
       `config.toml sets pos_seal_activation_gate (introduced in Core v1.5.0; ChainstateConfigFile uses deny_unknown_fields), which is rejected by older node-daemon versions (${coreVersion || '< v1.5.0'}).`
     );
   }
-  const hasScannerCatchUp = /^\s*local_scanner_catch_up\s*=/m.test(content);
-  const scannerCatchUpEnabled = /^\s*local_scanner_catch_up\s*=\s*true\b/im.test(content);
+
+  // Gather [rpc] entries (including top-level dotted `rpc.*` entries)
+  const rpcDirectEntries = doc.entriesByTable.get('rpc') ?? [];
+  const rpcRootDottedEntries = rootEntries
+    .filter((e) => e.keyPath[0] === 'rpc' && e.keyPath.length >= 2)
+    .map((e) => ({ keyPath: e.keyPath.slice(1), rawVal: e.rawVal }));
+  const rpcEntries = [...rpcDirectEntries, ...rpcRootDottedEntries];
+  // Fallback when snippet omits [rpc] header completely
+  const effectiveRpcEntries =
+    rpcEntries.length > 0 || doc.tableCounts.has('rpc') ? rpcEntries : rootEntries;
+
+  let rpcBindValue: string | null = null;
+  let noAuthEnabled = false;
+  let rpcDisabled = false;
+  let hasScannerCatchUp = false;
+  let scannerCatchUpEnabled = false;
+
+  for (const entry of effectiveRpcEntries) {
+    if (entry.keyPath.length !== 1) continue;
+    const key = entry.keyPath[0];
+    const val = entry.rawVal.trim();
+    if (key === 'http_bind_address' || key === 'bind_address') {
+      const m = /^["']([^"']+)["']$/.exec(val);
+      if (m) rpcBindValue = m[1];
+    } else if (key === 'no_authentication') {
+      if (val === 'true') noAuthEnabled = true;
+    } else if (key === 'rpc_enabled' || key === 'http_enabled') {
+      if (val === 'false') rpcDisabled = true;
+    } else if (key === 'local_scanner_catch_up') {
+      hasScannerCatchUp = true;
+      if (val === 'true') {
+        scannerCatchUpEnabled = true;
+      } else if (val !== 'false') {
+        warnings.push(
+          `config.toml [rpc] local_scanner_catch_up="${val}" must be a lowercase TOML boolean (true or false).`
+        );
+      }
+    }
+  }
+
+  const isNonLoopbackBind = Boolean(rpcBindValue && !isLoopbackRpcBindAddress(rpcBindValue));
+
   if (hasScannerCatchUp && !isCoreV151OrNewer(coreVersion)) {
     warnings.push(
       `config.toml sets [rpc] local_scanner_catch_up (introduced in Core v1.5.1 with strict deny_unknown_fields); remove local_scanner_catch_up before running or downgrading to ${coreVersion || '< v1.5.1'}.`
     );
   }
   if (scannerCatchUpEnabled) {
-    const rpcSectionMatch = /\[rpc\]([\s\S]*?)(?:\r?\n\s*\[|$)/i.exec(content);
-    const rpcSection = rpcSectionMatch ? rpcSectionMatch[1] : content;
-    const bindMatch = /^\s*(?:http_bind_address|bind_address)\s*=\s*["']([^"']+)["']/im.exec(
-      rpcSection
-    );
-    const authDisabled =
-      /^\s*no_authentication\s*=\s*true\b/im.test(rpcSection) ||
-      /^\s*rpc_enabled\s*=\s*false\b/im.test(rpcSection);
-    if (bindMatch) {
-      const bindVal = bindMatch[1].trim();
-      const bracketMatch = /^\[([^\]]+)\](?::\d+)?$/.exec(bindVal);
-      const rawHost = (
-        bracketMatch
-          ? bracketMatch[1]
-          : bindVal.toLowerCase() === '::1'
-            ? '::1'
-            : bindVal.split(':')[0]
-      ).toLowerCase();
-      const isIpv4Loopback =
-        /^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(rawHost) &&
-        rawHost.split('.').every((octet) => Number.parseInt(octet, 10) <= 255);
-      const isLoopback =
-        isIpv4Loopback ||
-        rawHost === '::1' ||
-        rawHost === '0:0:0:0:0:0:0:1' ||
-        rawHost === 'localhost';
-      if (!isLoopback) {
-        warnings.push(
-          `config.toml enables local_scanner_catch_up = true with non-loopback RPC bind "${bindMatch[1]}"; Core v1.5.1 refuses startup ("Local scanner catch-up requires an authenticated loopback RPC listener").`
-        );
-      }
-    }
-    if (authDisabled) {
+    if (isNonLoopbackBind && rpcBindValue) {
       warnings.push(
-        'config.toml enables local_scanner_catch_up = true while RPC authentication is disabled; Core v1.5.1 refuses startup ("Local scanner catch-up requires an authenticated loopback RPC listener").'
+        `config.toml enables local_scanner_catch_up = true with non-loopback RPC bind "${rpcBindValue}"; Core v1.5.1+ refuses startup ("Local scanner catch-up requires an authenticated loopback RPC listener").`
+      );
+    }
+    if (noAuthEnabled) {
+      warnings.push(
+        'config.toml enables local_scanner_catch_up = true while RPC authentication is disabled; Core v1.5.1+ refuses startup ("Local scanner catch-up requires an authenticated loopback RPC listener").'
+      );
+    }
+    if (rpcDisabled) {
+      advisories.push(
+        'config.toml enables local_scanner_catch_up = true while rpc_enabled/http_enabled is false (RPC listener is disabled).'
       );
     }
     advisories.push(
-      'Core v1.5.1 local_scanner_catch_up = true requires an authenticated loopback RPC listener (cookie or user/pass on 127.0.0.1/::1), should be disabled after catch-up, and must be removed before downgrading below v1.5.1.'
+      'Core v1.5.1+ local_scanner_catch_up = true requires an authenticated loopback RPC listener (cookie or user/pass on 127.0.0.1/::1), should be disabled after catch-up, and must be removed before downgrading below v1.5.1.'
     );
   }
+
+  for (const bucketName of ['http_rate_limit', 'method_rate_limit'] as const) {
+    const tableKey = `rpc.${bucketName}`;
+    const hasTable = doc.tableCounts.has(tableKey);
+    const subTables = doc.tableHeaders.filter(
+      (s) => s.length > 2 && s[0] === 'rpc' && s[1] === bucketName
+    );
+    const tableEntries = doc.entriesByTable.get(tableKey) ?? [];
+    const inlineOrDirectEntries = rpcEntries.filter(
+      (e) => e.keyPath.length === 1 && e.keyPath[0] === bucketName
+    );
+    const dottedEntries = rpcEntries.filter(
+      (e) => e.keyPath.length >= 2 && e.keyPath[0] === bucketName
+    );
+
+    const present =
+      hasTable ||
+      subTables.length > 0 ||
+      inlineOrDirectEntries.length > 0 ||
+      dottedEntries.length > 0;
+    if (!present) continue;
+
+    if (!isCoreV152OrNewer(coreVersion)) {
+      warnings.push(
+        `config.toml configures [rpc.${bucketName}] (introduced in Core v1.5.2 with strict deny_unknown_fields); remove [rpc.${bucketName}] before running or downgrading to ${coreVersion || '< v1.5.2'}.`
+      );
+    }
+
+    const stylesUsed =
+      (hasTable ? 1 : 0) + (inlineOrDirectEntries.length > 0 ? 1 : 0) + (dottedEntries.length > 0 ? 1 : 0);
+    if (stylesUsed > 1 || inlineOrDirectEntries.length > 1) {
+      warnings.push(
+        `config.toml redefines [rpc.${bucketName}] across multiple table/inline/dotted forms, which is invalid TOML.`
+      );
+    }
+
+    for (const sub of subTables) {
+      warnings.push(
+        `config.toml contains unsupported sub-table [${sub.join('.')}] inside [rpc.${bucketName}] (RateLimitConfig uses #[serde(deny_unknown_fields)]).`
+      );
+    }
+
+    const bucketFields: Array<{ key: string; rawVal: string }> = [];
+    for (const entry of tableEntries) {
+      bucketFields.push({ key: entry.keyPath.join('.'), rawVal: entry.rawVal });
+    }
+    for (const entry of dottedEntries) {
+      bucketFields.push({ key: entry.keyPath.slice(1).join('.'), rawVal: entry.rawVal });
+    }
+    for (const entry of inlineOrDirectEntries) {
+      const val = entry.rawVal.trim();
+      if (!val.startsWith('{') || !val.endsWith('}')) {
+        warnings.push(
+          `config.toml [rpc] ${bucketName}="${val}" must be a table with burst and refill_per_second fields.`
+        );
+        continue;
+      }
+      const inner = val.slice(1, -1).trim();
+      if (inner) {
+        for (const item of splitInlineTomlItems(inner)) {
+          const kv = splitTopLevelTomlKeyValue(item);
+          if (!kv) {
+            warnings.push(
+              `config.toml inline [rpc.${bucketName}] contains malformed entry "${item}".`
+            );
+          } else {
+            bucketFields.push({ key: kv.keyPath.join('.'), rawVal: kv.rawVal });
+          }
+        }
+      }
+    }
+
+    const seenKeys = new Set<string>();
+    let burstVal: number | null = null;
+    let refillVal: number | null = null;
+    let anyRaisedBudget = false;
+    let seenBurst = false;
+    let seenRefill = false;
+
+    for (const { key, rawVal } of bucketFields) {
+      if (seenKeys.has(key)) {
+        warnings.push(
+          `config.toml [rpc.${bucketName}] defines duplicate key "${key}", which is invalid TOML.`
+        );
+      }
+      seenKeys.add(key);
+
+      if (key === 'burst') {
+        seenBurst = true;
+        const parsed = parsePositiveU32TomlInt(rawVal);
+        if (parsed === null) {
+          warnings.push(
+            `config.toml [rpc.${bucketName}] burst="${rawVal}" must be a positive integer (>= 1, NonZeroU32).`
+          );
+        } else {
+          burstVal = parsed;
+          if (parsed > CORE_RPC_DEFAULT_RATE_LIMIT_BURST) anyRaisedBudget = true;
+        }
+      } else if (key === 'refill_per_second') {
+        seenRefill = true;
+        const parsed = parsePositiveU32TomlInt(rawVal);
+        if (parsed === null) {
+          warnings.push(
+            `config.toml [rpc.${bucketName}] refill_per_second="${rawVal}" must be a positive integer (>= 1, NonZeroU32).`
+          );
+        } else {
+          refillVal = parsed;
+          if (parsed > CORE_RPC_DEFAULT_RATE_LIMIT_REFILL) anyRaisedBudget = true;
+        }
+      } else {
+        warnings.push(
+          `config.toml [rpc.${bucketName}] contains unknown field "${key}" (RateLimitConfig uses #[serde(deny_unknown_fields)]; only burst and refill_per_second are allowed).`
+        );
+      }
+    }
+
+    if (!seenBurst || !seenRefill) {
+      warnings.push(
+        `config.toml [rpc.${bucketName}] must specify both burst and refill_per_second (positive integers).`
+      );
+    }
+
+    if (anyRaisedBudget) {
+      if (isNonLoopbackBind && rpcBindValue) {
+        warnings.push(
+          `config.toml raises [rpc.${bucketName}] above default (${CORE_RPC_DEFAULT_RATE_LIMIT_BURST}/${CORE_RPC_DEFAULT_RATE_LIMIT_REFILL}) with non-loopback RPC bind "${rpcBindValue}"; Core v1.5.2 refuses startup ("Raised rate limits require an authenticated loopback RPC listener").`
+        );
+      }
+      if (noAuthEnabled) {
+        warnings.push(
+          `config.toml raises [rpc.${bucketName}] above default (${CORE_RPC_DEFAULT_RATE_LIMIT_BURST}/${CORE_RPC_DEFAULT_RATE_LIMIT_REFILL}) while RPC authentication is disabled; Core v1.5.2 refuses startup ("Raised rate limits require an authenticated loopback RPC listener").`
+        );
+      }
+      if (rpcDisabled) {
+        advisories.push(
+          `config.toml raises [rpc.${bucketName}] while rpc_enabled/http_enabled is false (RPC listener is disabled).`
+        );
+      }
+      advisories.push(
+        `Core v1.5.2 raised [rpc.${bucketName}] requires an authenticated loopback RPC listener (do not proxy to other hosts) and must be removed before downgrading below v1.5.2.`
+      );
+    }
+
+    if (bucketName === 'method_rate_limit') {
+      if (burstVal !== null && burstVal < CORE_RPC_MAX_BATCH_SIZE) {
+        advisories.push(
+          `[rpc.method_rate_limit] burst=${burstVal} is below Mintlayer Core's max JSON-RPC batch size (${CORE_RPC_MAX_BATCH_SIZE}); batches are charged all at once, so set burst >= ${CORE_RPC_MAX_BATCH_SIZE} if clients use full batches.`
+        );
+      }
+      if (scannerCatchUpEnabled) {
+        advisories.push(
+          'Core v1.5.2 explicit [rpc.method_rate_limit] overrides the local_scanner_catch_up preset (1024 burst / 512 req/s).'
+        );
+      }
+    }
+  }
+
   return { ok: warnings.length === 0, warnings, advisories };
 }
 
@@ -1084,7 +1559,8 @@ export async function performExternalFetch(
  * Performs an HTTP request with bounded retry/backoff on HTTP `429 Too Many Requests`
  * (honoring `Retry-After` and applying bounded jitter on exponential backoff), supporting
  * Mintlayer Core v1.5.x's local RPC rate limiter (default 512 burst / 128 req/s; v1.5.1 adds
- * opt-in `--rpc-local-scanner-catch-up true` raising the method bucket to 1024 burst / 512 req/s)
+ * opt-in `--rpc-local-scanner-catch-up true` raising the method bucket to 1024 burst / 512 req/s;
+ * v1.5.2 adds configurable `[rpc.http_rate_limit]` and `[rpc.method_rate_limit]` TOML budgets)
  * and Explorer API v2's per-IP rate limiter (600 burst / 100 req/s).
  * Defaults to `redirect: 'error'` so captive portals cannot redirect API calls, and never
  * injects a browser `Origin` header (which API v2 v1.5.x rejects with HTTP `403`).
@@ -1175,6 +1651,7 @@ export type MintlayerRpcMethod =
   | 'staking_list_pools'
   | 'staking_pool_balance'
   | 'staking_list_created_block_ids'
+  | 'staking_list_created_block_ids_paginated'
   | 'delegation_list_ids'
   | 'node_submit_transaction'
   | 'node_shutdown'
@@ -2489,6 +2966,7 @@ export interface Windows11ArtifactsConfig {
   belowNormalDuringSync?: boolean;
   installedCoreVersion?: string;
   minSupportedCoreVersion?: string;
+  maxAuditedCoreVersion?: string;
   maxTestedCoreVersionExclusive?: string;
   supportedCoreRangeLabel?: string;
 }
@@ -2559,11 +3037,14 @@ export function generateWindows11Artifacts(
     return /^v\d+\.\d+\.\d+$/.test(clean) ? clean : fallback;
   };
   const minSupportedVer = sanitizeBound(config.minSupportedCoreVersion, MIN_SUPPORTED_CORE_VERSION);
+  const maxAuditedVer = sanitizeBound(config.maxAuditedCoreVersion, MAX_AUDITED_CORE_VERSION);
   const maxTestedExclusiveVer = sanitizeBound(
     config.maxTestedCoreVersionExclusive,
     MAX_TESTED_CORE_VERSION_EXCLUSIVE
   );
   const supportedRangeLabel = (config.supportedCoreRangeLabel || SUPPORTED_CORE_RANGE_LABEL)
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/[^\x20-\x7E]/g, '')
     .replace(/[`"$]/g, '')
     .trim();
 
@@ -2597,6 +3078,7 @@ $SwapLockPath = "$ManagedRoot\\updates\\swap.lock"
 $FailedVersionsPath = "$ManagedRoot\\updates\\failed-versions.json"
 $WatchdogPidPath = "$UserDataRoot\\watchdog.pid"
 $MinSupportedCoreVersion = "${minSupportedVer}"
+$MaxAuditedCoreVersion = "${maxAuditedVer}"
 $MaxTestedCoreVersionExclusive = "${maxTestedExclusiveVer}"
 $PoolOpsReleasesUrl = "${APP_GITHUB_RELEASES_URL}"
 $WalletAuthMode = "${authMode}"
@@ -2914,7 +3396,7 @@ function Compare-CoreSemver([string]$A, [string]$B) {
   return 0
 }
 
-function Test-CoreVersionSupportedRange([string]$VersionStr, [string]$MinSupported = "${minSupportedVer}", [string]$MaxExclusive = "${maxTestedExclusiveVer}") {
+function Test-CoreVersionSupportedRange([string]$VersionStr, [string]$MinSupported = "${minSupportedVer}", [string]$MaxAudited = "${maxAuditedVer}") {
   if ([string]::IsNullOrWhiteSpace($VersionStr)) { return $false }
   $clean = $VersionStr.Trim()
   if ($clean -match '-') { return $false }
@@ -2922,11 +3404,11 @@ function Test-CoreVersionSupportedRange([string]$VersionStr, [string]$MinSupport
   $vMaj = [int]$Matches[1]; $vMin = [int]$Matches[2]; $vPat = [int]$Matches[3]
   if ($MinSupported -notmatch '(?i)^v?(\\d+)\\.(\\d+)\\.(\\d+)$') { return $false }
   $minMaj = [int]$Matches[1]; $minMin = [int]$Matches[2]; $minPat = [int]$Matches[3]
-  if ($MaxExclusive -notmatch '(?i)^v?(\\d+)\\.(\\d+)\\.(\\d+)$') { return $false }
+  if ($MaxAudited -notmatch '(?i)^v?(\\d+)\\.(\\d+)\\.(\\d+)$') { return $false }
   $maxMaj = [int]$Matches[1]; $maxMin = [int]$Matches[2]; $maxPat = [int]$Matches[3]
   $geMin = ($vMaj -gt $minMaj) -or ($vMaj -eq $minMaj -and ($vMin -gt $minMin -or ($vMin -eq $minMin -and $vPat -ge $minPat)))
-  $ltMax = ($vMaj -lt $maxMaj) -or ($vMaj -eq $maxMaj -and ($vMin -lt $maxMin -or ($vMin -eq $maxMin -and $vPat -lt $maxPat)))
-  return ($geMin -and $ltMax)
+  $leMax = ($vMaj -lt $maxMaj) -or ($vMaj -eq $maxMaj -and ($vMin -lt $maxMin -or ($vMin -eq $maxMin -and $vPat -le $maxPat)))
+  return ($geMin -and $leMax)
 }
 
 function Get-MintlayerBinarySemver([string]$ExePath) {
@@ -3131,13 +3613,13 @@ function Install-VerifiedMintlayerBinaries {
     throw "Invalid release version tag returned by GitHub API: $ver"
   }
   if (-not (Test-CoreVersionSupportedRange $ver)) {
-    Write-Warning "[Binaries] Latest GitHub release ($ver) is outside ML-PoolOps's tested range (${supportedRangeLabel}). Searching recent releases for a compatible v1.5.x build..."
+    Write-Warning "[Binaries] Latest GitHub release ($ver) exceeds ML-PoolOps's audited ceiling (${supportedRangeLabel}). Searching recent releases for an audited build (<= $MaxAuditedCoreVersion)..."
     $allReleases = Invoke-RestMethod -Uri "https://api.github.com/repos/mintlayer/mintlayer-core/releases?per_page=15" -Headers @{ "User-Agent" = "ML-PoolOps" } -TimeoutSec 10
     $compatible = $allReleases | Where-Object {
       (-not $_.prerelease) -and (-not $_.draft) -and (Test-CoreVersionSupportedRange ([string]$_.tag_name).Trim())
     } | Select-Object -First 1
     if (-not $compatible) {
-      throw "No Mintlayer Core release inside ML-PoolOps's tested compatibility range (${supportedRangeLabel}) was found. Latest Core is $ver - check $PoolOpsReleasesUrl for an updated ML-PoolOps release first."
+      throw "No Mintlayer Core release inside ML-PoolOps's audited compatibility range (${supportedRangeLabel}) was found. Latest Core is $ver - check $PoolOpsReleasesUrl for an updated ML-PoolOps release that audits and approves it first."
     }
     $release = $compatible
     $ver = ([string]$release.tag_name).Trim()
@@ -3748,7 +4230,7 @@ try {
   }
 
   if (-not [string]::IsNullOrWhiteSpace($BinDir)) {
-    # Invoked by autoupdater for swap/rollback health verification: hand off healthy daemons on clean exit
+    # Invoked by 1-click Core updater for swap/rollback health verification: hand off healthy daemons on clean exit
     $script:LifecycleState["HandOffHealthyDaemons"] = $true
   } else {
     # Stay resident: actively monitor node-daemon and wallet-rpc-daemon liveness, disk safety, and bounded crash backoff

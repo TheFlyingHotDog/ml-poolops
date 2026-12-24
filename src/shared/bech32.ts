@@ -108,7 +108,7 @@ export const MINTLAYER_HRP_BYTE_LENGTHS: Readonly<Record<string, readonly number
   mvrfpk: [33],
   tvrfpk: [33],
   mshc: [33],
-  mstc: [21, 33],
+  mstc: [33],
   mptc: [34, 35],
   mpkc: [34, 35],
 };
@@ -219,18 +219,32 @@ export function validateMintlayerAddress(
 
 /**
  * Deterministic valid Mintlayer Bech32m generator for simulation addresses and pool/delegation IDs.
- * Uses exact per-HRP Mintlayer Core payload byte lengths (21B for mtc/tmt, 32B for mpool/mdelg/mmltk/mordr,
- * 33B for mvrfpk/mshc/mstc, 34B for mptc/mpkc) and full-width avalanche mixing (xorshift + Murmur3 finalizer)
+ * Uses exact per-HRP Mintlayer Core payload byte lengths (21B for mtc/tmt/mmtc, 32B for mpool/mdelg/mmltk/mordr,
+ * 33B for mvrfpk/mshc/mstc, 35B for mptc) and full-width avalanche mixing (xorshift + Murmur3 finalizer)
  * across every payload byte so 250+ simulated pools and delegations never collide.
  */
 export function generateDeterministicMintlayerAddress(hrp: string, seedText: string): string {
   const lowerHrp = hrp.toLowerCase();
-  const payloadLen = Object.hasOwn(MINTLAYER_HRP_BYTE_LENGTHS, lowerHrp)
-    ? MINTLAYER_HRP_BYTE_LENGTHS[lowerHrp][0]
-    : 21;
+  const payloadLen =
+    lowerHrp === 'mptc'
+      ? 35
+      : Object.hasOwn(MINTLAYER_HRP_BYTE_LENGTHS, lowerHrp)
+        ? MINTLAYER_HRP_BYTE_LENGTHS[lowerHrp][0]
+        : 21;
   const bytes = new Uint8Array(payloadLen);
-  // Real Mintlayer Core mtc1.../tmt1... addresses encode Destination::PublicKeyHash (0x01 || 20B PKH).
-  bytes[0] = lowerHrp === 'mptc' ? 0x00 : 0x01;
+  // Real Mintlayer Core SCALE Destination discriminants:
+  //   0x01 = PublicKeyHash (mtc/tmt/rmt/smt), 0x02 || 0x00 = PublicKey (mptc),
+  //   0x03 = ScriptHash (mstc), 0x04 = ClassicMultisig (mmtc).
+  if (lowerHrp === 'mptc') {
+    bytes[0] = 0x02;
+    bytes[1] = 0x00;
+  } else if (lowerHrp === 'mstc') {
+    bytes[0] = 0x03;
+  } else if (lowerHrp === 'mmtc') {
+    bytes[0] = 0x04;
+  } else {
+    bytes[0] = 0x01;
+  }
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b9;
   for (let i = 0; i < seedText.length; i++) {
@@ -240,7 +254,8 @@ export function generateDeterministicMintlayerAddress(hrp: string, seedText: str
     h2 = Math.imul(h2 ^ (ch + i * 31), 0x85ebca6b);
     h2 ^= h2 >>> 13;
   }
-  for (let i = 1; i < bytes.length; i++) {
+  const startIdx = lowerHrp === 'mptc' ? 2 : 1;
+  for (let i = startIdx; i < bytes.length; i++) {
     let x = (h1 ^ Math.imul(h2 + i, 0x27d4eb2d)) >>> 0;
     x ^= x >>> 16;
     x = Math.imul(x, 0x85ebca6b) >>> 0;

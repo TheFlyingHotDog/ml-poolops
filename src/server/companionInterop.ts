@@ -11,7 +11,9 @@ import QRCode from 'qrcode';
 import { BLOCKS_PER_EMISSION_YEAR, getBlockRewardMl } from '../shared/blockReward.ts';
 import {
   isCoreV151OrNewer,
+  isCoreV152OrNewer,
   MINTLAYER_CORE_V150_VERSION,
+  MINTLAYER_CORE_V151_VERSION,
   readPoolOpsPackageVersion,
   RECOMMENDED_CORE_VERSION,
   SUPPORTED_CORE_RANGE_LABEL,
@@ -3528,16 +3530,19 @@ export class PoolOpsCompanionService {
           const upgradeRequired = readiness?.upgradeRequired ?? false;
           const isV150Compat = readiness?.isCoreV150OrNewer ?? true;
           const isV151OrNewer = isCoreV151OrNewer(installedVer) && !cu?.daemonVersionSkewCritical;
+          const isV152OrNewer = isCoreV152OrNewer(installedVer) && !cu?.daemonVersionSkewCritical;
           const skewDetected = cu?.daemonVersionSkewDetected ?? false;
           const skewCritical = cu?.daemonVersionSkewCritical ?? false;
           const recommendedVer = readiness?.recommendedVersion ?? RECOMMENDED_CORE_VERSION;
-          // Backwards-compatible target_version for shipped Mintlayer AIO v2.1.6:
-          // keep 'v1.5.0' when installed is v1.5.0 (compatible) so AIO v2.1.6 does not falsely
-          // display "CORE v1.5.1 READY"; emit 'v1.5.1' when <1.5.0 (upgrade required) or >=1.5.1.
+          // Backwards-compatible target_version for shipped Mintlayer AIO builds:
+          // preserve the installed compatible patch floor ('v1.5.0' or 'v1.5.1') when below
+          // 'v1.5.2' so older AIO clients never mislabel an older patch node as "CORE v1.5.2 READY".
           const targetVer =
             readiness?.targetVersion ??
-            (!upgradeRequired && isV150Compat && !isV151OrNewer
-              ? MINTLAYER_CORE_V150_VERSION
+            (!upgradeRequired && isV150Compat && !isV152OrNewer
+              ? isV151OrNewer
+                ? MINTLAYER_CORE_V151_VERSION
+                : MINTLAYER_CORE_V150_VERSION
               : recommendedVer);
           const headline = readiness?.headline ?? '';
           const detail = readiness?.detail ?? '';
@@ -3553,7 +3558,7 @@ export class PoolOpsCompanionService {
                 ? 'ACTION NEEDED — UPDATE ML-POOLOPS FIRST'
                 : upgradeRequired
                   ? `UPGRADE REQUIRED (${recommendedVer})`
-                  : isV151OrNewer
+                  : isV152OrNewer
                     ? `CORE ${installedVer} READY`
                     : `CORE ${installedVer} COMPATIBLE (${recommendedVer} AVAILABLE)`;
           return {

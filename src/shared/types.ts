@@ -545,6 +545,7 @@ export type CoreCompatibilityStatus =
 export interface CoreCompatibilityInfo {
   status: CoreCompatibilityStatus;
   minSupportedVersion: string;
+  maxAuditedVersion: string;
   maxTestedVersionExclusive: string;
   rangeLabel: string;
   headline: string;
@@ -553,7 +554,7 @@ export interface CoreCompatibilityInfo {
 }
 
 export interface CoreReleaseStatus {
-  autoUpdateEnabled: boolean;
+  releaseMonitorEnabled: boolean;
   installedVersion: string;
   installedVersionVerifiedFromDisk: boolean;
   latestVersion: string;

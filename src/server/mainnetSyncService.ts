@@ -22,6 +22,7 @@ import {
   parseOptionalDecimal,
   probeMainnetPoolAndDelegationIndexer,
   RECOMMENDED_CORE_VERSION,
+  SUPPORTED_CORE_RANGE_LABEL,
   resolveIndexerBaseUrl,
 } from './mintlayerRpc.ts';
 import {
@@ -165,7 +166,13 @@ export interface MainnetSyncHost {
     method: MintlayerRpcMethod,
     params: unknown[] | Record<string, unknown>,
     timeoutOverrideMs?: number
-  ) => Promise<{ ok: boolean; result?: unknown; error?: string }>;
+  ) => Promise<{
+    ok: boolean;
+    result?: unknown;
+    error?: string;
+    rpcResponded?: boolean;
+    rpcErrorCode?: number;
+  }>;
   probeLiveDaemonWallet: () => Promise<{
     ok: boolean;
     liveDaemonWallet: LiveDaemonWalletState;
@@ -234,6 +241,10 @@ export class MainnetSyncService {
   private lastBlockTimestampIso: string | null = null;
   private readonly blockTipSamples: Array<{ height: number; timestampSec: number }> = [];
   private lastObservedCreatedBlockCount: number | null = null;
+  private liveSyncTail: Promise<unknown> = Promise.resolve();
+  private paginatedCreatedBlocksUnsupportedKey: string | null = null;
+  private static readonly CREATED_BLOCKS_PAGE_LIMIT = 1000;
+  private static readonly CREATED_BLOCKS_MAX_PAGES = 100;
   private lastOnChainLockDiscoveryAtMs = 0;
   private onChainLockDiscoveryInFlight = false;
   private static readonly ONCHAIN_LOCK_DISCOVERY_INTERVAL_MS = 5 * 60_000;
@@ -667,7 +678,7 @@ export class MainnetSyncService {
         title: coreCompatAnom?.headline || 'Unsupported Mintlayer Core Version Detected',
         detail:
           coreCompatAnom?.detail ||
-          'A Mintlayer Core release outside ML-PoolOps’s tested compatibility range (>=1.5.0 <1.6.0) was detected. Check TheFlyingHotDog/ml-poolops GitHub Releases before upgrading Core.',
+          `A Mintlayer Core release outside ML-PoolOps’s audited compatibility range (${SUPPORTED_CORE_RANGE_LABEL}) was detected. Check TheFlyingHotDog/ml-poolops GitHub Releases before upgrading Core.`,
         targetTab: 'system',
       });
     }
@@ -1073,12 +1084,21 @@ export class MainnetSyncService {
     effectiveDelgAtoms: bigint,
     syncNowMs: number,
     currentTipH: number,
-    isEpochStale: () => boolean
+    isEpochStale: () => boolean,
+    knownPendingUnstakeTxIdAtFetchStart?: string | null
   ): Promise<'still_pending' | 'reconciled' | 'aborted'> {
     const state = this.host.getState();
     const slot = pool.selfDelegation;
     const pendingTxId = slot.pendingUnstakeTxId;
     if (!pendingTxId) return 'reconciled';
+    // Never reconcile a newly created/updated pendingUnstakeTxId against a stale
+    // delegation_list_ids snapshot fetched before that pending unstake was recorded.
+    if (
+      knownPendingUnstakeTxIdAtFetchStart !== undefined &&
+      knownPendingUnstakeTxIdAtFetchStart !== pendingTxId
+    ) {
+      return 'still_pending';
+    }
 
     const startedMs = slot.pendingUnstakeStartedAt ? Date.parse(slot.pendingUnstakeStartedAt) : 0;
     const elapsedMs =
@@ -1589,7 +1609,175 @@ export class MainnetSyncService {
     return fallbackTipHeight > 0 ? Math.round(fallbackTipHeight) : null;
   }
 
+  /**
+   * Fetches created staking blocks for Account 0, preferring Mintlayer Core v1.5.2's
+   * cursor-paginated `staking_list_created_block_ids_paginated` RPC (1,000 blocks/page,
+   * clean single restart on `-32602` reorg cursor invalidation) with transparent fallback
+   * to `staking_list_created_block_ids` on Core v1.5.0/v1.5.1 daemons (`-32601`).
+   */
+  private async fetchCreatedStakingBlocks(
+    isEpochStale: () => boolean
+  ): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+    const state = this.host.getState();
+    const walletBind = (state.sharedNodeDaemon.walletRpcBindAddress || '').trim();
+    const envWalletUrl = (process.env.MINTLAYER_WALLET_RPC_URL || '').trim();
+    const walletVer = (
+      state.configSync?.coreUpdater?.walletDaemonVersion ||
+      state.configSync?.coreUpdater?.installedVersion ||
+      ''
+    ).trim();
+    const capabilityKey = `${envWalletUrl}|${walletBind}|${walletVer}`;
+
+    const fetchLegacy = () =>
+      this.host.callLocalMintlayerRpc('wallet', 'staking_list_created_block_ids', { account: 0 });
+
+    if (this.paginatedCreatedBlocksUnsupportedKey === capabilityKey) {
+      return fetchLegacy();
+    }
+
+    const isMethodNotFound = (res: { rpcErrorCode?: number; error?: string }): boolean => {
+      if (res.rpcErrorCode === -32601) return true;
+      if (res.rpcErrorCode !== undefined) return false;
+      const errLower = (res.error || '').toLowerCase();
+      return (
+        errLower.includes('method not found') ||
+        errLower.includes('unknown method') ||
+        errLower.includes('unknown wallet rpc')
+      );
+    };
+
+    const isCursorInvalidated = (res: { rpcErrorCode?: number; error?: string }): boolean => {
+      if (res.rpcErrorCode === -32602) return true;
+      const errLower = (res.error || '').toLowerCase();
+      return errLower.includes('cursor') && errLower.includes('restart');
+    };
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const collected: unknown[] = [];
+      const seenBlockKeys = new Set<string>();
+      const seenCursorKeys = new Set<string>();
+      let cursor: { id: string; height: number } | null = null;
+      let restartForReorg = false;
+
+      for (let pageIdx = 0; pageIdx < MainnetSyncService.CREATED_BLOCKS_MAX_PAGES; pageIdx += 1) {
+        if (isEpochStale()) {
+          return { ok: false, error: 'Aborted created-blocks pagination due to operating mode change.' };
+        }
+        const params: Record<string, unknown> = {
+          account: 0,
+          limit: MainnetSyncService.CREATED_BLOCKS_PAGE_LIMIT,
+          ...(cursor ? { cursor } : {}),
+        };
+        const pageRpc = await this.host.callLocalMintlayerRpc(
+          'wallet',
+          'staking_list_created_block_ids_paginated',
+          params
+        );
+        if (isEpochStale()) {
+          return { ok: false, error: 'Aborted created-blocks pagination due to operating mode change.' };
+        }
+        if (!pageRpc.ok) {
+          if (pageIdx === 0 && isMethodNotFound(pageRpc)) {
+            this.paginatedCreatedBlocksUnsupportedKey = capabilityKey;
+            return fetchLegacy();
+          }
+          if (cursor !== null && attempt === 0 && isCursorInvalidated(pageRpc)) {
+            restartForReorg = true;
+            break;
+          }
+          return { ok: false, error: pageRpc.error };
+        }
+
+        const pageObj =
+          pageRpc.result && typeof pageRpc.result === 'object' && !Array.isArray(pageRpc.result)
+            ? (pageRpc.result as {
+                blocks?: unknown;
+                next_cursor?: { id?: unknown; height?: unknown } | null;
+              })
+            : null;
+        if (!pageObj || !Array.isArray(pageObj.blocks)) {
+          if (pageIdx === 0) {
+            this.paginatedCreatedBlocksUnsupportedKey = capabilityKey;
+            return fetchLegacy();
+          }
+          // Fail closed on mid-pagination malformed payload so truncated counts never corrupt blocksSigned
+          return {
+            ok: false,
+            error: `Malformed paginated created-blocks response on page ${pageIdx + 1}.`,
+          };
+        }
+
+        for (const entry of pageObj.blocks) {
+          if (entry && typeof entry === 'object') {
+            const rec = entry as Record<string, unknown>;
+            const idStr = String(rec.id || '').trim().toLowerCase();
+            const hNum = typeof rec.height === 'number' ? rec.height : Number(rec.height);
+            if (idStr && Number.isFinite(hNum)) {
+              const bKey = `${Math.round(hNum)}:${idStr}`;
+              if (seenBlockKeys.has(bKey)) continue;
+              seenBlockKeys.add(bKey);
+            }
+          }
+          collected.push(entry);
+        }
+
+        const nextRaw = pageObj.next_cursor;
+        if (
+          !nextRaw ||
+          typeof nextRaw !== 'object' ||
+          typeof nextRaw.id !== 'string' ||
+          !nextRaw.id.trim() ||
+          typeof nextRaw.height !== 'number' ||
+          !Number.isFinite(nextRaw.height)
+        ) {
+          return { ok: true, result: collected };
+        }
+
+        const nextCursor = { id: nextRaw.id.trim(), height: Math.round(nextRaw.height) };
+        const cursorKey = `${nextCursor.height}:${nextCursor.id.toLowerCase()}`;
+        if (seenCursorKeys.has(cursorKey)) {
+          // Fail closed on looping cursor so truncated history never overwrites blocksSigned
+          return {
+            ok: false,
+            error: 'Paginated created-blocks RPC returned a repeating cursor; aborted to preserve existing counts.',
+          };
+        }
+        seenCursorKeys.add(cursorKey);
+        cursor = nextCursor;
+      }
+
+      if (!restartForReorg) {
+        return {
+          ok: false,
+          error: `Paginated created-blocks RPC exceeded ${MainnetSyncService.CREATED_BLOCKS_MAX_PAGES}-page cap without reaching end of history.`,
+        };
+      }
+    }
+
+    return { ok: false, error: 'Staking created-block pagination aborted after repeated cursor invalidation.' };
+  }
+
   public async syncLiveMainnetFromWalletRpc(quiet = false): Promise<{
+    ok: boolean;
+    stakingEnabled?: boolean;
+    syncedPools?: number;
+    syncedDelegations?: number;
+    message?: string;
+    error?: string;
+    state?: OrchestratorState;
+  }> {
+    // Serialize concurrent sync ticks so an older RPC snapshot can never interleave with
+    // or clobber a newer sync's pool state or duplicate post-decommission sweeps.
+    const prev = this.liveSyncTail.catch(() => undefined);
+    const run = prev.then(() => this.runSyncLiveMainnetFromWalletRpc(quiet));
+    this.liveSyncTail = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  private async runSyncLiveMainnetFromWalletRpc(quiet = false): Promise<{
     ok: boolean;
     stakingEnabled?: boolean;
     syncedPools?: number;
@@ -1619,12 +1807,18 @@ export class MainnetSyncService {
       return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
     }
 
+    // Snapshot pendingUnstakeTxId per immutable pool.id immediately before fetching delegation_list_ids so
+    // any concurrent unstake/sweep recorded mid-RPC is never reconciled against this older snapshot.
+    const knownPendingUnstakeByPoolId = new Map<string, string | null>(
+      state.pools.map((p) => [p.id, p.selfDelegation.pendingUnstakeTxId ?? null])
+    );
+
     // O(1) constant local RPC calls regardless of pool count (reuses staking_status from probeLiveDaemonWallet)
     const [poolsRpc, delgsRpc, chainInfoRpc, createdBlocksRpc, peerCountRpc] = await Promise.all([
       this.host.callLocalMintlayerRpc('wallet', 'staking_list_pools', { account: 0 }),
       this.host.callLocalMintlayerRpc('wallet', 'delegation_list_ids', { account: 0 }),
       this.host.callLocalMintlayerRpc('node', 'chainstate_info', []),
-      this.host.callLocalMintlayerRpc('wallet', 'staking_list_created_block_ids', { account: 0 }),
+      this.fetchCreatedStakingBlocks(isEpochStale),
       this.host.callLocalMintlayerRpc('node', 'p2p_get_peer_count', []),
     ]);
     if (isEpochStale()) {
@@ -2152,7 +2346,8 @@ export class MainnetSyncService {
               liveUnstakeAtoms,
               syncNowMs,
               this.host.getActiveBlockHeight(),
-              isEpochStale
+              isEpochStale,
+              knownPendingUnstakeByPoolId.get(existing.id) ?? null
             );
             if (unstakeOutcome === 'aborted') {
               return {
@@ -2556,7 +2751,8 @@ export class MainnetSyncService {
               0n,
               syncNowMs,
               this.host.getActiveBlockHeight(),
-              isEpochStale
+              isEpochStale,
+              knownPendingUnstakeByPoolId.get(existing.id) ?? null
             );
             if (unstakeOutcome === 'aborted') {
               return {
@@ -3069,7 +3265,8 @@ export class MainnetSyncService {
               liveAtomsForPending,
               syncNowMs,
               currentTipForDecomm,
-              isEpochStale
+              isEpochStale,
+              knownPendingUnstakeByPoolId.get(pool.id) ?? null
             );
             if (outcome === 'aborted') {
               return {

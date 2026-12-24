@@ -564,6 +564,20 @@ export function SystemSettings({
             </div>
           )}
 
+          {(configSync.coreUpdater.status === 'unsupported_newer_core' ||
+            configSync.coreUpdater.coreCompatibility?.requiresPoolOpsUpdate) && (
+            <div className="rounded-lg border border-amber-500/45 bg-amber-950/35 px-3 py-2 text-xs text-amber-100">
+              <div className="font-semibold text-amber-200">
+                {configSync.coreUpdater.coreCompatibility?.headline ||
+                  'Unaudited Mintlayer Core Release Blocked'}
+              </div>
+              <p className="mt-0.5 text-[11px] leading-relaxed text-amber-100/90">
+                {configSync.coreUpdater.coreCompatibility?.detail ||
+                  `Release Monitor & 1-Click Core Updater is pinned to audited Mintlayer Core ${configSync.coreUpdater.supportedCoreRangeLabel}. Update ML-PoolOps before upgrading to a newer Core release.`}
+              </p>
+            </div>
+          )}
+
           {dm?.lastError && (
             <div className="rounded-lg border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
               {dm.lastError}
@@ -938,14 +952,18 @@ export function SystemSettings({
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 font-semibold text-white">
                     <Globe className="h-3.5 w-3.5 text-sky-400" />
-                    <span>Core &amp; Indexer</span>
+                    <span>Release Monitor &amp; 1-Click Core Updater</span>
                   </span>
                   <span className="font-mono text-[11px] text-emerald-300">
-                    {configSync.coreUpdater.supportedCoreRangeLabel || 'v1.5.x'}
+                    {configSync.coreUpdater.supportedCoreRangeLabel || 'v1.5.0-v1.5.2'}
                   </span>
                 </div>
                 <div className="mt-1 font-mono text-slate-200">
                   Core {configSync.coreUpdater.installedVersion} · Latest {configSync.coreUpdater.latestVersion}
+                </div>
+                <div className="mt-1 font-mono text-[11px] text-slate-400">
+                  Release Monitor:{' '}
+                  {configSync.coreUpdater.releaseMonitorEnabled ? 'ON (6h GitHub check)' : 'Paused'}
                 </div>
                 <div className="mt-1 truncate font-mono text-[11px] text-slate-400">
                   Indexer: {configSync.indexer.activeUrl}

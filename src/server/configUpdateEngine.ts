@@ -36,6 +36,7 @@ import {
   isAllowedGitHubAssetDownloadUrl,
   isCoreV150OrNewer,
   MAINNET_V150_UPGRADE_BLOCK_HEIGHT,
+  MAX_AUDITED_CORE_VERSION,
   parseExpectedSha256MatchesFromReleaseText,
   parseGitHubAssetSha256Digest,
   performExternalFetch,
@@ -59,9 +60,11 @@ import { buildSanitizedChildEnv, isPathInside, writeJsonAtomically } from './use
  * 2. Live Indexer & API Endpoint Health + Version Verification
  *    - Periodically validates official Mintlayer Mainnet API endpoints (/chain/tip), HTTP status,
  *      response schema compatibility, and tip freshness with resilient failover to local node-daemon RPC.
- * 3. Official Mintlayer Core Release Watcher & Safe Auto-Updater
+ * 3. Official Mintlayer Core Release Monitor & 1-Click Core Updater
  *    - Polls https://api.github.com/repos/mintlayer/mintlayer-core/releases/latest on startup & every 6h.
- *    - Classifies Routine (non-consensus) vs. Mandatory Hard-Fork updates and verifies SHA-256 checksums.
+ *    - Classifies Routine (non-consensus) vs. Mandatory Hard-Fork updates, pins 1-click updates to
+ *      <= MAX_AUDITED_CORE_VERSION (blocking unaudited newer Core releases until ML-PoolOps updates),
+ *      and verifies SHA-256 checksums.
  * 4. Read-Only ML-PoolOps Desktop App Update Notice Watcher
  *    - Polls https://api.github.com/repos/TheFlyingHotDog/ml-poolops/releases/latest every 6h.
  *    - Fetches allowlisted SHA256SUMS.txt (<= 64 KB) & cross-verifies against release body / asset digest.
@@ -849,7 +852,7 @@ export class ConfigUpdateEngine {
         registry,
       },
       coreUpdater: {
-        autoUpdateEnabled: true,
+        releaseMonitorEnabled: true,
         installedVersion: RECOMMENDED_CORE_VERSION,
         installedVersionVerifiedFromDisk: false,
         latestVersion: RECOMMENDED_CORE_VERSION,
@@ -858,7 +861,7 @@ export class ConfigUpdateEngine {
         forkBlockHeight: null,
         releaseUrl: `${CORE_GITHUB_RELEASES_URL}/latest`,
         releasePublishedAt: null,
-        releaseSummary: `Tracking Mintlayer Core ${SUPPORTED_CORE_RANGE_LABEL} compatibility baseline (${RECOMMENDED_CORE_VERSION} recommended). Local on-disk daemon binaries have not been verified yet; release monitor checks GitHub every 6 hours.`,
+        releaseSummary: `Release Monitor & 1-Click Core Updater pinned to audited Mintlayer Core ${SUPPORTED_CORE_RANGE_LABEL} (${RECOMMENDED_CORE_VERSION} recommended). Local on-disk daemon binaries have not been verified yet; release monitor checks GitHub every 6 hours.`,
         expectedAssetName: formatOfficialWindowsZipAssetName(RECOMMENDED_CORE_VERSION),
         expectedSha256FromRelease: null,
         sha256Verified: false,
@@ -879,7 +882,7 @@ export class ConfigUpdateEngine {
         }),
       },
       appUpdater: (() => {
-        const installedAppVersion = normalizeAppVersionTag(readPoolOpsPackageVersion()) || 'v1.7.1';
+        const installedAppVersion = normalizeAppVersionTag(readPoolOpsPackageVersion()) || 'v1.7.2';
         return {
           installedVersion: installedAppVersion,
           latestVersion: installedAppVersion,
@@ -933,6 +936,8 @@ export class ConfigUpdateEngine {
         nodePort?: number;
         walletPort?: number;
         activeIndexerUrl?: string;
+        releaseMonitorEnabled?: boolean;
+        /** Legacy key migrated cleanly into `releaseMonitorEnabled`. */
         autoUpdateEnabled?: boolean;
         installedVersion?: string;
         installedVersionVerifiedFromDisk?: boolean;
@@ -966,8 +971,10 @@ export class ConfigUpdateEngine {
       if (typeof raw.activeIndexerUrl === 'string') {
         this.state.indexer.activeUrl = this.normalizeOfficialIndexerUrl(raw.activeIndexerUrl);
       }
-      if (typeof raw.autoUpdateEnabled === 'boolean') {
-        this.state.coreUpdater.autoUpdateEnabled = raw.autoUpdateEnabled;
+      if (typeof raw.releaseMonitorEnabled === 'boolean') {
+        this.state.coreUpdater.releaseMonitorEnabled = raw.releaseMonitorEnabled;
+      } else if (typeof raw.autoUpdateEnabled === 'boolean') {
+        this.state.coreUpdater.releaseMonitorEnabled = raw.autoUpdateEnabled;
       }
       if (
         raw.installedVersionVerifiedFromDisk === true &&
@@ -1104,7 +1111,7 @@ export class ConfigUpdateEngine {
         nodePort: this.state.nodeRpc.port,
         walletPort: this.state.walletRpc.port,
         activeIndexerUrl: this.normalizeOfficialIndexerUrl(this.state.indexer.activeUrl),
-        autoUpdateEnabled: this.state.coreUpdater.autoUpdateEnabled,
+        releaseMonitorEnabled: this.state.coreUpdater.releaseMonitorEnabled,
         appUpdater: appUpdaterPayload,
       };
       if (this.installedVersionVerifiedFromDisk) {
@@ -1457,9 +1464,9 @@ export class ConfigUpdateEngine {
     }, DISCOVERY_INTERVAL_MS);
     this.discoveryTimer.unref?.();
 
-    // 2. Poll official Mintlayer Core GitHub Releases API every 6 hours
+    // 2. Poll official Mintlayer Core GitHub Releases API every 6 hours when Release Monitor is enabled
     this.releaseTimer = setInterval(() => {
-      if (this.disposed) return;
+      if (this.disposed || !this.state.coreUpdater.releaseMonitorEnabled) return;
       void this.checkOfficialCoreReleases(false).catch(() => {});
     }, RELEASE_CHECK_INTERVAL_MS);
     this.releaseTimer.unref?.();
@@ -2003,7 +2010,7 @@ export class ConfigUpdateEngine {
 
   /**
    * Applies evaluated GitHub Release metadata for `mintlayer/mintlayer-core` against
-   * ML-PoolOps's tested compatibility range (>=v1.5.0 <v1.6.0). Exposed for unit verification.
+   * ML-PoolOps's audited compatibility range (>=v1.5.0 <=v1.5.2). Exposed for unit verification.
    */
   public applyEvaluatedCoreRelease(
     release: {
@@ -2056,7 +2063,7 @@ export class ConfigUpdateEngine {
         ...latestCompat,
         status: 'prerelease_blocked',
         headline: `Pre-release Mintlayer Core ${latestTag} Blocked`,
-        detail: `Mintlayer Core ${latestTag} is flagged as a GitHub pre-release and is blocked from automatic updates. Check ${APP_GITHUB_RELEASES_URL} before testing pre-release Core builds.`,
+        detail: `Mintlayer Core ${latestTag} is flagged as a GitHub pre-release and is blocked from 1-click Core updates. Check ${APP_GITHUB_RELEASES_URL} before testing pre-release Core builds.`,
         requiresPoolOpsUpdate: true,
       };
     }
@@ -2084,8 +2091,8 @@ export class ConfigUpdateEngine {
           : latestCompat.detail;
       this.log(
         'security',
-        `Unsupported Mintlayer Core Release Blocked (${latestTag}) — Check ML-PoolOps Releases First`,
-        `${this.state.coreUpdater.releaseSummary} Automatic binary updates are paused until an updated ML-PoolOps release confirms compatibility.`,
+        `Unaudited Mintlayer Core Release Blocked (${latestTag}) — Update ML-PoolOps First`,
+        `${this.state.coreUpdater.releaseSummary} 1-click Core updates are pinned to <= ${MAX_AUDITED_CORE_VERSION} until an updated ML-PoolOps release audits and approves ${latestTag}.`,
         'warning'
       );
     } else if (cmp > 0) {
@@ -2156,7 +2163,7 @@ export class ConfigUpdateEngine {
   }
 
   /**
-   * Mechanism 3: Official Mintlayer Core Release Watcher & Compatibility Gate
+   * Mechanism 3: Official Mintlayer Core Release Monitor & 1-Click Core Updater Compatibility Gate
    */
   public async checkOfficialCoreReleases(
     userTriggered: boolean,
@@ -2241,20 +2248,20 @@ export class ConfigUpdateEngine {
     this.onSync();
   }
 
-  public hydrateAutoUpdateEnabled(enabled: boolean): void {
-    this.state.coreUpdater.autoUpdateEnabled = enabled;
+  public hydrateReleaseMonitorEnabled(enabled: boolean): void {
+    this.state.coreUpdater.releaseMonitorEnabled = enabled;
     this.recomputeOverallState();
   }
 
-  public setAutoUpdateEnabled(enabled: boolean): void {
-    this.state.coreUpdater.autoUpdateEnabled = enabled;
+  public setReleaseMonitorEnabled(enabled: boolean): void {
+    this.state.coreUpdater.releaseMonitorEnabled = enabled;
     this.persistNonSecretConfig();
     this.log(
       'lifecycle',
-      `Core Patch Update Alerting preference turned ${enabled ? 'ON' : 'OFF'}`,
+      `Release Monitor & 1-Click Core Updater alerting turned ${enabled ? 'ON' : 'OFF'}`,
       enabled
-        ? `Compatible ${SUPPORTED_CORE_RANGE_LABEL} patch releases will be highlighted for SHA-256 verified in-app updates during safe maintenance windows. Minor/major/hard-fork releases remain blocked pending manual review.`
-        : 'Core patch update prompts paused. Compatibility & hard-fork monitoring alerts remain active.',
+        ? `Audited ${SUPPORTED_CORE_RANGE_LABEL} Core releases will be monitored and highlighted for SHA-256 verified 1-click Core updates. Any Core release newer than ${MAX_AUDITED_CORE_VERSION} remains blocked until a new ML-PoolOps release audits and approves it.`
+        : 'Background Mintlayer Core release monitor polling paused. Manual release checks and audited-ceiling safety gates remain active.',
       'info'
     );
     this.recomputeOverallState();
@@ -2791,12 +2798,15 @@ export class ConfigUpdateEngine {
     await this.detectAndSyncDiskCoreVersion();
     await this.runLocalDiscoveryAndCookieSync(userTriggered);
     await this.verifyIndexerEndpoints(userTriggered);
-    await Promise.all([
-      this.checkOfficialCoreReleases(userTriggered),
+    const releaseChecks: Array<Promise<void>> = [
       this.checkAppGitHubReleases(
         userTriggered,
         userTriggered ? { force: true, clearDismissed: true } : undefined
       ),
-    ]);
+    ];
+    if (userTriggered || this.state.coreUpdater.releaseMonitorEnabled) {
+      releaseChecks.unshift(this.checkOfficialCoreReleases(userTriggered));
+    }
+    await Promise.all(releaseChecks);
   }
 }

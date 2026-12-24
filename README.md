@@ -11,7 +11,7 @@
 Ready-to-run Windows installers are published on the [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases) page.
 
 1. Open the latest release under [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases).
-2. Download `ML-PoolOps-Setup-<version>-x64.exe` (e.g., `ML-PoolOps-Setup-1.7.1-x64.exe`) and `SHA256SUMS.txt`.
+2. Download `ML-PoolOps-Setup-<version>-x64.exe` (e.g., `ML-PoolOps-Setup-1.7.2-x64.exe`) and `SHA256SUMS.txt`.
 3. Verify the installer checksum in PowerShell before running:
    ```powershell
    Get-FileHash .\ML-PoolOps-Setup-<version>-x64.exe -Algorithm SHA256
@@ -22,7 +22,7 @@ Ready-to-run Windows installers are published on the [**Releases**](https://gith
 
 ## Quick Start (3 Steps)
 
-1. **Install & Start Mintlayer Core (1-Click):** Open **Overview** or **System & Settings** and click **`Install & Start Mintlayer Core`**. ML-PoolOps downloads the latest compatible official `v1.5.x` Mintlayer Core release from GitHub, verifies its SHA-256 checksum fail-closed, extracts `node-daemon.exe` and `wallet-rpc-daemon.exe` into `%LOCALAPPDATA%\ML-PoolOps\bin\`, syncs `node-daemon` first (IBD-safe), and then starts `wallet-rpc-daemon` over strict `127.0.0.1` loopback cookie authentication. *(Already running your own local Mintlayer daemons? ML-PoolOps automatically detects and connects to them without spawning duplicates.)*
+1. **Install & Start Mintlayer Core (1-Click):** Open **Overview** or **System & Settings** and click **`Install & Start Mintlayer Core`**. ML-PoolOps downloads the latest audited official Mintlayer Core release (`<= v1.5.2`) from GitHub, verifies its SHA-256 checksum fail-closed, extracts `node-daemon.exe` and `wallet-rpc-daemon.exe` into `%LOCALAPPDATA%\ML-PoolOps\bin\`, syncs `node-daemon` first (IBD-safe), and then starts `wallet-rpc-daemon` over strict `127.0.0.1` loopback cookie authentication. *(Already running your own local Mintlayer daemons? ML-PoolOps automatically detects and connects to them without spawning duplicates.)*
 2. **Configure Wallets & Custody:** Open **Wallets** to create or unlock your local PC Hot Wallet (`wallet-rpc-daemon`) and save your separate Mainnet (`mtc1…`) **Main Wallet** (reward payouts) and **Cold Decommission Vault** (offline pool exit) addresses.
 3. **Optional — Pair Mintlayer AIO:** Open **Mobile Companion**, toggle Mobile Companion ON, and scan the QR code or enter the 6-digit pairing code in the [**Mintlayer AIO**](https://github.com/TheFlyingHotDog/mintlayer-aio) Android app for real-time telemetry and offline Cold Decommission signing.
 
@@ -30,11 +30,11 @@ Ready-to-run Windows installers are published on the [**Releases**](https://gith
 
 ## Updates & Mintlayer Core Compatibility
 
-- **In-App 1-Click Core Management (`v1.5.x`, `>=1.5.0 <1.6.0`):**
-  - ML-PoolOps is tested and validated for **Mintlayer Core `v1.5.x` (`>=1.5.0 <1.6.0`)** and automatically enforces `major.minor` compatibility before installing or upgrading binaries.
+- **Release Monitor & 1-Click Core Updater (`v1.5.0-v1.5.2`, `>=1.5.0 <=1.5.2`):**
+  - ML-PoolOps is audited and validated for **Mintlayer Core `v1.5.0-v1.5.2` (`>=1.5.0 <=1.5.2`)** and pins the 1-click Core updater to `<= v1.5.2`. Any newer Core release (including `v1.5.3+`, `v1.6.0+`, `v2.0.0+`, or pre-releases) is blocked with an in-app compatibility notice until a new ML-PoolOps release audits and approves it.
   - Managed daemons run detached so **`Quit HUD (Keep Daemons Running)`** never interrupts Proof-of-Stake block signing, while **`Stop Node`** and **`Stop Staking & Daemons + Quit`** gracefully execute `staking_stop` -> `wallet_close` -> `shutdown` -> IBD-safe `node_shutdown` (waiting up to 180 seconds for LMDB flushing and refusing to force-kill during Initial Block Download).
   - If your PC reboots, ML-PoolOps automatically resumes your managed daemons (`node-daemon` -> `wallet-rpc-daemon`) and surfaces a banner reminding you to enter your hot wallet password so staking resumes without ever storing your password on disk.
-  - **Before upgrading Mintlayer Core across a new minor, major, or consensus hard-fork release (`v1.6.0+` / `v2.0.0+`)**, check [**TheFlyingHotDog/ml-poolops Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases) first for a compatible ML-PoolOps update.
+  - **Before upgrading Mintlayer Core beyond the audited ceiling (`v1.5.3+` / `v1.6.0+` / `v2.0.0+`)**, check [**TheFlyingHotDog/ml-poolops Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases) first for a compatible ML-PoolOps update.
 - **ML-PoolOps Desktop App Updates:**
   - Release monitoring checks GitHub Releases every 6 hours and displays in-app status notices. Because community builds are unsigned, ML-PoolOps never silently downloads or replaces itself; download new installers directly from [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases) and verify `SHA256SUMS.txt`.
 

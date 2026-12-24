@@ -14,13 +14,16 @@ import {
   verifyConfinedManagedBinaryPath,
 } from './configUpdateEngine.ts';
 import {
+  APP_GITHUB_RELEASES_URL,
   buildNodeDaemonLaunchArgs,
   compareCoreSemver,
   evaluateCoreVersionCompatibility,
   isAllowedGitHubAssetDownloadUrl,
+  MAX_AUDITED_CORE_VERSION,
   RECOMMENDED_CORE_VERSION,
   resolveExpectedAssetSha256,
   selectWindowsReleaseZipAsset,
+  SUPPORTED_CORE_RANGE_LABEL,
 } from './mintlayerRpc.ts';
 import { extractZipFileSafely, locateExtractedCoreBinaries } from './safeZip.ts';
 import {
@@ -1024,6 +1027,7 @@ export class DaemonManager {
     assetName: string;
     downloadUrl: string;
     expectedSha256: string;
+    latestBlockedTag: string | null;
   }> {
     const headers: Record<string, string> = {
       Accept: 'application/vnd.github+json',
@@ -1034,6 +1038,7 @@ export class DaemonManager {
       if (!rel || rel.draft || rel.prerelease || !rel.tag_name) return null;
       const compat = evaluateCoreVersionCompatibility(rel.tag_name);
       if (compat.status !== 'compatible') return null;
+      if (compareCoreSemver(rel.tag_name, MAX_AUDITED_CORE_VERSION) > 0) return null;
       const assets = Array.isArray(rel.assets) ? rel.assets : [];
       const zipAsset = selectWindowsReleaseZipAsset(assets);
       if (!zipAsset?.name || !zipAsset.browser_download_url) return null;
@@ -1052,12 +1057,19 @@ export class DaemonManager {
         : signal;
 
     let selected: ReturnType<typeof trySelect> = null;
+    let latestBlockedTag: string | null = null;
     const latestRes = await this.fetchFn(GITHUB_LATEST_RELEASE_URL, {
       headers,
       signal: makeMetaSignal(),
     });
     if (latestRes.ok) {
       const latestJson = (await latestRes.json()) as GitHubReleasePayload;
+      if (latestJson?.tag_name && !latestJson.draft) {
+        const latestCompat = evaluateCoreVersionCompatibility(latestJson.tag_name);
+        if (latestCompat.requiresPoolOpsUpdate) {
+          latestBlockedTag = normalizeTagVersion(latestJson.tag_name);
+        }
+      }
       selected = trySelect(latestJson);
     }
 
@@ -1080,8 +1092,13 @@ export class DaemonManager {
     }
 
     if (!selected) {
+      if (latestBlockedTag) {
+        throw new Error(
+          `Mintlayer Core ${latestBlockedTag} exceeds ML-PoolOps's audited ceiling (${SUPPORTED_CORE_RANGE_LABEL}; pinned to <= ${MAX_AUDITED_CORE_VERSION}). Update ML-PoolOps (${APP_GITHUB_RELEASES_URL}) before upgrading Core.`
+        );
+      }
       throw new Error(
-        'No compatible stable Mintlayer Core v1.5.x Windows ZIP release was found on GitHub.'
+        `No audited stable Mintlayer Core (${SUPPORTED_CORE_RANGE_LABEL}) Windows ZIP release was found on GitHub.`
       );
     }
 
@@ -1106,6 +1123,7 @@ export class DaemonManager {
       assetName: selected.assetName,
       downloadUrl: selected.downloadUrl,
       expectedSha256: shaCheck.sha256,
+      latestBlockedTag,
     };
   }
 
@@ -1270,7 +1288,7 @@ export class DaemonManager {
     // (Keep live staking daemons running until download, SHA-256 verification, and version checks succeed!)
     this.setStatus(
       'downloading',
-      'Preparing Mintlayer Core v1.5.x download…',
+      `Preparing audited Mintlayer Core (<= ${MAX_AUDITED_CORE_VERSION}) download…`,
       null
     );
 
@@ -1288,8 +1306,28 @@ export class DaemonManager {
         hardenWindowsDirectoryAcl(this.deps.managedRootDir);
         hardenWindowsDirectoryAcl(this.binRoot);
 
-        this.setStatus('downloading', 'Checking latest compatible Mintlayer Core v1.5.x release…', null);
+        this.setStatus(
+          'downloading',
+          `Checking latest audited Mintlayer Core (<= ${MAX_AUDITED_CORE_VERSION}) release…`,
+          null
+        );
         const rel = await this.fetchCompatibleRelease(controller.signal);
+
+        if (
+          this.state.installed &&
+          this.state.installedVersion &&
+          rel.latestBlockedTag &&
+          compareCoreSemver(rel.version, this.state.installedVersion) <= 0
+        ) {
+          const msg = `Mintlayer Core ${rel.latestBlockedTag} exceeds ML-PoolOps's audited ceiling (${SUPPORTED_CORE_RANGE_LABEL}; pinned to <= ${MAX_AUDITED_CORE_VERSION}). Already running audited ${this.state.installedVersion}; update ML-PoolOps (${APP_GITHUB_RELEASES_URL}) before upgrading Core.`;
+          this.deps.log('security', 'Blocked unaudited Core upgrade', msg, 'warning');
+          this.setStatus(
+            this.state.nodeRunning && this.state.walletRunning ? 'running' : 'installed_stopped',
+            msg,
+            msg
+          );
+          return { ok: false, error: msg };
+        }
 
         this.setStatus(
           'downloading',

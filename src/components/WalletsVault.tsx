@@ -221,12 +221,13 @@ export function decodeColdDecommissionTxHex(
     return emptyFail('Unrecognized Mintlayer transaction version tag (expected 0x01 or PTX 0x4001).');
   }
 
-  // C2: Official Mintlayer Core SCALE Destination enum discriminants & Mainnet HRPs:
+  // C2: Official Mintlayer Core SCALE Destination enum discriminants & Mainnet HRPs
+  // (verified against mintlayer-core common/src/chain/config/mod.rs & common/src/chain/transaction/output/mod.rs):
   //   0x00 = AnyoneCanSpend
-  //   0x01 = PublicKeyHash (20 bytes) -> mtc1... (payload byte[0] = 0x01)
-  //   0x02 = PublicKey (1-byte key kind 0x00 + 33-byte pubkey = 34 bytes) -> mptc1...
-  //   0x03 = ScriptHash (32 bytes) -> mtc1... (payload byte[0] = 0x03)
-  //   0x04 = ClassicMultisig (20 bytes) -> mstc1... (payload byte[0] = 0x04)
+  //   0x01 = PublicKeyHash (20 bytes) -> mtc1... (SCALE Addressable payload: 0x01 || 20B = 21 bytes)
+  //   0x02 = PublicKey (1-byte key kind 0x00 + 33-byte pubkey) -> mptc1... (0x02 || 0x00 || 33B = 35 bytes)
+  //   0x03 = ScriptHash (32 bytes) -> mstc1... (0x03 || 32B = 33 bytes; unspendable in Core v1.5.2)
+  //   0x04 = ClassicMultisig (20 bytes) -> mmtc1... (0x04 || 20B = 21 bytes)
   const parseDestination = (
     start: number
   ): {
@@ -249,7 +250,9 @@ export function decodeColdDecommissionTxHex(
     }
     if (tag === 0x02) {
       if (pos + 34 > bytes.length || bytes[pos] !== 0x00) return null;
-      const payload = bytes.slice(pos, pos + 34);
+      const payload = new Uint8Array(35);
+      payload[0] = 0x02;
+      payload.set(bytes.slice(pos, pos + 34), 1);
       return { address: encodeBech32m('mptc', payload), kind: 'PublicKey', nextOffset: pos + 34 };
     }
     if (tag === 0x03) {
@@ -257,7 +260,7 @@ export function decodeColdDecommissionTxHex(
       const payload = new Uint8Array(33);
       payload[0] = 0x03;
       payload.set(bytes.slice(pos, pos + 32), 1);
-      return { address: encodeBech32m('mtc', payload), kind: 'ScriptHash', nextOffset: pos + 32 };
+      return { address: encodeBech32m('mstc', payload), kind: 'ScriptHash', nextOffset: pos + 32 };
     }
     if (tag === 0x04) {
       if (pos + 20 > bytes.length) return null;
@@ -265,7 +268,7 @@ export function decodeColdDecommissionTxHex(
       payload[0] = 0x04;
       payload.set(bytes.slice(pos, pos + 20), 1);
       return {
-        address: encodeBech32m('mstc', payload),
+        address: encodeBech32m('mmtc', payload),
         kind: 'ClassicMultisig',
         nextOffset: pos + 20,
       };
@@ -504,6 +507,14 @@ export function decodeColdDecommissionTxHex(
   if (primaryOutput && primaryOutput.outputType !== 'LockThenTransfer') {
     warnings.push('Output is not LockThenTransfer — verify carefully before proceeding.');
   }
+  if (decoded.outputs.some((o) => o.destinationKind === 'ScriptHash')) {
+    warnings.push(
+      'Output targets a ScriptHash destination (mstc1...) — Mintlayer Core v1.5.2 blocks ordinary payments to ScriptHash outputs because they cannot currently be spent!'
+    );
+  }
+  if (decoded.outputs.some((o) => o.destinationKind === 'AnyoneCanSpend')) {
+    warnings.push('Output targets AnyoneCanSpend — funds sent here can be claimed by anyone!');
+  }
   if (
     primaryOutput &&
     (primaryOutput.timelockKind !== 'ForBlockCount' ||
@@ -591,6 +602,12 @@ export function isColdDecommissionBroadcastSafe(
   if (decoded.hasNonEmptyWitness !== true) return false;
   if (decoded.numOutputs !== 1 || !decoded.primaryOutput) return false;
   if (decoded.primaryOutput.outputType !== 'LockThenTransfer') return false;
+  if (
+    decoded.primaryOutput.destinationKind === 'ScriptHash' ||
+    decoded.primaryOutput.destinationKind === 'AnyoneCanSpend'
+  ) {
+    return false;
+  }
   if (
     decoded.primaryOutput.timelockKind !== 'ForBlockCount' ||
     decoded.primaryOutput.timelockValue === null ||

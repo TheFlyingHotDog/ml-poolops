@@ -1907,6 +1907,7 @@ async function startServer() {
       belowNormalDuringSync: state.resourceGuard.config.belowNormalDuringSync,
       installedCoreVersion: coreUpdater.installedVersion,
       minSupportedCoreVersion: coreUpdater.coreCompatibility?.minSupportedVersion,
+      maxAuditedCoreVersion: coreUpdater.coreCompatibility?.maxAuditedVersion,
       maxTestedCoreVersionExclusive: coreUpdater.coreCompatibility?.maxTestedVersionExclusive,
       supportedCoreRangeLabel: coreUpdater.supportedCoreRangeLabel,
     });

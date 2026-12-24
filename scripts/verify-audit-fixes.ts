@@ -244,7 +244,7 @@ async function runAuditFixesSuite(): Promise<void> {
       assert.equal(extractScaleV1TransactionBodyFromPtx(Buffer.from(badInverted, 'hex')), null, 'Inverted 20B tag 0x02 must be rejected');
       assert.equal(decodeColdDecommissionTxHex(badInverted).ok, false);
 
-      // Valid 0x02 PublicKey (0x00 + 33B) -> mptc1...
+      // Valid 0x02 PublicKey (0x00 + 33B) -> mptc1... (35-byte Addressable payload: 0x02 || 0x00 || 33B)
       const pk34 = Buffer.concat([Buffer.from([0x00, 0x02]), Buffer.alloc(32, 0x77)]);
       const ptxPk = `40${buildScaleV1DecommBody({
         amountAtoms: 40_000_000_000_000_00n,
@@ -256,8 +256,48 @@ async function runAuditFixesSuite(): Promise<void> {
       const uiPk = decodeColdDecommissionTxHex(ptxPk);
       assert.equal(uiPk.ok, true);
       assert.ok(uiPk.primaryOutput?.destinationAddress.startsWith('mptc1'), 'PublicKey must encode mptc1...');
+      assert.equal(
+        validateMintlayerAddress(uiPk.primaryOutput!.destinationAddress, ['mptc']).payloadByteLength,
+        35,
+        'PublicKey Addressable payload must include leading 0x02 discriminant (35 bytes)'
+      );
 
-      // Valid 0x04 ClassicMultisig (20B) -> mstc1...
+      // Valid 0x03 ScriptHash (32B) -> mstc1... (33B) + Core v1.5.2 unspendable warning & broadcast block
+      const scriptHash32 = Buffer.alloc(32, 0x42);
+      const ptxSh = `40${buildScaleV1DecommBody({
+        amountAtoms: 40_000_000_000_000_00n,
+        destTag: '03',
+        destPayloadHex: scriptHash32.toString('hex'),
+        lockBlocks: 7200n,
+      })}0400`;
+      const uiSh = decodeColdDecommissionTxHex(ptxSh);
+      assert.equal(uiSh.ok, true);
+      assert.equal(uiSh.primaryOutput?.destinationKind, 'ScriptHash');
+      assert.ok(uiSh.primaryOutput?.destinationAddress.startsWith('mstc1'), 'ScriptHash must encode mstc1...');
+      assert.equal(
+        validateMintlayerAddress(uiSh.primaryOutput!.destinationAddress, ['mstc']).payloadByteLength,
+        33,
+        'ScriptHash Addressable payload must be 33 bytes (0x03 || 32B)'
+      );
+      assert.ok(
+        uiSh.warnings.some((w) => /ScriptHash/i.test(w) && /v1\.5\.2/i.test(w)),
+        'ScriptHash output must emit Core v1.5.2 unspendable ScriptHash warning'
+      );
+      assert.equal(
+        isColdDecommissionBroadcastSafe(
+          {
+            ...uiSh,
+            hasNonEmptyWitness: true,
+            matchesExpectedDestination: true,
+            matchesPendingUnsignedBody: true,
+          },
+          false
+        ),
+        false,
+        'isColdDecommissionBroadcastSafe must block ScriptHash destinations'
+      );
+
+      // Valid 0x04 ClassicMultisig (20B) -> mmtc1... (21B: 0x04 || 20B)
       const ptxMs = `40${buildScaleV1DecommBody({
         amountAtoms: 40_000_000_000_000_00n,
         destTag: '04',
@@ -266,7 +306,13 @@ async function runAuditFixesSuite(): Promise<void> {
       })}0400`;
       const uiMs = decodeColdDecommissionTxHex(ptxMs);
       assert.equal(uiMs.ok, true);
-      assert.ok(uiMs.primaryOutput?.destinationAddress.startsWith('mstc1'), 'ClassicMultisig must encode mstc1...');
+      assert.equal(uiMs.primaryOutput?.destinationKind, 'ClassicMultisig');
+      assert.ok(uiMs.primaryOutput?.destinationAddress.startsWith('mmtc1'), 'ClassicMultisig must encode mmtc1...');
+      assert.equal(
+        validateMintlayerAddress(uiMs.primaryOutput!.destinationAddress, ['mmtc']).payloadByteLength,
+        21,
+        'ClassicMultisig Addressable payload must be 21 bytes (0x04 || 20B)'
+      );
 
       // M13: Scientific notation mlToAtomsFloor(1e21)
       assert.equal(mlToAtomsFloor(1e21), 10n ** 32n, 'mlToAtomsFloor(1e21) must not truncate to 100 ML');
