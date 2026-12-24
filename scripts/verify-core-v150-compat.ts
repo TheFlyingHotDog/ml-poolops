@@ -823,10 +823,21 @@ async function runCoreV150CompatAudit(): Promise<void> {
         process.env.MINTLAYER_WALLET_RPC_URL = mockWalletAuth.url;
         const authEngine = new OrchestratorEngine();
         try {
+          authEngine.dispose();
+          await authEngine.syncLiveMainnetFromWalletRpc(true);
+          const initWaitStart = Date.now();
+          while (
+            !authEngine.daemonManager.getState().walletRunning &&
+            Date.now() - initWaitStart < 3_000
+          ) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
           await authEngine.probeLiveDaemonWallet();
           const staleAfterFirst = staleAuthAttempts;
+          const goodBeforeSecond = goodAuthAttempts;
           assert.ok(goodAuthAttempts >= 1, 'First probe must succeed with valid cookie');
           await authEngine.probeLiveDaemonWallet();
+          assert.ok(goodAuthAttempts > goodBeforeSecond, 'Second probe must hit wallet RPC');
           assert.equal(
             staleAuthAttempts,
             staleAfterFirst,
@@ -2268,6 +2279,20 @@ foreach ($c in $cases) {
 
         const engine152 = new OrchestratorEngine();
         try {
+          // Stop background startup/poll timers immediately and drain constructor boot probes
+          // so concurrent wallet_info calls never race against Suite 12 assertions in CI.
+          engine152.dispose();
+          const dmWaitStart = Date.now();
+          while (
+            !engine152.daemonManager.getState().walletRunning &&
+            Date.now() - dmWaitStart < 3_000
+          ) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          await engine152.syncLiveMainnetFromWalletRpc(true);
+          paginatedCalls = 0;
+          legacyCalls = 0;
+          injectedReorgOnce = false;
           assert.equal(engine152.updateWalletAddresses(mainA, coldA).ok, true);
           engine152.configUpdateEngine.setDetectedDaemonVersions('v1.5.2', 'v1.5.2');
           const syncRes1 = await engine152.syncLiveMainnetFromWalletRpc(true);
