@@ -1475,8 +1475,8 @@ async function runCoreV150CompatAudit(): Promise<void> {
             };
           };
           assert.ok(
-            String(health160.poolops_version || '').includes('1.7.3'),
-            `Companion poolops_version must dynamically report 1.7.3 (got ${health160.poolops_version})`
+            String(health160.poolops_version || '').includes('1.7.4'),
+            `Companion poolops_version must dynamically report 1.7.4 (got ${health160.poolops_version})`
           );
           assert.equal(health160.telemetry.core_upgrade.supported_core_range, SUPPORTED_CORE_RANGE_LABEL);
           assert.equal(health160.telemetry.core_upgrade.compatibility_status, 'unsupported_newer_core');
@@ -1573,7 +1573,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
     // SUITE 8: Live TheFlyingHotDog/ml-poolops GitHub Release Checker & SHA256SUMS
     // -------------------------------------------------------------------------
     {
-      assert.equal(readPoolOpsPackageVersion(), '1.7.3');
+      assert.equal(readPoolOpsPackageVersion(), '1.7.4');
 
       // URL allowlist & SSRF hardening
       assert.equal(
@@ -1656,7 +1656,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
       results.push({
         suite: 'V150-8 App Release URLs, SHA256SUMS Helpers & Zero Placeholder URLs',
         detail:
-          'Verified v1.7.3 package version, allowlisted GitHub release/asset URLs, Get-FileHash command, and zero releases.mintlayer-poolops.org references.',
+          'Verified v1.7.4 package version, allowlisted GitHub release/asset URLs, Get-FileHash command, and zero releases.mintlayer-poolops.org references.',
       });
     }
 
@@ -1816,7 +1816,7 @@ foreach ($c in $cases) {
       }
 
       const readmeSrc = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
-      assert.ok(readmeSrc.includes('ML-PoolOps-Setup-1.7.3-x64.exe'), 'README.md must reference v1.7.3 installer');
+      assert.ok(readmeSrc.includes('ML-PoolOps-Setup-1.7.4-x64.exe'), 'README.md must reference v1.7.4 installer');
       assert.ok(
         readmeSrc.includes('Updates & Mintlayer Core Compatibility'),
         'README.md must include Updates & Mintlayer Core Compatibility section'
@@ -1848,7 +1848,7 @@ foreach ($c in $cases) {
       const pkgJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as {
         version?: string;
       };
-      assert.equal(pkgJson.version, '1.7.3', 'package.json version must be 1.7.3');
+      assert.equal(pkgJson.version, '1.7.4', 'package.json version must be 1.7.4');
 
       // Verify redundant parallel help attributes/components are removed and no HTTP 409 jargon appears in UI
       const uiSrcFiles = [
@@ -1877,7 +1877,7 @@ foreach ($c in $cases) {
       results.push({
         suite: 'V150-10 PowerShell Range Execution, Offline Boot, UTF-8 Task XML & Honest Copy',
         detail:
-          'Verified live PowerShell Test-CoreVersionSupportedRange (8 cases), local-first watchdog boot, valid UTF-8 LogonTrigger XML, removed parallel help attributes, and honest v1.7.3 UI/README copy.',
+          'Verified live PowerShell Test-CoreVersionSupportedRange (8 cases), local-first watchdog boot, valid UTF-8 LogonTrigger XML, removed parallel help attributes, and honest v1.7.4 UI/README copy.',
       });
     }
 
@@ -2440,6 +2440,126 @@ foreach ($c in $cases) {
         suite: 'V150-12 Core v1.5.2 Paginated Staking History, -32602 Reorg Restart & Silent -32601 Fallback',
         detail:
           'Verified multi-page staking_list_created_block_ids_paginated cursor traversal, clean -32602 cursor-invalidation restart, and zero-error-count -32601 fallback on Core v1.5.1.',
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // SUITE 13: Post-Upgrade Core Updater Reconciliation & Probe Non-Fallthrough
+    // -------------------------------------------------------------------------
+    {
+      const reconRoot = path.join(tempRoot, 'core-reconcile-root');
+      const reconUserData = path.join(reconRoot, 'user-data');
+      fs.mkdirSync(reconUserData, { recursive: true });
+      const reconCfg = new ConfigUpdateEngine(() => {}, () => {}, reconUserData);
+      try {
+        const fakeSha152 = 'a'.repeat(64);
+        const rel152 = {
+          tag_name: 'v1.5.2',
+          name: 'Mintlayer Core v1.5.2',
+          body: `${fakeSha152}  Mintlayer_Node_win_1.5.2.zip\nRoutine patch release.`,
+          prerelease: false,
+          html_url: 'https://github.com/mintlayer/mintlayer-core/releases/tag/v1.5.2',
+          assets: [{ name: 'Mintlayer_Node_win_1.5.2.zip' }],
+        };
+
+        // 13a. v1.5.1 -> v1.5.2: preserve expectedAssetName while v1.5.1 < v1.5.2, then clear status to up_to_date on v1.5.2
+        reconCfg.setDetectedDaemonVersions('v1.5.1', 'v1.5.1', { verifiedFromDisk: true });
+        reconCfg.applyEvaluatedCoreRelease(rel152);
+        assert.equal(reconCfg.getState().coreUpdater.status, 'routine_available');
+        assert.equal(reconCfg.getState().coreUpdater.expectedAssetName, 'Mintlayer_Node_win_1.5.2.zip');
+
+        // Re-detecting v1.5.1 must NOT overwrite latestVersion's expectedAssetName
+        reconCfg.setDetectedDaemonVersions('v1.5.1', 'v1.5.1', { verifiedFromDisk: true });
+        assert.equal(
+          reconCfg.getState().coreUpdater.expectedAssetName,
+          'Mintlayer_Node_win_1.5.2.zip',
+          'Re-detecting older installedVersion must not desync expectedAssetName from expectedSha256FromRelease'
+        );
+
+        // Promoting v1.5.2 on disk must immediately reconcile status -> up_to_date without needing another GitHub poll
+        reconCfg.setDetectedDaemonVersions('v1.5.2', 'v1.5.2', { verifiedFromDisk: true });
+        assert.equal(reconCfg.getState().coreUpdater.installedVersion, 'v1.5.2');
+        assert.equal(reconCfg.getState().coreUpdater.status, 'up_to_date');
+        assert.equal(reconCfg.getState().coreUpdater.updateClassification, 'none');
+        assert.equal(reconCfg.getState().coreUpdater.forkBlockHeight, null);
+
+        // 13b. v1.4.5 -> v1.5.0 (partial upgrade across hard-fork floor while latest=v1.5.2) -> v1.5.2
+        reconCfg.setDetectedDaemonVersions('v1.4.5', 'v1.4.5', { verifiedFromDisk: true });
+        reconCfg.applyEvaluatedCoreRelease(rel152);
+        assert.equal(reconCfg.getState().coreUpdater.status, 'mandatory_hard_fork');
+
+        reconCfg.setDetectedDaemonVersions('v1.5.0', 'v1.5.0', { verifiedFromDisk: true });
+        assert.equal(
+          reconCfg.getState().coreUpdater.status,
+          'routine_available',
+          'Upgrading v1.4.5 -> v1.5.0 while latest is v1.5.2 must downgrade mandatory_hard_fork to routine_available'
+        );
+        assert.equal(reconCfg.getState().coreUpdater.updateClassification, 'routine_non_consensus');
+        assert.equal(reconCfg.getState().coreUpdater.forkBlockHeight, null);
+
+        reconCfg.setDetectedDaemonVersions('v1.5.2', 'v1.5.2', { verifiedFromDisk: true });
+        assert.equal(reconCfg.getState().coreUpdater.status, 'up_to_date');
+        assert.equal(reconCfg.getState().coreUpdater.updateClassification, 'none');
+
+        // 13c. GitHub 403/rate-limit after upgrading to v1.5.2 must stay up_to_date
+        await reconCfg.checkOfficialCoreReleases(true, {
+          fetchImpl: (async () => new Response('rate limited', { status: 403 })) as typeof fetch,
+        });
+        assert.equal(reconCfg.getState().coreUpdater.status, 'up_to_date');
+
+        // 13d. Downgrade from unsupported v1.5.3 -> compatible v1.5.2 clears unsupported_newer_core
+        reconCfg.setDetectedDaemonVersions('v1.5.3', 'v1.5.3', { verifiedFromDisk: true });
+        assert.equal(reconCfg.getState().coreUpdater.status, 'unsupported_newer_core');
+        reconCfg.setDetectedDaemonVersions('v1.5.2', 'v1.5.2', { verifiedFromDisk: true });
+        assert.equal(reconCfg.getState().coreUpdater.status, 'up_to_date');
+        assert.equal(reconCfg.getState().coreUpdater.coreCompatibility.status, 'compatible');
+
+        // 13e. Upgrading v1.5.1 -> v1.5.2 while remote GitHub release is flagged prerelease:true preserves block
+        reconCfg.setDetectedDaemonVersions('v1.5.1', 'v1.5.1', { verifiedFromDisk: true });
+        reconCfg.applyEvaluatedCoreRelease({
+          ...rel152,
+          tag_name: 'v1.5.2',
+          prerelease: true,
+        });
+        assert.equal(reconCfg.getState().coreUpdater.status, 'unsupported_newer_core');
+        assert.equal(reconCfg.getState().coreUpdater.coreCompatibility.status, 'prerelease_blocked');
+        reconCfg.setDetectedDaemonVersions('v1.5.2', 'v1.5.2', { verifiedFromDisk: true });
+        assert.equal(
+          reconCfg.getState().coreUpdater.status,
+          'unsupported_newer_core',
+          'Remote prerelease block must remain active until a non-prerelease remote release is evaluated'
+        );
+      } finally {
+        reconCfg.dispose();
+      }
+
+      // 13f. Binary-probe non-fallthrough: active root/pointer binaries must NOT fall through to archived bin\v1.5.1\*.exe
+      const nonFallBin = path.join(tempRoot, 'non-fallthrough-bin');
+      fs.mkdirSync(path.join(nonFallBin, 'v1.5.1'), { recursive: true });
+      fs.mkdirSync(path.join(nonFallBin, 'v1.5.2'), { recursive: true });
+      const activeNode = path.join(nonFallBin, 'node-daemon.exe');
+      const v152Node = path.join(nonFallBin, 'v1.5.2', 'node-daemon.exe');
+      const v151Node = path.join(nonFallBin, 'v1.5.1', 'node-daemon.exe');
+      fs.writeFileSync(activeNode, 'MZ-active-1.5.2');
+      fs.writeFileSync(v152Node, 'MZ-1.5.2');
+      fs.writeFileSync(v151Node, 'MZ-1.5.1');
+      fs.writeFileSync(
+        path.join(nonFallBin, 'active-version.json'),
+        JSON.stringify({ version: 'v1.5.2', nodeExe: activeNode, versionBinDir: path.join(nonFallBin, 'v1.5.2') }),
+        'utf8'
+      );
+      const activeCandidates = resolveSafeManagedBinaryCandidates(nonFallBin, 'node-daemon.exe');
+      assert.ok(activeCandidates.includes(activeNode), 'Active direct node-daemon.exe must be included');
+      assert.equal(
+        activeCandidates.some((p) => p.includes('v1.5.1')),
+        false,
+        'Archived bin\\v1.5.1\\node-daemon.exe must NOT be included when active v1.5.2 binaries exist'
+      );
+
+      results.push({
+        suite: 'V150-13 Post-Upgrade Core Updater Reconciliation & Binary-Probe Non-Fallthrough',
+        detail:
+          'Verified v1.5.1->v1.5.2 up_to_date clearing, v1.4.5->v1.5.0->v1.5.2 downgrade/clear, v1.5.3->v1.5.2 recovery, prerelease preservation, GitHub 403 safety, asset-name preservation, and non-fallthrough past active binaries.',
       });
     }
 

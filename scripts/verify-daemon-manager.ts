@@ -1356,6 +1356,121 @@ async function run(): Promise<void> {
       detail:
         'Verified /api/daemons/* routes, complete Practice Sandbox/simML removal across API & UI, 1-click Simple controls + Advanced watchdog gating, tmt1 rejection, and Companion network="mainnet".',
     });
+
+    // -----------------------------------------------------------------------
+    // SUITE 8: Post-Upgrade updateAvailable Semver Gating, Same-Version Short-Circuit & UI Guards
+    // -----------------------------------------------------------------------
+    const s8Root = fs.mkdtempSync(path.join(os.tmpdir(), 'ml-poolops-dm-s8-'));
+    try {
+      let zipDownloadCount = 0;
+      const zip152AssetUrl =
+        'https://github.com/mintlayer/mintlayer-core/releases/download/v1.5.2/Mintlayer_Node_win_1.5.2.zip';
+      const h8 = createTestHarness(path.join(s8Root, 'reconcile'), {
+        execVersionFn: async () => 'v1.5.2',
+        fetchFn: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/releases/latest')) {
+            return jsonResponse({
+              tag_name: 'v1.5.2',
+              prerelease: false,
+              body: `${'b'.repeat(64)}  Mintlayer_Node_win_1.5.2.zip`,
+              assets: [{ name: 'Mintlayer_Node_win_1.5.2.zip', browser_download_url: zip152AssetUrl }],
+            });
+          }
+          if (url === zip152AssetUrl) {
+            zipDownloadCount += 1;
+            return new Response('unexpected download', { status: 500 });
+          }
+          return new Response('not found', { status: 404 });
+        },
+      });
+      const binRoot8 = path.join(h8.managedRootDir, 'bin');
+      fs.mkdirSync(binRoot8, { recursive: true });
+      fs.writeFileSync(path.join(binRoot8, 'node-daemon.exe'), 'MZ-node-1.5.2');
+      fs.writeFileSync(path.join(binRoot8, 'wallet-rpc-daemon.exe'), 'MZ-wallet-1.5.2');
+      const dm8 = new DaemonManager(h8.deps);
+      await dm8.initialize();
+      assert.equal(dm8.getState().installedVersion, 'v1.5.2');
+
+      // Passing updateAvailable: true when availableVersion === installedVersion MUST stay false
+      dm8.syncFromRuntimeTelemetry({
+        nodeReachable: false,
+        walletReachable: false,
+        isInitialBlockDownload: null,
+        syncProgressPct: 0,
+        availableVersion: 'v1.5.2',
+        updateAvailable: true,
+      });
+      assert.equal(
+        dm8.getState().updateAvailable,
+        false,
+        'syncFromRuntimeTelemetry must NEVER set updateAvailable=true when availableVersion === installedVersion'
+      );
+
+      // Passing updateAvailable: true for unaudited v1.5.3 MUST stay false
+      dm8.syncFromRuntimeTelemetry({
+        nodeReachable: false,
+        walletReachable: false,
+        isInitialBlockDownload: null,
+        syncProgressPct: 0,
+        availableVersion: 'v1.5.3',
+        updateAvailable: true,
+      });
+      assert.equal(
+        dm8.getState().updateAvailable,
+        false,
+        'syncFromRuntimeTelemetry must NEVER set updateAvailable=true for unaudited Core > v1.5.2'
+      );
+
+      // Same-version installCore() without forceReinstall must short-circuit cleanly with 0 ZIP downloads
+      const noopRes = await dm8.installCore({ autoStart: false });
+      assert.equal(noopRes.ok, true, `Same-version installCore must short-circuit cleanly (got: ${noopRes.error})`);
+      assert.equal(zipDownloadCount, 0, 'Same-version installCore must not re-download ZIP archive');
+      assert.equal(dm8.getState().updateAvailable, false);
+      dm8.dispose();
+
+      // When installedVersion is v1.5.1 and availableVersion is compatible v1.5.2, updateAvailable MUST become true
+      const h8Old = createTestHarness(path.join(s8Root, 'upgradeable'), {
+        execVersionFn: async () => 'v1.5.1',
+      });
+      const binRootOld = path.join(h8Old.managedRootDir, 'bin');
+      fs.mkdirSync(binRootOld, { recursive: true });
+      fs.writeFileSync(path.join(binRootOld, 'node-daemon.exe'), 'MZ-node-1.5.1');
+      fs.writeFileSync(path.join(binRootOld, 'wallet-rpc-daemon.exe'), 'MZ-wallet-1.5.1');
+      const dm8Old = new DaemonManager(h8Old.deps);
+      await dm8Old.initialize();
+      dm8Old.syncFromRuntimeTelemetry({
+        nodeReachable: false,
+        walletReachable: false,
+        isInitialBlockDownload: null,
+        syncProgressPct: 0,
+        availableVersion: 'v1.5.2',
+        updateAvailable: true,
+      });
+      assert.equal(
+        dm8Old.getState().updateAvailable,
+        true,
+        'Compatible newer v1.5.2 on installed v1.5.1 must set updateAvailable=true'
+      );
+      dm8Old.dispose();
+
+      // UI defense-in-depth checks in SystemSettings.tsx
+      assert.ok(
+        systemSettingsTsx.includes('isRemoteAppVersionNewer(dm.availableVersion, dm.installedVersion)') &&
+          systemSettingsTsx.includes('coreUpdateEligible') &&
+          systemSettingsTsx.includes('confirmUpdateCoreOpen'),
+        'SystemSettings.tsx must enforce semver-newer check on Core update buttons and confirm live updates while staking'
+      );
+    } finally {
+      fs.rmSync(s8Root, { recursive: true, force: true });
+    }
+
+    results.push({
+      suite: 'DM-8 Post-Upgrade updateAvailable Semver Gating, Same-Version Short-Circuit & UI Guards',
+      passed: true,
+      detail:
+        'Verified syncFromRuntimeTelemetry blocks stale updateAvailable=true on equal/unaudited versions, installCore short-circuits same-version reinstalls with 0 downloads, and SystemSettings enforces semver-newer + staking confirmation.',
+    });
   }
 
   for (const r of results) {

@@ -301,34 +301,38 @@ export function resolveSafeManagedBinaryCandidates(
       // 2. Active direct binary inside binRoot (matches installer.nsh scoped firewall rule)
       addIfSafeFile(path.resolve(resolvedRoot, binName), resolvedRoot);
 
-      // 3. Versioned subdirectories newest-first (including 1-level nested ZIP extraction folders)
-      const subdirs = fs
-        .readdirSync(resolvedRoot, { withFileTypes: true })
-        .filter((d) => d.isDirectory() && /^v?\d+\.\d+\.\d+/.test(d.name))
-        .map((d) => d.name)
-        .sort((a, b) => compareSemver(b, a));
-      for (const dir of subdirs) {
-        const versionDir = path.resolve(resolvedRoot, dir);
-        const exe = path.resolve(versionDir, binName);
-        if (verifyConfinedManagedBinaryPath(exe, resolvedRoot, binName)) {
-          addIfSafeFile(exe, resolvedRoot);
-          continue;
-        }
-        // Also inspect 1-level nested folder created by official Mintlayer_Node_win_*.zip archives
-        try {
-          if (!isPathInside(fs.realpathSync(versionDir), canonicalRoot)) continue;
-          const nestedDirs = fs
-            .readdirSync(versionDir, { withFileTypes: true })
-            .filter((d) => d.isDirectory());
-          for (const nested of nestedDirs) {
-            const nestedExe = path.resolve(versionDir, nested.name, binName);
-            if (verifyConfinedManagedBinaryPath(nestedExe, resolvedRoot, binName)) {
-              addIfSafeFile(nestedExe, resolvedRoot);
-              break;
-            }
+      // 3. Versioned subdirectories newest-first ONLY when no active pointer/direct binary exists
+      // (prevents an AV/probe timeout on a newly promoted active binary from silently falling back
+      // to an archived older bin\vX.Y.Z\ executable and reverting installedVersion or creating fake skew).
+      if (candidates.length === 0) {
+        const subdirs = fs
+          .readdirSync(resolvedRoot, { withFileTypes: true })
+          .filter((d) => d.isDirectory() && /^v?\d+\.\d+\.\d+/.test(d.name))
+          .map((d) => d.name)
+          .sort((a, b) => compareSemver(b, a));
+        for (const dir of subdirs) {
+          const versionDir = path.resolve(resolvedRoot, dir);
+          const exe = path.resolve(versionDir, binName);
+          if (verifyConfinedManagedBinaryPath(exe, resolvedRoot, binName)) {
+            addIfSafeFile(exe, resolvedRoot);
+            continue;
           }
-        } catch {
-          // Non-fatal
+          // Also inspect 1-level nested folder created by official Mintlayer_Node_win_*.zip archives
+          try {
+            if (!isPathInside(fs.realpathSync(versionDir), canonicalRoot)) continue;
+            const nestedDirs = fs
+              .readdirSync(versionDir, { withFileTypes: true })
+              .filter((d) => d.isDirectory());
+            for (const nested of nestedDirs) {
+              const nestedExe = path.resolve(versionDir, nested.name, binName);
+              if (verifyConfinedManagedBinaryPath(nestedExe, resolvedRoot, binName)) {
+                addIfSafeFile(nestedExe, resolvedRoot);
+                break;
+              }
+            }
+          } catch {
+            // Non-fatal
+          }
         }
       }
     }
@@ -573,7 +577,7 @@ async function execVersionProbe(
       execFile(
         canonicalExe,
         ['--version'],
-        { timeout: 2500, windowsHide: true, env: buildSanitizedChildEnv() },
+        { timeout: 5000, windowsHide: true, env: buildSanitizedChildEnv() },
         (err, stdout, stderr) => {
           if (err) {
             resolve(null);
@@ -720,6 +724,16 @@ export class ConfigUpdateEngine {
   private lastHealthyOfficialIndexerUrl: string | null = null;
   private verifyIndexerInFlight: Promise<void> | null = null;
   private lastOfficialIndexerFailureReason: string | null = null;
+  private coreReleaseCheckInFlight: Promise<void> | null = null;
+  private lastEvaluatedRemoteRelease: {
+    tagName: string;
+    name: string;
+    body: string;
+    prerelease: boolean;
+    expectedAssetName: string;
+    isBlockedOutOfRange: boolean;
+    compat: ReturnType<typeof evaluateCoreVersionCompatibility>;
+  } | null = null;
 
   constructor(log: LogCallback, onSync: StateSyncCallback, userDataDir?: string) {
     this.log = log;
@@ -882,7 +896,7 @@ export class ConfigUpdateEngine {
         }),
       },
       appUpdater: (() => {
-        const installedAppVersion = normalizeAppVersionTag(readPoolOpsPackageVersion()) || 'v1.7.3';
+        const installedAppVersion = normalizeAppVersionTag(readPoolOpsPackageVersion()) || 'v1.7.4';
         return {
           installedVersion: installedAppVersion,
           latestVersion: installedAppVersion,
@@ -1255,12 +1269,25 @@ export class ConfigUpdateEngine {
     cu.daemonVersionSkewWarning = skew.warning;
     if (skew.effectiveLowestVersion) {
       cu.installedVersion = skew.effectiveLowestVersion;
-      cu.expectedAssetName = formatOfficialWindowsZipAssetName(skew.effectiveLowestVersion);
+      if (compareSemver(cu.latestVersion, cu.installedVersion) <= 0) {
+        cu.expectedAssetName = formatOfficialWindowsZipAssetName(skew.effectiveLowestVersion);
+      }
       if (opts?.verifiedFromDisk) {
         this.installedVersionVerifiedFromDisk = true;
         cu.installedVersionVerifiedFromDisk = true;
       }
     }
+    this.reconcileCoreUpdaterAfterInstalledVersionChange();
+    this.refreshV150ReadinessAndSkew();
+    this.recomputeOverallState();
+  }
+
+  private reconcileCoreUpdaterAfterInstalledVersionChange(): void {
+    const cu = this.state.coreUpdater;
+    if (cu.status === 'checking' || cu.status === 'downloading_verifying') {
+      return;
+    }
+
     const installedCompat = evaluateCoreVersionCompatibility(cu.installedVersion);
     if (
       installedCompat.status === 'unsupported_newer_core' ||
@@ -1270,9 +1297,88 @@ export class ConfigUpdateEngine {
       cu.updateClassification = 'unsupported_minor_or_major';
       cu.coreCompatibility = installedCompat;
       cu.releaseSummary = installedCompat.detail;
+      return;
     }
-    this.refreshV150ReadinessAndSkew();
-    this.recomputeOverallState();
+
+    const cachedRemote =
+      this.lastEvaluatedRemoteRelease &&
+      this.lastEvaluatedRemoteRelease.tagName === cu.latestVersion
+        ? this.lastEvaluatedRemoteRelease
+        : null;
+    const latestCompat = cachedRemote?.compat ?? evaluateCoreVersionCompatibility(cu.latestVersion);
+    const remoteReleaseBlocked = Boolean(
+      cachedRemote?.isBlockedOutOfRange ||
+        latestCompat.status === 'unsupported_newer_core' ||
+        latestCompat.status === 'prerelease_blocked'
+    );
+
+    if (remoteReleaseBlocked) {
+      if (
+        cachedRemote ||
+        cu.status === 'unsupported_newer_core' ||
+        compareSemver(cu.latestVersion, cu.installedVersion) > 0 ||
+        latestCompat.status === 'prerelease_blocked'
+      ) {
+        cu.status = 'unsupported_newer_core';
+        cu.updateClassification = 'unsupported_minor_or_major';
+        cu.coreCompatibility = latestCompat;
+        if (!cu.releaseSummary || cu.releaseSummary === installedCompat.detail) {
+          cu.releaseSummary = latestCompat.detail;
+        }
+      }
+      return;
+    }
+
+    const cmp = compareSemver(cu.latestVersion, cu.installedVersion);
+    if (cmp <= 0) {
+      if (
+        cu.status === 'routine_available' ||
+        cu.status === 'mandatory_hard_fork' ||
+        cu.status === 'unsupported_newer_core'
+      ) {
+        cu.status = 'up_to_date';
+        cu.updateClassification = 'none';
+        cu.forkBlockHeight = null;
+        cu.windowsNotificationSent = false;
+        cu.coreCompatibility = installedCompat;
+        cu.expectedAssetName = formatOfficialWindowsZipAssetName(cu.installedVersion);
+        cu.releaseSummary = this.installedVersionVerifiedFromDisk
+          ? `Detected on-disk Mintlayer Core ${cu.installedVersion} matches latest official release (${cu.latestVersion}) within tested range ${SUPPORTED_CORE_RANGE_LABEL}.`
+          : `Tracked Mintlayer Core baseline ${cu.installedVersion} matches latest official release (${cu.latestVersion}) within ${SUPPORTED_CORE_RANGE_LABEL} (local on-disk binaries not detected yet).`;
+      }
+      return;
+    }
+
+    // cmp > 0 and both installedVersion and latestVersion are compatible:
+    // Re-evaluate classification when an update/block status is already active or a remote release was fetched
+    // (e.g. upgrading v1.4.5 -> v1.5.0 while latestVersion is v1.5.2 downgrades mandatory_hard_fork -> routine_available).
+    if (
+      cachedRemote ||
+      cu.status === 'routine_available' ||
+      cu.status === 'mandatory_hard_fork' ||
+      cu.status === 'unsupported_newer_core'
+    ) {
+      const parsed = classifyReleaseNotes(
+        cu.latestVersion,
+        cachedRemote?.name || '',
+        cachedRemote?.body || '',
+        cu.installedVersion
+      );
+      cu.updateClassification = parsed.classification;
+      cu.forkBlockHeight = parsed.forkBlockHeight;
+      cu.coreCompatibility = latestCompat;
+      cu.releaseSummary = parsed.summary;
+      if (cachedRemote?.expectedAssetName) {
+        cu.expectedAssetName = cachedRemote.expectedAssetName;
+      }
+      if (parsed.classification === 'mandatory_hard_fork') {
+        cu.status = 'mandatory_hard_fork';
+        cu.windowsNotificationSent = true;
+      } else {
+        cu.status = 'routine_available';
+        cu.windowsNotificationSent = false;
+      }
+    }
   }
 
   private refreshV150ReadinessAndSkew(): void {
@@ -2073,6 +2179,16 @@ export class ConfigUpdateEngine {
       latestCompat.status === 'unsupported_newer_core' ||
       latestCompat.status === 'prerelease_blocked';
 
+    this.lastEvaluatedRemoteRelease = {
+      tagName: latestTag,
+      name: release.name || '',
+      body: release.body || '',
+      prerelease: release.prerelease === true,
+      expectedAssetName: winAsset,
+      isBlockedOutOfRange,
+      compat: latestCompat,
+    };
+
     if (isBlockedOutOfRange) {
       const parsed = classifyReleaseNotes(
         latestTag,
@@ -2173,79 +2289,100 @@ export class ConfigUpdateEngine {
     if (!opts.fetchImpl && process.env.ML_POOLOPS_OFFLINE_TEST_MODE === '1') {
       return;
     }
-    const nowIso = new Date().toISOString();
-    const nextCheckIso = new Date(Date.now() + RELEASE_CHECK_INTERVAL_MS).toISOString();
-    const previousStatus = this.state.coreUpdater.status;
-    this.state.coreUpdater.status = 'checking';
-    this.recomputeOverallState();
-    this.onSync();
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4000);
-    try {
-      const res = await performExternalFetch(
-        OFFICIAL_GITHUB_RELEASE_URL,
-        {
-          signal: controller.signal,
-          redirect: 'error',
-          headers: {
-            Accept: 'application/vnd.github+json',
-            'User-Agent': 'ML-PoolOps-Orchestrator',
-          },
-        },
-        'release',
-        opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : undefined
-      );
-
-      if (!res.ok) {
-        await res.body?.cancel().catch(() => undefined);
-        throw new Error(`GitHub Releases HTTP ${res.status}`);
-      }
-
-      const release = (await res.json()) as {
-        tag_name?: string;
-        name?: string;
-        body?: string;
-        html_url?: string;
-        published_at?: string;
-        prerelease?: boolean;
-        assets?: Array<{ name?: string; digest?: string }>;
-      };
-
-      this.applyEvaluatedCoreRelease(release, {
-        userTriggered,
-        source: 'github_live',
-      });
-      return;
-    } catch {
-      // Preserve pending update / hard-fork / unsupported-newer-core state if GitHub API is unreachable or rate-limited
-      this.state.coreUpdater.status =
-        this.state.coreUpdater.updateClassification === 'unsupported_minor_or_major' ||
-        previousStatus === 'unsupported_newer_core'
-          ? 'unsupported_newer_core'
-          : this.state.coreUpdater.updateClassification === 'mandatory_hard_fork'
-            ? 'mandatory_hard_fork'
-            : previousStatus === 'routine_available'
-              ? 'routine_available'
-              : 'up_to_date';
-      this.state.coreUpdater.source = 'official_cache';
-      this.state.coreUpdater.lastCheckedAt = nowIso;
-      this.state.coreUpdater.nextScheduledCheckAt = nextCheckIso;
-      if (userTriggered) {
-        this.log(
-          'lifecycle',
-          `Release check completed (${this.state.coreUpdater.installedVersion} tracked)`,
-          'GitHub Releases API temporarily unreachable or rate-limited; retaining last verified release metadata.',
-          'info'
-        );
-      }
-    } finally {
-      clearTimeout(timer);
+    if (!opts.fetchImpl && this.coreReleaseCheckInFlight) {
+      return this.coreReleaseCheckInFlight;
     }
 
-    this.persistNonSecretConfig();
-    this.recomputeOverallState();
-    this.onSync();
+    const runCheck = async (): Promise<void> => {
+      const nowIso = new Date().toISOString();
+      const nextCheckIso = new Date(Date.now() + RELEASE_CHECK_INTERVAL_MS).toISOString();
+      const previousStatus = this.state.coreUpdater.status;
+      this.state.coreUpdater.status = 'checking';
+      this.recomputeOverallState();
+      this.onSync();
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4000);
+      try {
+        const res = await performExternalFetch(
+          OFFICIAL_GITHUB_RELEASE_URL,
+          {
+            signal: controller.signal,
+            redirect: 'error',
+            headers: {
+              Accept: 'application/vnd.github+json',
+              'User-Agent': 'ML-PoolOps-Orchestrator',
+            },
+          },
+          'release',
+          opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : undefined
+        );
+
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => undefined);
+          throw new Error(`GitHub Releases HTTP ${res.status}`);
+        }
+
+        const release = (await res.json()) as {
+          tag_name?: string;
+          name?: string;
+          body?: string;
+          html_url?: string;
+          published_at?: string;
+          prerelease?: boolean;
+          assets?: Array<{ name?: string; digest?: string }>;
+        };
+
+        this.applyEvaluatedCoreRelease(release, {
+          userTriggered,
+          source: 'github_live',
+        });
+        return;
+      } catch {
+        // Restore prior status conservatively, then reconcile against current installedVersion so an
+        // unreachable/rate-limited GitHub poll can never resurrect stale update flags after an upgrade.
+        this.state.coreUpdater.status =
+          this.state.coreUpdater.updateClassification === 'unsupported_minor_or_major' ||
+          previousStatus === 'unsupported_newer_core'
+            ? 'unsupported_newer_core'
+            : this.state.coreUpdater.updateClassification === 'mandatory_hard_fork'
+              ? 'mandatory_hard_fork'
+              : previousStatus === 'routine_available'
+                ? 'routine_available'
+                : 'up_to_date';
+        this.reconcileCoreUpdaterAfterInstalledVersionChange();
+        this.state.coreUpdater.source = 'official_cache';
+        this.state.coreUpdater.lastCheckedAt = nowIso;
+        this.state.coreUpdater.nextScheduledCheckAt = nextCheckIso;
+        if (userTriggered) {
+          this.log(
+            'lifecycle',
+            `Release check completed (${this.state.coreUpdater.installedVersion} tracked)`,
+            'GitHub Releases API temporarily unreachable or rate-limited; retaining last verified release metadata.',
+            'info'
+          );
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+
+      this.persistNonSecretConfig();
+      this.recomputeOverallState();
+      this.onSync();
+    };
+
+    if (opts.fetchImpl) {
+      await runCheck();
+      return;
+    }
+
+    const promise = runCheck().finally(() => {
+      if (this.coreReleaseCheckInFlight === promise) {
+        this.coreReleaseCheckInFlight = null;
+      }
+    });
+    this.coreReleaseCheckInFlight = promise;
+    return promise;
   }
 
   public hydrateReleaseMonitorEnabled(enabled: boolean): void {

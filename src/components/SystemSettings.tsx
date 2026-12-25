@@ -121,6 +121,7 @@ export function SystemSettings({
   } | null>(null);
   const [confirmStopDaemonsOpen, setConfirmStopDaemonsOpen] = useState(false);
   const [confirmStopNodeOpen, setConfirmStopNodeOpen] = useState(false);
+  const [confirmUpdateCoreOpen, setConfirmUpdateCoreOpen] = useState(false);
   const [quittingMode, setQuittingMode] = useState<ShutdownMode | null>(null);
 
   const [artifacts, setArtifacts] = useState<WindowsDeploymentArtifact[]>([]);
@@ -285,6 +286,14 @@ export function SystemSettings({
     dm?.status === 'starting_wallet' ||
     dm?.status === 'stopping';
   const stakingActive = state.liveDaemonWallet.stakingStatus === 'staking';
+  const coreUpdateEligible = Boolean(
+    dm?.updateAvailable &&
+      dm.availableVersion &&
+      (!dm.installedVersion || isRemoteAppVersionNewer(dm.availableVersion, dm.installedVersion)) &&
+      !dm.adoptedExternalNode &&
+      !dm.adoptedExternalWallet &&
+      !dm.externalWatchdogDetected
+  );
   const dmProgressPct =
     dm?.status === 'downloading'
       ? dm.downloadProgressPct
@@ -421,7 +430,7 @@ export function SystemSettings({
                     <Play className="h-3.5 w-3.5" />
                     <span>Start Mintlayer Node</span>
                   </button>
-                  {dm.updateAvailable && dm.availableVersion && (
+                  {coreUpdateEligible && dm.availableVersion && (
                     <button
                       type="button"
                       disabled={busyKey !== null}
@@ -476,21 +485,23 @@ export function SystemSettings({
 
               {dm?.status === 'running' && (
                 <>
-                  {dm.updateAvailable &&
-                    dm.availableVersion &&
-                    !dm.adoptedExternalNode &&
-                    !dm.adoptedExternalWallet &&
-                    !dm.externalWatchdogDetected && (
-                      <button
-                        type="button"
-                        disabled={busyKey !== null}
-                        onClick={() => void runAction('dm_update_run', () => onInstallCore(true))}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-2 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-45"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        <span>Update to {dm.availableVersion}</span>
-                      </button>
-                    )}
+                  {coreUpdateEligible && dm.availableVersion && (
+                    <button
+                      type="button"
+                      disabled={busyKey !== null}
+                      onClick={() => {
+                        if (stakingActive) {
+                          setConfirmUpdateCoreOpen(true);
+                        } else {
+                          void runAction('dm_update_run', () => onInstallCore(true));
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-2 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-45"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>Update to {dm.availableVersion}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={busyKey !== null}
@@ -1384,6 +1395,45 @@ export function SystemSettings({
                 className="rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-500"
               >
                 Confirm Disable
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Update Mintlayer Core While Staking */}
+      {confirmUpdateCoreOpen && dm?.availableVersion && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="w-full max-w-md rounded-xl border border-amber-500/45 bg-[#111827] p-6 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
+              <div className="space-y-2 text-xs text-slate-300">
+                <h3 className="font-display text-lg font-semibold text-white">
+                  Update Mintlayer Core to {dm.availableVersion}?
+                </h3>
+                <p className="leading-relaxed">
+                  Your pools are actively signing blocks. ML-PoolOps will download and SHA-256 verify{' '}
+                  <span className="font-mono text-sky-200">{dm.availableVersion}</span> first, then cleanly pause staking, close the wallet, promote the new binaries, and restart both daemons. You will need to unlock your hot wallet after the restart to resume staking.
+                </p>
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setConfirmUpdateCoreOpen(false)}
+                className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmUpdateCoreOpen(false);
+                  void runAction('dm_update_run_confirmed', () => onInstallCore(true));
+                }}
+                className="rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500"
+              >
+                Confirm Update to {dm.availableVersion}
               </button>
             </div>
           </div>

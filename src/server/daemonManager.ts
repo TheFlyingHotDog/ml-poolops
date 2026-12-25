@@ -913,16 +913,21 @@ export class DaemonManager {
     walletLocked?: boolean;
     walletConfiguredOnDisk?: boolean;
   }): void {
-    if (typeof info.availableVersion === 'string' && info.availableVersion.trim()) {
-      this.state.availableVersion = normalizeTagVersion(info.availableVersion);
-    }
-    if (typeof info.updateAvailable === 'boolean') {
-      this.state.updateAvailable = info.updateAvailable && this.state.installed;
-    } else if (this.state.installed && this.state.installedVersion && this.state.availableVersion) {
-      const compat = evaluateCoreVersionCompatibility(this.state.availableVersion);
-      this.state.updateAvailable =
-        compat.status === 'compatible' &&
-        compareCoreSemver(this.state.availableVersion, this.state.installedVersion) > 0;
+    if (this.operationInFlight !== 'install') {
+      if (typeof info.availableVersion === 'string' && info.availableVersion.trim()) {
+        this.state.availableVersion = normalizeTagVersion(info.availableVersion);
+      }
+      const hasVerifiedNewerCompatible =
+        this.state.installed &&
+        Boolean(this.state.installedVersion) &&
+        Boolean(this.state.availableVersion) &&
+        evaluateCoreVersionCompatibility(this.state.availableVersion!).status === 'compatible' &&
+        compareCoreSemver(this.state.availableVersion!, this.state.installedVersion!) > 0;
+      if (typeof info.updateAvailable === 'boolean') {
+        this.state.updateAvailable = info.updateAvailable && hasVerifiedNewerCompatible;
+      } else {
+        this.state.updateAvailable = hasVerifiedNewerCompatible;
+      }
     }
 
     this.state.externalWatchdogDetected = this.detectExternalWatchdog();
@@ -1243,7 +1248,9 @@ export class DaemonManager {
     return hash.digest('hex');
   }
 
-  public async installCore(opts: { autoStart?: boolean } = {}): Promise<{
+  public async installCore(
+    opts: { autoStart?: boolean; forceReinstall?: boolean } = {}
+  ): Promise<{
     ok: boolean;
     error?: string;
     started?: boolean;
@@ -1316,17 +1323,41 @@ export class DaemonManager {
         if (
           this.state.installed &&
           this.state.installedVersion &&
-          rel.latestBlockedTag &&
           compareCoreSemver(rel.version, this.state.installedVersion) <= 0
         ) {
-          const msg = `Mintlayer Core ${rel.latestBlockedTag} exceeds ML-PoolOps's audited ceiling (${SUPPORTED_CORE_RANGE_LABEL}; pinned to <= ${MAX_AUDITED_CORE_VERSION}). Already running audited ${this.state.installedVersion}; update ML-PoolOps (${APP_GITHUB_RELEASES_URL}) before upgrading Core.`;
-          this.deps.log('security', 'Blocked unaudited Core upgrade', msg, 'warning');
-          this.setStatus(
-            this.state.nodeRunning && this.state.walletRunning ? 'running' : 'installed_stopped',
-            msg,
-            msg
-          );
-          return { ok: false, error: msg };
+          if (rel.latestBlockedTag) {
+            const msg = `Mintlayer Core ${rel.latestBlockedTag} exceeds ML-PoolOps's audited ceiling (${SUPPORTED_CORE_RANGE_LABEL}; pinned to <= ${MAX_AUDITED_CORE_VERSION}). Already running audited ${this.state.installedVersion}; update ML-PoolOps (${APP_GITHUB_RELEASES_URL}) before upgrading Core.`;
+            this.deps.log('security', 'Blocked unaudited Core upgrade', msg, 'warning');
+            this.setStatus(
+              this.state.nodeRunning && this.state.walletRunning ? 'running' : 'installed_stopped',
+              msg,
+              msg
+            );
+            return { ok: false, error: msg };
+          }
+          if (!opts.forceReinstall) {
+            this.state.availableVersion = rel.version;
+            this.state.updateAvailable = false;
+            const alreadyRunning = this.state.nodeRunning && this.state.walletRunning;
+            const nextStatus = alreadyRunning
+              ? 'running'
+              : this.state.nodeRunning
+                ? 'syncing_node'
+                : 'installed_stopped';
+            const msg = `Mintlayer Core ${this.state.installedVersion} is already up to date.`;
+            this.deps.log('lifecycle', 'Mintlayer Core already up to date', msg, 'info');
+            this.setStatus(
+              nextStatus,
+              alreadyRunning
+                ? 'Mintlayer Node & Wallet are running and synced.'
+                : this.state.nodeRunning
+                  ? 'Mintlayer Node is running and syncing…'
+                  : msg,
+              null
+            );
+            await this.deps.onConfigResync().catch(() => {});
+            return { ok: true, started: alreadyRunning };
+          }
         }
 
         this.setStatus(
