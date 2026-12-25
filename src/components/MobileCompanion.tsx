@@ -30,7 +30,6 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [allowPhoneLinkClipboardSync, setAllowPhoneLinkClipboardSync] = useState(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const copiedSensitiveSecretRef = useRef(false);
 
@@ -217,14 +216,13 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
   const copyText = async (
     key: string,
     value: string,
-    sensitive = false,
-    allowCloudSync = false
+    sensitive = false
   ) => {
     const trimmed = value.trim();
     if (!trimmed) return;
     const res = await writeClipboardTextSafe(
       trimmed,
-      sensitive ? { sensitive: true, ttlMs: 30_000, allowCloudSync } : undefined
+      sensitive ? { sensitive: true, ttlMs: 30_000 } : undefined
     );
     if (!res.ok) {
       setMsg({
@@ -770,9 +768,7 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
               {hasLiveHttpsQr && pairing?.pairingUri && (
                 <button
                   type="button"
-                  onClick={() =>
-                    void copyText('pair-uri', pairing.pairingUri || '', true, allowPhoneLinkClipboardSync)
-                  }
+                  onClick={() => void copyText('pair-uri', pairing.pairingUri || '', true)}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-2 text-xs font-semibold text-white hover:bg-sky-500"
                 >
                   {copiedKey === 'pair-uri' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
@@ -780,21 +776,6 @@ export function MobileCompanion({ state, onStateChange }: MobileCompanionProps) 
                 </button>
               )}
             </div>
-
-            {hasLiveHttpsQr && pairing?.pairingUri && (
-              <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={allowPhoneLinkClipboardSync}
-                  onChange={(e) => setAllowPhoneLinkClipboardSync(e.target.checked)}
-                  className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 accent-amber-500"
-                />
-                <span>
-                  Allow <strong>Windows Phone Link</strong> cross-device clipboard sync when copying Pairing URI{' '}
-                  <span className="text-slate-400">(3-minute single-use pairing URI only; never enabled for recovery seeds · auto-clears in 30s)</span>
-                </span>
-              </label>
-            )}
 
             {pairing?.certFingerprintSha256 && (
               <div className="rounded-lg border border-sky-500/30 bg-sky-950/20 px-3 py-2.5">

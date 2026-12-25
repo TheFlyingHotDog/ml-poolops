@@ -68,7 +68,7 @@ const desktopBridge = {
   ): Promise<{ ok: boolean; value: string; blockedSecret?: boolean; reason?: string }> =>
     ipcRenderer.invoke('ml-desktop:read-clipboard-safe', kind),
   writeClipboardText: (
-    payload: string | { text: string; sensitive?: boolean; ttlMs?: number; allowCloudSync?: boolean }
+    payload: string | { text: string; sensitive?: boolean; ttlMs?: number }
   ): Promise<{
     ok: boolean;
     readBackSha256?: string;

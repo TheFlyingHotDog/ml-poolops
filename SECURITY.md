@@ -2,7 +2,7 @@
 
 > **Independent Project Notice:** ML-PoolOps is an independent, community-built open-source Windows desktop application. It is not affiliated with, sponsored by, or officially endorsed by Mintlayer or RBB S.r.l.
 
-This document describes ML-PoolOps's **v1.7.2** security architecture, threat model, defense-in-depth controls, explicit operational boundaries, and automated verification suite.
+This document describes ML-PoolOps's **v1.7.3** security architecture, threat model, defense-in-depth controls, explicit operational boundaries, and automated verification suite.
 
 ---
 
@@ -60,8 +60,8 @@ This document describes ML-PoolOps's **v1.7.2** security architecture, threat mo
 - **`utilityProcess.fork()` Embedded Backend with SHA-256 Verification & `.env` Gating:** Because `RunAsNode` is fused off, the packaged desktop shell spawns the unpacked Express server (`dist-server/server.mjs`) using Electron's `utilityProcess.fork()` with an allowlisted environment. Before forking, `electron/main.ts` verifies the on-disk SHA-256 of `dist-server/server.mjs` against a build-time digest embedded inside ASAR-verified `dist-electron/main.cjs` (failing closed on mismatch or missing digest in packaged builds), and `src/server/loadDevEnv.ts` disables `.env` loading whenever `ML_POOLOPS_PACKAGED=1` or `NODE_ENV=production`.
 
 ### Clipboard Anti-Fallback & Secret-Paste Hardening
-- **Strict Allowlist Cloud-Sync Blocking & No Plaintext Fallback (`writeClipboardHardened`):** All sensitive payloads—including BIP-39 12/24-word recovery phrases, passwords/passphrases, private keys, `.mlvault` JSON, 6-digit codes, and long-lived `mlpo_live_` Bearer tokens—are unconditionally written on Windows via `ClipboardItem` tagged with `0x00000000` DWORD markers (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`, `CanUploadToCloudClipboard`), ignoring any renderer `allowCloudSync: true` flag via a strict main-process allowlist. If the hardened clipboard write fails, ML-PoolOps **refuses to fall back to plain `clipboard.writeText()`**, preventing custody secrets from leaking into Windows Clipboard History (`Win+V`) or Microsoft Cloud Clipboard.
-- **Scoped Opt-In Phone Link Sync for Pairing URIs Only:** The Mobile Companion pairing screen offers an explicit opt-in checkbox (`allowCloudSync: true`) strictly allowlisted for a standalone short-lived (3-minute, single-use) `mlpo_pair_` pairing URI/token; it still enforces SHA-256 read-back verification and 30-second local auto-clear and can never be activated for recovery seeds, passwords, or private keys.
+- **Strict Allowlist Cloud-Sync Blocking & No Plaintext Fallback (`writeClipboardHardened`):** All permanent custody secrets and sensitive payloads—including BIP-39 12/24-word recovery phrases, passwords/passphrases, private keys, `.mlvault` JSON, 6-digit codes, and long-lived `mlpo_live_` Bearer tokens—are unconditionally written on Windows via `ClipboardItem` tagged with `0x00000000` DWORD markers (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`, `CanUploadToCloudClipboard`), enforced strictly in the Electron main process with no renderer override. If the hardened clipboard write fails, ML-PoolOps **refuses to fall back to plain `clipboard.writeText()`**, preventing custody secrets from leaking into Windows Clipboard History (`Win+V`) or Microsoft Cloud Clipboard.
+- **Scoped Cross-Device Clipboard Sync for Pairing URIs Only:** A standalone short-lived (3-minute, single-use) `mlpo_pair_` pairing URI/token is strictly allowlisted in the main process to skip the `CanUploadToCloudClipboard=0` marker so cross-device copy/paste (such as Windows Phone Link) works automatically without extra UI; it still enforces SHA-256 read-back verification, `clip-guard.json` persistence, and 30-second local auto-clear, and can never activate for recovery seeds, passwords, private keys, 6-digit codes, or `mlpo_live_` tokens.
 - **Anti-Clipper Verification, Crash-Resilient Sweep & Auto-Wipe:** Every write performs SHA-256 read-back verification (clearing immediately on tampering), schedules a bounded auto-wipe TTL (`5–30 s`) for sensitive payloads, and persists a plaintext-free `{ sha256, expiresAtMs }` marker (`clip-guard.json`) so any expired secret left on the clipboard after a hard crash/kill is deterministically swept on next launch.
 - **Secret-Paste, Copy-Out & Lock-Screen Scrubbing:** Capture-phase `paste` and native context-menu guards tag all password/passphrase inputs with `data-secret-input="password"` (blocking Cut/Copy even when the eye toggle is active, and blocking accidental pasting of 12–24 word seeds or private keys into password or public fields). Wall-clock countdown timers, `Win+L` (`lock-screen`), `suspend`, `shutdown`, `visibilitychange`, and window `blur` hooks automatically re-mask toggles and scrub revealed recovery seeds, passwords, passphrases, and Mobile Companion pairing codes/QRs.
 
@@ -112,10 +112,10 @@ Run the complete verification pipeline locally via `npm test` (which executes `t
 Always download Windows installers from the [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases) section of this GitHub repository and verify the SHA-256 hash against the `SHA256SUMS.txt` attached to the release before running it:
 
 ```powershell
-Get-FileHash .\ML-PoolOps-Setup-1.7.2-x64.exe -Algorithm SHA256
+Get-FileHash .\ML-PoolOps-Setup-1.7.3-x64.exe -Algorithm SHA256
 ```
 
-*(Replace `1.7.2` with the exact release version you downloaded.)*
+*(Replace `1.7.3` with the exact release version you downloaded.)*
 
 ---
 

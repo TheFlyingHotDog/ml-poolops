@@ -60,7 +60,7 @@ export interface MlDesktopBridge {
     kind: 'address' | 'tx_hex'
   ) => Promise<{ ok: boolean; value: string; blockedSecret?: boolean; reason?: string }>;
   writeClipboardText?: (
-    payload: string | { text: string; sensitive?: boolean; ttlMs?: number; allowCloudSync?: boolean }
+    payload: string | { text: string; sensitive?: boolean; ttlMs?: number }
   ) => Promise<{
     ok: boolean;
     readBackSha256?: string;

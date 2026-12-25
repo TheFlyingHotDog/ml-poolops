@@ -11,8 +11,10 @@ import {
  *  - In Electron desktop mode, `readClipboardSafe` filters secrets (seed phrases,
  *    private keys, .mlvault payloads) in the main process BEFORE text ever crosses
  *    IPC into the renderer, and requires window focus.
- *  - `writeClipboardTextSafe(..., { sensitive: true })` excludes copied secrets from
- *    Windows 11 Win+V Clipboard History & Cloud Sync, runs post-write anti-clipper
+ *  - `writeClipboardTextSafe(..., { sensitive: true })` excludes copied custody secrets
+ *    (seeds, private keys, passwords, vault JSON, live tokens) from Windows 11 Win+V
+ *    Clipboard History & Cloud Sync while allowing standalone 3-minute single-use
+ *    `mlpo_pair_` pairing URIs to sync across devices, runs post-write anti-clipper
  *    read-back SHA-256 verification, and arms a main-process 30s auto-wipe timer.
  */
 
@@ -50,7 +52,7 @@ export async function readClipboardSafe(kind: SafePasteKind): Promise<SafePasteR
 
 export async function writeClipboardTextSafe(
   value: string,
-  opts?: { sensitive?: boolean; ttlMs?: number; allowCloudSync?: boolean }
+  opts?: { sensitive?: boolean; ttlMs?: number }
 ): Promise<{ ok: boolean; readBackSha256?: string }> {
   if (typeof window !== 'undefined' && typeof window.mlDesktop?.writeClipboardText === 'function') {
     try {
@@ -58,7 +60,6 @@ export async function writeClipboardTextSafe(
         text: value,
         sensitive: Boolean(opts?.sensitive),
         ttlMs: opts?.ttlMs,
-        allowCloudSync: Boolean(opts?.allowCloudSync),
       });
       if (res?.ok) {
         if (opts?.sensitive && res.readBackSha256) {

@@ -251,8 +251,7 @@ interface CompiledElectronMainPassphraseExports {
       clear?: () => void;
       createClipboardItem?: (data: Record<string, Blob>) => unknown;
       persistGuardPath?: string;
-    },
-    opts?: { allowCloudSync?: boolean }
+    }
   ) => Promise<{ ok: boolean; readBackSha256: string; fallbackBlocked?: boolean; error?: string }>;
   sweepPersistedSensitiveClipboardOnBoot: (deps?: {
     guardPath?: string;

@@ -981,8 +981,8 @@ async function runAuditFixesSuite(): Promise<void> {
       assert.equal(mainTsText.includes("'/T'"), false, 'H5: electron/main.ts must NEVER run taskkill /T');
 
       // Hard-block Windows Cloud Clipboard / Win+V sync for permanent custody secrets (BIP-39 seeds,
-      // private keys, vault JSON, mlpo_live_ tokens) even if renderer passes allowCloudSync: true;
-      // allow opt-in Phone Link sync ONLY for short-lived 3-minute single-use mlpo_pair_ pairing URIs.
+      // private keys, vault JSON, passwords, 6-digit codes, mlpo_live_ tokens); automatically allow
+      // cross-device clipboard sync ONLY for short-lived 3-minute single-use mlpo_pair_ pairing URIs.
       {
         let lastWrittenText = '';
         let writeItemsCalled = 0;
@@ -999,7 +999,7 @@ async function runAuditFixesSuite(): Promise<void> {
           true,
           'URL-encoded mlpo_live_ token must be cloudSyncForbidden'
         );
-        assert.equal(isCloudSyncForbiddenSecret(pairingUri), false, 'Short-lived mlpo_pair_ URI may opt into Phone Link sync');
+        assert.equal(isCloudSyncForbiddenSecret(pairingUri), false, 'Short-lived mlpo_pair_ URI may sync across devices');
         assert.equal(isCloudSyncAllowedPairingPayload(pairingUri), true, 'Valid mlpo_pair_ URI passes strict allowlist');
         assert.equal(
           isCloudSyncAllowedPairingPayload(`mintlayeraio://pair-poolops?token=mlpo_pair_${'b'.repeat(32)}`),
@@ -1042,22 +1042,21 @@ async function runAuditFixesSuite(): Promise<void> {
           makeDeps(secretSeed)
         );
         assert.equal(defaultSeedRes.ok, true);
-        assert.equal(writeItemsCalled, 1, 'Default seed write on win32 must use hardened ClipboardItem');
-        assert.equal(writeTextCalled, 0, 'Default seed write on win32 must not use cloud-synced writeText');
+        assert.equal(writeItemsCalled, 1, 'Seed write on win32 must use hardened ClipboardItem');
+        assert.equal(writeTextCalled, 0, 'Seed write on win32 must not use cloud-synced writeText');
 
-        // Attempting allowCloudSync: true with a BIP-39 seed MUST still force hardened ClipboardItem (no cloud sync)
-        const forcedSeedRes = await mainMod.writeClipboardHardened(
+        // Even if caller passes sensitive: false with a BIP-39 seed, secret detection MUST force hardened ClipboardItem
+        const unflaggedSeedRes = await mainMod.writeClipboardHardened(
           secretSeed,
-          true,
+          false,
           5_000,
-          makeDeps(secretSeed),
-          { allowCloudSync: true }
+          makeDeps(secretSeed)
         );
-        assert.equal(forcedSeedRes.ok, true);
-        assert.equal(writeItemsCalled, 2, 'BIP-39 seed must ignore allowCloudSync: true and enforce hardened ClipboardItem');
+        assert.equal(unflaggedSeedRes.ok, true);
+        assert.equal(writeItemsCalled, 2, 'Unflagged BIP-39 seed must still enforce hardened ClipboardItem');
         assert.equal(writeTextCalled, 0, 'BIP-39 seed must NEVER call plain cloud-synced writeText');
 
-        // Hardened write failure for seed + allowCloudSync: true must fail closed without plaintext fallback
+        // Hardened write failure for seed must fail closed without plaintext fallback
         const blockedSeedFallback = await mainMod.writeClipboardHardened(
           secretSeed,
           true,
@@ -1067,40 +1066,36 @@ async function runAuditFixesSuite(): Promise<void> {
             writeItems: () => {
               throw new Error('simulated win32 ClipboardItem error');
             },
-          },
-          { allowCloudSync: true }
+          }
         );
         assert.equal(blockedSeedFallback.ok, false);
         assert.equal(blockedSeedFallback.fallbackBlocked, true, 'Seed fallback to plaintext writeText must stay blocked');
         assert.equal(writeTextCalled, 0);
 
-        // Short-lived pairing URI defaults to hardened writeItems, and allows opt-in Phone Link sync with SHA-256 read-back
-        const defaultPairRes = await mainMod.writeClipboardHardened(
+        // Standalone 3-minute single-use mlpo_pair_ pairing URI automatically allows cross-device sync
+        // with SHA-256 read-back verification and clip-guard.json auto-clear persistence
+        const pairClipGuardPath = path.join(tmpRoot, 'pair-clip-guard.json');
+        const pairingWriteRes = await mainMod.writeClipboardHardened(
           pairingUri,
           true,
           5_000,
-          makeDeps(pairingUri)
+          { ...makeDeps(pairingUri), persistGuardPath: pairClipGuardPath }
         );
-        assert.equal(defaultPairRes.ok, true);
-        assert.equal(writeItemsCalled, 3, 'Pairing URI without allowCloudSync must use hardened ClipboardItem');
-        assert.equal(writeTextCalled, 0);
-
-        const phoneLinkPairRes = await mainMod.writeClipboardHardened(
-          pairingUri,
+        assert.equal(pairingWriteRes.ok, true);
+        assert.equal(writeItemsCalled, 2, 'Standalone mlpo_pair_ URI skips CanUploadToCloudClipboard=0 block');
+        assert.equal(writeTextCalled, 1, 'Standalone mlpo_pair_ URI uses writeText with SHA-256 read-back verification');
+        assert.equal(pairingWriteRes.readBackSha256.length, 64);
+        assert.equal(
+          fs.existsSync(pairClipGuardPath),
           true,
-          5_000,
-          makeDeps(pairingUri),
-          { allowCloudSync: true }
+          'Standalone mlpo_pair_ URI must still persist clip-guard.json for auto-clear'
         );
-        assert.equal(phoneLinkPairRes.ok, true);
-        assert.equal(writeItemsCalled, 3, 'Opt-in Phone Link sync for mlpo_pair_ URI skips CanUploadToCloudClipboard=0 block');
-        assert.equal(writeTextCalled, 1, 'Opt-in Phone Link sync for mlpo_pair_ URI uses writeText with SHA-256 read-back verification');
-        assert.equal(phoneLinkPairRes.readBackSha256.length, 64);
 
-        // Strict allowlist: arbitrary sensitive payloads (passwords, wrapped seeds, 6-digit codes) MUST ignore allowCloudSync: true
+        // Strict allowlist: all non-allowlisted sensitive payloads MUST enforce hardened ClipboardItem
         for (const nonAllowlistedSecret of [
           'MyStrongWalletPassword!123',
           '482910',
+          liveToken,
           'Hot Wallet Backup\nabandon ability able about above absent\nabsorb abstract absurd abuse access accident\naccount accuse achieve acid acoustic acquire\nacross act action actor actress actual',
           `${pairingUri} extra-data`,
         ]) {
@@ -1110,14 +1105,13 @@ async function runAuditFixesSuite(): Promise<void> {
             nonAllowlistedSecret,
             true,
             5_000,
-            makeDeps(nonAllowlistedSecret),
-            { allowCloudSync: true }
+            makeDeps(nonAllowlistedSecret)
           );
           assert.equal(res.ok, true);
           assert.equal(
             writeItemsCalled,
             prevItems + 1,
-            `Sensitive non-allowlisted payload must enforce hardened ClipboardItem even with allowCloudSync: true`
+            `Sensitive non-allowlisted payload must enforce hardened ClipboardItem`
           );
           assert.equal(
             writeTextCalled,
@@ -1125,6 +1119,23 @@ async function runAuditFixesSuite(): Promise<void> {
             `Sensitive non-allowlisted payload must NEVER fall through to cloud-synced writeText`
           );
         }
+
+        // UI/IPC hygiene: MobileCompanion checkbox & renderer-supplied allowCloudSync override are removed
+        const mobileCompanionText = fs.readFileSync(
+          path.join(repoRoot, 'src', 'components', 'MobileCompanion.tsx'),
+          'utf8'
+        );
+        assert.equal(
+          mobileCompanionText.includes('allowPhoneLinkClipboardSync'),
+          false,
+          'MobileCompanion must not render redundant Phone Link clipboard sync checkbox'
+        );
+        const preloadText = fs.readFileSync(path.join(repoRoot, 'electron', 'preload.ts'), 'utf8');
+        assert.equal(
+          preloadText.includes('allowCloudSync'),
+          false,
+          'Preload IPC must not expose renderer-controlled allowCloudSync override'
+        );
 
         // Unpacked server.mjs SHA-256 integrity verification (packaged fails closed on missing/mismatched hash)
         const fakeServerPath = path.join(tmpRoot, 'fake-server.mjs');
@@ -1160,7 +1171,7 @@ async function runAuditFixesSuite(): Promise<void> {
         );
       }
 
-      results.push({ id: 'H5 / H24 / H27 / M18 / M19', detail: 'Verified zero ReDoS, multi-segment SystemRoot rejection, anchored DN Authenticode verification, port 3030/3031/3034 exclusion, RPC auth env allowlist, removal of taskkill /T, hard-blocked seed cloud clipboard sync (with scoped mlpo_pair_ opt-in), and unpacked server.mjs SHA-256 integrity verification.' });
+      results.push({ id: 'H5 / H24 / H27 / M18 / M19', detail: 'Verified zero ReDoS, multi-segment SystemRoot rejection, anchored DN Authenticode verification, port 3030/3031/3034 exclusion, RPC auth env allowlist, removal of taskkill /T, hard-blocked custody-secret cloud clipboard sync (with automatic scoped mlpo_pair_ pairing URI sync and zero renderer override), and unpacked server.mjs SHA-256 integrity verification.' });
     }
 
     // 8. H19 + M13 + H26 + H15: Live Express Server Route Checks

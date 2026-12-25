@@ -2226,8 +2226,7 @@ export async function writeClipboardHardened(
   text: string,
   sensitive: boolean,
   ttlMs = 30_000,
-  deps?: ClipboardWriteDependencies,
-  opts?: { allowCloudSync?: boolean }
+  deps?: ClipboardWriteDependencies
 ): Promise<HardenedClipboardWriteResult> {
   const expectedSha = sha256HexDigest(text);
   const effectivePlatform = deps?.platform ?? process.platform;
@@ -2240,11 +2239,10 @@ export async function writeClipboardHardened(
   const secretCheck = detectSecretClipboardPayload(text);
   const isSensitivePayload = sensitive || secretCheck.isSecret;
   // Strict allowlist: whenever a payload is sensitive (either caller-flagged or secret-detected),
-  // Windows Cloud Clipboard / Win+V sync is unconditionally hard-blocked UNLESS the payload is
-  // strictly a standalone 3-minute single-use mlpo_pair_ pairing URI/token (never seeds, passwords,
-  // private keys, vault JSON, 6-digit codes, or mlpo_live_ Bearer tokens).
-  const allowCloudSync =
-    Boolean(opts?.allowCloudSync) && (!isSensitivePayload || isCloudSyncAllowedPairingPayload(text));
+  // Windows Cloud Clipboard / Win+V sync is unconditionally hard-blocked EXCEPT for a standalone
+  // 3-minute single-use mlpo_pair_ pairing URI/token (never seeds, passwords, private keys,
+  // vault JSON, 6-digit codes, or mlpo_live_ Bearer tokens).
+  const allowCloudSync = !isSensitivePayload || isCloudSyncAllowedPairingPayload(text);
 
   try {
     if (isSensitivePayload && !allowCloudSync && effectivePlatform === 'win32') {
@@ -3409,26 +3407,24 @@ function registerIpcHandlers(): void {
     assertAuthorized(event);
     const obj =
       typeof payload === 'string'
-        ? { text: payload, sensitive: false, ttlMs: DEFAULT_CLIPBOARD_TTL_MS, allowCloudSync: false }
+        ? { text: payload, sensitive: false, ttlMs: DEFAULT_CLIPBOARD_TTL_MS }
         : (payload as {
             text?: unknown;
             sensitive?: unknown;
             ttlMs?: unknown;
-            allowCloudSync?: unknown;
           } | null) || {};
     const text = typeof obj.text === 'string' ? obj.text : '';
     if (text.length > MAX_CLIPBOARD_TEXT_LEN) {
       return { ok: false, readBackSha256: '' };
     }
     const sensitive = Boolean(obj.sensitive);
-    const allowCloudSync = Boolean(obj.allowCloudSync);
     const ttlMs = sanitizeClipboardTtlMs(obj.ttlMs);
     if (text === '') {
       // M17: Conditional wipe only — never wipe unrelated clipboard content copied by the user
       await wipeSensitiveClipboardNow(false);
       return { ok: true, readBackSha256: '' };
     }
-    return await writeClipboardHardened(text, sensitive, ttlMs, undefined, { allowCloudSync });
+    return await writeClipboardHardened(text, sensitive, ttlMs);
   });
 
   ipcMain.handle('ml-desktop:clear-clipboard', async (event, opts?: unknown) => {
