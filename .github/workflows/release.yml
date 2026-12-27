@@ -1,0 +1,712 @@
+name: ML-PoolOps Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+      - '!v*.*.*-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v1.7.5). Leave blank to derive v<version> from package.json.'
+        required: false
+        default: ''
+        type: string
+      release_notes:
+        description: 'Optional Markdown summary included before Verification & SHA-256 Checksums. Leave blank to auto-generate commit highlights.'
+        required: false
+        default: ''
+        type: string
+      draft:
+        description: 'Publish as a draft GitHub Release for manual review before making public.'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ml-poolops-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Verify & Publish Windows Release
+    runs-on: windows-latest
+    environment: release
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Preserve LF line endings on Windows checkout
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js 22 (hermetic, shared cache disabled)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Validate release version, tag, lockfile parity & non-existence
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_DRAFT: ${{ github.event.inputs.draft }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'validate-release.mjs'
+          $code = @'
+          import { execFileSync } from 'node:child_process';
+          import fs from 'node:fs';
+          import path from 'node:path';
+
+          const STRICT_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+          const STRICT_TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+          const MAX_COMPONENT = 999_999;
+
+          function fail(message) {
+            console.error(message);
+            process.exit(1);
+          }
+
+          const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'));
+          const version = String(pkg.version || '').trim();
+          const verMatch = STRICT_SEMVER_RE.exec(version);
+          if (!verMatch) {
+            fail(`Invalid or missing strict stable semver version in package.json: '${version}'`);
+          }
+          for (let i = 1; i <= 3; i += 1) {
+            if (Number.parseInt(verMatch[i], 10) > MAX_COMPONENT) {
+              fail(`Semver component exceeds maximum allowed value (${MAX_COMPONENT}): '${version}'`);
+            }
+          }
+
+          const lock = JSON.parse(fs.readFileSync(path.resolve('package-lock.json'), 'utf8'));
+          const lockVersion = String(lock.version || '').trim();
+          const rootLockVersion = String(lock.packages?.['']?.version || '').trim();
+          if (lockVersion !== version || rootLockVersion !== version) {
+            fail(
+              `Version mismatch between package.json ('${version}') and package-lock.json (version='${lockVersion}', packages[""].version='${rootLockVersion}').`
+            );
+          }
+
+          const expectedTag = `v${version}`;
+          const eventName = String(process.env.EVENT_NAME || '').trim();
+          const refType = String(process.env.REF_TYPE || '').trim();
+          const refName = String(process.env.REF_NAME || '').trim();
+          const inputTag = String(process.env.INPUT_TAG || '').replace(/[\r\n]/g, '').trim();
+          const inputDraft = String(process.env.INPUT_DRAFT || '').trim().toLowerCase();
+
+          let tag = '';
+          if (eventName === 'push') {
+            if (refType !== 'tag') {
+              fail(`Push trigger must be a git tag, got ref_type='${refType}'.`);
+            }
+            tag = refName;
+          } else {
+            tag = inputTag || expectedTag;
+          }
+
+          if (!STRICT_TAG_RE.test(tag)) {
+            fail(`Release tag '${tag}' must be a strict stable semver tag (vX.Y.Z, no prerelease or build suffix).`);
+          }
+          if (tag !== expectedTag) {
+            fail(`Tag mismatch: requested '${tag}', but package.json declares version='${version}' (expected '${expectedTag}').`);
+          }
+
+          const repo = String(process.env.GITHUB_REPOSITORY || '').trim();
+          if (!repo) {
+            fail('GITHUB_REPOSITORY is not set.');
+          }
+
+          // Fail closed if ANY GitHub Release (published or draft) already exists for this tag.
+          const rawReleases = execFileSync(
+            'gh',
+            ['api', '--paginate', '--slurp', `repos/${repo}/releases?per_page=100`],
+            { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }
+          );
+          const parsedPages = JSON.parse(rawReleases);
+          const allReleases = Array.isArray(parsedPages) ? parsedPages.flat() : [];
+          const existing = allReleases.find((rel) => rel && rel.tag_name === tag);
+          if (existing) {
+            fail(`GitHub Release '${tag}' already exists (${existing.html_url || 'draft/unknown URL'}). Refusing to overwrite an existing release.`);
+          }
+
+          // Check whether the git tag already exists and ensure it points to HEAD.
+          const headCommit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+          let tagExists = false;
+          try {
+            execFileSync('git', ['rev-parse', '-q', '--verify', `refs/tags/${tag}`], {
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'ignore'],
+            });
+            tagExists = true;
+          } catch {
+            tagExists = false;
+          }
+
+          if (tagExists) {
+            const tagCommit = execFileSync('git', ['rev-list', '-n', '1', `refs/tags/${tag}`], {
+              encoding: 'utf8',
+            }).trim();
+            if (tagCommit !== headCommit) {
+              fail(`Git tag '${tag}' already exists at ${tagCommit}, which differs from HEAD (${headCommit}).`);
+            }
+          }
+
+          const isDraft = eventName === 'workflow_dispatch' && inputDraft === 'true';
+
+          const outputPath = process.env.GITHUB_OUTPUT;
+          if (!outputPath) {
+            fail('GITHUB_OUTPUT is not set.');
+          }
+          const outputs = {
+            tag,
+            version,
+            tag_exists: tagExists ? 'true' : 'false',
+            is_draft: isDraft ? 'true' : 'false',
+          };
+          for (const [k, v] of Object.entries(outputs)) {
+            if (/[\r\n]/.test(v)) {
+              fail(`Output '${k}' contains unexpected newline characters.`);
+            }
+          }
+          fs.appendFileSync(
+            outputPath,
+            Object.entries(outputs)
+              .map(([k, v]) => `${k}=${v}`)
+              .join('\n') + '\n',
+            'utf8'
+          );
+
+          console.log(
+            `Validated release target: ${tag} (version=${version}, tag_exists=${outputs.tag_exists}, draft=${outputs.is_draft}, head=${headCommit.slice(0, 12)})`
+          );
+          '@
+          [System.IO.File]::WriteAllText($scriptPath, $code, [System.Text.UTF8Encoding]::new($false))
+          try {
+            node $scriptPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -LiteralPath $scriptPath -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Install dependencies (hermetic npm ci)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm ci
+
+      - name: Audit runtime dependencies for High/Critical advisories
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm audit --omit=dev --audit-level=high
+
+      - name: Build icons, server & Electron bundles (with embedded server SHA-256)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm run predist:win
+
+      - name: Build Vite frontend bundle
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm run build
+
+      - name: Verify npm test contract includes verify-clock-drift-guard.ts
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          node -e "const fs = require('node:fs'); const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); if (!String(pkg.scripts?.test || '').includes('scripts/verify-clock-drift-guard.ts')) { throw new Error('npm test must execute scripts/verify-clock-drift-guard.ts'); }"
+
+      - name: Run TypeScript type-check & full 19-suite security/regression test pipeline
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm test
+
+      - name: Package Windows x64 NSIS installer (with @electron/fuses)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          npx electron-builder --win --config electron-builder.yml --publish never
+
+      - name: Verify packaged 6 @electron/fuses & ASAR-embedded server SHA-256
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          node scripts/verify-packaged-fuses.mjs release/win-unpacked
+
+      - name: Verify package hygiene, stage installer & generate SHA256SUMS.txt
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'stage-and-verify.mjs'
+          $code = @'
+          import crypto from 'node:crypto';
+          import fs from 'node:fs';
+          import { createRequire } from 'node:module';
+          import path from 'node:path';
+
+          const SAFE_ASSET_BASENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$/;
+          const FORBIDDEN_PACKAGED_PATTERNS = [
+            /(^|\/)\.env(\..+)?$/i,
+            /(^|\/)user-data(\/|$)/i,
+            /(^|\/)node_modules(\/|$)/i,
+            /\.(mlvault|dat|db|sqlite|sqlite3|key|pem|crt|p12|pfx|jks)$/i,
+            /(^|\/)[^/]*-rpc-cookie$/i,
+            /(^|\/)(companion-interop\.json|companion-tls\.json|RECOVERY_INSTRUCTIONS\.txt)$/i,
+          ];
+
+          function fail(message) {
+            console.error(message);
+            process.exit(1);
+          }
+
+          async function computeFileSha256(filePath) {
+            return new Promise((resolve, reject) => {
+              const hash = crypto.createHash('sha256');
+              const stream = fs.createReadStream(filePath);
+              stream.on('data', (chunk) => hash.update(chunk));
+              stream.on('error', reject);
+              stream.on('end', () => resolve(hash.digest('hex').toLowerCase()));
+            });
+          }
+
+          function walkRelativeFiles(rootDir, baseDir = rootDir, acc = []) {
+            if (!fs.existsSync(rootDir)) return acc;
+            for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+              const full = path.join(rootDir, entry.name);
+              const rel = path.relative(baseDir, full).replace(/\\/g, '/');
+              if (entry.isDirectory()) {
+                acc.push(rel);
+                walkRelativeFiles(full, baseDir, acc);
+              } else {
+                acc.push(rel);
+              }
+            }
+            return acc;
+          }
+
+          const version = String(process.env.VERSION || '').trim();
+          const tag = String(process.env.TAG || '').trim();
+          const runnerTemp = String(process.env.RUNNER_TEMP || '').trim();
+          if (!version || tag !== `v${version}`) {
+            fail(`Invalid VERSION/TAG env: VERSION='${version}', TAG='${tag}'.`);
+          }
+          if (!runnerTemp) {
+            fail('RUNNER_TEMP is not set.');
+          }
+
+          // 1. Inspect packaged resources/app.asar & app.asar.unpacked for version parity and zero secret leaks.
+          const requireFromRepo = createRequire(path.resolve('package.json'));
+          const asar = requireFromRepo('@electron/asar');
+          const resourcesDir = path.resolve('release', 'win-unpacked', 'resources');
+          const asarPath = path.join(resourcesDir, 'app.asar');
+          const unpackedDir = path.join(resourcesDir, 'app.asar.unpacked');
+
+          if (!fs.existsSync(asarPath)) {
+            fail(`Packaged app.asar missing at ${asarPath}.`);
+          }
+
+          const asarEntries = asar
+            .listPackage(asarPath)
+            .map((entry) => String(entry).replace(/\\/g, '/').replace(/^\/+/, ''));
+
+          for (const required of [
+            'dist-electron/main.cjs',
+            'dist-electron/preload.cjs',
+            'dist/index.html',
+            'package.json',
+          ]) {
+            if (!asarEntries.includes(required)) {
+              fail(`Packaged app.asar is missing required entry: ${required}`);
+            }
+          }
+
+          const packagedPkg = JSON.parse(asar.extractFile(asarPath, 'package.json').toString('utf8'));
+          if (String(packagedPkg.version || '').trim() !== version) {
+            fail(`Packaged app.asar package.json version ('${packagedPkg.version}') does not match expected '${version}'.`);
+          }
+
+          const leakedPaths = [];
+          for (const entry of asarEntries) {
+            if (FORBIDDEN_PACKAGED_PATTERNS.some((re) => re.test(entry))) {
+              leakedPaths.push(`app.asar::${entry}`);
+            }
+          }
+          for (const rel of walkRelativeFiles(unpackedDir)) {
+            if (FORBIDDEN_PACKAGED_PATTERNS.some((re) => re.test(rel))) {
+              leakedPaths.push(`app.asar.unpacked::${rel}`);
+            }
+          }
+          if (leakedPaths.length > 0) {
+            fail(`Refusing release: forbidden/sensitive files detected in package: ${leakedPaths.join(', ')}`);
+          }
+          console.log(`Verified app.asar (${asarEntries.length} entries, v${version}) and app.asar.unpacked: 0 leaked files.`);
+
+          // 2. Validate Windows NSIS installer artifact.
+          const installerName = `ML-PoolOps-Setup-${version}-x64.exe`;
+          if (!SAFE_ASSET_BASENAME_RE.test(installerName)) {
+            fail(`Installer filename failed basename policy: '${installerName}'.`);
+          }
+          const installerSrc = path.resolve('release', installerName);
+          if (!fs.existsSync(installerSrc)) {
+            fail(`Expected Windows NSIS installer missing at ${installerSrc}.`);
+          }
+          const srcStat = fs.statSync(installerSrc);
+          if (!srcStat.isFile() || srcStat.size < 10 * 1024 * 1024) {
+            fail(`Unexpected installer size for ${installerSrc}: ${srcStat.size} bytes.`);
+          }
+
+          const magicBuf = Buffer.alloc(2);
+          const fd = fs.openSync(installerSrc, 'r');
+          try {
+            fs.readSync(fd, magicBuf, 0, 2, 0);
+          } finally {
+            fs.closeSync(fd);
+          }
+          if (magicBuf[0] !== 0x4d || magicBuf[1] !== 0x5a) {
+            fail(`Installer ${installerName} does not start with a valid Windows PE (MZ) header.`);
+          }
+
+          // 3. Stage release assets and generate & verify SHA256SUMS.txt (UTF-8, no BOM, pure LF).
+          const stageDir = path.join(runnerTemp, 'release-assets');
+          fs.rmSync(stageDir, { recursive: true, force: true });
+          fs.mkdirSync(stageDir, { recursive: true });
+
+          const stagedInstaller = path.join(stageDir, installerName);
+          fs.copyFileSync(installerSrc, stagedInstaller);
+          const stagedStat = fs.statSync(stagedInstaller);
+          if (stagedStat.size !== srcStat.size) {
+            fail(`Staged installer size mismatch: staged=${stagedStat.size}, source=${srcStat.size}.`);
+          }
+
+          const sha256 = await computeFileSha256(stagedInstaller);
+          if (!/^[a-f0-9]{64}$/.test(sha256)) {
+            fail(`Invalid computed SHA-256 digest: '${sha256}'.`);
+          }
+
+          const expectedLine = `${sha256}  ${installerName}\n`;
+          const checksumsPath = path.join(stageDir, 'SHA256SUMS.txt');
+          fs.writeFileSync(checksumsPath, expectedLine, 'utf8');
+
+          const rawChecksums = fs.readFileSync(checksumsPath);
+          if (rawChecksums.length >= 3 && rawChecksums[0] === 0xef && rawChecksums[1] === 0xbb && rawChecksums[2] === 0xbf) {
+            fail('Generated SHA256SUMS.txt unexpectedly contains a UTF-8 BOM.');
+          }
+          if (rawChecksums.includes(0x0d)) {
+            fail('Generated SHA256SUMS.txt unexpectedly contains CR bytes.');
+          }
+          const checksumsText = rawChecksums.toString('utf8');
+          if (checksumsText !== expectedLine) {
+            fail('Generated SHA256SUMS.txt failed round-trip content verification.');
+          }
+
+          console.log(`Staged ${installerName} (${stagedStat.size} bytes)`);
+          console.log('=== Generated SHA256SUMS.txt ===');
+          process.stdout.write(checksumsText);
+          '@
+          [System.IO.File]::WriteAllText($scriptPath, $code, [System.Text.UTF8Encoding]::new($false))
+          try {
+            node $scriptPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -LiteralPath $scriptPath -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Generate release notes, publish GitHub Release & verify uploaded assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG_EXISTS: ${{ steps.meta.outputs.tag_exists }}
+          IS_DRAFT: ${{ steps.meta.outputs.is_draft }}
+          INPUT_RELEASE_NOTES: ${{ github.event.inputs.release_notes }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'publish-release.mjs'
+          $code = @'
+          import { execFileSync } from 'node:child_process';
+          import crypto from 'node:crypto';
+          import fs from 'node:fs';
+          import path from 'node:path';
+
+          const STRICT_TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+
+          function fail(message) {
+            console.error(message);
+            process.exit(1);
+          }
+
+          async function computeFileSha256(filePath) {
+            return new Promise((resolve, reject) => {
+              const hash = crypto.createHash('sha256');
+              const stream = fs.createReadStream(filePath);
+              stream.on('data', (chunk) => hash.update(chunk));
+              stream.on('error', reject);
+              stream.on('end', () => resolve(hash.digest('hex').toLowerCase()));
+            });
+          }
+
+          function sleep(ms) {
+            return new Promise((resolve) => setTimeout(resolve, ms));
+          }
+
+          const tag = String(process.env.TAG || '').trim();
+          const version = String(process.env.VERSION || '').trim();
+          const tagExists = String(process.env.TAG_EXISTS || '').trim() === 'true';
+          const isDraft = String(process.env.IS_DRAFT || '').trim() === 'true';
+          const repo = String(process.env.GITHUB_REPOSITORY || '').trim();
+          const githubSha = String(process.env.GITHUB_SHA || '').trim();
+          const runnerTemp = String(process.env.RUNNER_TEMP || '').trim();
+          const inputNotes = String(process.env.INPUT_RELEASE_NOTES || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+
+          if (!STRICT_TAG_RE.test(tag) || tag !== `v${version}`) {
+            fail(`Invalid TAG/VERSION env: TAG='${tag}', VERSION='${version}'.`);
+          }
+          if (!repo || !githubSha || !runnerTemp) {
+            fail('Missing required GitHub Actions environment variables (GITHUB_REPOSITORY, GITHUB_SHA, RUNNER_TEMP).');
+          }
+
+          const installerName = `ML-PoolOps-Setup-${version}-x64.exe`;
+          const stageDir = path.join(runnerTemp, 'release-assets');
+          const installerPath = path.join(stageDir, installerName);
+          const checksumsPath = path.join(stageDir, 'SHA256SUMS.txt');
+
+          for (const filePath of [installerPath, checksumsPath]) {
+            if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) {
+              fail(`Required staged release asset missing or empty: ${filePath}`);
+            }
+          }
+
+          const installerSha256 = await computeFileSha256(installerPath);
+          const checksumsText = fs.readFileSync(checksumsPath, 'utf8');
+          if (checksumsText !== `${installerSha256}  ${installerName}\n`) {
+            fail('Staged SHA256SUMS.txt does not match staged installer SHA-256 right before upload.');
+          }
+
+          // Build release notes.
+          let changeSection = '';
+          if (inputNotes) {
+            changeSection = `${inputNotes}\n\n`;
+          } else {
+            const headCommit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+            const mergedTags = execFileSync(
+              'git',
+              ['tag', '--merged', 'HEAD', '--list', 'v*.*.*', '--sort=-v:refname'],
+              { encoding: 'utf8' }
+            )
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter(Boolean);
+
+            let prevTag = '';
+            for (const candidate of mergedTags) {
+              if (!STRICT_TAG_RE.test(candidate) || candidate === tag) continue;
+              let candidateCommit = '';
+              try {
+                candidateCommit = execFileSync('git', ['rev-list', '-n', '1', `refs/tags/${candidate}`], {
+                  encoding: 'utf8',
+                  stdio: ['ignore', 'pipe', 'ignore'],
+                }).trim();
+              } catch {
+                continue;
+              }
+              if (candidateCommit === headCommit) continue;
+              prevTag = candidate;
+              break;
+            }
+
+            let commitLines = '';
+            if (prevTag) {
+              commitLines = execFileSync(
+                'git',
+                ['-c', 'core.quotepath=false', 'log', '--no-merges', '--pretty=format:- %s (%h)', `${prevTag}..HEAD`],
+                { encoding: 'utf8' }
+              )
+                .replace(/\r\n/g, '\n')
+                .trim();
+            }
+            if (!commitLines) {
+              commitLines = execFileSync(
+                'git',
+                ['-c', 'core.quotepath=false', 'log', '-1', '--pretty=format:- %s (%h)', 'HEAD'],
+                { encoding: 'utf8' }
+              )
+                .replace(/\r\n/g, '\n')
+                .trim();
+            }
+            changeSection = `### Changes\n${commitLines}\n\n`;
+          }
+
+          const notesContent = [
+            `## ML-PoolOps ${tag}`,
+            '',
+            changeSection.trimEnd(),
+            '',
+            '### Verification',
+            '- `npm audit --omit=dev --audit-level=high`, `tsc --noEmit`, full 19-suite security/regression test pipeline (`npm test`), 6 `@electron/fuses`, ASAR-embedded `dist-server/server.mjs` SHA-256, and zero-leak package scan verified clean in GitHub Actions (`environment: release`).',
+            '- Community builds are not commercially Authenticode-signed; verify the SHA-256 checksum below against `SHA256SUMS.txt` before installing.',
+            '',
+            '### Verify Installer Checksum (Windows PowerShell)',
+            '```powershell',
+            `Get-FileHash .\\${installerName} -Algorithm SHA256`,
+            '```',
+            'Expected SHA-256 (`SHA256SUMS.txt`):',
+            '```text',
+            checksumsText.trimEnd(),
+            '```',
+            '',
+          ].join('\n');
+
+          const notesFile = path.join(runnerTemp, 'release-notes.md');
+          fs.writeFileSync(notesFile, notesContent, 'utf8');
+
+          const releaseArgs = [
+            'release',
+            'create',
+            tag,
+            '-R',
+            repo,
+            '--title',
+            `ML-PoolOps ${tag}`,
+            '--notes-file',
+            notesFile,
+            ...(tagExists ? ['--verify-tag'] : ['--target', githubSha]),
+            ...(isDraft ? ['--draft'] : ['--latest']),
+            installerPath,
+            checksumsPath,
+          ];
+
+          const createOut = execFileSync('gh', releaseArgs, { encoding: 'utf8' });
+          const createdUrl = createOut
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .at(-1) || '';
+          console.log(`Created GitHub Release: ${createdUrl}`);
+
+          console.log('=== Verify published release metadata, asset sizes & SHA-256 digests via REST API ===');
+          const expectedAssets = [installerName, 'SHA256SUMS.txt'];
+          let releaseObj = null;
+
+          for (let attempt = 1; attempt <= 5; attempt += 1) {
+            try {
+              if (isDraft) {
+                const rawPages = execFileSync(
+                  'gh',
+                  ['api', '--paginate', '--slurp', `repos/${repo}/releases?per_page=100`],
+                  { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }
+                );
+                const pages = JSON.parse(rawPages);
+                const all = Array.isArray(pages) ? pages.flat() : [];
+                releaseObj =
+                  all.find((r) => r && createdUrl && r.html_url === createdUrl) ||
+                  all.find((r) => r && r.draft === true && r.tag_name === tag) ||
+                  null;
+              } else {
+                const rawRelease = execFileSync('gh', ['api', `repos/${repo}/releases/tags/${tag}`], {
+                  encoding: 'utf8',
+                  maxBuffer: 8 * 1024 * 1024,
+                });
+                releaseObj = JSON.parse(rawRelease);
+              }
+            } catch {
+              releaseObj = null;
+            }
+
+            const assetsReady =
+              releaseObj &&
+              Array.isArray(releaseObj.assets) &&
+              expectedAssets.every((name) => {
+                const asset = releaseObj.assets.find((a) => a && a.name === name);
+                return asset && asset.state === 'uploaded' && typeof asset.digest === 'string' && asset.digest.length > 0;
+              });
+
+            if (assetsReady) break;
+            if (attempt < 5) {
+              await sleep(3000);
+            }
+          }
+
+          if (!releaseObj) {
+            fail(`Failed to fetch created GitHub Release '${tag}' via REST API.`);
+          }
+
+          const summary = {
+            tag_name: releaseObj.tag_name,
+            name: releaseObj.name,
+            draft: releaseObj.draft,
+            prerelease: releaseObj.prerelease,
+            html_url: releaseObj.html_url,
+            assets: (releaseObj.assets || []).map((a) => ({
+              name: a.name,
+              state: a.state,
+              size: a.size,
+              digest: a.digest,
+            })),
+          };
+          console.log(JSON.stringify(summary, null, 2));
+
+          if (releaseObj.tag_name !== tag || releaseObj.draft !== isDraft || releaseObj.prerelease !== false) {
+            fail(`Release metadata mismatch (tag/draft/prerelease) for '${tag}'.`);
+          }
+          if (!Array.isArray(releaseObj.assets) || releaseObj.assets.length !== expectedAssets.length) {
+            fail(`Expected exactly ${expectedAssets.length} release assets, found ${releaseObj.assets?.length ?? 0}.`);
+          }
+
+          for (const assetName of expectedAssets) {
+            const localPath = path.join(stageDir, assetName);
+            const localSize = fs.statSync(localPath).size;
+            const localSha256 = await computeFileSha256(localPath);
+            const remoteAsset = releaseObj.assets.find((a) => a && a.name === assetName);
+            if (!remoteAsset) {
+              fail(`Published release '${tag}' is missing expected asset: ${assetName}`);
+            }
+            if (remoteAsset.state !== 'uploaded') {
+              fail(`Asset ${assetName} is not in uploaded state: '${remoteAsset.state}'`);
+            }
+            if (remoteAsset.size !== localSize) {
+              fail(`Asset ${assetName} size mismatch: remote=${remoteAsset.size}, local=${localSize}`);
+            }
+            if (remoteAsset.digest !== `sha256:${localSha256}`) {
+              fail(`Asset ${assetName} SHA-256 digest mismatch: remote='${remoteAsset.digest}', expected='sha256:${localSha256}'`);
+            }
+          }
+
+          console.log(`Verified all ${expectedAssets.length} release assets (state, byte size, and SHA-256 digest) for ${tag}.`);
+          '@
+          [System.IO.File]::WriteAllText($scriptPath, $code, [System.Text.UTF8Encoding]::new($false))
+          try {
+            node $scriptPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -LiteralPath $scriptPath -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'release-notes.md') -Force -ErrorAction SilentlyContinue
+          }
