@@ -49,13 +49,13 @@ jobs:
           git config --global core.autocrlf false
 
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Node.js 22 (hermetic, shared cache disabled)
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -111,7 +111,11 @@ jobs:
           const eventName = String(process.env.EVENT_NAME || '').trim();
           const refType = String(process.env.REF_TYPE || '').trim();
           const refName = String(process.env.REF_NAME || '').trim();
-          const inputTag = String(process.env.INPUT_TAG || '').replace(/[\r\n]/g, '').trim();
+          const rawInputTag = String(process.env.INPUT_TAG || '');
+          if (/[\r\n]/.test(rawInputTag)) {
+            fail('Release tag input must not contain newline characters.');
+          }
+          const inputTag = rawInputTag.trim();
           const inputDraft = String(process.env.INPUT_DRAFT || '').trim().toLowerCase();
 
           let tag = '';
@@ -120,8 +124,10 @@ jobs:
               fail(`Push trigger must be a git tag, got ref_type='${refType}'.`);
             }
             tag = refName;
-          } else {
+          } else if (eventName === 'workflow_dispatch') {
             tag = inputTag || expectedTag;
+          } else {
+            fail(`Unsupported GitHub Actions event '${eventName}'. Expected 'push' or 'workflow_dispatch'.`);
           }
 
           if (!STRICT_TAG_RE.test(tag)) {
@@ -136,7 +142,7 @@ jobs:
             fail('GITHUB_REPOSITORY is not set.');
           }
 
-          // Fail closed if ANY GitHub Release (published or draft) already exists for this tag.
+          // Fail closed if ANY GitHub Release (published or draft, case-insensitive tag) already exists.
           const rawReleases = execFileSync(
             'gh',
             ['api', '--paginate', '--slurp', `repos/${repo}/releases?per_page=100`],
@@ -144,12 +150,25 @@ jobs:
           );
           const parsedPages = JSON.parse(rawReleases);
           const allReleases = Array.isArray(parsedPages) ? parsedPages.flat() : [];
-          const existing = allReleases.find((rel) => rel && rel.tag_name === tag);
+          const existing = allReleases.find(
+            (rel) => rel && String(rel.tag_name || '').trim().toLowerCase() === tag.toLowerCase()
+          );
           if (existing) {
-            fail(`GitHub Release '${tag}' already exists (${existing.html_url || 'draft/unknown URL'}). Refusing to overwrite an existing release.`);
+            fail(`GitHub Release '${existing.tag_name || tag}' already exists (${existing.html_url || 'draft/unknown URL'}). Refusing to overwrite an existing release.`);
           }
 
-          // Check whether the git tag already exists and ensure it points to HEAD.
+          // Reject case-variant git tags (e.g. V1.7.5 vs v1.7.5) and ensure any existing tag points to HEAD.
+          const allTags = execFileSync('git', ['tag', '--list'], { encoding: 'utf8' })
+            .split(/\r?\n/)
+            .map((t) => t.trim())
+            .filter(Boolean);
+          const caseConflictTag = allTags.find(
+            (t) => t.toLowerCase() === tag.toLowerCase() && t !== tag
+          );
+          if (caseConflictTag) {
+            fail(`Conflicting case-variant git tag '${caseConflictTag}' already exists (requested '${tag}').`);
+          }
+
           const headCommit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
           let tagExists = false;
           try {
@@ -274,11 +293,11 @@ jobs:
 
           const SAFE_ASSET_BASENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$/;
           const FORBIDDEN_PACKAGED_PATTERNS = [
-            /(^|\/)\.env(\..+)?$/i,
+            /(^|\/)\.env(?:$|[^/]*)/i,
             /(^|\/)user-data(\/|$)/i,
             /(^|\/)node_modules(\/|$)/i,
-            /\.(mlvault|dat|db|sqlite|sqlite3|key|pem|crt|p12|pfx|jks)$/i,
-            /(^|\/)[^/]*-rpc-cookie$/i,
+            /\.(mlvault|dat|db|sqlite[^/]*|key|pem|crt|p12|pfx|jks)$/i,
+            /(^|\/)[^/]*-rpc-cookie(?:$|[^/]*)/i,
             /(^|\/)(companion-interop\.json|companion-tls\.json|RECOVERY_INSTRUCTIONS\.txt)$/i,
           ];
 
@@ -367,9 +386,57 @@ jobs:
           if (leakedPaths.length > 0) {
             fail(`Refusing release: forbidden/sensitive files detected in package: ${leakedPaths.join(', ')}`);
           }
-          console.log(`Verified app.asar (${asarEntries.length} entries, v${version}) and app.asar.unpacked: 0 leaked files.`);
 
-          // 2. Validate Windows NSIS installer artifact.
+          // Verify required unpacked runtime files (backend + Windows taskbar/tray icons) exist and are non-empty.
+          for (const reqUnpacked of [
+            'dist-server/server.mjs',
+            'build/icon.ico',
+            'build/icon.png',
+            'build/tray-icon.png',
+          ]) {
+            const unpackedFile = path.join(unpackedDir, ...reqUnpacked.split('/'));
+            if (!fs.existsSync(unpackedFile) || !fs.statSync(unpackedFile).isFile() || fs.statSync(unpackedFile).size === 0) {
+              fail(`Required unpacked runtime file missing or empty: app.asar.unpacked/${reqUnpacked}`);
+            }
+          }
+
+          // Verify resources/app-update.yml (if bundled) pins the exact repository on GitHub over HTTPS.
+          const appUpdatePath = path.join(resourcesDir, 'app-update.yml');
+          const expectedRepoSlug = String(process.env.GITHUB_REPOSITORY || '').trim().toLowerCase();
+          if (fs.existsSync(appUpdatePath)) {
+            const updateFields = Object.create(null);
+            for (const rawLine of fs.readFileSync(appUpdatePath, 'utf8').split(/\r?\n/)) {
+              const line = rawLine.trim();
+              if (!line || line.startsWith('#')) continue;
+              const idx = line.indexOf(':');
+              if (idx <= 0) continue;
+              const k = line.slice(0, idx).trim().toLowerCase();
+              let v = line.slice(idx + 1).trim();
+              if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+                v = v.slice(1, -1).trim();
+              }
+              updateFields[k] = v;
+            }
+            if ((updateFields.provider || '').toLowerCase() !== 'github') {
+              fail(`Unexpected provider in resources/app-update.yml: '${updateFields.provider || ''}'`);
+            }
+            if (updateFields.url) {
+              fail(`Unexpected custom url override in resources/app-update.yml: '${updateFields.url}'`);
+            }
+            if (updateFields.host && updateFields.host.toLowerCase() !== 'github.com') {
+              fail(`Unexpected custom host in resources/app-update.yml: '${updateFields.host}'`);
+            }
+            if (updateFields.protocol && updateFields.protocol.toLowerCase() !== 'https') {
+              fail(`Unexpected non-HTTPS protocol in resources/app-update.yml: '${updateFields.protocol}'`);
+            }
+            const actualSlug = `${updateFields.owner || ''}/${updateFields.repo || ''}`.toLowerCase();
+            if (!updateFields.owner || !updateFields.repo || (expectedRepoSlug && actualSlug !== expectedRepoSlug)) {
+              fail(`resources/app-update.yml target '${actualSlug}' does not match expected repository '${expectedRepoSlug || '<owner>/<repo>'}'.`);
+            }
+          }
+          console.log(`Verified app.asar (${asarEntries.length} entries, v${version}), unpacked runtime assets, app-update.yml & 0 leaked files.`);
+
+          // 2. Validate Windows NSIS installer artifact (size + valid DOS MZ -> PE\0\0 header + COFF machine).
           const installerName = `ML-PoolOps-Setup-${version}-x64.exe`;
           if (!SAFE_ASSET_BASENAME_RE.test(installerName)) {
             fail(`Installer filename failed basename policy: '${installerName}'.`);
@@ -383,15 +450,32 @@ jobs:
             fail(`Unexpected installer size for ${installerSrc}: ${srcStat.size} bytes.`);
           }
 
-          const magicBuf = Buffer.alloc(2);
+          const dosBuf = Buffer.alloc(64);
+          const peBuf = Buffer.alloc(6);
           const fd = fs.openSync(installerSrc, 'r');
           try {
-            fs.readSync(fd, magicBuf, 0, 2, 0);
+            if (fs.readSync(fd, dosBuf, 0, 64, 0) !== 64) {
+              fail(`Installer ${installerName} is truncated (could not read 64-byte DOS header).`);
+            }
+            if (dosBuf[0] !== 0x4d || dosBuf[1] !== 0x5a) {
+              fail(`Installer ${installerName} does not start with a valid Windows PE (MZ) header.`);
+            }
+            const peOffset = dosBuf.readUInt32LE(0x3c);
+            if (peOffset < 0x40 || peOffset + 6 > srcStat.size) {
+              fail(`Installer ${installerName} has an invalid PE header offset (e_lfanew=${peOffset}).`);
+            }
+            if (fs.readSync(fd, peBuf, 0, 6, peOffset) !== 6) {
+              fail(`Installer ${installerName} is truncated at PE header offset ${peOffset}.`);
+            }
+            if (peBuf[0] !== 0x50 || peBuf[1] !== 0x45 || peBuf[2] !== 0x00 || peBuf[3] !== 0x00) {
+              fail(`Installer ${installerName} is missing the Windows PE\\0\\0 signature at offset ${peOffset}.`);
+            }
+            const machine = peBuf.readUInt16LE(4);
+            if (machine !== 0x014c && machine !== 0x8664) {
+              fail(`Installer ${installerName} has unexpected PE COFF machine type 0x${machine.toString(16)}.`);
+            }
           } finally {
             fs.closeSync(fd);
-          }
-          if (magicBuf[0] !== 0x4d || magicBuf[1] !== 0x5a) {
-            fail(`Installer ${installerName} does not start with a valid Windows PE (MZ) header.`);
           }
 
           // 3. Stage release assets and generate & verify SHA256SUMS.txt (UTF-8, no BOM, pure LF).
@@ -588,6 +672,20 @@ jobs:
           const notesFile = path.join(runnerTemp, 'release-notes.md');
           fs.writeFileSync(notesFile, notesContent, 'utf8');
 
+          // Re-check right before creation to prevent mid-build TOCTOU duplicate releases (especially drafts).
+          const preRawPages = execFileSync(
+            'gh',
+            ['api', '--paginate', '--slurp', `repos/${repo}/releases?per_page=100`],
+            { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }
+          );
+          const preParsed = JSON.parse(preRawPages);
+          const preExisting = (Array.isArray(preParsed) ? preParsed.flat() : []).find(
+            (rel) => rel && String(rel.tag_name || '').trim().toLowerCase() === tag.toLowerCase()
+          );
+          if (preExisting) {
+            fail(`GitHub Release '${preExisting.tag_name || tag}' was created concurrently (${preExisting.html_url || 'draft/unknown URL'}). Refusing to create a duplicate release.`);
+          }
+
           const releaseArgs = [
             'release',
             'create',
@@ -610,13 +708,19 @@ jobs:
             .map((line) => line.trim())
             .filter(Boolean)
             .at(-1) || '';
+          const expectedUrlPrefix = `https://github.com/${repo.toLowerCase()}/releases/`;
+          if (!createdUrl.toLowerCase().startsWith(expectedUrlPrefix)) {
+            fail(`Unexpected output from gh release create (expected URL under ${expectedUrlPrefix}): '${createdUrl}'`);
+          }
           console.log(`Created GitHub Release: ${createdUrl}`);
 
           console.log('=== Verify published release metadata, asset sizes & SHA-256 digests via REST API ===');
           const expectedAssets = [installerName, 'SHA256SUMS.txt'];
+          const retryDelaysMs = [3000, 3000, 4000, 5000, 5000, 5000, 5000, 5000, 5000];
+          const maxAttempts = retryDelaysMs.length + 1;
           let releaseObj = null;
 
-          for (let attempt = 1; attempt <= 5; attempt += 1) {
+          for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
             try {
               if (isDraft) {
                 const rawPages = execFileSync(
@@ -628,7 +732,7 @@ jobs:
                 const all = Array.isArray(pages) ? pages.flat() : [];
                 releaseObj =
                   all.find((r) => r && createdUrl && r.html_url === createdUrl) ||
-                  all.find((r) => r && r.draft === true && r.tag_name === tag) ||
+                  all.find((r) => r && r.draft === true && String(r.tag_name || '').trim().toLowerCase() === tag.toLowerCase()) ||
                   null;
               } else {
                 const rawRelease = execFileSync('gh', ['api', `repos/${repo}/releases/tags/${tag}`], {
@@ -650,8 +754,8 @@ jobs:
               });
 
             if (assetsReady) break;
-            if (attempt < 5) {
-              await sleep(3000);
+            if (attempt < maxAttempts) {
+              await sleep(retryDelaysMs[attempt - 1]);
             }
           }
 
@@ -674,8 +778,13 @@ jobs:
           };
           console.log(JSON.stringify(summary, null, 2));
 
-          if (releaseObj.tag_name !== tag || releaseObj.draft !== isDraft || releaseObj.prerelease !== false) {
-            fail(`Release metadata mismatch (tag/draft/prerelease) for '${tag}'.`);
+          if (
+            releaseObj.tag_name !== tag ||
+            releaseObj.name !== `ML-PoolOps ${tag}` ||
+            releaseObj.draft !== isDraft ||
+            releaseObj.prerelease !== false
+          ) {
+            fail(`Release metadata mismatch (tag/name/draft/prerelease) for '${tag}'.`);
           }
           if (!Array.isArray(releaseObj.assets) || releaseObj.assets.length !== expectedAssets.length) {
             fail(`Expected exactly ${expectedAssets.length} release assets, found ${releaseObj.assets?.length ?? 0}.`);
