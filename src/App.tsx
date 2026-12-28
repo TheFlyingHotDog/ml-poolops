@@ -18,7 +18,6 @@ import {
 } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { AppUpdateNoticeBanner } from './components/AppUpdateNoticeBanner';
-import { CommandCenter } from './components/CommandCenter';
 import { TopSummaryRibbon } from './components/TopSummaryRibbon';
 import { ApiError, api } from './lib/api';
 import { detectSecretClipboardPayload, formatAddressPreviewEnds } from './shared/clipboardSecurity';
@@ -40,6 +39,9 @@ import type {
 } from './shared/types';
 import type { DesktopPreferencesPayload } from './types/electron';
 
+const CommandCenter = lazy(() =>
+  import('./components/CommandCenter').then((m) => ({ default: m.CommandCenter }))
+);
 const WalletsVault = lazy(() =>
   import('./components/WalletsVault').then((m) => ({ default: m.WalletsVault }))
 );
@@ -1469,33 +1471,6 @@ export default function App() {
 
         {/* Active Tab Content */}
         <main className="mx-auto w-full max-w-[1440px] flex-1 p-5 lg:p-6">
-          {activeTab === 'overview' && (
-            <CommandCenter
-              state={state}
-              advancedMode={advancedMode}
-              onUpdateRewardStrategy={handleUpdateRewardStrategy}
-              onLaunchReadyPool={handleLaunchReadyPool}
-              onCreateMainnetPoolConfirmed={handleCreateMainnetPoolConfirmed}
-              onRefreshLiveMlPrice={handleRefreshLiveMlPrice}
-              onRefreshIndexer={handleRefreshIndexer}
-              onUpdateGlobalConfig={handleUpdateConfig}
-              onApplyOptimalPreset={handleApplyOptimal}
-              onApplyFairMarketPreset={handleApplyFairMarket}
-              onUpdatePoolPolicy={handleUpdatePoolPolicy}
-              onPoolAction={handlePoolAction}
-              onTopUpPoolSelfDelegation={handleTopUpPoolSelfDelegation}
-              onUnstakePoolSelfDelegation={handleUnstakePoolSelfDelegation}
-              onInstallCore={handleInstallCore}
-              onStartCore={handleStartCore}
-              onStopCore={handleStopCore}
-              onRestartCore={handleRestartCore}
-              onNavigateTab={(tab) => setActiveTab(tab)}
-              onOpenGuide={(topic) =>
-                setOperatorGuide({ open: true, topic: topic ?? 'all' })
-              }
-            />
-          )}
-
           <Suspense
             fallback={
               <div className="flex min-h-[320px] items-center justify-center rounded-xl border border-slate-800/80 bg-[#0d1424]/70 text-xs text-slate-400">
@@ -1503,6 +1478,33 @@ export default function App() {
               </div>
             }
           >
+            {activeTab === 'overview' && (
+              <CommandCenter
+                state={state}
+                advancedMode={advancedMode}
+                onUpdateRewardStrategy={handleUpdateRewardStrategy}
+                onLaunchReadyPool={handleLaunchReadyPool}
+                onCreateMainnetPoolConfirmed={handleCreateMainnetPoolConfirmed}
+                onRefreshLiveMlPrice={handleRefreshLiveMlPrice}
+                onRefreshIndexer={handleRefreshIndexer}
+                onUpdateGlobalConfig={handleUpdateConfig}
+                onApplyOptimalPreset={handleApplyOptimal}
+                onApplyFairMarketPreset={handleApplyFairMarket}
+                onUpdatePoolPolicy={handleUpdatePoolPolicy}
+                onPoolAction={handlePoolAction}
+                onTopUpPoolSelfDelegation={handleTopUpPoolSelfDelegation}
+                onUnstakePoolSelfDelegation={handleUnstakePoolSelfDelegation}
+                onInstallCore={handleInstallCore}
+                onStartCore={handleStartCore}
+                onStopCore={handleStopCore}
+                onRestartCore={handleRestartCore}
+                onNavigateTab={(tab) => setActiveTab(tab)}
+                onOpenGuide={(topic) =>
+                  setOperatorGuide({ open: true, topic: topic ?? 'all' })
+                }
+              />
+            )}
+
             {activeTab === 'wallets' && (
               <WalletsVault
                 state={state}

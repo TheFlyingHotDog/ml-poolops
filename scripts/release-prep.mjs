@@ -28,6 +28,7 @@ const VERIFICATION_SCRIPTS = [
   'scripts/verify-autofill-and-topup.ts',
   'scripts/verify-self-delegation-unstake.ts',
   'scripts/verify-auto-launch.ts',
+  'scripts/verify-collapsible-and-compact-pools.ts',
 ];
 
 function runStep(label, command, args) {

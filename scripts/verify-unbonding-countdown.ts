@@ -976,7 +976,7 @@ async function main(): Promise<void> {
         'CommandCenter unbondingAnchorKey must NOT include activeChainHeight (prevents countdown jump-back)'
       );
       assert.ok(
-        ccSrc.includes('activeChainHeight,\n              unbondingAnchorMs'),
+        /getTrafficLightMeta\([\s\S]*?activeChainHeight,\s*unbondingAnchorMs\s*\)/.test(ccSrc),
         'CommandCenter must pass currentHeight (activeChainHeight) and anchorMs to getTrafficLightMeta'
       );
       assert.ok(
