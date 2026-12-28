@@ -1121,6 +1121,7 @@ export class OrchestratorEngine {
       ) {
         this.state.rewardStrategy.launchBehavior = 'auto_launch';
         this.state.rewardStrategy.autoLaunchConfirmedAt = hydratedConfirmedAt;
+        this.state.rewardStrategy.autoLaunchPausedReason = null;
       } else {
         this.state.rewardStrategy.launchBehavior = 'manual_hold';
         this.state.rewardStrategy.autoLaunchConfirmedAt = null;
@@ -4419,6 +4420,7 @@ export class OrchestratorEngine {
     }
 
     // 5. Launch Behavior Toggle (Explicit Mainnet opt-in required for auto_launch)
+    let autoLaunchConfirmedInCall = false;
     if (partial.launchBehavior === 'auto_launch') {
       rs.launchBehavior = 'auto_launch';
       rs.autoLaunchConfirmedAt = new Date().toISOString();
@@ -4426,12 +4428,7 @@ export class OrchestratorEngine {
       this.mainnetAutopilotService.resetAutoLaunchRuntimeState();
       this.mainnetAutopilotService.resetManualHoldNotified();
       changedSummaryParts.push('Launch mode: Auto-Launch New Pools (Confirmed)');
-      this.appendLog(
-        'security',
-        'Enabled Auto-Launch New Pools (explicit Mainnet confirmation)',
-        `Threshold: ${rs.customLaunchThresholdMl.toLocaleString()} ${this.unitLabel()} (${rs.launchSelfDelegationMl.toLocaleString()} self-delg) · Max Pool Cap: ${rs.maxPoolCap} · Cold Decommission: ${this.state.vault.coldDecommissionAddress}.`,
-        'warning'
-      );
+      autoLaunchConfirmedInCall = true;
     } else if (partial.launchBehavior === 'manual_hold') {
       rs.launchBehavior = 'manual_hold';
       rs.autoLaunchConfirmedAt = null;
@@ -4612,6 +4609,14 @@ export class OrchestratorEngine {
     }
 
     this.recomputeDerivedState();
+    if (autoLaunchConfirmedInCall && rs.launchBehavior === 'auto_launch') {
+      this.appendLog(
+        'security',
+        'Enabled Auto-Launch New Pools (explicit Mainnet confirmation)',
+        `Threshold: ${rs.customLaunchThresholdMl.toLocaleString()} ${this.unitLabel()} (${rs.launchSelfDelegationMl.toLocaleString()} self-delg) · Max Pool Cap: ${rs.maxPoolCap} · Cold Decommission: ${this.state.vault.coldDecommissionAddress}.`,
+        'warning'
+      );
+    }
     this.persistLocalUserProfile();
     return { ok: true };
   }

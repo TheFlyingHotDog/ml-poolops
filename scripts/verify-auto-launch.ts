@@ -379,23 +379,79 @@ async function runSuite1(): Promise<void> {
         assert.equal(rs.autoLaunchConfirmedAt, null);
         assert.equal(rs.autoLaunchPausedReason, null);
 
-        // Auto-Fallback triggered by lowering maxPoolCap in hold_and_accumulate while Auto-Launch is ON
+        // Combined sweep_to_wallet -> hold_and_accumulate + auto_launch must log post-bump Max Pool Cap (2, not 1)
+        const enableCountBeforeBump = engine
+          .getState()
+          .auditLogs.filter(
+            (l) =>
+              l.category === 'security' &&
+              l.summary === 'Enabled Auto-Launch New Pools (explicit Mainnet confirmation)'
+          ).length;
         assert.equal(
           engine.updateRewardStrategy({
             mode: 'hold_and_accumulate',
-            maxPoolCap: 2,
             launchBehavior: 'auto_launch',
             confirmAutoLaunch: true,
           }).ok,
           true
         );
+        assert.equal(engine.getState().rewardStrategy.maxPoolCap, 2);
         assert.equal(engine.getState().rewardStrategy.launchBehavior, 'auto_launch');
+        const enableLogsAfterBump = engine
+          .getState()
+          .auditLogs.filter(
+            (l) =>
+              l.category === 'security' &&
+              l.summary === 'Enabled Auto-Launch New Pools (explicit Mainnet confirmation)'
+          );
+        assert.equal(enableLogsAfterBump.length, enableCountBeforeBump + 1);
+        assert.ok(
+          enableLogsAfterBump[0].detail.includes('Max Pool Cap: 2'),
+          `Expected security audit log to record post-bump Max Pool Cap: 2, got: ${enableLogsAfterBump[0].detail}`
+        );
+
+        // Auto-Fallback triggered by lowering maxPoolCap in hold_and_accumulate while Auto-Launch is ON
         assert.equal(engine.updateRewardStrategy({ maxPoolCap: 1 }).ok, true);
         const rsFallback = engine.getState().rewardStrategy;
         assert.equal(rsFallback.mode, 'sweep_to_wallet');
         assert.equal(rsFallback.launchBehavior, 'manual_hold');
         assert.equal(rsFallback.autoLaunchConfirmedAt, null);
         assert.equal(rsFallback.autoLaunchPausedReason, null);
+
+        // No premature enable log when immediate Auto-Fallback prevents Auto-Launch from staying armed
+        assert.equal(
+          engine.updateRewardStrategy({ mode: 'hold_and_accumulate', maxPoolCap: 2 }).ok,
+          true
+        );
+        const enableCountBeforeImmediateFallback = engine
+          .getState()
+          .auditLogs.filter(
+            (l) =>
+              l.category === 'security' &&
+              l.summary === 'Enabled Auto-Launch New Pools (explicit Mainnet confirmation)'
+          ).length;
+        assert.equal(
+          engine.updateRewardStrategy({
+            maxPoolCap: 1,
+            launchBehavior: 'auto_launch',
+            confirmAutoLaunch: true,
+          }).ok,
+          true
+        );
+        assert.equal(engine.getState().rewardStrategy.mode, 'sweep_to_wallet');
+        assert.equal(engine.getState().rewardStrategy.launchBehavior, 'manual_hold');
+        const enableCountAfterImmediateFallback = engine
+          .getState()
+          .auditLogs.filter(
+            (l) =>
+              l.category === 'security' &&
+              l.summary === 'Enabled Auto-Launch New Pools (explicit Mainnet confirmation)'
+          ).length;
+        assert.equal(
+          enableCountAfterImmediateFallback,
+          enableCountBeforeImmediateFallback,
+          'Immediate Auto-Fallback must NOT emit a premature Enabled Auto-Launch security log'
+        );
       } finally {
         engine.dispose();
       }
@@ -413,6 +469,7 @@ async function runSuite1(): Promise<void> {
         rewardStrategyMode: 'hold_and_accumulate',
         launchBehavior: 'auto_launch',
         autoLaunchConfirmedAt: validIso,
+        autoLaunchPausedReason: 'Stale reason from earlier pause',
       });
       process.env.ML_POOLOPS_USER_DATA_DIR = validDir;
       const validEng = new OrchestratorEngine();
