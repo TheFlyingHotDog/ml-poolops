@@ -34,7 +34,7 @@ const GUIDE_TOPICS: Array<{
   shortLabel: string;
 }> = [
   { id: 'all', label: 'All Topics', shortLabel: 'All' },
-  { id: 'strategies', label: 'Sweep vs. Auto-Grow', shortLabel: 'Strategies' },
+  { id: 'strategies', label: 'Sweep vs. Grow Fleet', shortLabel: 'Strategies' },
   { id: 'launch-vs-deploy', label: 'Launch Ready vs. Deploy', shortLabel: 'Launch vs. Deploy' },
   { id: 'thresholds-vs-defaults', label: 'Thresholds vs. Defaults', shortLabel: 'Thresholds & Defaults' },
   { id: 'compounding-vs-harvest', label: 'Compounding vs. Harvest', shortLabel: 'Rewards & Margin' },
@@ -186,14 +186,17 @@ export function OperatorGuideModal({
               <div className="flex items-center gap-2">
                 <TrendingUp className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
                 <h2 className="font-display text-sm font-semibold text-white">
-                  1. Sweep to Main Wallet vs. Compound &amp; Auto-Grow &amp; Auto-Fill Existing Pools
+                  1. Sweep to Main Wallet vs. Compound &amp; Grow Fleet
                 </h2>
               </div>
               <p className="text-slate-300">
                 You can switch strategies at any time without restarting or interrupting your active staking pools.
-                All three strategies preserve your locked pool pledges and never deploy new Mainnet pools autonomously.
+                Both strategies preserve your locked pool pledges. Inside <strong className="text-white">Compound &amp; Grow Fleet</strong>,
+                two independent toggle switches let you opt in to <strong className="text-violet-300">Auto-Fill Existing Pools</strong> and{' '}
+                <strong className="text-amber-300">Auto-Launch New Pools</strong> — safe <strong className="text-white">Notify &amp; Hold</strong>{' '}
+                remains the default until you explicitly confirm Auto-Launch.
               </p>
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 <div className="rounded-lg border border-sky-500/30 bg-sky-950/20 p-3">
                   <div className="font-semibold text-sky-300">Sweep to Main Wallet (Take Profit)</div>
                   <ul className="mt-1.5 list-disc space-y-1 pl-4 text-slate-300">
@@ -203,46 +206,30 @@ export function OperatorGuideModal({
                       route straight to your Main Wallet (<span className="font-mono text-sky-300">{mainPreview}</span>).
                     </li>
                     <li>
-                      Switching to Sweep never drains your existing PC hot wallet balance automatically.
+                      Switching to Sweep never drains your existing PC hot wallet balance automatically, and
+                      automatically turns off <strong className="text-white">Auto-Launch New Pools</strong>.
                     </li>
                   </ul>
                 </div>
                 <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/20 p-3">
-                  <div className="font-semibold text-emerald-300">Compound &amp; Auto-Grow (Build New Pools)</div>
-                  <ul className="mt-1.5 list-disc space-y-1 pl-4 text-slate-300">
+                  <div className="font-semibold text-emerald-300">Compound &amp; Grow Fleet (Fill &amp; Build Pools)</div>
+                  <ul className="mt-1.5 list-disc space-y-1.5 pl-4 text-slate-300">
                     <li>
-                      Harvested delegation rewards at or above{' '}
-                      <span className="font-mono text-white">Min Harvest Threshold ({rs.harvestThresholdMl.toLocaleString()} ML)</span>{' '}
-                      collect in your local PC Staging Wallet (Account 0) toward{' '}
-                      <span className="font-mono text-white">{rs.customLaunchThresholdMl.toLocaleString()} ML</span>.
+                      <strong className="text-violet-300">Auto-Fill Existing Pools</strong> toggle:{' '}
+                      <em>OFF</em> collects harvested rewards (&gt;= <span className="font-mono text-white">{rs.harvestThresholdMl.toLocaleString()} ML</span>)
+                      directly in PC Staging Wallet toward <span className="font-mono text-white">{rs.customLaunchThresholdMl.toLocaleString()} ML</span>.{' '}
+                      <em>ON</em> leaves unfilled target pool rewards compounding in-place (zero 10-day lockup and zero fees)
+                      and auto-stakes spendable Staging ML via <span className="font-mono text-slate-200">delegation_stake</span>{' '}
+                      up to your target saturation cap ({rs.autoFillTargetSaturationPct}% /{' '}
+                      <span className="font-mono text-white">~{rs.autoFillTargetCapMl.toLocaleString()} ML</span>) before launching the next pool.
                     </li>
                     <li>
-                      Mainnet uses <strong className="text-white">Notify &amp; Hold (Manual Go)</strong>: Autopilot
-                      never creates pools autonomously in the background; once reserve reaches target, the{' '}
-                      <strong className="text-emerald-300">Launch Ready Pool</strong> button unlocks for your explicit confirmation.
-                    </li>
-                    <li>
-                      Once active pools reach <span className="font-mono text-white">Max Pool Cap ({rs.maxPoolCap})</span>,
-                      ML-PoolOps automatically switches back to Sweep mode so rewards do not sit idle.
-                    </li>
-                  </ul>
-                </div>
-                <div className="rounded-lg border border-violet-500/30 bg-violet-950/20 p-3">
-                  <div className="font-semibold text-violet-300">Auto-Fill Existing Pools (Max Own Yield)</div>
-                  <ul className="mt-1.5 list-disc space-y-1 pl-4 text-slate-300">
-                    <li>
-                      Unfilled target pool(s) keep their own rewards compounding in-place (zero 10-day lockup and zero fees).
-                      Harvested rewards (&gt;= <span className="font-mono text-white">{rs.harvestThresholdMl.toLocaleString()} ML</span>) from
-                      saturated or non-target pools route to your PC Staging Wallet, and spendable ML above your gas reserve automatically stakes via{' '}
-                      <span className="font-mono text-slate-200">delegation_stake</span> into your lowest-saturation or selected active pool.
-                    </li>
-                    <li>
-                      Stops strictly at your target saturation cap ({rs.autoFillTargetSaturationPct}% /{' '}
-                      <span className="font-mono text-white">~{rs.autoFillTargetCapMl.toLocaleString()} ML</span>) so it never dilutes yield or trips your oversaturation hold timer.
-                    </li>
-                    <li>
-                      Once filled, reserve accumulates toward <span className="font-mono text-white">{rs.customLaunchThresholdMl.toLocaleString()} ML</span>{' '}
-                      to unlock manual <strong className="text-emerald-300">Launch Ready Pool</strong> (or flips to Sweep if at Max Pool Cap).
+                      <strong className="text-amber-300">Auto-Launch New Pools</strong> toggle:{' '}
+                      <em>OFF</em> (<strong className="text-white">Notify &amp; Hold</strong>, safe default) unlocks the green{' '}
+                      <strong className="text-emerald-300">Launch Ready Pool</strong> button for manual confirmation.{' '}
+                      <em>ON</em> (explicit Mainnet confirmation required) automatically creates 1 pool at a time up to{' '}
+                      <span className="font-mono text-white">Max Pool Cap ({rs.maxPoolCap})</span> when Autopilot is ON,
+                      then auto-falls back to Sweep once capped.
                     </li>
                   </ul>
                 </div>
@@ -284,10 +271,12 @@ export function OperatorGuideModal({
                     <tr>
                       <th scope="row" className="px-3 py-2 font-medium text-slate-200">When visible</th>
                       <td className="px-3 py-2">
-                        In <strong className="text-white">Compound &amp; Auto-Grow</strong>, or in{' '}
-                        <strong className="text-white">Auto-Fill Existing Pools</strong> (once target pool(s) reach
-                        your saturation cap) — when Staging Vault reserve meets{' '}
+                        In <strong className="text-white">Compound &amp; Grow Fleet</strong> (with{' '}
+                        <strong className="text-white">Auto-Fill Existing Pools</strong> OFF, or once target pool(s) reach
+                        your saturation cap when ON) — when Staging Vault reserve meets{' '}
                         <span className="font-mono">New Pool Launch Threshold</span> and active pools &lt; Max Pool Cap.
+                        Stays visible even when <strong className="text-white">Auto-Launch New Pools</strong> is ON so you can
+                        trigger a manual launch immediately anytime.
                       </td>
                       <td className="px-3 py-2">
                         <strong className="text-white">Always available</strong> in Active Staking Pools, regardless of
@@ -519,9 +508,10 @@ export function OperatorGuideModal({
                   to sign offline and enters Mintlayer&apos;s <span className="font-mono">7,200-block (~10-day)</span> unbonding lock.
                 </li>
                 <li>
-                  <strong className="text-white">Mainnet Safety Policy:</strong> No autonomous background{' '}
-                  <span className="font-mono">staking_create_pool</span>, no pool deployment on parameter saves, and strict
-                  Hot/Main/Cold address separation checks before every broadcast.
+                  <strong className="text-white">Mainnet Safety Policy:</strong> Autonomous background{' '}
+                  <span className="font-mono">staking_create_pool</span> stays disabled by default (<strong className="text-white">Notify &amp; Hold</strong>)
+                  unless explicitly confirmed via <strong className="text-white">Auto-Launch New Pools</strong>, zero pool deployment occurs on parameter saves,
+                  and strict Hot/Main/Cold address separation checks run before every broadcast.
                 </li>
               </ul>
             </section>

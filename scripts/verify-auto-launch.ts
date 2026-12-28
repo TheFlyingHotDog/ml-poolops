@@ -6,6 +6,15 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import {
+  AutoFillModeConfirmModal,
+  AutoLaunchConfirmModal,
+  CommandCenter,
+} from '../src/components/CommandCenter.tsx';
+import { OperatorGuideModal } from '../src/components/OperatorGuideModal.tsx';
+import { WalletsVault } from '../src/components/WalletsVault.tsx';
 import { encodeBech32m } from '../src/shared/bech32.ts';
 import type { OrchestratorState, StakingPool } from '../src/shared/types.ts';
 import { OrchestratorEngine } from '../src/server/orchestratorEngine.ts';
@@ -1912,8 +1921,486 @@ function validatePoolAddrHelper(addr: string): boolean {
   return addr.startsWith('mpool1');
 }
 
+async function runSuite3(): Promise<void> {
+  const __filename = fileURLToPath(import.meta.url);
+  const __dirname = path.dirname(__filename);
+  const repoRoot = path.resolve(__dirname, '..');
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ml-poolops-auto-launch-s3-'));
+  const prevEnv = {
+    ML_POOLOPS_DATA_ROOT: process.env.ML_POOLOPS_DATA_ROOT,
+    ML_POOLOPS_USER_DATA_DIR: process.env.ML_POOLOPS_USER_DATA_DIR,
+    ML_POOLOPS_OFFLINE_TEST_MODE: process.env.ML_POOLOPS_OFFLINE_TEST_MODE,
+    MINTLAYER_NODE_RPC_URL: process.env.MINTLAYER_NODE_RPC_URL,
+    MINTLAYER_WALLET_RPC_URL: process.env.MINTLAYER_WALLET_RPC_URL,
+    MINTLAYER_INDEXER_URL: process.env.MINTLAYER_INDEXER_URL,
+  };
+
+  process.env.ML_POOLOPS_OFFLINE_TEST_MODE = '1';
+  process.env.ML_POOLOPS_DATA_ROOT = path.join(tempRoot, 'root');
+  process.env.ML_POOLOPS_USER_DATA_DIR = path.join(tempRoot, 'user-data');
+  process.env.MINTLAYER_NODE_RPC_URL = 'http://127.0.0.1:1';
+  process.env.MINTLAYER_WALLET_RPC_URL = 'http://127.0.0.1:1';
+  process.env.MINTLAYER_INDEXER_URL = 'http://127.0.0.1:1';
+
+  const mainAddr = makeMainnetAddr('mtc', 0x11);
+  const coldAddr = makeMainnetAddr('mtc', 0xaa);
+
+  try {
+    const engine = new OrchestratorEngine();
+    let baseState: OrchestratorState;
+    try {
+      assert.equal(engine.updateWalletAddresses(mainAddr, coldAddr).ok, true);
+      baseState = structuredClone(engine.getState());
+    } finally {
+      engine.dispose();
+    }
+
+    const seededPool = makeSeededActivePool(coldAddr, {
+      id: 'pool-s3-1',
+      label: 'Pool #1',
+      totalStakeMl: 120_000,
+      saturationPct: 20,
+      selfDelegation: {
+        enabled: true,
+        delegationId: makeMainnetAddr('mdelg', 0x51),
+        stakedMl: 80_000,
+        pendingRewardsMl: 0,
+        totalHarvestedMl: 0,
+        lastHarvestAt: null,
+      },
+    });
+    baseState.pools = [seededPool];
+    baseState.liveDaemonWallet.daemonReachable = true;
+    baseState.liveDaemonWallet.walletOpen = true;
+    baseState.liveDaemonWallet.walletLocked = false;
+    baseState.liveDaemonWallet.confirmedSpendableMl = 90_000;
+    baseState.rewardStrategy.maxPoolCap = 5;
+    baseState.rewardStrategy.customLaunchThresholdMl = 45_025;
+    baseState.rewardStrategy.launchSelfDelegationMl = 5_000;
+    baseState.rewardStrategy.nextPoolReserveMl = 90_000;
+    baseState.rewardStrategy.nextPoolProgressPct = 100;
+    baseState.rewardStrategy.readyToLaunchPool = true;
+    baseState.rewardStrategy.readyPoolsCount = 2;
+
+    const noopAsync = async () => {};
+    const renderCc = (st: OrchestratorState, advancedMode = true): string =>
+      renderToStaticMarkup(
+        React.createElement(CommandCenter, {
+          state: st,
+          advancedMode,
+          onUpdateRewardStrategy: noopAsync,
+          onLaunchReadyPool: noopAsync,
+          onCreateMainnetPoolConfirmed: noopAsync,
+          onRefreshLiveMlPrice: noopAsync,
+          onRefreshIndexer: noopAsync,
+          onUpdateGlobalConfig: noopAsync,
+          onApplyOptimalPreset: noopAsync,
+          onApplyFairMarketPreset: noopAsync,
+          onUpdatePoolPolicy: noopAsync,
+          onPoolAction: noopAsync,
+          onTopUpPoolSelfDelegation: noopAsync,
+          onInstallCore: noopAsync,
+          onStartCore: noopAsync,
+          onStopCore: noopAsync,
+          onRestartCore: noopAsync,
+          onNavigateTab: () => {},
+          onOpenGuide: () => {},
+        })
+      );
+
+    // 1. Merged 2-card radio group (NOT 3 cards)
+    {
+      const sweepState = structuredClone(baseState);
+      sweepState.rewardStrategy.mode = 'sweep_to_wallet';
+      sweepState.rewardStrategy.launchBehavior = 'manual_hold';
+      const sweepHtml = renderCc(sweepState, true);
+      const radioMatches = sweepHtml.match(/role="radio"/g) ?? [];
+      assert.equal(
+        radioMatches.length,
+        2,
+        `CommandCenter must render exactly 2 strategy radio cards, found ${radioMatches.length}`
+      );
+      assert.ok(sweepHtml.includes('Sweep to Main Wallet'));
+      assert.ok(sweepHtml.includes('Compound &amp; Grow Fleet'));
+      assert.equal(
+        (sweepHtml.match(/role="switch"/g) ?? []).length,
+        0,
+        'Growth toggle switches should stay hidden when Sweep to Main Wallet is active'
+      );
+    }
+
+    // 2. All 4 combinations of role="switch" toggles when Compound & Grow Fleet is active
+    const combos: Array<{
+      name: string;
+      mode: 'hold_and_accumulate' | 'auto_fill_pools';
+      launchBehavior: 'manual_hold' | 'auto_launch';
+      autoFillChecked: boolean;
+      autoLaunchChecked: boolean;
+      expectedFooter: string;
+    }> = [
+      {
+        name: 'OFF/OFF',
+        mode: 'hold_and_accumulate',
+        launchBehavior: 'manual_hold',
+        autoFillChecked: false,
+        autoLaunchChecked: false,
+        expectedFooter: 'Notify &amp; Hold (Manual Go)',
+      },
+      {
+        name: 'OFF/ON',
+        mode: 'hold_and_accumulate',
+        launchBehavior: 'auto_launch',
+        autoFillChecked: false,
+        autoLaunchChecked: true,
+        expectedFooter: 'Auto-Launch (Confirmed)',
+      },
+      {
+        name: 'ON/OFF',
+        mode: 'auto_fill_pools',
+        launchBehavior: 'manual_hold',
+        autoFillChecked: true,
+        autoLaunchChecked: false,
+        expectedFooter: 'Notify &amp; Hold (Manual Go)',
+      },
+      {
+        name: 'ON/ON',
+        mode: 'auto_fill_pools',
+        launchBehavior: 'auto_launch',
+        autoFillChecked: true,
+        autoLaunchChecked: true,
+        expectedFooter: 'Auto-Launch (Confirmed)',
+      },
+    ];
+
+    for (const c of combos) {
+      const st = structuredClone(baseState);
+      st.rewardStrategy.mode = c.mode;
+      st.rewardStrategy.launchBehavior = c.launchBehavior;
+      st.rewardStrategy.autoLaunchConfirmedAt =
+        c.launchBehavior === 'auto_launch' ? '2026-12-27T05:00:00.000Z' : null;
+      st.rewardStrategy.autoFillPhase =
+        c.mode === 'auto_fill_pools' ? 'accumulating_next_pool' : 'awaiting_pool_or_funds';
+      st.rewardStrategy.readyToLaunchPool = true;
+      st.autopilotEnabled = true;
+
+      const html = renderCc(st, true);
+      const radioMatches = html.match(/role="radio"/g) ?? [];
+      assert.equal(radioMatches.length, 2, `${c.name}: must render exactly 2 strategy radio cards`);
+
+      const switchMatches = html.match(/<button[^>]*role="switch"[^>]*>/g) ?? [];
+      assert.equal(
+        switchMatches.length,
+        2,
+        `${c.name}: must render exactly 2 role="switch" toggles, found ${switchMatches.length}`
+      );
+      assert.ok(html.includes('Auto-Fill Existing Pools'), `${c.name}: missing Auto-Fill switch label`);
+      assert.ok(html.includes('Auto-Launch New Pools'), `${c.name}: missing Auto-Launch switch label`);
+
+      assert.ok(
+        new RegExp(`aria-checked="${c.autoFillChecked}"`).test(switchMatches[0]),
+        `${c.name}: Auto-Fill switch must have aria-checked="${c.autoFillChecked}", got ${switchMatches[0]}`
+      );
+      assert.ok(
+        new RegExp(`aria-checked="${c.autoLaunchChecked}"`).test(switchMatches[1]),
+        `${c.name}: Auto-Launch switch must have aria-checked="${c.autoLaunchChecked}", got ${switchMatches[1]}`
+      );
+
+      // 4. Launch Ready Pool button stays visible even when Auto-Launch is ON (preserves M11)
+      assert.ok(
+        html.includes('Launch Ready Pools (2)') || html.includes('Launch Ready Pool'),
+        `${c.name}: Launch Ready Pool button must remain rendered when readyToLaunchPool is true`
+      );
+
+      // 5. Advanced Parameters footer reflects live launchBehavior
+      assert.ok(
+        html.includes(c.expectedFooter),
+        `${c.name}: Advanced Parameters footer must display "${c.expectedFooter}"`
+      );
+    }
+
+    // 3. Paused-reason alert banner rendered cleanly when autoLaunchPausedReason is non-null
+    {
+      const pausedState = structuredClone(baseState);
+      pausedState.rewardStrategy.mode = 'hold_and_accumulate';
+      pausedState.rewardStrategy.launchBehavior = 'manual_hold';
+      pausedState.rewardStrategy.autoLaunchPausedReason =
+        'Paused Auto-Launch after ambiguous staking_create_pool RPC timeout.';
+      const html = renderCc(pausedState, true);
+      assert.ok(
+        html.includes('Paused Auto-Launch after ambiguous staking_create_pool RPC timeout.'),
+        'CommandCenter must render autoLaunchPausedReason alert banner'
+      );
+    }
+
+    // 6. AutoLaunchConfirmModal SSR checks
+    {
+      const enabledAfHtml = renderToStaticMarkup(
+        React.createElement(AutoLaunchConfirmModal, {
+          open: true,
+          mode: 'auto_fill_pools',
+          customLaunchThresholdMl: 45_025,
+          launchSelfDelegationMl: 5_000,
+          targetSaturationPct: 100,
+          targetCapMl: 599_990,
+          activePoolCount: 1,
+          maxPoolCap: 5,
+          confirmedSpendableMl: 95_000,
+          coldDecommissionAddress: coldAddr,
+          autopilotEnabled: false,
+          timeoutCooldownRemainingSec: null,
+          busy: false,
+          errorMessage: null,
+          onCancel: () => {},
+          onConfirm: () => {},
+        })
+      );
+      assert.ok(enabledAfHtml.includes('<dialog'));
+      assert.ok(enabledAfHtml.includes('COMPOUND &amp; GROW · MAINNET AUTO-LAUNCH'));
+      assert.ok(enabledAfHtml.includes('Confirm Enable Auto-Launch New Pools'));
+      assert.ok(enabledAfHtml.includes('Auto-Fill &amp; Auto-Launch'));
+      assert.ok(enabledAfHtml.includes('40,000 ML pledge + 5,000 ML self-delg + 25 ML fee'));
+      assert.ok(enabledAfHtml.includes('45,025 ML'));
+      assert.ok(enabledAfHtml.includes('Post-Creation Fill'));
+      assert.ok(enabledAfHtml.includes('599,990 ML'));
+      assert.ok(enabledAfHtml.includes('Active 1 / 5 pools (up to 4 new pools)'));
+      assert.ok(enabledAfHtml.includes('7,200'));
+      assert.ok(enabledAfHtml.includes('Autopilot is currently OFF'));
+      assert.ok(
+        enabledAfHtml.includes(coldAddr.slice(0, 10)),
+        'AutoLaunchConfirmModal must preview Cold Decommission address'
+      );
+      assert.equal(
+        /<button[^>]*disabled=""[^>]*>Confirm Enable Auto-Launch<\/button>/.test(enabledAfHtml),
+        false,
+        'Confirm button must be enabled when Cold address is valid and no cooldown is active'
+      );
+
+      // Missing Cold Decommission address disables confirm button
+      const missingColdHtml = renderToStaticMarkup(
+        React.createElement(AutoLaunchConfirmModal, {
+          open: true,
+          mode: 'hold_and_accumulate',
+          customLaunchThresholdMl: 40_025,
+          launchSelfDelegationMl: 0,
+          targetSaturationPct: 100,
+          targetCapMl: 599_990,
+          activePoolCount: 1,
+          maxPoolCap: 5,
+          confirmedSpendableMl: 95_000,
+          coldDecommissionAddress: '',
+          autopilotEnabled: true,
+          timeoutCooldownRemainingSec: null,
+          busy: false,
+          errorMessage: null,
+          onCancel: () => {},
+          onConfirm: () => {},
+        })
+      );
+      assert.ok(missingColdHtml.includes('Auto-Grow &amp; Auto-Launch'));
+      assert.equal(
+        missingColdHtml.includes('Post-Creation Fill'),
+        false,
+        'Post-Creation Fill note should only render when mode is auto_fill_pools'
+      );
+      assert.ok(
+        /<button[^>]*disabled=""[^>]*>Confirm Enable Auto-Launch<\/button>/.test(missingColdHtml),
+        'Confirm button must be disabled when Cold Decommission address is missing'
+      );
+
+      // Active timeout cooldown shows alert & disables confirm button
+      const cooldownHtml = renderToStaticMarkup(
+        React.createElement(AutoLaunchConfirmModal, {
+          open: true,
+          mode: 'hold_and_accumulate',
+          customLaunchThresholdMl: 40_025,
+          launchSelfDelegationMl: 0,
+          targetSaturationPct: 100,
+          targetCapMl: 599_990,
+          activePoolCount: 1,
+          maxPoolCap: 5,
+          confirmedSpendableMl: 95_000,
+          coldDecommissionAddress: coldAddr,
+          autopilotEnabled: true,
+          timeoutCooldownRemainingSec: 420,
+          busy: false,
+          errorMessage: 'Cannot re-enable Auto-Launch during timeout hold-off.',
+          onCancel: () => {},
+          onConfirm: () => {},
+        })
+      );
+      assert.ok(/cooldown|hold-off|420|7m/i.test(cooldownHtml), 'Cooldown alert must be visible');
+      assert.ok(cooldownHtml.includes('Cannot re-enable Auto-Launch during timeout hold-off.'));
+      assert.ok(
+        /<button[^>]*disabled=""[^>]*>Confirm Enable Auto-Launch<\/button>/.test(cooldownHtml),
+        'Confirm button must be disabled when timeoutCooldownRemainingSec > 0'
+      );
+    }
+
+    // 7. AutoFillModeConfirmModal reflects launchBehavior
+    {
+      const afAutoHtml = renderToStaticMarkup(
+        React.createElement(AutoFillModeConfirmModal, {
+          open: true,
+          targetSaturationPct: 100,
+          targetCapMl: 599_990,
+          poolSelection: 'lowest_saturation',
+          selectedPoolLabel: null,
+          harvestThresholdMl: 100,
+          minBatchMl: 100,
+          customLaunchThresholdMl: 45_025,
+          launchBehavior: 'auto_launch',
+          autopilotEnabled: true,
+          busy: false,
+          onCancel: () => {},
+          onConfirm: () => {},
+        })
+      );
+      assert.ok(
+        afAutoHtml.includes('Auto-Launch next pool at 45,025 ML'),
+        'AutoFillModeConfirmModal must reflect Auto-Launch next pool when launchBehavior is auto_launch'
+      );
+
+      const afManualHtml = renderToStaticMarkup(
+        React.createElement(AutoFillModeConfirmModal, {
+          open: true,
+          targetSaturationPct: 100,
+          targetCapMl: 599_990,
+          poolSelection: 'lowest_saturation',
+          selectedPoolLabel: null,
+          harvestThresholdMl: 100,
+          minBatchMl: 100,
+          customLaunchThresholdMl: 45_025,
+          launchBehavior: 'manual_hold',
+          autopilotEnabled: true,
+          busy: false,
+          onCancel: () => {},
+          onConfirm: () => {},
+        })
+      );
+      assert.ok(
+        afManualHtml.includes('Accumulate to 45,025 ML (Notify &amp; Hold)'),
+        'AutoFillModeConfirmModal must reflect Notify & Hold when launchBehavior is manual_hold'
+      );
+    }
+
+    // 8. OperatorGuideModal documents merged Compound & Grow Fleet and both toggle switches
+    {
+      const guideHtml = renderToStaticMarkup(
+        React.createElement(OperatorGuideModal, {
+          open: true,
+          state: baseState,
+          initialTopic: 'all',
+          onClose: () => {},
+        })
+      );
+      assert.ok(guideHtml.includes('Compound &amp; Grow Fleet'));
+      assert.ok(guideHtml.includes('Auto-Fill Existing Pools'));
+      assert.ok(guideHtml.includes('Auto-Launch New Pools'));
+      assert.ok(guideHtml.includes('Notify &amp; Hold'));
+    }
+
+    // 9. WalletsVault inline Auto-Launch Cold-address-change pause notice
+    {
+      const armedState = structuredClone(baseState);
+      armedState.rewardStrategy.mode = 'hold_and_accumulate';
+      armedState.rewardStrategy.launchBehavior = 'auto_launch';
+      armedState.rewardStrategy.autoLaunchConfirmedAt = '2026-12-27T05:00:00.000Z';
+      const wvArmedHtml = renderToStaticMarkup(
+        React.createElement(WalletsVault, {
+          state: armedState,
+          onStateChange: () => {},
+        })
+      );
+      assert.ok(
+        wvArmedHtml.includes('Auto-Launch New Pools') && /pause/i.test(wvArmedHtml),
+        'WalletsVault must display inline Auto-Launch Cold-address-change pause notice when armed'
+      );
+
+      const manualState = structuredClone(baseState);
+      manualState.rewardStrategy.launchBehavior = 'manual_hold';
+      const wvManualHtml = renderToStaticMarkup(
+        React.createElement(WalletsVault, {
+          state: manualState,
+          onStateChange: () => {},
+        })
+      );
+      assert.equal(
+        wvManualHtml.includes('Saving a changed Cold Decommission Address will automatically pause'),
+        false,
+        'WalletsVault must omit Auto-Launch Cold-address-change pause notice in manual_hold'
+      );
+    }
+
+    // 10. App.tsx confirmation modal discloses Auto-Launch New Pools / staking_create_pool
+    {
+      const appSrc = fs.readFileSync(path.join(repoRoot, 'src', 'App.tsx'), 'utf8');
+      assert.ok(appSrc.includes('confirmAutoLaunch?: boolean'));
+      assert.ok(appSrc.includes('Compound & Grow Fleet'));
+      assert.ok(
+        appSrc.includes("state.rewardStrategy.launchBehavior === 'auto_launch'") &&
+          appSrc.includes("state.rewardStrategy.mode !== 'sweep_to_wallet'"),
+        'App.tsx Autopilot modal must guard Auto-Launch disclosure on launchBehavior === auto_launch and mode !== sweep_to_wallet'
+      );
+      assert.ok(appSrc.includes('Auto-Launch New Pools:'));
+      assert.ok(appSrc.includes('staking_create_pool'));
+    }
+
+    // 11. LF/UTF-8 (no BOM) hygiene across all files touched in Tasks 1-3
+    const touchedFiles = [
+      'src/shared/types.ts',
+      'src/server/orchestratorMath.ts',
+      'src/server/userDataStore.ts',
+      'src/server/mainnetAutopilotService.ts',
+      'src/server/orchestratorEngine.ts',
+      'server.ts',
+      'src/lib/api.ts',
+      'src/components/CommandCenter.tsx',
+      'src/App.tsx',
+      'src/components/WalletsVault.tsx',
+      'src/components/OperatorGuideModal.tsx',
+      'scripts/verify-auto-launch.ts',
+      'scripts/verify-autofill-and-topup.ts',
+      'scripts/verify-overview-clarity.ts',
+      'package.json',
+    ];
+    for (const rel of touchedFiles) {
+      const buf = fs.readFileSync(path.join(repoRoot, rel));
+      assert.ok(
+        !(buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf),
+        `${rel} must be UTF-8 without BOM`
+      );
+      assert.equal(buf.includes(0x0d), false, `${rel} must use LF line endings only`);
+    }
+
+    console.log(
+      'verify-auto-launch Suite 3 PASSED (2-card UI, role="switch" matrix, modals, guide, WalletsVault notice, App.tsx disclosure, LF/BOM hygiene)'
+    );
+  } finally {
+    if (prevEnv.ML_POOLOPS_DATA_ROOT === undefined) delete process.env.ML_POOLOPS_DATA_ROOT;
+    else process.env.ML_POOLOPS_DATA_ROOT = prevEnv.ML_POOLOPS_DATA_ROOT;
+    if (prevEnv.ML_POOLOPS_USER_DATA_DIR === undefined) delete process.env.ML_POOLOPS_USER_DATA_DIR;
+    else process.env.ML_POOLOPS_USER_DATA_DIR = prevEnv.ML_POOLOPS_USER_DATA_DIR;
+    if (prevEnv.ML_POOLOPS_OFFLINE_TEST_MODE === undefined) {
+      delete process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
+    } else {
+      process.env.ML_POOLOPS_OFFLINE_TEST_MODE = prevEnv.ML_POOLOPS_OFFLINE_TEST_MODE;
+    }
+    if (prevEnv.MINTLAYER_NODE_RPC_URL === undefined) delete process.env.MINTLAYER_NODE_RPC_URL;
+    else process.env.MINTLAYER_NODE_RPC_URL = prevEnv.MINTLAYER_NODE_RPC_URL;
+    if (prevEnv.MINTLAYER_WALLET_RPC_URL === undefined) {
+      delete process.env.MINTLAYER_WALLET_RPC_URL;
+    } else {
+      process.env.MINTLAYER_WALLET_RPC_URL = prevEnv.MINTLAYER_WALLET_RPC_URL;
+    }
+    if (prevEnv.MINTLAYER_INDEXER_URL === undefined) delete process.env.MINTLAYER_INDEXER_URL;
+    else process.env.MINTLAYER_INDEXER_URL = prevEnv.MINTLAYER_INDEXER_URL;
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+}
+
 runSuite1()
   .then(() => runSuite2())
+  .then(() => runSuite3())
   .catch((err) => {
     console.error(err);
     process.exit(1);

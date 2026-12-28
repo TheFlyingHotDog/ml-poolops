@@ -36,6 +36,7 @@ import {
   formatUsd,
 } from '../lib/api';
 import { getAverageBlockRewardOverSpan } from '../shared/blockReward';
+import { validateMintlayerAddress } from '../shared/bech32';
 import { formatAddressPreviewEnds } from '../shared/clipboardSecurity';
 import {
   buildLaunchReadyBreakdown,
@@ -110,13 +111,14 @@ interface CommandCenterProps {
     launchSelfDelegationMl?: number;
     launchPreset?: LaunchThresholdPreset;
     launchBehavior?: PoolLaunchBehavior;
+    confirmAutoLaunch?: boolean;
     autoAdjustWithPrice?: boolean;
     baseMlUsdPrice?: number;
     autoFillTargetSaturationPct?: number;
     autoFillPoolSelection?: AutoFillPoolSelection;
     autoFillTargetPoolId?: string | null;
     autoFillMinBatchMl?: number;
-  }) => Promise<boolean | void>;
+  }) => Promise<boolean | { ok: boolean; error?: string } | void>;
   onLaunchReadyPool: () => Promise<boolean | { ok: boolean; error?: string } | void>;
   onCreateMainnetPoolConfirmed: (opts?: {
     count?: number;
@@ -1417,6 +1419,7 @@ export interface AutoFillModeConfirmModalProps {
   harvestThresholdMl: number;
   minBatchMl: number;
   customLaunchThresholdMl: number;
+  launchBehavior?: PoolLaunchBehavior;
   confirmedSpendableMl?: number;
   activePoolCount?: number;
   autoFillPhase?: AutoFillPhase;
@@ -1438,6 +1441,7 @@ export function AutoFillModeConfirmModal({
   harvestThresholdMl,
   minBatchMl,
   customLaunchThresholdMl,
+  launchBehavior = 'manual_hold',
   confirmedSpendableMl = 0,
   activePoolCount = 0,
   autoFillPhase = 'filling_pool',
@@ -1501,7 +1505,7 @@ export function AutoFillModeConfirmModal({
         <div className="min-w-0 flex-1 space-y-2.5 text-xs text-slate-300">
           <div className="flex flex-wrap items-center gap-2">
             <span className="rounded border border-violet-500/40 bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-200">
-              STRATEGY #3 · AUTO-FILL EXISTING POOLS
+              COMPOUND &amp; GROW · AUTO-FILL EXISTING POOLS
             </span>
           </div>
           <h1
@@ -1541,7 +1545,9 @@ export function AutoFillModeConfirmModal({
             <div className="flex justify-between gap-2 border-t border-slate-800 pt-1.5">
               <span className="text-slate-400">Once Target Pool(s) Full</span>
               <span className="text-emerald-300">
-                Accumulate to {customLaunchThresholdMl.toLocaleString()} ML (Notify &amp; Hold)
+                {launchBehavior === 'auto_launch'
+                  ? `Auto-Launch next pool at ${customLaunchThresholdMl.toLocaleString()} ML`
+                  : `Accumulate to ${customLaunchThresholdMl.toLocaleString()} ML (Notify & Hold)`}
               </span>
             </div>
           </div>
@@ -1644,6 +1650,226 @@ export function AutoFillModeConfirmModal({
           className="rounded-lg bg-violet-600 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-40"
         >
           {busy ? 'Switching…' : 'Confirm Auto-Fill Mode'}
+        </button>
+      </div>
+    </NativeModalDialog>
+  );
+}
+
+export interface AutoLaunchConfirmModalProps {
+  open: boolean;
+  mode: RewardStrategyMode;
+  customLaunchThresholdMl: number;
+  launchSelfDelegationMl: number;
+  targetSaturationPct: number;
+  targetCapMl: number;
+  activePoolCount: number;
+  maxPoolCap: number;
+  confirmedSpendableMl: number;
+  coldDecommissionAddress: string;
+  autopilotEnabled: boolean;
+  timeoutCooldownRemainingSec?: number | null;
+  busy: boolean;
+  errorMessage?: string | null;
+  onCancel: () => void;
+  onConfirm: () => void;
+}
+
+export function AutoLaunchConfirmModal({
+  open,
+  mode,
+  customLaunchThresholdMl,
+  launchSelfDelegationMl,
+  targetSaturationPct,
+  targetCapMl,
+  activePoolCount,
+  maxPoolCap,
+  confirmedSpendableMl,
+  coldDecommissionAddress,
+  autopilotEnabled,
+  timeoutCooldownRemainingSec = null,
+  busy,
+  errorMessage = null,
+  onCancel,
+  onConfirm,
+}: AutoLaunchConfirmModalProps) {
+  const coldTrimmed = (coldDecommissionAddress || '').trim();
+  const hasColdAddress =
+    coldTrimmed.length > 0 && validateMintlayerAddress(coldTrimmed, ['mtc']).valid;
+  const safeSpendableMl =
+    Number.isFinite(confirmedSpendableMl) && confirmedSpendableMl > 0 ? confirmedSpendableMl : 0;
+  const safeActiveCount = Math.max(0, Math.floor(activePoolCount));
+  const safeMaxCap = Math.max(0, Math.floor(maxPoolCap));
+  const remainingSlots = Math.max(0, safeMaxCap - safeActiveCount);
+  const affordableNow =
+    customLaunchThresholdMl > 0
+      ? Math.min(remainingSlots, Math.floor(safeSpendableMl / customLaunchThresholdMl))
+      : 0;
+  const cooldownSec =
+    typeof timeoutCooldownRemainingSec === 'number' &&
+    Number.isFinite(timeoutCooldownRemainingSec) &&
+    timeoutCooldownRemainingSec > 0
+      ? Math.ceil(timeoutCooldownRemainingSec)
+      : 0;
+  const isAutoFill = mode === 'auto_fill_pools';
+
+  return (
+    <NativeModalDialog
+      open={open}
+      labelledBy="auto-launch-modal-title"
+      borderClassName="border-amber-500/45"
+      busy={busy}
+      onClose={onCancel}
+    >
+      <div className="flex items-start gap-3">
+        <Rocket className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" aria-hidden="true" />
+        <div className="min-w-0 flex-1 space-y-2.5 text-xs text-slate-300">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200">
+              COMPOUND &amp; GROW · MAINNET AUTO-LAUNCH
+            </span>
+          </div>
+          <h1
+            id="auto-launch-modal-title"
+            className="font-display text-lg font-semibold text-white"
+          >
+            Confirm Enable Auto-Launch New Pools
+          </h1>
+          <p className="leading-relaxed">
+            Allows Autopilot to autonomously broadcast live{' '}
+            <span className="font-mono text-slate-200">staking_create_pool</span> transactions on
+            Mintlayer Mainnet when your confirmed PC Staging Wallet balance reaches{' '}
+            <span className="font-mono text-emerald-300">
+              {customLaunchThresholdMl.toLocaleString()} ML
+            </span>
+            .
+          </p>
+
+          <div className="space-y-1.5 rounded-lg border border-slate-800 bg-[#0b1120] p-3.5 font-mono text-[11px]">
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">Growth Mode</span>
+              <span className="text-emerald-300">
+                {isAutoFill ? 'Auto-Fill & Auto-Launch' : 'Auto-Grow & Auto-Launch'}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">Per-Pool Creation Size</span>
+              <span className="text-right text-white">
+                40,000 ML pledge + {launchSelfDelegationMl.toLocaleString()} ML self-delg + 25 ML fee ={' '}
+                {customLaunchThresholdMl.toLocaleString()} ML
+              </span>
+            </div>
+            {isAutoFill && (
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">Post-Creation Fill</span>
+                <span className="text-right text-violet-300">
+                  Auto-stake up to {targetSaturationPct}% (~{targetCapMl.toLocaleString()} ML) before next pool
+                </span>
+              </div>
+            )}
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">Fleet Cap</span>
+              <span className="text-white">
+                Active {safeActiveCount} / {safeMaxCap} pools (up to {remainingSlots} new pool
+                {remainingSlots === 1 ? '' : 's'})
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">Confirmed Staging Balance</span>
+              <span className="text-slate-200">
+                {Math.floor(safeSpendableMl).toLocaleString()} ML (~{affordableNow} pool
+                {affordableNow === 1 ? '' : 's'} affordable now)
+              </span>
+            </div>
+            <div className="flex justify-between gap-2 border-t border-slate-800 pt-1.5">
+              <span className="text-slate-400">Cold Decommission Dest</span>
+              <span className={hasColdAddress ? 'text-amber-300' : 'text-rose-400'}>
+                {hasColdAddress ? formatAddressPreviewEnds(coldTrimmed) : 'Not configured'}
+              </span>
+            </div>
+          </div>
+
+          <ul className="list-disc space-y-1 pl-4 text-[11px] leading-relaxed text-slate-300">
+            <li>
+              Each <span className="font-mono text-slate-200">staking_create_pool</span> permanently
+              locks <strong className="text-white">40,000 ML</strong> behind Mintlayer&apos;s{' '}
+              <span className="font-mono text-amber-300">7,200</span>-block (~10-day) unbonding lock
+              controlled solely by your Cold Decommission key.
+            </li>
+            <li>
+              Launches 1 pool at a time after block confirmation (~2 min/block; ~4 min per
+              create+fill cycle with Auto-Fill ON), respects PC Resource Guard &amp; Low-Disk Brake,
+              and pauses automatically on any ambiguous RPC timeout.
+            </li>
+            <li>
+              Turning off Auto-Launch or switching to Sweep stops autonomous pool creation
+              immediately.
+            </li>
+          </ul>
+
+          {cooldownSec > 0 && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-rose-500/45 bg-rose-950/35 px-3 py-2 text-[11px] text-rose-100"
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" aria-hidden="true" />
+              <span>
+                Ambiguous <span className="font-mono">staking_create_pool</span> timeout hold-off
+                active ({formatCountdownSeconds(cooldownSec)} / {cooldownSec}s remaining). Sync your
+                wallet and inspect Active Staking Pools before re-enabling Auto-Launch.
+              </span>
+            </div>
+          )}
+
+          {!hasColdAddress && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-rose-500/45 bg-rose-950/35 px-3 py-2 text-[11px] text-rose-200"
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" aria-hidden="true" />
+              <span>
+                Configure a valid external Cold Decommission Address (<span className="font-mono">mtc1…</span>)
+                in Wallets &amp; Custody before enabling Auto-Launch New Pools.
+              </span>
+            </div>
+          )}
+
+          {!autopilotEnabled && (
+            <div className="rounded-lg border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-[11px] text-amber-100">
+              Autopilot is currently OFF — confirming arms Auto-Launch, and no autonomous{' '}
+              <span className="font-mono">staking_create_pool</span> broadcasts will occur until you
+              turn Autopilot ON.
+            </div>
+          )}
+
+          {errorMessage && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-rose-500/50 bg-rose-950/45 px-3 py-2 text-[11px] text-rose-100"
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" aria-hidden="true" />
+              <span className="break-words">{errorMessage}</span>
+            </div>
+          )}
+        </div>
+      </div>
+      <div className="mt-5 flex justify-end gap-2.5">
+        <button
+          type="button"
+          autoFocus
+          disabled={busy}
+          onClick={onCancel}
+          className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          disabled={busy || !hasColdAddress || cooldownSec > 0}
+          onClick={onConfirm}
+          className="rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-40"
+        >
+          {busy ? 'Enabling…' : 'Confirm Enable Auto-Launch'}
         </button>
       </div>
     </NativeModalDialog>
@@ -1830,6 +2056,9 @@ export function CommandCenter({
   } | null>(null);
   const [confirmSweepModalOpen, setConfirmSweepModalOpen] = useState(false);
   const [confirmAutoFillModalOpen, setConfirmAutoFillModalOpen] = useState(false);
+  const [confirmAutoLaunchModalOpen, setConfirmAutoLaunchModalOpen] = useState(false);
+  const [autoLaunchError, setAutoLaunchError] = useState<string | null>(null);
+  const [growFleetBlockedNotice, setGrowFleetBlockedNotice] = useState<string | null>(null);
   const [confirmLaunchReadyOpen, setConfirmLaunchReadyOpen] = useState(false);
   const [launchReadyError, setLaunchReadyError] = useState<string | null>(null);
   const [deployPoolModalOpen, setDeployPoolModalOpen] = useState(false);
@@ -2062,6 +2291,7 @@ export function CommandCenter({
 
   const runStrategyModeSwitch = async (mode: RewardStrategyMode) => {
     if (strategyBusy || rs.mode === mode) return;
+    setGrowFleetBlockedNotice(null);
     if (mode === 'sweep_to_wallet') {
       setConfirmSweepModalOpen(true);
       return;
@@ -2078,12 +2308,74 @@ export function CommandCenter({
     }
   };
 
+  const handleSelectGrowFleetCard = async () => {
+    if (strategyBusy || rs.mode !== 'sweep_to_wallet') return;
+    setGrowFleetBlockedNotice(null);
+    if (activePools.length < rs.maxPoolCap) {
+      setStrategyBusy(true);
+      try {
+        await onUpdateRewardStrategy({ mode: 'hold_and_accumulate' });
+      } finally {
+        setStrategyBusy(false);
+      }
+      return;
+    }
+    const hasUnfilledActivePool = activePools.some((p) => {
+      if (p.state !== 'STAKING_ACTIVE') return false;
+      const capMl = computeAutoFillCapMlClient(
+        rs.autoFillTargetSaturationPct,
+        p.oversaturationThresholdPct
+      );
+      return p.totalStakeMl + (p.pendingSelfDelegationTargetMl ?? 0) + 1 <= capMl;
+    });
+    if (hasUnfilledActivePool) {
+      setConfirmAutoFillModalOpen(true);
+      return;
+    }
+    if (activePools.length < MAX_GLOBAL_FLEET_POOLS) {
+      setStrategyBusy(true);
+      try {
+        await onUpdateRewardStrategy({ mode: 'hold_and_accumulate' });
+      } finally {
+        setStrategyBusy(false);
+      }
+      return;
+    }
+    setGrowFleetBlockedNotice(
+      `Cannot enter Compound & Grow Fleet: your fleet is at the ${MAX_GLOBAL_FLEET_POOLS}-pool ceiling and all active pools have reached your ${rs.autoFillTargetSaturationPct}% saturation cap. Raise the saturation cap or keep Sweep to Main Wallet active.`
+    );
+  };
+
+  const handleToggleAutoFillSwitch = () => {
+    if (strategyBusy) return;
+    if (rs.mode === 'auto_fill_pools') {
+      void runStrategySettingUpdate({ mode: 'hold_and_accumulate' });
+    } else {
+      setConfirmAutoFillModalOpen(true);
+    }
+  };
+
+  const handleToggleAutoLaunchSwitch = () => {
+    if (strategyBusy) return;
+    if (rs.launchBehavior === 'auto_launch') {
+      void runStrategySettingUpdate({ launchBehavior: 'manual_hold' });
+    } else {
+      setAutoLaunchError(null);
+      setConfirmAutoLaunchModalOpen(true);
+    }
+  };
+
   const confirmMainnetSweepMode = async () => {
     if (strategyBusy) return;
     setStrategyBusy(true);
     try {
-      await onUpdateRewardStrategy({ mode: 'sweep_to_wallet' });
-      setConfirmSweepModalOpen(false);
+      const outcome = parseActionOutcome(
+        await onUpdateRewardStrategy({ mode: 'sweep_to_wallet' }),
+        'Could not switch to Sweep to Main Wallet.'
+      );
+      if (outcome.ok) {
+        setConfirmSweepModalOpen(false);
+      }
     } finally {
       setStrategyBusy(false);
     }
@@ -2093,8 +2385,38 @@ export function CommandCenter({
     if (strategyBusy) return;
     setStrategyBusy(true);
     try {
-      await onUpdateRewardStrategy({ mode: 'auto_fill_pools' });
-      setConfirmAutoFillModalOpen(false);
+      const outcome = parseActionOutcome(
+        await onUpdateRewardStrategy({ mode: 'auto_fill_pools' }),
+        'Could not switch to Auto-Fill Existing Pools.'
+      );
+      if (outcome.ok) {
+        setConfirmAutoFillModalOpen(false);
+      }
+    } finally {
+      setStrategyBusy(false);
+    }
+  };
+
+  const confirmMainnetAutoLaunch = async () => {
+    if (strategyBusy) return;
+    setStrategyBusy(true);
+    setAutoLaunchError(null);
+    try {
+      const outcome = parseActionOutcome(
+        await onUpdateRewardStrategy({
+          launchBehavior: 'auto_launch',
+          confirmAutoLaunch: true,
+        }),
+        'Could not enable Auto-Launch New Pools. Verify Cold Decommission address and try again.'
+      );
+      if (!outcome.ok) {
+        setAutoLaunchError(
+          outcome.error ||
+            'Could not enable Auto-Launch New Pools. Verify Cold Decommission address and try again.'
+        );
+        return;
+      }
+      setConfirmAutoLaunchModalOpen(false);
     } finally {
       setStrategyBusy(false);
     }
@@ -2381,8 +2703,8 @@ export function CommandCenter({
   const commitMaxPoolCap = async (nextCap: number) => {
     if (nextCap === rs.maxPoolCap || lastSubmittedStrategyRef.current.maxPoolCap === nextCap) return;
     lastSubmittedStrategyRef.current.maxPoolCap = nextCap;
-    const ok = await onUpdateRewardStrategy({ maxPoolCap: nextCap });
-    if (ok === false) {
+    const ok = parseActionOutcome(await onUpdateRewardStrategy({ maxPoolCap: nextCap }), '').ok;
+    if (!ok) {
       delete lastSubmittedStrategyRef.current.maxPoolCap;
       setCapDraft(rs.maxPoolCap);
       setStrategyFieldError(
@@ -2413,8 +2735,11 @@ export function CommandCenter({
       return;
     }
     lastSubmittedStrategyRef.current.launchTotalMl = result.value;
-    const ok = await onUpdateRewardStrategy({ customLaunchThresholdMl: result.value });
-    if (ok === false) {
+    const ok = parseActionOutcome(
+      await onUpdateRewardStrategy({ customLaunchThresholdMl: result.value }),
+      ''
+    ).ok;
+    if (!ok) {
       delete lastSubmittedStrategyRef.current.launchTotalMl;
       setStrategyFieldError(
         'launchTotalMl',
@@ -2443,8 +2768,11 @@ export function CommandCenter({
       return;
     }
     lastSubmittedStrategyRef.current.harvestMl = result.value;
-    const ok = await onUpdateRewardStrategy({ harvestThresholdMl: result.value });
-    if (ok === false) {
+    const ok = parseActionOutcome(
+      await onUpdateRewardStrategy({ harvestThresholdMl: result.value }),
+      ''
+    ).ok;
+    if (!ok) {
       delete lastSubmittedStrategyRef.current.harvestMl;
       setStrategyFieldError(
         'harvestMl',
@@ -2473,8 +2801,11 @@ export function CommandCenter({
       return;
     }
     lastSubmittedStrategyRef.current.basePrice = result.value;
-    const ok = await onUpdateRewardStrategy({ baseMlUsdPrice: result.value });
-    if (ok === false) {
+    const ok = parseActionOutcome(
+      await onUpdateRewardStrategy({ baseMlUsdPrice: result.value }),
+      ''
+    ).ok;
+    if (!ok) {
       delete lastSubmittedStrategyRef.current.basePrice;
       setStrategyFieldError(
         'basePrice',
@@ -2500,8 +2831,11 @@ export function CommandCenter({
       return;
     }
     lastSubmittedStrategyRef.current.autoFillSatPct = result.value;
-    const ok = await onUpdateRewardStrategy({ autoFillTargetSaturationPct: result.value });
-    if (ok === false) {
+    const ok = parseActionOutcome(
+      await onUpdateRewardStrategy({ autoFillTargetSaturationPct: result.value }),
+      ''
+    ).ok;
+    if (!ok) {
       delete lastSubmittedStrategyRef.current.autoFillSatPct;
       setStrategyFieldError(
         'autoFillSatPct',
@@ -2530,8 +2864,11 @@ export function CommandCenter({
       return;
     }
     lastSubmittedStrategyRef.current.autoFillMinBatch = result.value;
-    const ok = await onUpdateRewardStrategy({ autoFillMinBatchMl: result.value });
-    if (ok === false) {
+    const ok = parseActionOutcome(
+      await onUpdateRewardStrategy({ autoFillMinBatchMl: result.value }),
+      ''
+    ).ok;
+    if (!ok) {
       delete lastSubmittedStrategyRef.current.autoFillMinBatch;
       setStrategyFieldError(
         'autoFillMinBatch',
@@ -2899,7 +3236,7 @@ export function CommandCenter({
         <div
           role="radiogroup"
           aria-label="Reward Strategy Mode"
-          className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3"
+          className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2"
         >
           <button
             type="button"
@@ -2947,94 +3284,224 @@ export function CommandCenter({
           <button
             type="button"
             role="radio"
-            aria-checked={rs.mode === 'hold_and_accumulate'}
+            aria-checked={rs.mode !== 'sweep_to_wallet'}
             disabled={strategyBusy}
-            onClick={() => void runStrategyModeSwitch('hold_and_accumulate')}
+            onClick={() => void handleSelectGrowFleetCard()}
             className={`flex flex-col justify-between rounded-lg border p-4 text-left transition-colors disabled:opacity-60 ${
-              rs.mode === 'hold_and_accumulate'
-                ? 'border-emerald-500/70 bg-emerald-950/30'
-                : 'border-slate-800 bg-[#0b1120] hover:border-slate-700'
+              rs.mode === 'auto_fill_pools'
+                ? 'border-violet-500/70 bg-violet-950/25'
+                : rs.mode === 'hold_and_accumulate'
+                  ? 'border-emerald-500/70 bg-emerald-950/25'
+                  : 'border-slate-800 bg-[#0b1120] hover:border-slate-700'
             }`}
           >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5">
                 <TrendingUp
                   className={`h-5 w-5 shrink-0 ${
-                    rs.mode === 'hold_and_accumulate' ? 'text-emerald-400' : 'text-slate-500'
+                    rs.mode === 'auto_fill_pools'
+                      ? 'text-violet-400'
+                      : rs.mode === 'hold_and_accumulate'
+                        ? 'text-emerald-400'
+                        : 'text-slate-500'
                   }`}
                 />
                 <div className="font-display text-sm font-semibold text-white">
-                  Compound &amp; Auto-Grow{' '}
-                  <span className="font-normal text-emerald-300">(Build New Pools)</span>
+                  Compound &amp; Grow Fleet{' '}
+                  <span
+                    className={`font-normal ${
+                      rs.mode === 'auto_fill_pools' ? 'text-violet-300' : 'text-emerald-300'
+                    }`}
+                  >
+                    (Fill &amp; Build Pools)
+                  </span>
                 </div>
               </div>
               <span
                 className={`shrink-0 font-mono text-[11px] font-semibold uppercase ${
-                  rs.mode === 'hold_and_accumulate' ? 'text-emerald-400' : 'text-slate-500'
+                  rs.mode === 'auto_fill_pools'
+                    ? 'text-violet-400'
+                    : rs.mode === 'hold_and_accumulate'
+                      ? 'text-emerald-400'
+                      : 'text-slate-500'
                 }`}
               >
-                {rs.mode === 'hold_and_accumulate' ? 'Active' : 'Select'}
+                {rs.mode !== 'sweep_to_wallet' ? 'Active' : 'Select'}
               </span>
             </div>
             <p className="mt-2 text-xs leading-relaxed text-slate-300">
-              Accumulate rewards to launch new pools (via Notify &amp; Hold) up to{' '}
-              <span className="font-mono font-semibold text-emerald-300">{rs.maxPoolCap} pools</span>.
+              Reinvest rewards &amp; Staging {unit} to fill existing pools and/or launch new pools up
+              to <span className="font-mono font-semibold text-emerald-300">{rs.maxPoolCap} pools</span>.
             </p>
             <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-slate-400">
+              <span className={rs.mode === 'auto_fill_pools' ? 'text-violet-300' : 'text-slate-400'}>
+                {rs.mode === 'auto_fill_pools'
+                  ? `Auto-Fill: ON (${rs.autoFillTargetSaturationPct}%)`
+                  : 'Auto-Fill: OFF'}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className={rs.launchBehavior === 'auto_launch' ? 'text-amber-300' : 'text-slate-400'}>
+                {rs.launchBehavior === 'auto_launch'
+                  ? `Auto-Launch: ON (Cap ${rs.maxPoolCap})`
+                  : 'Notify & Hold'}
+              </span>
+              <span aria-hidden="true">·</span>
               <span>
                 Target: {rs.customLaunchThresholdMl.toLocaleString()} {unit} ({formatUsd(rs.customLaunchThresholdMl * price)})
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>Notify &amp; Hold (Manual Go)</span>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            role="radio"
-            aria-checked={rs.mode === 'auto_fill_pools'}
-            disabled={strategyBusy}
-            onClick={() => void runStrategyModeSwitch('auto_fill_pools')}
-            className={`flex flex-col justify-between rounded-lg border p-4 text-left transition-colors disabled:opacity-60 ${
-              rs.mode === 'auto_fill_pools'
-                ? 'border-violet-500/70 bg-violet-950/30'
-                : 'border-slate-800 bg-[#0b1120] hover:border-slate-700'
-            }`}
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <Layers
-                  className={`h-5 w-5 shrink-0 ${
-                    rs.mode === 'auto_fill_pools' ? 'text-violet-400' : 'text-slate-500'
-                  }`}
-                />
-                <div className="font-display text-sm font-semibold text-white">
-                  Auto-Fill Existing Pools{' '}
-                  <span className="font-normal text-violet-300">(Max Own Yield)</span>
-                </div>
-              </div>
-              <span
-                className={`shrink-0 font-mono text-[11px] font-semibold uppercase ${
-                  rs.mode === 'auto_fill_pools' ? 'text-violet-400' : 'text-slate-500'
-                }`}
-              >
-                {rs.mode === 'auto_fill_pools' ? 'Active' : 'Select'}
-              </span>
-            </div>
-            <p className="mt-2 text-xs leading-relaxed text-slate-300">
-              Compound unfilled pool rewards in-place &amp; auto-stake Staging Wallet ML via <span className="font-mono text-violet-200">delegation_stake</span> into your{' '}
-              {rs.autoFillPoolSelection === 'selected_pool' ? 'selected pool' : 'lowest-saturation pool'} until{' '}
-              <span className="font-mono font-semibold text-violet-300">{rs.autoFillTargetSaturationPct}%</span> cap, then accumulate for a new pool.
-            </p>
-            <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-slate-400">
-              <span>Cap: ~{rs.autoFillTargetCapMl.toLocaleString()} {unit}</span>
-              <span aria-hidden="true">·</span>
-              <span>
-                {rs.autoFillPoolSelection === 'selected_pool' ? 'Selected Pool' : 'Lowest Sat.'}
               </span>
             </div>
           </button>
         </div>
+
+        {growFleetBlockedNotice && rs.mode === 'sweep_to_wallet' && (
+          <div
+            role="alert"
+            className="mt-3 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/25 px-3 py-2 text-[11px] text-amber-100"
+          >
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+            <span>{growFleetBlockedNotice}</span>
+          </div>
+        )}
+
+        {/* Growth Toggle Switches (visible when Compound & Grow Fleet is active) */}
+        {rs.mode !== 'sweep_to_wallet' && (
+          <div className="mt-4 space-y-2.5 border-t border-slate-800 pt-3.5">
+            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={rs.mode === 'auto_fill_pools'}
+                disabled={strategyBusy}
+                onClick={handleToggleAutoFillSwitch}
+                className={`flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left transition-colors disabled:opacity-60 ${
+                  rs.mode === 'auto_fill_pools'
+                    ? 'border-violet-500/60 bg-violet-950/25'
+                    : 'border-slate-800 bg-[#0b1120] hover:border-slate-700'
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                    <Layers
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        rs.mode === 'auto_fill_pools' ? 'text-violet-400' : 'text-slate-500'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span>Auto-Fill Existing Pools</span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    Fill active pools to cap via <span className="font-mono">delegation_stake</span> before launching new pools
+                  </p>
+                </div>
+                <span
+                  aria-hidden="true"
+                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                    rs.mode === 'auto_fill_pools'
+                      ? 'border-violet-400/70 bg-violet-600'
+                      : 'border-slate-600 bg-slate-800'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                      rs.mode === 'auto_fill_pools' ? 'translate-x-4' : 'translate-x-0.5'
+                    }`}
+                  />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={rs.launchBehavior === 'auto_launch'}
+                disabled={strategyBusy}
+                onClick={handleToggleAutoLaunchSwitch}
+                className={`flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left transition-colors disabled:opacity-60 ${
+                  rs.launchBehavior === 'auto_launch'
+                    ? 'border-amber-500/60 bg-amber-950/25'
+                    : 'border-slate-800 bg-[#0b1120] hover:border-slate-700'
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                    <Rocket
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        rs.launchBehavior === 'auto_launch' ? 'text-amber-400' : 'text-slate-500'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span>Auto-Launch New Pools</span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    Automatically create new pools up to Max Pool Cap when Autopilot is ON
+                  </p>
+                </div>
+                <span
+                  aria-hidden="true"
+                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                    rs.launchBehavior === 'auto_launch'
+                      ? 'border-amber-400/70 bg-amber-500'
+                      : 'border-slate-600 bg-slate-800'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                      rs.launchBehavior === 'auto_launch' ? 'translate-x-4' : 'translate-x-0.5'
+                    }`}
+                  />
+                </span>
+              </button>
+            </div>
+
+            {rs.autoLaunchPausedReason && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-rose-500/45 bg-rose-950/30 px-3 py-2 text-[11px] text-rose-100"
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" aria-hidden="true" />
+                <div className="min-w-0 space-y-0.5">
+                  <div className="font-semibold text-rose-200">Auto-Launch Paused</div>
+                  <div>{rs.autoLaunchPausedReason}</div>
+                  {typeof rs.autoLaunchTimeoutCooldownRemainingSec === 'number' &&
+                    rs.autoLaunchTimeoutCooldownRemainingSec > 0 && (
+                      <div className="font-mono text-[10px] text-rose-300">
+                        Timeout hold-off remaining:{' '}
+                        {formatCountdownSeconds(rs.autoLaunchTimeoutCooldownRemainingSec)} (
+                        {Math.ceil(rs.autoLaunchTimeoutCooldownRemainingSec)}s)
+                      </div>
+                    )}
+                </div>
+              </div>
+            )}
+
+            {rs.launchBehavior === 'auto_launch' && (
+              <div
+                className={`flex items-center gap-2 rounded-lg border px-3 py-1.5 text-[11px] ${
+                  state.autopilotEnabled
+                    ? 'border-emerald-500/35 bg-emerald-950/20 text-emerald-200'
+                    : 'border-amber-500/35 bg-amber-950/25 text-amber-100'
+                }`}
+              >
+                {state.autopilotEnabled ? (
+                  <>
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" aria-hidden="true" />
+                    <span>
+                      Auto-Launch active — will create Pool #{rs.nextPoolNumber} automatically on next
+                      eligible tick (1 pool at a time up to Max Pool Cap).
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Info className="h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+                    <span>
+                      Auto-Launch is armed, but Autopilot is OFF — turn Autopilot ON to auto-create
+                      pools up to Max Pool Cap ({rs.maxPoolCap}).
+                    </span>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Context Bar */}
         <div className="mt-4 flex flex-wrap items-center justify-between gap-4 border-t border-slate-800 pt-3.5 text-xs">
@@ -3062,7 +3529,8 @@ export function CommandCenter({
                 />
               </div>
               <p id="launch-ready-btn-desc" className="text-[11px] leading-relaxed text-slate-400">
-                <strong className="text-slate-200">Launch Ready Pool</strong> (Compound &amp; Auto-Grow · Notify &amp; Hold):{' '}
+                <strong className="text-slate-200">Launch Ready Pool</strong> (Compound &amp; Grow Fleet ·{' '}
+                {rs.launchBehavior === 'auto_launch' ? 'Auto-Launch (Confirmed)' : 'Notify & Hold'}):{' '}
                 {rs.readyToLaunchPool
                   ? 'Staging Vault reached your Auto-Grow target — ready to deploy '
                   : `unlocks once Staging Vault reserve reaches ${rs.customLaunchThresholdMl.toLocaleString()} ${unit} to deploy `}
@@ -4610,8 +5078,14 @@ export function CommandCenter({
                 )}
                 <div className="flex items-center justify-between border-t border-slate-800/80 pt-1.5 text-[10px]">
                   <span className="text-slate-400">Launch behavior:</span>
-                  <span className="font-mono font-semibold text-emerald-300">
-                    Notify &amp; Hold (Mainnet Safety)
+                  <span
+                    className={`font-mono font-semibold ${
+                      rs.launchBehavior === 'auto_launch' ? 'text-amber-300' : 'text-emerald-300'
+                    }`}
+                  >
+                    {rs.launchBehavior === 'auto_launch'
+                      ? 'Auto-Launch (Confirmed)'
+                      : 'Notify & Hold (Manual Go)'}
                   </span>
                 </div>
               </div>
@@ -5811,6 +6285,7 @@ export function CommandCenter({
         harvestThresholdMl={rs.harvestThresholdMl}
         minBatchMl={rs.autoFillMinBatchMl}
         customLaunchThresholdMl={rs.customLaunchThresholdMl}
+        launchBehavior={rs.launchBehavior}
         confirmedSpendableMl={state.liveDaemonWallet.confirmedSpendableMl}
         activePoolCount={
           state.pools.filter(
@@ -5831,6 +6306,28 @@ export function CommandCenter({
         busy={strategyBusy}
         onCancel={() => setConfirmAutoFillModalOpen(false)}
         onConfirm={() => void confirmMainnetAutoFillMode()}
+      />
+
+      <AutoLaunchConfirmModal
+        open={confirmAutoLaunchModalOpen}
+        mode={rs.mode}
+        customLaunchThresholdMl={rs.customLaunchThresholdMl}
+        launchSelfDelegationMl={rs.launchSelfDelegationMl}
+        targetSaturationPct={rs.autoFillTargetSaturationPct}
+        targetCapMl={rs.autoFillTargetCapMl}
+        activePoolCount={activePools.length}
+        maxPoolCap={rs.maxPoolCap}
+        confirmedSpendableMl={state.liveDaemonWallet.confirmedSpendableMl}
+        coldDecommissionAddress={state.vault.coldDecommissionAddress}
+        autopilotEnabled={state.autopilotEnabled}
+        timeoutCooldownRemainingSec={rs.autoLaunchTimeoutCooldownRemainingSec}
+        busy={strategyBusy}
+        errorMessage={autoLaunchError}
+        onCancel={() => {
+          setConfirmAutoLaunchModalOpen(false);
+          setAutoLaunchError(null);
+        }}
+        onConfirm={() => void confirmMainnetAutoLaunch()}
       />
 
       {(() => {

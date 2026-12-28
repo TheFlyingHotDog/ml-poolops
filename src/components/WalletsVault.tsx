@@ -2669,6 +2669,23 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
               </div>
             )}
 
+            {state.rewardStrategy.launchBehavior === 'auto_launch' && (
+              <div
+                role="note"
+                className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-[11px] text-amber-100"
+              >
+                <AlertTriangle
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400"
+                  aria-hidden="true"
+                />
+                <span>
+                  Saving a changed Cold Decommission Address will automatically pause{' '}
+                  <strong className="text-amber-300">Auto-Launch New Pools</strong> until you
+                  review and re-confirm the new Cold destination.
+                </span>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[11px] text-slate-400">
                 Saved to <span className="font-mono text-slate-300">{state.storageIsolation.windowsDisplayPath}</span>

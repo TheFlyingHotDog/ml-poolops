@@ -580,21 +580,24 @@ export default function App() {
     launchSelfDelegationMl?: number;
     launchPreset?: LaunchThresholdPreset;
     launchBehavior?: PoolLaunchBehavior;
+    confirmAutoLaunch?: boolean;
     autoAdjustWithPrice?: boolean;
     baseMlUsdPrice?: number;
     autoFillTargetSaturationPct?: number;
     autoFillPoolSelection?: AutoFillPoolSelection;
     autoFillTargetPoolId?: string | null;
     autoFillMinBatchMl?: number;
-  }): Promise<boolean> => {
+  }): Promise<{ ok: boolean; error?: string }> => {
     pollEpochRef.current += 1;
     try {
       const next = await api.updateRewardStrategy(partial);
       applyMutationState(next);
-      return true;
+      return { ok: true };
     } catch (err) {
+      const message =
+        err instanceof Error ? err.message : String(err || 'Could not update reward strategy.');
       showError(err);
-      return false;
+      return { ok: false, error: message };
     }
   };
 
@@ -1579,9 +1582,15 @@ export default function App() {
                     • <strong className="text-white">Active Strategy:</strong>{' '}
                     {state.rewardStrategy.mode === 'sweep_to_wallet'
                       ? `Sweep rewards >= ${state.rewardStrategy.sweepThresholdMl} ML to ${formatAddressPreviewEnds(state.vault.mainWalletDepositAddress || 'Main Wallet')}`
-                      : state.rewardStrategy.mode === 'auto_fill_pools'
-                        ? `Auto-Fill Existing Pools (stake spendable Staging ML >= ${state.rewardStrategy.autoFillMinBatchMl.toLocaleString()} ML via delegation_stake up to ${state.rewardStrategy.autoFillTargetSaturationPct}% / ~${state.rewardStrategy.autoFillTargetCapMl.toLocaleString()} ML cap, then Notify & Hold at ${state.rewardStrategy.customLaunchThresholdMl.toLocaleString()} ML)`
-                        : `Compound & Grow (Notify & Hold at ${state.rewardStrategy.customLaunchThresholdMl.toLocaleString()} ML, cap ${state.rewardStrategy.maxPoolCap} pools)`}
+                      : `Compound & Grow Fleet (Auto-Fill: ${
+                          state.rewardStrategy.mode === 'auto_fill_pools'
+                            ? `ON — stake spendable Staging ML >= ${state.rewardStrategy.autoFillMinBatchMl.toLocaleString()} ML via delegation_stake up to ${state.rewardStrategy.autoFillTargetSaturationPct}% / ~${state.rewardStrategy.autoFillTargetCapMl.toLocaleString()} ML cap`
+                            : 'OFF'
+                        } · Auto-Launch: ${
+                          state.rewardStrategy.launchBehavior === 'auto_launch'
+                            ? `ON — up to ${state.rewardStrategy.maxPoolCap} pools at ${state.rewardStrategy.customLaunchThresholdMl.toLocaleString()} ML`
+                            : `Notify & Hold at ${state.rewardStrategy.customLaunchThresholdMl.toLocaleString()} ML, cap ${state.rewardStrategy.maxPoolCap} pools`
+                        })`}
                   </li>
                   {state.rewardStrategy.mode === 'auto_fill_pools' && (
                     <li>
@@ -1594,6 +1603,23 @@ export default function App() {
                       while preserving dynamic gas reserves.
                     </li>
                   )}
+                  {state.rewardStrategy.launchBehavior === 'auto_launch' &&
+                    state.rewardStrategy.mode !== 'sweep_to_wallet' && (
+                      <li className="rounded border border-amber-500/35 bg-amber-950/30 px-2.5 py-1.5 text-amber-100">
+                        • <strong className="text-amber-300">Auto-Launch New Pools:</strong>{' '}
+                        Automatically broadcasts <span className="font-mono">staking_create_pool</span>{' '}
+                        (40,000 ML pledge +{' '}
+                        {state.rewardStrategy.launchSelfDelegationMl.toLocaleString()} ML self-delg
+                        per pool, up to {state.rewardStrategy.maxPoolCap} pools → Cold Decommission{' '}
+                        <span className="font-mono">
+                          {formatAddressPreviewEnds(
+                            state.vault.coldDecommissionAddress || 'Not configured'
+                          )}
+                        </span>
+                        ) once reserve meets{' '}
+                        {state.rewardStrategy.customLaunchThresholdMl.toLocaleString()} ML.
+                      </li>
+                    )}
                   <li>
                     • <strong className="text-white">Self-Delegation Harvests:</strong>{' '}
                     {state.rewardStrategy.mode === 'auto_fill_pools' ? (

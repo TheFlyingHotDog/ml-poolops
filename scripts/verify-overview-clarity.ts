@@ -561,7 +561,7 @@ async function runOverviewClaritySuite(): Promise<void> {
       assert.ok(allGuideHtml.includes('<dialog'));
       assert.ok(allGuideHtml.includes('aria-labelledby="operator-guide-title"'));
       assert.ok(allGuideHtml.includes('ML-PoolOps Operator Guide &amp; Quick Reference'));
-      assert.ok(allGuideHtml.includes('1. Sweep to Main Wallet vs. Compound &amp; Auto-Grow'));
+      assert.ok(allGuideHtml.includes('1. Sweep to Main Wallet vs. Compound &amp; Grow Fleet'));
       assert.ok(allGuideHtml.includes('2. Launch Ready Pool vs. Deploy Mainnet Pool'));
       assert.ok(allGuideHtml.includes('3. Reward Strategy Thresholds vs. Yield Calculator Defaults'));
       assert.ok(allGuideHtml.includes('4. Cost/Margin Compounding vs. Harvestable Delegation Rewards'));

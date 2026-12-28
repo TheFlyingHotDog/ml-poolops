@@ -1712,7 +1712,14 @@ async function runSuite(): Promise<void> {
         })
       );
 
+      assert.ok(ccHtml.includes('Compound &amp; Grow Fleet'));
+      assert.equal(
+        (ccHtml.match(/role="radio"/g) ?? []).length,
+        2,
+        'CommandCenter must render the merged 2-card strategy radio group'
+      );
       assert.ok(ccHtml.includes('Auto-Fill Existing Pools'));
+      assert.ok(ccHtml.includes('Auto-Launch New Pools'));
       assert.ok(ccHtml.includes('Auto-Filling'));
       assert.ok(ccHtml.includes('Lowest Saturation'));
       assert.ok(ccHtml.includes('Selected Pool'));
@@ -2019,11 +2026,14 @@ async function runSuite(): Promise<void> {
           onClose: () => {},
         })
       );
-      assert.ok(guideHtml.includes('Auto-Fill Existing Pools (Max Own Yield)'));
+      assert.ok(guideHtml.includes('Compound &amp; Grow Fleet'));
+      assert.ok(guideHtml.includes('Auto-Fill Existing Pools'));
+      assert.ok(guideHtml.includes('Auto-Launch New Pools'));
       assert.ok(guideHtml.includes('Manual Top Up Self-Delegation:'));
       assert.ok(
-        guideHtml.includes('In <strong class="text-white">Compound &amp; Auto-Grow</strong>, or in <strong class="text-white">Auto-Fill Existing Pools</strong>'),
-        'OperatorGuideModal Section 2 When visible must cover both Compound & Auto-Grow and Auto-Fill Existing Pools'
+        guideHtml.includes('In <strong class="text-white">Compound &amp; Grow Fleet</strong>') &&
+          guideHtml.includes('<strong class="text-white">Auto-Fill Existing Pools</strong> OFF, or once target pool(s) reach'),
+        'OperatorGuideModal Section 2 When visible must cover Compound & Grow Fleet and Auto-Fill Existing Pools'
       );
 
       // Release pipeline & CI consistency checks
@@ -2071,7 +2081,7 @@ async function runSuite(): Promise<void> {
       results.push({
         suite: 'React SSR Verification & LF/BOM Source Hygiene',
         detail:
-          'Verified 3-card strategy switcher, Auto-Fill context bar & Advanced controls (step="any"), pool-card Top Up button & pending badge, TopUpSelfDelegationModal & AutoFillModeConfirmModal (all Staging balance disclosure branches) native <dialog> rendering, App.tsx Autopilot modal copy, TopSummaryRibbon, OperatorGuideModal, release-prep/CI sync, and LF/no-BOM across all 18 touched files.',
+          'Verified merged 2-card strategy switcher (Compound & Grow Fleet + Auto-Fill & Auto-Launch switches), Auto-Fill context bar & Advanced controls (step="any"), pool-card Top Up button & pending badge, TopUpSelfDelegationModal & AutoFillModeConfirmModal (all Staging balance disclosure branches) native <dialog> rendering, App.tsx Autopilot modal copy, TopSummaryRibbon, OperatorGuideModal, release-prep/CI sync, and LF/no-BOM across all 18 touched files.',
       });
     }
 
