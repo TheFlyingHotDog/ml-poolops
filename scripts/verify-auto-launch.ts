@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,6 +11,7 @@ import type { OrchestratorState, StakingPool } from '../src/shared/types.ts';
 import { OrchestratorEngine } from '../src/server/orchestratorEngine.ts';
 import {
   AMBIGUOUS_POOL_CREATE_TIMEOUT_COOLDOWN_MS,
+  AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS,
   AUTOPILOT_POOL_CREATE_TRANSIENT_BACKOFF_MS,
 } from '../src/server/orchestratorMath.ts';
 
@@ -748,7 +750,1012 @@ async function runSuite1(): Promise<void> {
   }
 }
 
-runSuite1().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+async function startMockRpcServer(
+  handler: (
+    method: string,
+    params: unknown
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>
+): Promise<{ url: string; port: number; close: () => Promise<void> }> {
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += chunk.toString('utf8');
+    });
+    req.on('end', async () => {
+      let id: unknown = 1;
+      try {
+        const parsed = JSON.parse(raw) as { id?: unknown; method?: string; params?: unknown };
+        id = parsed.id ?? 1;
+        const reply = await handler(String(parsed.method || ''), parsed.params);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id, ...reply }));
+      } catch (err) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+          })
+        );
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as net.AddressInfo).port;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    port,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+type AutopilotSvcHandle = {
+  stepMainnetAutopilot: () => Promise<void>;
+  evaluateAutoFillStatus: () => { phase: string; hasUnfilledTarget: boolean; statusSummary: string };
+  hasActivePoolCreateTimeout: (nowMs?: number) => boolean;
+  getPoolCreateTimeoutRemainingSec: (nowMs?: number) => number | null;
+  recordPendingPoolCreateTimeout: (nowMs?: number, reason?: string) => void;
+  clearPendingPoolCreateTimeout: () => boolean;
+  resetAutoLaunchRuntimeState: () => void;
+  autoLaunchBackoffUntilMs: number;
+  pendingSelfDelegationTxByPool: Map<
+    string,
+    {
+      delegationId: string;
+      txId: string | null;
+      baselineBalanceAtoms: bigint;
+      basePrincipalAtoms?: bigint;
+      targetAtoms: bigint;
+      dispatchedAtMs: number;
+      ambiguousTimeout: boolean;
+      principalAlreadyCredited?: boolean;
+      source?: string;
+    }
+  >;
+};
+
+function getAutopilotSvc(engine: OrchestratorEngine): AutopilotSvcHandle {
+  return (engine as unknown as { mainnetAutopilotService: AutopilotSvcHandle })
+    .mainnetAutopilotService;
+}
+
+function getInternalState(engine: OrchestratorEngine): OrchestratorState {
+  return (engine as unknown as { state: OrchestratorState }).state;
+}
+
+async function runSuite2(): Promise<void> {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ml-poolops-auto-launch-s2-'));
+  const prevEnv = {
+    ML_POOLOPS_DATA_ROOT: process.env.ML_POOLOPS_DATA_ROOT,
+    ML_POOLOPS_USER_DATA_DIR: process.env.ML_POOLOPS_USER_DATA_DIR,
+    ML_POOLOPS_OFFLINE_TEST_MODE: process.env.ML_POOLOPS_OFFLINE_TEST_MODE,
+    MINTLAYER_NODE_RPC_URL: process.env.MINTLAYER_NODE_RPC_URL,
+    MINTLAYER_WALLET_RPC_URL: process.env.MINTLAYER_WALLET_RPC_URL,
+    MINTLAYER_INDEXER_URL: process.env.MINTLAYER_INDEXER_URL,
+  };
+
+  process.env.ML_POOLOPS_OFFLINE_TEST_MODE = '1';
+  process.env.ML_POOLOPS_DATA_ROOT = path.join(tempRoot, 'root');
+  process.env.MINTLAYER_INDEXER_URL = 'http://127.0.0.1:1';
+
+  const hotAddr = makeMainnetAddr('mtc', 0x21);
+  const mainAddr = makeMainnetAddr('mtc', 0x22);
+  const coldAddr = makeMainnetAddr('mtc', 0x23);
+
+  try {
+    // 1. Auto-Fill ON + Auto-Launch ON full multi-pool lifecycle (maxPoolCap: 3, 40,025 ML, 100% cap)
+    {
+      const pool1Addr = makeMainnetAddr('mpool', 0x51);
+      const delg1Addr = makeMainnetAddr('mdelg', 0x61);
+      const pool2Addr = makeMainnetAddr('mpool', 0x52);
+      const delg2Addr = makeMainnetAddr('mdelg', 0x62);
+      const pool3Addr = makeMainnetAddr('mpool', 0x53);
+      const delg3Addr = makeMainnetAddr('mdelg', 0x63);
+
+      let spendableMl = 1_500_000;
+      let createSeq = 0;
+      let stakeSeq = 0;
+      const rpcCalls: Array<{ method: string; params: unknown }> = [];
+      const chainPools: Array<{ poolId: string; pledgeMl: number; balanceMl: number; txId: string }> = [
+        { poolId: pool1Addr, pledgeMl: 40_000, balanceMl: 599_990, txId: '11'.repeat(32) },
+      ];
+      const chainDelgs: Array<{ poolId: string; delegationId: string; balanceMl: number }> = [
+        { poolId: pool1Addr, delegationId: delg1Addr, balanceMl: 559_990 },
+      ];
+      const txStatus = new Map<string, 'in_mempool' | 'confirmed'>();
+      const pendingCreated: Array<{ poolId: string; txId: string }> = [];
+
+      const mockWallet = await startMockRpcServer(async (method, params) => {
+        rpcCalls.push({ method, params });
+        if (method === 'wallet_info') return { result: { wallet_id: 'w-s2-1', account_names: ['default'] } };
+        if (method === 'staking_status') return { result: 'Staking' };
+        if (method === 'address_show') return { result: [{ index: 0, address: hotAddr }] };
+        if (method === 'account_balance') {
+          return { result: { coins: { decimal: String(spendableMl) }, locked_coins: { decimal: '0' } } };
+        }
+        if (method === 'staking_list_pools') {
+          return {
+            result: chainPools.map((p) => ({
+              pool_id: p.poolId,
+              pledge: { decimal: String(p.pledgeMl) },
+              staker_balance: { decimal: String(p.pledgeMl) },
+              balance: { decimal: String(p.balanceMl) },
+              decommission_key: coldAddr,
+              creation_tx_id: p.txId,
+            })),
+          };
+        }
+        if (method === 'delegation_list_ids') {
+          return {
+            result: chainDelgs.map((d) => ({
+              pool_id: d.poolId,
+              delegation_id: d.delegationId,
+              balance: { decimal: String(d.balanceMl) },
+            })),
+          };
+        }
+        if (method === 'staking_list_created_block_ids') return { result: [] };
+        if (method === 'staking_start') return { result: null };
+        if (method === 'staking_create_pool') {
+          createSeq += 1;
+          const poolId = createSeq === 1 ? pool2Addr : pool3Addr;
+          const txId = (createSeq === 1 ? 'b2' : 'b3').repeat(32);
+          pendingCreated.push({ poolId, txId });
+          txStatus.set(txId, 'in_mempool');
+          spendableMl = Math.max(0, Number((spendableMl - 40_000.05).toFixed(6)));
+          return { result: { tx_id: txId, fee: { decimal: '0.05' } } };
+        }
+        if (method === 'delegation_create') {
+          const p = (params ?? {}) as { pool_id?: string };
+          const dId = p.pool_id === pool2Addr ? delg2Addr : delg3Addr;
+          chainDelgs.push({ poolId: String(p.pool_id), delegationId: dId, balanceMl: 0 });
+          return { result: { delegation_id: dId, tx_id: 'dc'.repeat(32) } };
+        }
+        if (method === 'delegation_stake') {
+          stakeSeq += 1;
+          const p = (params ?? {}) as { amount?: { decimal?: string }; delegation_id?: string };
+          const amt = Number(p.amount?.decimal ?? 0);
+          const txId = (stakeSeq === 1 ? 'd2' : 'd3').repeat(32);
+          txStatus.set(txId, 'in_mempool');
+          spendableMl = Math.max(0, Number((spendableMl - amt - 0.02).toFixed(6)));
+          return { result: { tx_id: txId, fee: { decimal: '0.02' } } };
+        }
+        if (method === 'transaction_get') {
+          const p = (params ?? {}) as { transaction_id?: string };
+          const st = p.transaction_id ? txStatus.get(p.transaction_id) : undefined;
+          if (st === 'confirmed') return { result: { state: 'confirmed', confirmations: 1 } };
+          return { result: { state: 'in_mempool' } };
+        }
+        return { result: null };
+      });
+      const mockNode = await startMockRpcServer(async (method) => {
+        if (method === 'chainstate_info') {
+          return { result: { best_block_height: 900_000, is_initial_block_download: false } };
+        }
+        if (method === 'p2p_get_peer_count') return { result: 8 };
+        return { result: null };
+      });
+
+      process.env.ML_POOLOPS_USER_DATA_DIR = path.join(tempRoot, 's2-lifecycle');
+      process.env.MINTLAYER_NODE_RPC_URL = mockNode.url;
+      process.env.MINTLAYER_WALLET_RPC_URL = mockWallet.url;
+      const engine = new OrchestratorEngine();
+      try {
+        assert.equal(engine.updateWalletAddresses(mainAddr, coldAddr).ok, true);
+        assert.equal((await engine.syncLiveMainnetFromWalletRpc(true)).ok, true);
+        const rsUp = engine.updateRewardStrategy({
+          mode: 'auto_fill_pools',
+          maxPoolCap: 3,
+          customLaunchThresholdMl: 40_025,
+          autoFillTargetSaturationPct: 100,
+          autoFillPoolSelection: 'lowest_saturation',
+          autoAdjustWithPrice: false,
+          launchBehavior: 'auto_launch',
+          confirmAutoLaunch: true,
+        });
+        assert.equal(rsUp.ok, true);
+        engine.setAutopilot(true);
+
+        const svc = getAutopilotSvc(engine);
+        const countMethod = (m: string) => rpcCalls.filter((c) => c.method === m).length;
+
+        // Tick 1: Pool #1 at 100% -> spawns Pool #2 (CREATING_POOL)
+        await svc.stepMainnetAutopilot();
+        assert.equal(countMethod('staking_create_pool'), 1);
+        assert.equal(countMethod('delegation_stake'), 0);
+        const pool2Creating = engine.getState().pools.find((p) => p.state === 'CREATING_POOL');
+        assert.ok(pool2Creating, 'Tick 1 must create Pool #2 in CREATING_POOL state');
+        assert.ok(
+          typeof engine.getState().rewardStrategy.autoLaunchLastCreatedAt === 'string' &&
+            Number.isFinite(Date.parse(engine.getState().rewardStrategy.autoLaunchLastCreatedAt!)),
+          'autoLaunchLastCreatedAt must be populated on autonomous pool creation'
+        );
+
+        // Tick 2: Pool #2 still CREATING_POOL -> 0 new creates, 0 stakes
+        await svc.stepMainnetAutopilot();
+        assert.equal(countMethod('staking_create_pool'), 1);
+        assert.equal(countMethod('delegation_stake'), 0);
+
+        // Pool #2 confirms on-chain -> Tick 3: Auto-Fills Pool #2 (+559,990 ML), 0 creates on same tick
+        chainPools.push({ poolId: pool2Addr, pledgeMl: 40_000, balanceMl: 40_000, txId: pendingCreated[0].txId });
+        txStatus.set(pendingCreated[0].txId, 'confirmed');
+        await svc.stepMainnetAutopilot();
+        assert.equal(countMethod('delegation_create'), 1);
+        assert.equal(countMethod('delegation_stake'), 1);
+        const stake1Params = rpcCalls.find((c) => c.method === 'delegation_stake')?.params as {
+          amount?: { decimal?: string };
+        };
+        assert.equal(Number(stake1Params?.amount?.decimal), 559_990);
+        assert.equal(countMethod('staking_create_pool'), 1, 'Must NOT spawn Pool #3 on same tick as Auto-Fill');
+
+        // Tick 4: Pool #2 delegation_stake still in mempool -> awaiting_pool_or_funds, 0 creates
+        await svc.stepMainnetAutopilot();
+        assert.equal(svc.evaluateAutoFillStatus().phase, 'awaiting_pool_or_funds');
+        assert.equal(countMethod('staking_create_pool'), 1);
+
+        // Pool #2 fill confirms on-chain -> Tick 5: spawns Pool #3 (activePools === 3 === maxPoolCap), stays auto_fill_pools
+        chainPools.find((p) => p.poolId === pool2Addr)!.balanceMl = 599_990;
+        chainDelgs.find((d) => d.poolId === pool2Addr)!.balanceMl = 559_990;
+        txStatus.set('d2'.repeat(32), 'confirmed');
+        await svc.stepMainnetAutopilot();
+        assert.equal(countMethod('staking_create_pool'), 2);
+        assert.equal(engine.getState().pools.filter((p) => p.state !== 'SWEPT_COMPLETE').length, 3);
+        assert.equal(engine.getState().rewardStrategy.mode, 'auto_fill_pools');
+
+        // Pool #3 confirms -> Tick 6: Auto-Fills Pool #3 (+559,990 ML); while in mempool stays awaiting_pool_or_funds & auto_fill_pools
+        chainPools.push({ poolId: pool3Addr, pledgeMl: 40_000, balanceMl: 40_000, txId: pendingCreated[1].txId });
+        txStatus.set(pendingCreated[1].txId, 'confirmed');
+        await svc.stepMainnetAutopilot();
+        assert.equal(countMethod('delegation_stake'), 2);
+        assert.equal(engine.getState().rewardStrategy.autoFillPhase, 'awaiting_pool_or_funds');
+        assert.equal(
+          engine.getState().rewardStrategy.mode,
+          'auto_fill_pools',
+          'Must NOT prematurely Auto-Fallback to sweep_to_wallet while Pool #3 fill is in mempool'
+        );
+
+        // Pool #3 fill confirms on-chain -> Tick 7: saturated_at_cap -> Auto-Fallback to sweep_to_wallet + reset Auto-Launch
+        chainPools.find((p) => p.poolId === pool3Addr)!.balanceMl = 599_990;
+        chainDelgs.find((d) => d.poolId === pool3Addr)!.balanceMl = 559_990;
+        txStatus.set('d3'.repeat(32), 'confirmed');
+        await svc.stepMainnetAutopilot();
+        const rsDone = engine.getState().rewardStrategy;
+        assert.equal(rsDone.autoFillPhase, 'saturated_at_cap');
+        assert.equal(rsDone.mode, 'sweep_to_wallet');
+        assert.equal(rsDone.launchBehavior, 'manual_hold');
+        assert.equal(rsDone.autoLaunchConfirmedAt, null);
+      } finally {
+        engine.dispose();
+        await mockWallet.close();
+        await mockNode.close();
+      }
+    }
+
+    // 2. Auto-Fill (selected_pool) + Auto-Launch ON: autoFillTargetPoolId advances to newly created Pool #2
+    {
+      const pool1Addr = makeMainnetAddr('mpool', 0x71);
+      const delg1Addr = makeMainnetAddr('mdelg', 0x81);
+      const pool2Addr = makeMainnetAddr('mpool', 0x72);
+      const delg2Addr = makeMainnetAddr('mdelg', 0x82);
+      let spendableMl = 1_000_000;
+      const rpcCalls: Array<{ method: string; params: unknown }> = [];
+      const chainPools = [
+        { poolId: pool1Addr, pledgeMl: 40_000, balanceMl: 599_990, txId: '21'.repeat(32) },
+      ];
+      const chainDelgs = [
+        { poolId: pool1Addr, delegationId: delg1Addr, balanceMl: 559_990 },
+      ];
+      const txStatus = new Map<string, 'in_mempool' | 'confirmed'>();
+
+      const mockWallet = await startMockRpcServer(async (method, params) => {
+        rpcCalls.push({ method, params });
+        if (method === 'wallet_info') return { result: { wallet_id: 'w-s2-2', account_names: ['default'] } };
+        if (method === 'staking_status') return { result: 'Staking' };
+        if (method === 'address_show') return { result: [{ index: 0, address: hotAddr }] };
+        if (method === 'account_balance') {
+          return { result: { coins: { decimal: String(spendableMl) }, locked_coins: { decimal: '0' } } };
+        }
+        if (method === 'staking_list_pools') {
+          return {
+            result: chainPools.map((p) => ({
+              pool_id: p.poolId,
+              pledge: { decimal: String(p.pledgeMl) },
+              staker_balance: { decimal: String(p.pledgeMl) },
+              balance: { decimal: String(p.balanceMl) },
+              decommission_key: coldAddr,
+              creation_tx_id: p.txId,
+            })),
+          };
+        }
+        if (method === 'delegation_list_ids') {
+          return {
+            result: chainDelgs.map((d) => ({
+              pool_id: d.poolId,
+              delegation_id: d.delegationId,
+              balance: { decimal: String(d.balanceMl) },
+            })),
+          };
+        }
+        if (method === 'staking_list_created_block_ids') return { result: [] };
+        if (method === 'staking_start') return { result: null };
+        if (method === 'staking_create_pool') {
+          const txId = 'e2'.repeat(32);
+          txStatus.set(txId, 'in_mempool');
+          spendableMl = Math.max(0, Number((spendableMl - 40_000.05).toFixed(6)));
+          return { result: { tx_id: txId, fee: { decimal: '0.05' } } };
+        }
+        if (method === 'delegation_create') {
+          chainDelgs.push({ poolId: pool2Addr, delegationId: delg2Addr, balanceMl: 0 });
+          return { result: { delegation_id: delg2Addr, tx_id: 'f2'.repeat(32) } };
+        }
+        if (method === 'delegation_stake') {
+          const p = (params ?? {}) as { amount?: { decimal?: string } };
+          spendableMl = Math.max(0, Number((spendableMl - Number(p.amount?.decimal ?? 0) - 0.02).toFixed(6)));
+          txStatus.set('f3'.repeat(32), 'in_mempool');
+          return { result: { tx_id: 'f3'.repeat(32), fee: { decimal: '0.02' } } };
+        }
+        if (method === 'transaction_get') {
+          const p = (params ?? {}) as { transaction_id?: string };
+          return { result: { state: txStatus.get(p.transaction_id || '') || 'in_mempool' } };
+        }
+        return { result: null };
+      });
+      const mockNode = await startMockRpcServer(async (method) => {
+        if (method === 'chainstate_info') {
+          return { result: { best_block_height: 900_000, is_initial_block_download: false } };
+        }
+        if (method === 'p2p_get_peer_count') return { result: 8 };
+        return { result: null };
+      });
+
+      const dataDir = path.join(tempRoot, 's2-selected-pool');
+      process.env.ML_POOLOPS_USER_DATA_DIR = dataDir;
+      process.env.MINTLAYER_NODE_RPC_URL = mockNode.url;
+      process.env.MINTLAYER_WALLET_RPC_URL = mockWallet.url;
+      const engine = new OrchestratorEngine();
+      try {
+        assert.equal(engine.updateWalletAddresses(mainAddr, coldAddr).ok, true);
+        assert.equal((await engine.syncLiveMainnetFromWalletRpc(true)).ok, true);
+        const pool1 = engine.getState().pools[0];
+        assert.equal(
+          engine.updateRewardStrategy({
+            mode: 'auto_fill_pools',
+            maxPoolCap: 4,
+            customLaunchThresholdMl: 40_025,
+            autoFillTargetSaturationPct: 100,
+            autoFillPoolSelection: 'selected_pool',
+            autoFillTargetPoolId: pool1.id,
+            autoAdjustWithPrice: false,
+            launchBehavior: 'auto_launch',
+            confirmAutoLaunch: true,
+          }).ok,
+          true
+        );
+        engine.setAutopilot(true);
+
+        const svc = getAutopilotSvc(engine);
+        await svc.stepMainnetAutopilot();
+        const pool2 = engine.getState().pools.find((p) => p.id !== pool1.id);
+        assert.ok(pool2, 'Pool #2 must be spawned');
+        assert.equal(
+          engine.getState().rewardStrategy.autoFillTargetPoolId,
+          pool2.id,
+          'selected_pool mode must auto-advance autoFillTargetPoolId to newly created Pool #2'
+        );
+        assert.equal(readProfile(dataDir).autoFillTargetPoolId, pool2.id);
+
+        // Confirm Pool #2 on-chain -> must fill Pool #2 instead of launching Pool #3
+        chainPools.push({ poolId: pool2Addr, pledgeMl: 40_000, balanceMl: 40_000, txId: 'e2'.repeat(32) });
+        txStatus.set('e2'.repeat(32), 'confirmed');
+        await svc.stepMainnetAutopilot();
+        assert.equal(rpcCalls.filter((c) => c.method === 'staking_create_pool').length, 1);
+        assert.equal(rpcCalls.filter((c) => c.method === 'delegation_stake').length, 1);
+        const stakeCall = rpcCalls.find((c) => c.method === 'delegation_stake')?.params as {
+          delegation_id?: string;
+        };
+        assert.equal(stakeCall?.delegation_id, delg2Addr);
+      } finally {
+        engine.dispose();
+        await mockWallet.close();
+        await mockNode.close();
+      }
+    }
+
+    // 3. Auto-Fill OFF (hold_and_accumulate) + Auto-Launch ON (50,025 ML => 10,000 ML self-delegation)
+    {
+      const pool1Addr = makeMainnetAddr('mpool', 0x91);
+      const delg1Addr = makeMainnetAddr('mdelg', 0x92);
+      const pool2Addr = makeMainnetAddr('mpool', 0x93);
+      let spendableMl = 250_000;
+      let createSeq = 0;
+      const rpcCalls: Array<{ method: string; params: unknown }> = [];
+      const chainPools: Array<{ poolId: string; pledgeMl: number; balanceMl: number; txId: string }> = [];
+      const chainDelgs: Array<{ poolId: string; delegationId: string; balanceMl: number }> = [];
+      const txStatus = new Map<string, 'in_mempool' | 'confirmed'>();
+
+      const mockWallet = await startMockRpcServer(async (method, params) => {
+        rpcCalls.push({ method, params });
+        if (method === 'wallet_info') return { result: { wallet_id: 'w-s2-3', account_names: ['default'] } };
+        if (method === 'staking_status') return { result: 'Staking' };
+        if (method === 'address_show') return { result: [{ index: 0, address: hotAddr }] };
+        if (method === 'account_balance') {
+          return { result: { coins: { decimal: String(spendableMl) }, locked_coins: { decimal: '0' } } };
+        }
+        if (method === 'staking_list_pools') {
+          return {
+            result: chainPools.map((p) => ({
+              pool_id: p.poolId,
+              pledge: { decimal: String(p.pledgeMl) },
+              staker_balance: { decimal: String(p.pledgeMl) },
+              balance: { decimal: String(p.balanceMl) },
+              decommission_key: coldAddr,
+              creation_tx_id: p.txId,
+            })),
+          };
+        }
+        if (method === 'delegation_list_ids') {
+          return {
+            result: chainDelgs.map((d) => ({
+              pool_id: d.poolId,
+              delegation_id: d.delegationId,
+              balance: { decimal: String(d.balanceMl) },
+            })),
+          };
+        }
+        if (method === 'staking_list_created_block_ids') return { result: [] };
+        if (method === 'staking_start') return { result: null };
+        if (method === 'staking_create_pool') {
+          createSeq += 1;
+          const txId = (createSeq === 1 ? 'a1' : 'a2').repeat(32);
+          txStatus.set(txId, 'in_mempool');
+          spendableMl = Math.max(0, Number((spendableMl - 40_000.05).toFixed(6)));
+          return { result: { tx_id: txId, fee: { decimal: '0.05' } } };
+        }
+        if (method === 'delegation_create') {
+          chainDelgs.push({ poolId: pool1Addr, delegationId: delg1Addr, balanceMl: 0 });
+          return { result: { delegation_id: delg1Addr, tx_id: 'c1'.repeat(32) } };
+        }
+        if (method === 'delegation_stake') {
+          const p = (params ?? {}) as { amount?: { decimal?: string } };
+          spendableMl = Math.max(0, Number((spendableMl - Number(p.amount?.decimal ?? 0) - 0.02).toFixed(6)));
+          txStatus.set('c2'.repeat(32), 'in_mempool');
+          return { result: { tx_id: 'c2'.repeat(32), fee: { decimal: '0.02' } } };
+        }
+        if (method === 'transaction_get') {
+          const p = (params ?? {}) as { transaction_id?: string };
+          return { result: { state: txStatus.get(p.transaction_id || '') || 'in_mempool' } };
+        }
+        return { result: null };
+      });
+      const mockNode = await startMockRpcServer(async (method) => {
+        if (method === 'chainstate_info') {
+          return { result: { best_block_height: 900_000, is_initial_block_download: false } };
+        }
+        if (method === 'p2p_get_peer_count') return { result: 8 };
+        return { result: null };
+      });
+
+      process.env.ML_POOLOPS_USER_DATA_DIR = path.join(tempRoot, 's2-hold-and-accumulate');
+      process.env.MINTLAYER_NODE_RPC_URL = mockNode.url;
+      process.env.MINTLAYER_WALLET_RPC_URL = mockWallet.url;
+      const engine = new OrchestratorEngine();
+      try {
+        assert.equal(engine.updateWalletAddresses(mainAddr, coldAddr).ok, true);
+        assert.equal((await engine.syncLiveMainnetFromWalletRpc(true)).ok, true);
+        assert.equal(
+          engine.updateRewardStrategy({
+            mode: 'hold_and_accumulate',
+            maxPoolCap: 2,
+            customLaunchThresholdMl: 50_025,
+            autoAdjustWithPrice: false,
+            launchBehavior: 'auto_launch',
+            confirmAutoLaunch: true,
+          }).ok,
+          true
+        );
+        engine.setAutopilot(true);
+        const svc = getAutopilotSvc(engine);
+        const countMethod = (m: string) => rpcCalls.filter((c) => c.method === m).length;
+
+        // Tick 1: spawns Pool #1 (CREATING_POOL)
+        await svc.stepMainnetAutopilot();
+        assert.equal(countMethod('staking_create_pool'), 1);
+
+        // Tick 2: waits while CREATING_POOL
+        await svc.stepMainnetAutopilot();
+        assert.equal(countMethod('staking_create_pool'), 1);
+
+        // Pool #1 confirms -> sync queues & stakes 10,000 ML self-delegation; must NOT launch Pool #2 yet
+        chainPools.push({ poolId: pool1Addr, pledgeMl: 40_000, balanceMl: 40_000, txId: 'a1'.repeat(32) });
+        txStatus.set('a1'.repeat(32), 'confirmed');
+        await svc.stepMainnetAutopilot();
+        assert.equal(countMethod('delegation_stake'), 1);
+        const selfStakeParams = rpcCalls.find((c) => c.method === 'delegation_stake')?.params as {
+          amount?: { decimal?: string };
+        };
+        assert.equal(Number(selfStakeParams?.amount?.decimal), 10_000);
+        assert.equal(countMethod('staking_create_pool'), 1);
+
+        // Tick 4: pendingSelfDelegationTxByPool still in mempool -> must wait
+        await svc.stepMainnetAutopilot();
+        assert.equal(countMethod('staking_create_pool'), 1);
+
+        // Self-delegation confirms -> Tick 5: spawns Pool #2 (reaches maxPoolCap: 2) -> auto-fallback to sweep_to_wallet & reset Auto-Launch
+        chainPools[0].balanceMl = 50_000;
+        chainDelgs[0].balanceMl = 10_000;
+        txStatus.set('c2'.repeat(32), 'confirmed');
+        await svc.stepMainnetAutopilot();
+        assert.equal(countMethod('staking_create_pool'), 2);
+        const rsEnd = engine.getState().rewardStrategy;
+        assert.equal(rsEnd.mode, 'sweep_to_wallet');
+        assert.equal(rsEnd.launchBehavior, 'manual_hold');
+        assert.equal(rsEnd.autoLaunchConfirmedAt, null);
+        // keep pool2Addr referenced cleanly
+        assert.ok(validatePoolAddrHelper(pool2Addr));
+      } finally {
+        engine.dispose();
+        await mockWallet.close();
+        await mockNode.close();
+      }
+    }
+
+    // 4. Ambiguous staking_create_pool timeout (autonomous, manual launchReadyPools, manual createMainnetPoolConfirmed, restart persistence, clear on discovery)
+    {
+      const discoveredPoolAddr = makeMainnetAddr('mpool', 0xa5);
+      let createError: string | null = 'request timed out waiting for wallet-rpc-daemon';
+      let chainPools: Array<{ poolId: string; pledgeMl: number; balanceMl: number; txId: string }> = [];
+      let spendableMl = 200_000;
+
+      const mockWallet = await startMockRpcServer(async (method) => {
+        if (method === 'wallet_info') return { result: { wallet_id: 'w-s2-4', account_names: ['default'] } };
+        if (method === 'staking_status') return { result: 'Staking' };
+        if (method === 'address_show') return { result: [{ index: 0, address: hotAddr }] };
+        if (method === 'account_balance') {
+          return { result: { coins: { decimal: String(spendableMl) }, locked_coins: { decimal: '0' } } };
+        }
+        if (method === 'staking_list_pools') {
+          return {
+            result: chainPools.map((p) => ({
+              pool_id: p.poolId,
+              pledge: { decimal: String(p.pledgeMl) },
+              staker_balance: { decimal: String(p.pledgeMl) },
+              balance: { decimal: String(p.balanceMl) },
+              decommission_key: coldAddr,
+              creation_tx_id: p.txId,
+            })),
+          };
+        }
+        if (method === 'delegation_list_ids') return { result: [] };
+        if (method === 'staking_list_created_block_ids') return { result: [] };
+        if (method === 'staking_create_pool') {
+          if (createError) {
+            return { error: { code: -32000, message: createError } };
+          }
+          return { result: { tx_id: '77'.repeat(32) } };
+        }
+        return { result: null };
+      });
+      const mockNode = await startMockRpcServer(async (method) => {
+        if (method === 'chainstate_info') {
+          return { result: { best_block_height: 900_000, is_initial_block_download: false } };
+        }
+        if (method === 'p2p_get_peer_count') return { result: 8 };
+        return { result: null };
+      });
+
+      const dataDir = path.join(tempRoot, 's2-timeout');
+      process.env.ML_POOLOPS_USER_DATA_DIR = dataDir;
+      process.env.MINTLAYER_NODE_RPC_URL = mockNode.url;
+      process.env.MINTLAYER_WALLET_RPC_URL = mockWallet.url;
+      const engine = new OrchestratorEngine();
+      try {
+        assert.equal(engine.updateWalletAddresses(mainAddr, coldAddr).ok, true);
+        assert.equal((await engine.syncLiveMainnetFromWalletRpc(true)).ok, true);
+        assert.equal(
+          engine.updateRewardStrategy({
+            mode: 'hold_and_accumulate',
+            maxPoolCap: 3,
+            customLaunchThresholdMl: 40_025,
+            autoAdjustWithPrice: false,
+            launchBehavior: 'auto_launch',
+            confirmAutoLaunch: true,
+          }).ok,
+          true
+        );
+        engine.setAutopilot(true);
+        const svc = getAutopilotSvc(engine);
+
+        // Autonomous timeout
+        await svc.stepMainnetAutopilot();
+        const rsAfterAutoTimeout = engine.getState().rewardStrategy;
+        assert.equal(rsAfterAutoTimeout.launchBehavior, 'manual_hold');
+        assert.equal(rsAfterAutoTimeout.autoLaunchConfirmedAt, null);
+        assert.ok(rsAfterAutoTimeout.autoLaunchPausedReason && /timeout/i.test(rsAfterAutoTimeout.autoLaunchPausedReason));
+        assert.ok(
+          typeof rsAfterAutoTimeout.autoLaunchTimeoutCooldownRemainingSec === 'number' &&
+            rsAfterAutoTimeout.autoLaunchTimeoutCooldownRemainingSec > 0
+        );
+        const persistedPending = JSON.parse(
+          fs.readFileSync(path.join(dataDir, 'pending-self-delegations.json'), 'utf8')
+        ) as { pendingPoolCreateTimeoutAtMs?: number | null };
+        assert.ok(typeof persistedPending.pendingPoolCreateTimeoutAtMs === 'number');
+
+        // Re-confirming during cooldown -> 409
+        const reEnableBlocked = engine.updateRewardStrategy({
+          launchBehavior: 'auto_launch',
+          confirmAutoLaunch: true,
+        });
+        assert.equal(reEnableBlocked.ok, false);
+        assert.equal(reEnableBlocked.statusCode, 409);
+
+        // Restart persistence: engine reloaded while cooldown active stays manual_hold
+        engine.dispose();
+        const restarted = new OrchestratorEngine();
+        try {
+          assert.equal(restarted.getState().rewardStrategy.launchBehavior, 'manual_hold');
+          const stillBlocked = restarted.updateRewardStrategy({
+            launchBehavior: 'auto_launch',
+            confirmAutoLaunch: true,
+          });
+          assert.equal(stillBlocked.ok, false);
+          assert.equal(stillBlocked.statusCode, 409);
+
+          // Discovering a new confirmed mpool1... pool clears pendingPoolCreateTimeoutAtMs immediately
+          chainPools = [
+            { poolId: discoveredPoolAddr, pledgeMl: 40_000, balanceMl: 40_000, txId: 'aa'.repeat(32) },
+          ];
+          assert.equal((await restarted.syncLiveMainnetFromWalletRpc(true)).ok, true);
+          assert.equal(restarted.getState().rewardStrategy.autoLaunchTimeoutCooldownRemainingSec, null);
+          assert.equal(
+            restarted.updateRewardStrategy({
+              launchBehavior: 'auto_launch',
+              confirmAutoLaunch: true,
+            }).ok,
+            true
+          );
+
+          // Manual launchReadyPools() timeout while Auto-Launch ON also records timeout & pauses Auto-Launch
+          const launchTimeoutRes = await getAutopilotSvc(restarted).hasActivePoolCreateTimeout();
+          assert.equal(launchTimeoutRes, false);
+          const manualLaunchRes = await restarted.launchReadyPools();
+          assert.equal(manualLaunchRes.ok, false);
+          assert.equal(restarted.getState().rewardStrategy.launchBehavior, 'manual_hold');
+          assert.equal(getAutopilotSvc(restarted).hasActivePoolCreateTimeout(), true);
+
+          // Clear timeout via helper, re-confirm, test manual createMainnetPoolConfirmed() timeout
+          assert.equal(getAutopilotSvc(restarted).clearPendingPoolCreateTimeout(), true);
+          assert.equal(
+            restarted.updateRewardStrategy({
+              launchBehavior: 'auto_launch',
+              confirmAutoLaunch: true,
+            }).ok,
+            true
+          );
+          const manualCreateRes = await restarted.createMainnetPoolConfirmed({ count: 1 });
+          assert.equal(manualCreateRes.ok, false);
+          assert.equal(restarted.getState().rewardStrategy.launchBehavior, 'manual_hold');
+          assert.equal(getAutopilotSvc(restarted).hasActivePoolCreateTimeout(), true);
+          createError = null;
+        } finally {
+          restarted.dispose();
+        }
+      } finally {
+        await mockWallet.close();
+        await mockNode.close();
+      }
+    }
+
+    // 5. Ambiguous Auto-Fill delegation_stake timeout (within 10m vs past 10m)
+    {
+      const pool1Addr = makeMainnetAddr('mpool', 0xb1);
+      const delg1Addr = makeMainnetAddr('mdelg', 0xb2);
+      const mockWallet = await startMockRpcServer(async (method) => {
+        if (method === 'wallet_info') return { result: { wallet_id: 'w-s2-5', account_names: ['default'] } };
+        if (method === 'staking_status') return { result: 'Staking' };
+        if (method === 'address_show') return { result: [{ index: 0, address: hotAddr }] };
+        if (method === 'account_balance') {
+          return { result: { coins: { decimal: '1000000' }, locked_coins: { decimal: '0' } } };
+        }
+        if (method === 'staking_list_pools') {
+          return {
+            result: [
+              {
+                pool_id: pool1Addr,
+                pledge: { decimal: '40000' },
+                staker_balance: { decimal: '40000' },
+                balance: { decimal: '599990' },
+                decommission_key: coldAddr,
+                creation_tx_id: '51'.repeat(32),
+              },
+            ],
+          };
+        }
+        if (method === 'delegation_list_ids') {
+          return {
+            result: [
+              { pool_id: pool1Addr, delegation_id: delg1Addr, balance: { decimal: '559990' } },
+            ],
+          };
+        }
+        if (method === 'staking_list_created_block_ids') return { result: [] };
+        return { result: null };
+      });
+      const mockNode = await startMockRpcServer(async (method) => {
+        if (method === 'chainstate_info') {
+          return { result: { best_block_height: 900_000, is_initial_block_download: false } };
+        }
+        if (method === 'p2p_get_peer_count') return { result: 8 };
+        return { result: null };
+      });
+
+      process.env.ML_POOLOPS_USER_DATA_DIR = path.join(tempRoot, 's2-autofill-timeout');
+      process.env.MINTLAYER_NODE_RPC_URL = mockNode.url;
+      process.env.MINTLAYER_WALLET_RPC_URL = mockWallet.url;
+      const engine = new OrchestratorEngine();
+      try {
+        assert.equal(engine.updateWalletAddresses(mainAddr, coldAddr).ok, true);
+        assert.equal((await engine.syncLiveMainnetFromWalletRpc(true)).ok, true);
+        assert.equal(
+          engine.updateRewardStrategy({
+            mode: 'auto_fill_pools',
+            maxPoolCap: 1,
+            autoFillTargetSaturationPct: 100,
+            autoFillPoolSelection: 'lowest_saturation',
+            autoAdjustWithPrice: false,
+            launchBehavior: 'auto_launch',
+            confirmAutoLaunch: true,
+          }).ok,
+          true
+        );
+        engine.setAutopilot(true);
+        const svc = getAutopilotSvc(engine);
+        const pool1 = engine.getState().pools[0];
+
+        // Inject unresolved ambiguous delegation_stake timeout within 10m
+        svc.pendingSelfDelegationTxByPool.set(pool1Addr, {
+          delegationId: delg1Addr,
+          txId: null,
+          baselineBalanceAtoms: 559_990n * 100_000_000_000n,
+          targetAtoms: 1000n * 100_000_000_000n,
+          dispatchedAtMs: Date.now() - 60_000,
+          ambiguousTimeout: true,
+          principalAlreadyCredited: false,
+          source: 'auto_fill',
+        });
+        assert.equal(svc.evaluateAutoFillStatus().phase, 'awaiting_pool_or_funds');
+        await svc.stepMainnetAutopilot();
+        assert.equal(engine.getState().rewardStrategy.mode, 'auto_fill_pools', 'Must NOT fall back prematurely');
+        assert.equal(engine.getState().rewardStrategy.launchBehavior, 'auto_launch');
+
+        // Age dispatchedAtMs past 10m cooldown -> auto-pauses Auto-Launch while keeping awaiting_pool_or_funds
+        svc.pendingSelfDelegationTxByPool.get(pool1Addr)!.dispatchedAtMs =
+          Date.now() - AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS - 5_000;
+        await svc.stepMainnetAutopilot();
+        assert.equal(svc.evaluateAutoFillStatus().phase, 'awaiting_pool_or_funds');
+        assert.equal(engine.getState().rewardStrategy.launchBehavior, 'manual_hold');
+        assert.ok(
+          engine.getState().rewardStrategy.autoLaunchPausedReason?.includes(pool1.label),
+          'Paused reason must mention the affected pool label'
+        );
+      } finally {
+        engine.dispose();
+        await mockWallet.close();
+        await mockNode.close();
+      }
+    }
+
+    // 6. Error classification & safety gates
+    {
+      let addressShowMode: 'ok' | 'fail' | 'cold_in_hot' = 'ok';
+      let createError: string | null = null;
+      let createCalls = 0;
+      let spendableMl = 50_000;
+
+      const mockWallet = await startMockRpcServer(async (method) => {
+        if (method === 'wallet_info') return { result: { wallet_id: 'w-s2-6', account_names: ['default'] } };
+        if (method === 'staking_status') return { result: 'Staking' };
+        if (method === 'address_show') {
+          if (addressShowMode === 'fail') {
+            return { error: { code: -32000, message: 'address_show failed' } };
+          }
+          if (addressShowMode === 'cold_in_hot') {
+            return { result: [{ index: 0, address: coldAddr }] };
+          }
+          return { result: [{ index: 0, address: hotAddr }] };
+        }
+        if (method === 'account_balance') {
+          return { result: { coins: { decimal: String(spendableMl) }, locked_coins: { decimal: '0' } } };
+        }
+        if (method === 'staking_list_pools') return { result: [] };
+        if (method === 'delegation_list_ids') return { result: [] };
+        if (method === 'staking_list_created_block_ids') return { result: [] };
+        if (method === 'staking_create_pool') {
+          createCalls += 1;
+          return { error: { code: -32000, message: createError || 'Generic RPC failure' } };
+        }
+        return { result: null };
+      });
+      const mockNode = await startMockRpcServer(async (method) => {
+        if (method === 'chainstate_info') {
+          return { result: { best_block_height: 900_000, is_initial_block_download: false } };
+        }
+        if (method === 'p2p_get_peer_count') return { result: 8 };
+        return { result: null };
+      });
+
+      process.env.ML_POOLOPS_USER_DATA_DIR = path.join(tempRoot, 's2-errors-and-gates');
+      process.env.MINTLAYER_NODE_RPC_URL = mockNode.url;
+      process.env.MINTLAYER_WALLET_RPC_URL = mockWallet.url;
+      const engine = new OrchestratorEngine();
+      try {
+        assert.equal(engine.updateWalletAddresses(mainAddr, coldAddr).ok, true);
+        assert.equal((await engine.syncLiveMainnetFromWalletRpc(true)).ok, true);
+        const reArm = () => {
+          assert.equal(
+            engine.updateRewardStrategy({
+              mode: 'hold_and_accumulate',
+              maxPoolCap: 5,
+              customLaunchThresholdMl: 40_025,
+              autoAdjustWithPrice: false,
+              launchBehavior: 'auto_launch',
+              confirmAutoLaunch: true,
+            }).ok,
+            true
+          );
+          engine.setAutopilot(true);
+        };
+        const svc = getAutopilotSvc(engine);
+
+        // 6a. Transient UTXO error -> keeps auto_launch + 60s backoff
+        reArm();
+        createError = 'Not enough confirmed UTXOs';
+        await svc.stepMainnetAutopilot();
+        assert.equal(createCalls, 1);
+        assert.equal(engine.getState().rewardStrategy.launchBehavior, 'auto_launch');
+        assert.ok(svc.autoLaunchBackoffUntilMs > Date.now());
+        await svc.stepMainnetAutopilot();
+        assert.equal(createCalls, 1, 'Immediate second tick during 60s backoff must NOT call staking_create_pool');
+        svc.autoLaunchBackoffUntilMs = 0;
+
+        // 6b. Wallet locked error -> sets lock state 'locked', keeps auto_launch
+        createError = 'Wallet is locked — passphrase required';
+        await svc.stepMainnetAutopilot();
+        assert.equal(createCalls, 2);
+        assert.equal(engine.getState().rewardStrategy.launchBehavior, 'auto_launch');
+        assert.equal(
+          (engine as unknown as { walletLockState: string }).walletLockState,
+          'locked'
+        );
+
+        // 6c. 3 consecutive hard RPC errors -> pauses Auto-Launch
+        createError = 'Consensus validation rejected transaction';
+        await svc.stepMainnetAutopilot();
+        assert.equal(engine.getState().rewardStrategy.launchBehavior, 'auto_launch');
+        await svc.stepMainnetAutopilot();
+        assert.equal(engine.getState().rewardStrategy.launchBehavior, 'auto_launch');
+        await svc.stepMainnetAutopilot();
+        assert.equal(engine.getState().rewardStrategy.launchBehavior, 'manual_hold');
+        assert.ok(engine.getState().rewardStrategy.autoLaunchPausedReason);
+        assert.equal(createCalls, 5);
+
+        // 6d. Custody failure: Cold in Hot pauses immediately on 1st failure
+        reArm();
+        addressShowMode = 'cold_in_hot';
+        await svc.stepMainnetAutopilot();
+        assert.equal(createCalls, 5);
+        assert.equal(engine.getState().rewardStrategy.launchBehavior, 'manual_hold');
+        assert.ok(/cold|hot/i.test(engine.getState().rewardStrategy.autoLaunchPausedReason || ''));
+
+        // 6e. Custody failure: address_show failure pauses immediately on 1st failure
+        addressShowMode = 'ok';
+        assert.equal((await engine.syncLiveMainnetFromWalletRpc(true)).ok, true);
+        reArm();
+        assert.equal(engine.getState().autopilotEnabled, true);
+        addressShowMode = 'fail';
+        await svc.stepMainnetAutopilot();
+        assert.equal(createCalls, 5);
+        assert.equal(engine.getState().rewardStrategy.launchBehavior, 'manual_hold');
+        assert.ok(/address_show|custody/i.test(engine.getState().rewardStrategy.autoLaunchPausedReason || ''));
+        addressShowMode = 'ok';
+        assert.equal((await engine.syncLiveMainnetFromWalletRpc(true)).ok, true);
+
+        // 6f. Operator-paused staking blocks autonomous staking_create_pool
+        reArm();
+        (engine as unknown as { operatorPausedMainnetStaking: boolean }).operatorPausedMainnetStaking = true;
+        await svc.stepMainnetAutopilot();
+        assert.equal(createCalls, 5);
+        (engine as unknown as { operatorPausedMainnetStaking: boolean }).operatorPausedMainnetStaking = false;
+
+        // 6g. PC Resource Guard cap blocks autonomous staking_create_pool
+        const guard = (engine as unknown as {
+          pcResourceGuard: {
+            updateConfig: (p: Record<string, unknown>) => unknown;
+            triggerDrill: (d: string) => void;
+          };
+        }).pcResourceGuard;
+        const st = getInternalState(engine);
+        const seedPool = makeSeededActivePool(coldAddr);
+        st.pools.push(seedPool);
+        guard.updateConfig({ scalingTier: 'unrestricted', customPoolCap: 1 });
+        await svc.stepMainnetAutopilot();
+        assert.equal(createCalls, 5);
+        guard.updateConfig({ scalingTier: 'unrestricted', customPoolCap: 10 });
+
+        // 6h. Low-Disk Emergency Brake blocks autonomous staking_create_pool
+        guard.triggerDrill('low_disk_emergency_brake');
+        await svc.stepMainnetAutopilot();
+        assert.equal(createCalls, 5);
+        guard.triggerDrill('normal');
+
+        // 6i. Dynamic gas + queued self-delegation reserve protection blocks autonomous staking_create_pool
+        seedPool.pendingSelfDelegationTargetMl = 20_000;
+        spendableMl = 50_000; // 40,000 + 25 + 20,000 = 60,025 > 50,000
+        await svc.stepMainnetAutopilot();
+        assert.equal(createCalls, 5);
+
+        // Dynamic gas scaling alone: 50 active pools -> effectiveFeeReserveMl = max(25, 50*0.5+2) = 27 ML
+        seedPool.pendingSelfDelegationTargetMl = null;
+        const extraPools: StakingPool[] = [];
+        for (let i = 2; i <= 50; i++) {
+          const p = makeSeededActivePool(coldAddr, {
+            id: `pool-dyn-${i}`,
+            label: `Pool #${i}`,
+            poolAddress: makeMainnetAddr('mpool', i + 0x40),
+          });
+          extraPools.push(p);
+          st.pools.push(p);
+        }
+        assert.equal(
+          engine.updateRewardStrategy({ maxPoolCap: 60 }).ok,
+          true
+        );
+        guard.updateConfig({ scalingTier: 'unrestricted', customPoolCap: 60 });
+        spendableMl = 40_026; // >= customLaunchThresholdMl (40,025), < 40,000 + 27 dynamic fee reserve
+        await svc.stepMainnetAutopilot();
+        assert.equal(createCalls, 5, 'Dynamic gas reserve (27 ML for 50 pools) must block 40,026 ML launch');
+        // cleanup
+        st.pools = st.pools.filter((p) => !extraPools.includes(p));
+      } finally {
+        engine.dispose();
+        await mockWallet.close();
+        await mockNode.close();
+      }
+    }
+
+    console.log(
+      'verify-auto-launch Suite 2 PASSED (multi-pool lifecycle, selected_pool advance, hold_and_accumulate, timeouts, error classification, safety gates)'
+    );
+  } finally {
+    if (prevEnv.ML_POOLOPS_DATA_ROOT === undefined) delete process.env.ML_POOLOPS_DATA_ROOT;
+    else process.env.ML_POOLOPS_DATA_ROOT = prevEnv.ML_POOLOPS_DATA_ROOT;
+    if (prevEnv.ML_POOLOPS_USER_DATA_DIR === undefined) delete process.env.ML_POOLOPS_USER_DATA_DIR;
+    else process.env.ML_POOLOPS_USER_DATA_DIR = prevEnv.ML_POOLOPS_USER_DATA_DIR;
+    if (prevEnv.ML_POOLOPS_OFFLINE_TEST_MODE === undefined) {
+      delete process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
+    } else {
+      process.env.ML_POOLOPS_OFFLINE_TEST_MODE = prevEnv.ML_POOLOPS_OFFLINE_TEST_MODE;
+    }
+    if (prevEnv.MINTLAYER_NODE_RPC_URL === undefined) delete process.env.MINTLAYER_NODE_RPC_URL;
+    else process.env.MINTLAYER_NODE_RPC_URL = prevEnv.MINTLAYER_NODE_RPC_URL;
+    if (prevEnv.MINTLAYER_WALLET_RPC_URL === undefined) {
+      delete process.env.MINTLAYER_WALLET_RPC_URL;
+    } else {
+      process.env.MINTLAYER_WALLET_RPC_URL = prevEnv.MINTLAYER_WALLET_RPC_URL;
+    }
+    if (prevEnv.MINTLAYER_INDEXER_URL === undefined) delete process.env.MINTLAYER_INDEXER_URL;
+    else process.env.MINTLAYER_INDEXER_URL = prevEnv.MINTLAYER_INDEXER_URL;
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+}
+
+function validatePoolAddrHelper(addr: string): boolean {
+  return addr.startsWith('mpool1');
+}
+
+runSuite1()
+  .then(() => runSuite2())
+  .catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });

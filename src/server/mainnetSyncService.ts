@@ -95,6 +95,7 @@ export interface MainnetSyncHost {
       }
     | undefined;
   deletePendingSelfDelegationTx: (poolId: string) => boolean | void;
+  clearPendingPoolCreateTimeout?: () => boolean;
   rollbackEvictedSelfDelegationStake?: (opts: {
     txHash?: string | null;
     targetAtoms: bigint;
@@ -2925,6 +2926,7 @@ export class MainnetSyncService {
             existing.unbondingStartHeight = preservedStartH;
           }
         } else if (promotedFromCreating) {
+          this.host.clearPendingPoolCreateTimeout?.();
           const startedNow = stakingEnabled || (await this.host.ensureMainnetStakingStarted());
           if (isEpochStale()) {
             return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
@@ -3021,6 +3023,9 @@ export class MainnetSyncService {
         }
         if (confirmedTotalStakeMl !== null) {
           created.lastSaturationConfirmedAtMs = syncNowMs;
+        }
+        if (effectiveDecommissioned !== true) {
+          this.host.clearPendingPoolCreateTimeout?.();
         }
         this.host.recalcPoolMetrics(created);
         state.pools.push(created);

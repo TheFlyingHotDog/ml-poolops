@@ -298,6 +298,8 @@ export class OrchestratorEngine {
         this.mainnetAutopilotService.getPendingSelfDelegationTx(poolId),
       deletePendingSelfDelegationTx: (poolId) =>
         this.mainnetAutopilotService.deletePendingSelfDelegationTx(poolId),
+      clearPendingPoolCreateTimeout: () =>
+        this.mainnetAutopilotService.clearPendingPoolCreateTimeout(),
       rollbackEvictedSelfDelegationStake: (opts) => {
         this.rollbackEvictedSelfDelegationStake(opts);
       },

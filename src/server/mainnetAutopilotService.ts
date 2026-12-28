@@ -15,12 +15,14 @@ import {
 } from '../shared/types.ts';
 import type { MintlayerRpcMethod } from './mintlayerRpc.ts';
 import {
+  AMBIGUOUS_POOL_CREATE_TIMEOUT_COOLDOWN_MS,
   AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS,
   ATOMS_PER_ML,
   atomsToFixedDecimal,
   atomsToMlNumberFloor,
   AUTOPILOT_HARVEST_PACING_MS,
   AUTOPILOT_MAX_HARVESTS_PER_TICK,
+  AUTOPILOT_POOL_CREATE_TRANSIENT_BACKOFF_MS,
   computeAutoFillCapMlForPool,
   computePoolFillHeadroomAtoms,
   ESTIMATED_NETWORK_FEE_ML,
@@ -171,6 +173,10 @@ export class MainnetAutopilotService {
   private readonly host: MainnetAutopilotHost;
   private readonly pendingSelfDelegationTxByPool = new Map<string, PendingSelfDelegationTxRecord>();
   private readonly pendingDelegationCreateTimeoutByPool = new Map<string, number>();
+  private pendingPoolCreateTimeoutAtMs: number | null = null;
+  private autoLaunchConsecutiveFailures = 0;
+  private autoLaunchBackoffUntilMs = 0;
+  private lastAutoLaunchBackoffLogAtMs = 0;
   private mainnetTickInFlight = false;
   private lastMainnetAutopilotWallMs: number | null = null;
   private manualHoldNotifiedAtReserve = false;
@@ -214,6 +220,7 @@ export class MainnetAutopilotService {
           updatedAt: new Date().toISOString(),
           items,
           createTimeouts,
+          pendingPoolCreateTimeoutAtMs: this.pendingPoolCreateTimeoutAtMs,
         },
         'pending-self-delegations'
       );
@@ -225,9 +232,14 @@ export class MainnetAutopilotService {
   public hydratePendingSelfDelegationStore(): void {
     const filePath = this.getPendingSelfDelegationFilePath();
     if (!filePath || !fs.existsSync(filePath)) return;
+    let shouldPruneOnDisk = false;
     try {
       const raw = fs.readFileSync(filePath, 'utf8');
-      const parsed = JSON.parse(raw) as { items?: unknown; createTimeouts?: unknown };
+      const parsed = JSON.parse(raw) as {
+        items?: unknown;
+        createTimeouts?: unknown;
+        pendingPoolCreateTimeoutAtMs?: unknown;
+      };
       if (Array.isArray(parsed?.items)) {
         for (const item of parsed.items) {
           if (!item || typeof item !== 'object') continue;
@@ -282,8 +294,23 @@ export class MainnetAutopilotService {
           }
         }
       }
+      if (
+        typeof parsed?.pendingPoolCreateTimeoutAtMs === 'number' &&
+        Number.isFinite(parsed.pendingPoolCreateTimeoutAtMs) &&
+        parsed.pendingPoolCreateTimeoutAtMs > 0
+      ) {
+        if (Date.now() - parsed.pendingPoolCreateTimeoutAtMs < AMBIGUOUS_POOL_CREATE_TIMEOUT_COOLDOWN_MS) {
+          this.pendingPoolCreateTimeoutAtMs = parsed.pendingPoolCreateTimeoutAtMs;
+        } else {
+          this.pendingPoolCreateTimeoutAtMs = null;
+          shouldPruneOnDisk = true;
+        }
+      }
     } catch {
       // Corrupt file ignored safely
+    }
+    if (shouldPruneOnDisk) {
+      this.persistPendingSelfDelegationStore();
     }
   }
 
@@ -376,6 +403,41 @@ export class MainnetAutopilotService {
         pool.oversaturationThresholdPct,
         this.getQueuedSelfDelegationAtomsForPool(pool)
       );
+    const describePendingFill = (
+      pool: StakingPool
+    ): {
+      targetCapMl: number;
+      activePool: StakingPool;
+      remainingToTargetMl: number;
+      totalFleetRemainingMl: number;
+      phase: AutoFillPhase;
+      hasUnfilledTarget: boolean;
+      statusSummary: string;
+    } | null => {
+      const rec = this.pendingSelfDelegationTxByPool.get(pool.poolAddress);
+      if (!rec) return null;
+      const h = getHeadroom(pool);
+      if (rec.ambiguousTimeout) {
+        return {
+          targetCapMl: h.capMl || targetCapMl,
+          activePool: pool,
+          remainingToTargetMl: h.remainingMl,
+          totalFleetRemainingMl: h.remainingMl,
+          phase: 'awaiting_pool_or_funds',
+          hasUnfilledTarget: true,
+          statusSummary: `Auto-Fill delegation_stake on ${pool.label} timed out without confirmation — sync wallet and verify pool balance.`,
+        };
+      }
+      return {
+        targetCapMl: h.capMl || targetCapMl,
+        activePool: pool,
+        remainingToTargetMl: h.remainingMl,
+        totalFleetRemainingMl: h.remainingMl,
+        phase: 'awaiting_pool_or_funds',
+        hasUnfilledTarget: true,
+        statusSummary: `Waiting for in-flight Auto-Fill delegation_stake on ${pool.label} to confirm on Mainnet (~2 min).`,
+      };
+    };
 
     if (rs.autoFillPoolSelection === 'selected_pool') {
       const targetKey = (rs.autoFillTargetPoolId || '').trim();
@@ -468,6 +530,10 @@ export class MainnetAutopilotService {
           hasUnfilledTarget: true,
           statusSummary: `Routing spendable Staging ML into ${selected.label} (${selected.saturationPct.toFixed(1)}% -> ${effectiveSelectedPct}% cap · ~${Math.round(h.remainingMl).toLocaleString()} ML left).`,
         };
+      }
+      const pendingSelected = describePendingFill(selected);
+      if (pendingSelected) {
+        return pendingSelected;
       }
       if (activePools.length >= rs.maxPoolCap) {
         return {
@@ -588,6 +654,22 @@ export class MainnetAutopilotService {
       };
     }
 
+    const activeStakingPools = state.pools.filter((p) => p.state === 'STAKING_ACTIVE');
+    let firstPendingFill: ReturnType<typeof describePendingFill> = null;
+    for (const p of activeStakingPools) {
+      const rec = this.pendingSelfDelegationTxByPool.get(p.poolAddress);
+      if (!rec) continue;
+      if (rec.ambiguousTimeout) {
+        const desc = describePendingFill(p);
+        if (desc) return desc;
+      } else if (!firstPendingFill) {
+        firstPendingFill = describePendingFill(p);
+      }
+    }
+    if (firstPendingFill) {
+      return firstPendingFill;
+    }
+
     if (activePools.length >= rs.maxPoolCap && activePools.length > 0) {
       return {
         targetCapMl,
@@ -692,16 +774,83 @@ export class MainnetAutopilotService {
     this.manualHoldNotifiedAtReserve = false;
   }
 
-  // Forward-compatible stubs implemented fully in Task 2.
-  public hasActivePoolCreateTimeout(_nowMs?: number): boolean {
-    return false;
+  public hasActivePoolCreateTimeout(nowMs = Date.now()): boolean {
+    if (this.pendingPoolCreateTimeoutAtMs === null) return false;
+    if (nowMs - this.pendingPoolCreateTimeoutAtMs >= AMBIGUOUS_POOL_CREATE_TIMEOUT_COOLDOWN_MS) {
+      this.pendingPoolCreateTimeoutAtMs = null;
+      this.persistPendingSelfDelegationStore();
+      return false;
+    }
+    return true;
   }
 
-  public getPoolCreateTimeoutRemainingSec(_nowMs?: number): number | null {
-    return null;
+  public getPoolCreateTimeoutRemainingSec(nowMs = Date.now()): number | null {
+    if (!this.hasActivePoolCreateTimeout(nowMs) || this.pendingPoolCreateTimeoutAtMs === null) {
+      return null;
+    }
+    return Math.max(
+      1,
+      Math.ceil(
+        (AMBIGUOUS_POOL_CREATE_TIMEOUT_COOLDOWN_MS - (nowMs - this.pendingPoolCreateTimeoutAtMs)) /
+          1000
+      )
+    );
   }
 
-  public resetAutoLaunchRuntimeState(): void {}
+  public recordPendingPoolCreateTimeout(nowMs = Date.now(), reason?: string): void {
+    this.pendingPoolCreateTimeoutAtMs = nowMs;
+    this.persistPendingSelfDelegationStore();
+    const rs = this.host.getState().rewardStrategy;
+    if (rs.launchBehavior === 'auto_launch') {
+      this.pauseAutoLaunchWithReason(
+        reason ||
+          'Paused Auto-Launch after an ambiguous staking_create_pool RPC timeout to prevent duplicate pool creation. Sync your wallet and inspect Active Staking Pools before re-enabling.',
+        'critical'
+      );
+    }
+  }
+
+  public clearPendingPoolCreateTimeout(): boolean {
+    if (this.pendingPoolCreateTimeoutAtMs === null) return false;
+    this.pendingPoolCreateTimeoutAtMs = null;
+    this.persistPendingSelfDelegationStore();
+    return true;
+  }
+
+  public resetAutoLaunchRuntimeState(): void {
+    this.autoLaunchConsecutiveFailures = 0;
+    this.autoLaunchBackoffUntilMs = 0;
+    this.lastAutoLaunchBackoffLogAtMs = 0;
+  }
+
+  private pauseAutoLaunchWithReason(
+    reason: string,
+    severity: 'warning' | 'critical' = 'critical'
+  ): void {
+    const rs = this.host.getState().rewardStrategy;
+    rs.launchBehavior = 'manual_hold';
+    rs.autoLaunchConfirmedAt = null;
+    rs.autoLaunchPausedReason = reason;
+    this.resetAutoLaunchRuntimeState();
+    this.host.persistLocalUserProfile?.();
+    this.host.appendLog(
+      severity === 'critical' ? 'security' : 'lifecycle',
+      'Auto-Launch New Pools paused automatically',
+      reason,
+      severity
+    );
+  }
+
+  private isAutoLaunchAllowedOnMainnet(): boolean {
+    const state = this.host.getState();
+    const rs = state.rewardStrategy;
+    return (
+      state.autopilotEnabled &&
+      rs.launchBehavior === 'auto_launch' &&
+      Boolean(rs.autoLaunchConfirmedAt) &&
+      (rs.mode === 'hold_and_accumulate' || rs.mode === 'auto_fill_pools')
+    );
+  }
 
   private formatFixedDecimalMl(val: number): string {
     return atomsToFixedDecimal(mlToAtomsFloor(val), 6);
@@ -852,13 +1001,39 @@ export class MainnetAutopilotService {
     spawnedCount?: number;
   }> {
     const state = this.host.getState();
+    const rs = state.rewardStrategy;
     if (state.mode === 'mainnet' && !forceManualLaunch) {
-      return {
-        ok: false,
-        spawnedCount: 0,
-        error:
-          'Autonomous background Mainnet staking_create_pool is disabled by safety policy. Click "Launch Ready Pool" or use confirmed POST /api/mainnet/create-pool to deploy Mainnet pools.',
-      };
+      if (!this.isAutoLaunchAllowedOnMainnet()) {
+        return {
+          ok: false,
+          spawnedCount: 0,
+          error:
+            'Autonomous background Mainnet staking_create_pool requires Autopilot ON, explicit Auto-Launch confirmation, and Compound & Grow Fleet strategy.',
+        };
+      }
+      if (this.host.isOperatorPausedMainnetStaking()) {
+        return {
+          ok: false,
+          spawnedCount: 0,
+          error:
+            'Autonomous background Mainnet staking_create_pool paused because Account 0 staking was paused by the operator.',
+        };
+      }
+      if (this.hasActivePoolCreateTimeout()) {
+        const remSec = this.getPoolCreateTimeoutRemainingSec() ?? 0;
+        return {
+          ok: false,
+          spawnedCount: 0,
+          error: `Autonomous background Mainnet staking_create_pool held off after an ambiguous RPC timeout (${remSec}s remaining).`,
+        };
+      }
+      if (Date.now() < this.autoLaunchBackoffUntilMs) {
+        return {
+          ok: false,
+          spawnedCount: 0,
+          error: `Autonomous staking_create_pool is backing off after a transient UTXO/mempool error (${Math.ceil((this.autoLaunchBackoffUntilMs - Date.now()) / 1000)}s remaining).`,
+        };
+      }
     }
     if (state.mode === 'mainnet') {
       const gateEpoch = this.host.getModeEpoch();
@@ -870,7 +1045,6 @@ export class MainnetAutopilotService {
         };
       }
     }
-    const rs = state.rewardStrategy;
     const cfg = state.globalConfig;
     const minFloor = this.getMinLaunchThresholdMl();
     rs.minLaunchThresholdMl = minFloor;
@@ -970,11 +1144,16 @@ export class MainnetAutopilotService {
     // In Live Mainnet mode, route every pool creation through local 127.0.0.1 wallet-rpc-daemon
     // BEFORE mutating any state; abort cleanly if the local daemon is unreachable.
     if (state.mode === 'mainnet') {
-      if (!forceManualLaunch) {
+      if (
+        !forceManualLaunch &&
+        (!this.isAutoLaunchAllowedOnMainnet() ||
+          this.host.isOperatorPausedMainnetStaking() ||
+          this.hasActivePoolCreateTimeout())
+      ) {
         return {
           ok: false,
-          error:
-            'Autonomous background Mainnet staking_create_pool is disabled by safety policy. Click "Launch Ready Pool" or use confirmed POST /api/mainnet/create-pool to deploy Mainnet pools.',
+          spawnedCount: 0,
+          error: 'Autonomous background Mainnet staking_create_pool gate refused execution.',
         };
       }
       const epoch = this.host.getModeEpoch();
@@ -982,22 +1161,42 @@ export class MainnetAutopilotService {
       const mainAddr = state.vault.mainWalletDepositAddress.trim();
       const coldValid = validateMintlayerAddress(coldAddr, ['mtc']);
       if (!coldValid.valid) {
-        return {
-          ok: false,
-          error: `Refused Live Mainnet staking_create_pool: invalid Cold Decommission address (${coldValid.error}).`,
-        };
+        const err = `Refused Live Mainnet staking_create_pool: invalid Cold Decommission address (${coldValid.error}).`;
+        if (!forceManualLaunch) {
+          this.pauseAutoLaunchWithReason(
+            `Paused Auto-Launch immediately due to custody validation failure: invalid Cold Decommission address (${coldValid.error}).`,
+            'critical'
+          );
+        }
+        return { ok: false, spawnedCount: 0, error: err };
       }
       if (mainAddr && coldAddr.toLowerCase() === mainAddr.toLowerCase()) {
-        return {
-          ok: false,
-          error:
-            'Refused Live Mainnet staking_create_pool: Cold Decommission Address must be distinct from Main Wallet Deposit Address.',
-        };
+        const err =
+          'Refused Live Mainnet staking_create_pool: Cold Decommission Address must be distinct from Main Wallet Deposit Address.';
+        if (!forceManualLaunch) {
+          this.pauseAutoLaunchWithReason(
+            'Paused Auto-Launch immediately due to custody violation: Cold Decommission Address matches Main Wallet Deposit Address.',
+            'critical'
+          );
+        }
+        return { ok: false, spawnedCount: 0, error: err };
       }
 
       await this.host.probeLiveDaemonWallet();
       if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) {
         return { ok: false, error: 'Mode changed during Mainnet pre-launch verification.' };
+      }
+      if (
+        !forceManualLaunch &&
+        (!this.isAutoLaunchAllowedOnMainnet() ||
+          this.host.isOperatorPausedMainnetStaking() ||
+          this.hasActivePoolCreateTimeout())
+      ) {
+        return {
+          ok: false,
+          spawnedCount: 0,
+          error: 'Auto-Launch state changed during Mainnet pre-launch verification.',
+        };
       }
       const lw = state.liveDaemonWallet;
       if (!lw.daemonReachable || !lw.walletOpen) {
@@ -1020,32 +1219,69 @@ export class MainnetAutopilotService {
       if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) {
         return { ok: false, error: 'Mode changed during Mainnet pre-launch verification.' };
       }
-      if (!hotAddrCheck.ok) {
+      if (
+        !forceManualLaunch &&
+        (!this.isAutoLaunchAllowedOnMainnet() ||
+          this.host.isOperatorPausedMainnetStaking() ||
+          this.hasActivePoolCreateTimeout())
+      ) {
         return {
           ok: false,
-          error: `Refused Live Mainnet staking_create_pool: unable to verify hot-wallet custody separation via live wallet-rpc-daemon address_show (${hotAddrCheck.error || 'RPC error'}).`,
+          spawnedCount: 0,
+          error: 'Auto-Launch state changed during Mainnet custody verification.',
         };
+      }
+      if (!hotAddrCheck.ok) {
+        const err = `Refused Live Mainnet staking_create_pool: unable to verify hot-wallet custody separation via live wallet-rpc-daemon address_show (${hotAddrCheck.error || 'RPC error'}).`;
+        if (!forceManualLaunch) {
+          this.pauseAutoLaunchWithReason(
+            `Paused Auto-Launch immediately due to custody check failure: live wallet-rpc-daemon address_show failed (${hotAddrCheck.error || 'RPC error'}).`,
+            'critical'
+          );
+        }
+        return { ok: false, spawnedCount: 0, error: err };
       }
       if (hotAddrCheck.addresses.has(coldAddr.toLowerCase())) {
-        return {
-          ok: false,
-          error:
-            'Refused Live Mainnet staking_create_pool: Cold Decommission Address belongs to local PC wallet-rpc-daemon hot wallet. Configure an external Cold Vault address.',
-        };
+        const err =
+          'Refused Live Mainnet staking_create_pool: Cold Decommission Address belongs to local PC wallet-rpc-daemon hot wallet. Configure an external Cold Vault address.';
+        if (!forceManualLaunch) {
+          this.pauseAutoLaunchWithReason(
+            'Paused Auto-Launch immediately due to custody violation: Cold Decommission Address belongs to your PC hot wallet-rpc-daemon.',
+            'critical'
+          );
+        }
+        return { ok: false, spawnedCount: 0, error: err };
       }
 
+      const effectiveFeeReserveMl = Math.max(
+        FEE_BUFFER_PER_POOL_ML,
+        activePools.length * 0.5 + 2
+      );
+      let otherQueuedSelfDelgAtoms = 0n;
+      for (const p of state.pools) {
+        if (p.state !== 'SWEPT_COMPLETE' && (p.pendingSelfDelegationTargetMl ?? 0) > 0) {
+          otherQueuedSelfDelgAtoms += mlToAtomsFloor(p.pendingSelfDelegationTargetMl ?? 0);
+        }
+      }
+      for (const rec of this.pendingSelfDelegationTxByPool.values()) {
+        if (rec.ambiguousTimeout && !rec.principalAlreadyCredited) {
+          otherQueuedSelfDelgAtoms += rec.targetAtoms;
+        }
+      }
       const perPoolNeededAtoms =
         mlToAtomsFloor(MIN_PLEDGE_ML) +
         mlToAtomsFloor(selfDelegationPerPool) +
-        mlToAtomsFloor(FEE_BUFFER_PER_POOL_ML);
-      const totalNeededAtoms = perPoolNeededAtoms * BigInt(allowedPoolsToSpawn);
+        mlToAtomsFloor(effectiveFeeReserveMl);
+      const totalNeededAtoms =
+        perPoolNeededAtoms * BigInt(allowedPoolsToSpawn) + otherQueuedSelfDelgAtoms;
       const confirmedAtoms = this.host.getConfirmedSpendableAtoms();
       const spendableAtoms =
         confirmedAtoms > 0n ? confirmedAtoms : mlToAtomsFloor(lw.confirmedSpendableMl);
       if (spendableAtoms < totalNeededAtoms) {
         return {
           ok: false,
-          error: `Refused Live Mainnet staking_create_pool: confirmed spendable balance (${atomsToFixedDecimal(spendableAtoms, 6)} ML) is below required ${atomsToFixedDecimal(totalNeededAtoms, 6)} ML for ${allowedPoolsToSpawn} pool(s).`,
+          spawnedCount: 0,
+          error: `Refused Live Mainnet staking_create_pool: confirmed spendable balance (${atomsToFixedDecimal(spendableAtoms, 6)} ML) is below required ${atomsToFixedDecimal(totalNeededAtoms, 6)} ML for ${allowedPoolsToSpawn} pool(s) (including ${effectiveFeeReserveMl} ML fee reserve and queued self-delegations).`,
         };
       }
 
@@ -1061,11 +1297,33 @@ export class MainnetAutopilotService {
             loopError = 'Aborted pool launch loop due to operating mode change.';
             break;
           }
+          if (
+            !forceManualLaunch &&
+            (!this.isAutoLaunchAllowedOnMainnet() ||
+              this.host.isOperatorPausedMainnetStaking() ||
+              this.hasActivePoolCreateTimeout())
+          ) {
+            loopError = 'Aborted autonomous pool launch loop due to Auto-Launch safety gate change.';
+            break;
+          }
           const beforePoolsRpc = await this.host.callLocalMintlayerRpc(
             'wallet',
             'staking_list_pools',
             { account: 0 }
           );
+          if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) {
+            loopError = 'Aborted pool launch loop due to operating mode change.';
+            break;
+          }
+          if (
+            !forceManualLaunch &&
+            (!this.isAutoLaunchAllowedOnMainnet() ||
+              this.host.isOperatorPausedMainnetStaking() ||
+              this.hasActivePoolCreateTimeout())
+          ) {
+            loopError = 'Aborted autonomous pool launch loop due to Auto-Launch safety gate change.';
+            break;
+          }
           const existingPoolIds = this.host.extractPoolIdSet(
             beforePoolsRpc.ok ? beforePoolsRpc.result : []
           );
@@ -1081,16 +1339,56 @@ export class MainnetAutopilotService {
             options: {},
           });
           if (!createRpc.ok) {
+            const errText = createRpc.error || 'Local daemon unreachable.';
+            const isTimeout = /timed out|timeout|abort|socket|econnreset/i.test(errText);
+            const isLocked = /locked|decrypt|passphrase/i.test(errText);
+            const isTransient = /insufficient|not enough|utxo|mempool|coin|change/i.test(errText);
+            if (isTimeout) {
+              this.recordPendingPoolCreateTimeout(
+                Date.now(),
+                'Paused Auto-Launch after an ambiguous staking_create_pool RPC timeout to prevent duplicate pool creation. Sync your wallet and inspect Active Staking Pools before re-enabling.'
+              );
+            } else if (isLocked) {
+              this.host.setWalletLockState('locked');
+              lw.encryptionEnabled = true;
+            } else if (!forceManualLaunch && isTransient) {
+              const now = Date.now();
+              this.autoLaunchBackoffUntilMs = now + AUTOPILOT_POOL_CREATE_TRANSIENT_BACKOFF_MS;
+              if (
+                now - this.lastAutoLaunchBackoffLogAtMs >=
+                AUTOPILOT_POOL_CREATE_TRANSIENT_BACKOFF_MS
+              ) {
+                this.lastAutoLaunchBackoffLogAtMs = now;
+                this.host.appendLog(
+                  'rpc',
+                  'Auto-Launch staking_create_pool hit transient UTXO/mempool condition — backing off 60s',
+                  errText,
+                  'warning',
+                  'staking_create_pool'
+                );
+              }
+            } else if (!forceManualLaunch) {
+              this.autoLaunchConsecutiveFailures += 1;
+              if (this.autoLaunchConsecutiveFailures >= 3) {
+                this.pauseAutoLaunchWithReason(
+                  `Paused Auto-Launch after ${this.autoLaunchConsecutiveFailures} consecutive staking_create_pool RPC errors. Last error: ${errText}`,
+                  'critical'
+                );
+              }
+            }
             this.host.appendLog(
               'rpc',
               'Live Mainnet staking_create_pool failed',
-              createRpc.error || 'Local daemon unreachable.',
+              errText,
               'warning',
               'staking_create_pool'
             );
-            loopError = createRpc.error || 'Local daemon unreachable.';
+            loopError = errText;
             break;
           }
+          this.autoLaunchConsecutiveFailures = 0;
+          this.autoLaunchBackoffUntilMs = 0;
+          this.lastAutoLaunchBackoffLogAtMs = 0;
           const creationTxId = String(
             (createRpc.result as Record<string, unknown> | undefined)?.tx_id || ''
           ).trim();
@@ -1129,6 +1427,26 @@ export class MainnetAutopilotService {
             prevStagingAtoms > costPerPoolAtoms ? prevStagingAtoms - costPerPoolAtoms : 0n,
             2
           );
+          let shouldPersistProfile = false;
+          if (rs.mode === 'auto_fill_pools' && rs.autoFillPoolSelection === 'selected_pool') {
+            rs.autoFillTargetPoolId = newPool.id;
+            shouldPersistProfile = true;
+            this.host.appendLog(
+              'lifecycle',
+              `Auto-Fill target advanced to ${newPool.label}`,
+              `Selected Pool mode automatically targeted newly created ${newPool.label} so it fills before another pool can launch.`,
+              'info',
+              undefined,
+              newPool.id
+            );
+          }
+          if (!forceManualLaunch) {
+            rs.autoLaunchLastCreatedAt = new Date().toISOString();
+            shouldPersistProfile = true;
+          }
+          if (shouldPersistProfile) {
+            this.host.persistLocalUserProfile?.();
+          }
           this.host.persistMainnetPoolsSafe(epoch);
 
           if (realPoolId && selfDelegationPerPool > 0) {
@@ -1166,6 +1484,10 @@ export class MainnetAutopilotService {
           this.host.persistMainnetPoolsSafe(epoch);
           this.manualHoldNotifiedAtReserve = false;
         }
+      }
+
+      if (createdPools.length > 0 && state.mode === 'mainnet' && this.host.getModeEpoch() === epoch) {
+        await this.host.probeLiveDaemonWallet();
       }
 
       if (loopError) {
@@ -1446,14 +1768,21 @@ export class MainnetAutopilotService {
             options: {},
           });
           if (!createRpc.ok) {
+            const errText = createRpc.error || 'Local daemon unreachable.';
+            if (/timed out|timeout|abort|socket|econnreset/i.test(errText)) {
+              this.recordPendingPoolCreateTimeout(
+                Date.now(),
+                'Paused Auto-Launch after a manual staking_create_pool RPC timeout to prevent duplicate pool creation. Sync your wallet and inspect Active Staking Pools before re-enabling.'
+              );
+            }
             this.host.appendLog(
               'rpc',
               'Live Mainnet staking_create_pool failed',
-              createRpc.error || 'Local daemon unreachable.',
+              errText,
               'warning',
               'staking_create_pool'
             );
-            loopError = createRpc.error || 'Local daemon unreachable.';
+            loopError = errText;
             break;
           }
 
@@ -2712,30 +3041,89 @@ export class MainnetAutopilotService {
 
         // 3b. Auto-Fill Existing Pools: route spendable PC Staging Wallet ML via delegation_stake
         //     into the lowest-saturation or operator-selected active pool until it reaches target cap.
-        await this.autoFillExistingPoolsUnlocked();
+        const autoFillRes = await this.autoFillExistingPoolsUnlocked();
         if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) return;
 
-        // 4. Mainnet Safety Policy (P0-2): NEVER fire staking_create_pool autonomously in background Autopilot.
-        //    Only notify the operator when the reserve crosses customLaunchThresholdMl so they can confirm launch explicitly.
+        // 4. Pool Creation Gate: autonomous staking_create_pool (only when explicitly confirmed & serialized)
+        //    or Notify & Hold when manual_hold is active.
+        if (rs.mode === 'auto_fill_pools' && rs.launchBehavior === 'auto_launch') {
+          const timeoutCheckMs = Date.now();
+          const eligibleAutoFillPools =
+            rs.autoFillPoolSelection === 'selected_pool'
+              ? (() => {
+                  const targetKey = (rs.autoFillTargetPoolId || '').trim();
+                  const selected = targetKey
+                    ? state.pools.find(
+                        (p) =>
+                          (p.id === targetKey || p.poolAddress === targetKey) &&
+                          p.state !== 'SWEPT_COMPLETE' &&
+                          p.state !== 'DECOMMISSIONING' &&
+                          p.state !== 'UNBONDING_LOCK'
+                      ) ?? null
+                    : null;
+                  return selected ? [selected] : [];
+                })()
+              : state.pools.filter((p) => p.state === 'STAKING_ACTIVE');
+          for (const p of eligibleAutoFillPools) {
+            const pendingRec = this.pendingSelfDelegationTxByPool.get(p.poolAddress);
+            if (
+              pendingRec?.ambiguousTimeout &&
+              timeoutCheckMs - pendingRec.dispatchedAtMs > AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS
+            ) {
+              this.pauseAutoLaunchWithReason(
+                `Paused Auto-Launch because Auto-Fill delegation_stake on ${p.label} timed out more than 10 minutes ago without on-chain confirmation. Sync your wallet and verify ${p.label}'s balance before re-enabling.`,
+                'critical'
+              );
+              break;
+            }
+          }
+        }
+
         const hasInFlightPoolCreation = state.pools.some((p) => p.state === 'CREATING_POOL');
-        const autoFillReadyToAccumulateNext =
-          rs.mode === 'auto_fill_pools' &&
-          this.evaluateAutoFillStatus().phase === 'accumulating_next_pool';
+        const hasQueuedSelfDelegation = state.pools.some(
+          (p) => p.state !== 'SWEPT_COMPLETE' && (p.pendingSelfDelegationTargetMl ?? 0) > 0
+        );
+        const hasInFlightSelfDelegationTx = this.pendingSelfDelegationTxByPool.size > 0;
+        const txDispatchedThisTick =
+          harvestsDispatchedThisTick > 0 || Boolean(autoFillRes.stakedMl && autoFillRes.stakedMl > 0);
         if (
           !hasInFlightPoolCreation &&
-          (rs.mode === 'hold_and_accumulate' || autoFillReadyToAccumulateNext) &&
-          lw.confirmedSpendableMl >= rs.customLaunchThresholdMl &&
-          !this.manualHoldNotifiedAtReserve
+          !hasQueuedSelfDelegation &&
+          !hasInFlightSelfDelegationTx &&
+          !txDispatchedThisTick
         ) {
+          const readyForNextPool =
+            rs.mode === 'hold_and_accumulate' ||
+            (rs.mode === 'auto_fill_pools' &&
+              this.evaluateAutoFillStatus().phase === 'accumulating_next_pool');
           const activeCount = state.pools.filter((p) => p.state !== 'SWEPT_COMPLETE').length;
-          if (activeCount < rs.maxPoolCap) {
-            this.manualHoldNotifiedAtReserve = true;
-            this.host.appendLog(
-              'lifecycle',
-              `Next-Pool Reserve Ready (${lw.confirmedSpendableMl.toLocaleString()} ML) — awaiting explicit operator launch`,
-              'Autonomous background staking_create_pool is disabled on Live Mainnet. Click "Launch Ready Pool" or confirm deployment when ready.',
-              'info'
-            );
+          if (readyForNextPool && activeCount < rs.maxPoolCap) {
+            const confirmedAtoms = this.host.getConfirmedSpendableAtoms();
+            const spendableAtoms =
+              confirmedAtoms > 0n ? confirmedAtoms : mlToAtomsFloor(lw.confirmedSpendableMl);
+            const thresholdAtoms = mlToAtomsFloor(rs.customLaunchThresholdMl);
+            if (rs.launchBehavior === 'auto_launch' && rs.autoLaunchConfirmedAt) {
+              if (
+                !this.host.isOperatorPausedMainnetStaking() &&
+                !this.hasActivePoolCreateTimeout() &&
+                Date.now() >= this.autoLaunchBackoffUntilMs &&
+                spendableAtoms >= thresholdAtoms
+              ) {
+                await this.tryAutoSpawnPoolFromReserveUnlocked(false);
+                if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) return;
+              }
+            } else if (
+              lw.confirmedSpendableMl >= rs.customLaunchThresholdMl &&
+              !this.manualHoldNotifiedAtReserve
+            ) {
+              this.manualHoldNotifiedAtReserve = true;
+              this.host.appendLog(
+                'lifecycle',
+                `Next-Pool Reserve Ready (${lw.confirmedSpendableMl.toLocaleString()} ML) — awaiting explicit operator launch`,
+                'Notify & Hold is active. Click "Launch Ready Pool" or confirm deployment when ready.',
+                'info'
+              );
+            }
           }
         }
         this.host.persistMainnetPoolsSafe(epoch);
