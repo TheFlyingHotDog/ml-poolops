@@ -27,6 +27,7 @@ const VERIFICATION_SCRIPTS = [
   'scripts/verify-overview-clarity.ts',
   'scripts/verify-autofill-and-topup.ts',
   'scripts/verify-self-delegation-unstake.ts',
+  'scripts/verify-auto-launch.ts',
 ];
 
 function runStep(label, command, args) {
