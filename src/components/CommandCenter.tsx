@@ -3627,33 +3627,87 @@ export function CommandCenter({
               </div>
             )}
 
-            {rs.launchBehavior === 'auto_launch' && (
-              <div
-                className={`flex items-center gap-2 rounded-lg border px-3 py-1.5 text-[11px] ${
-                  state.autopilotEnabled
-                    ? 'border-emerald-500/35 bg-emerald-950/20 text-emerald-200'
-                    : 'border-amber-500/35 bg-amber-950/25 text-amber-100'
-                }`}
-              >
-                {state.autopilotEnabled ? (
-                  <>
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" aria-hidden="true" />
-                    <span>
-                      Auto-Launch active — will create Pool #{rs.nextPoolNumber} automatically on next
-                      eligible tick (1 pool at a time up to Max Pool Cap).
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <Info className="h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
-                    <span>
-                      Auto-Launch is armed, but Autopilot is OFF — turn Autopilot ON to auto-create
-                      pools up to Max Pool Cap ({rs.maxPoolCap}).
-                    </span>
-                  </>
-                )}
-              </div>
-            )}
+            {rs.launchBehavior === 'auto_launch' &&
+              (() => {
+                if (!state.autopilotEnabled) {
+                  return (
+                    <div className="flex items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-950/25 px-3 py-1.5 text-[11px] text-amber-100">
+                      <Info className="h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+                      <span>
+                        Auto-Launch is armed, but Autopilot is OFF — turn Autopilot ON to
+                        auto-create pools up to Max Pool Cap ({rs.maxPoolCap}).
+                      </span>
+                    </div>
+                  );
+                }
+                const hasCreatingPool = state.pools.some((p) => p.state === 'CREATING_POOL');
+                let containerCls = 'border-slate-700/70 bg-slate-900/50 text-slate-200';
+                let icon = (
+                  <Clock className="h-3.5 w-3.5 shrink-0 text-emerald-400" aria-hidden="true" />
+                );
+                let message = `Auto-Launch armed — accumulating Staging reserve toward ${rs.customLaunchThresholdMl.toLocaleString()} ${unit} for Pool #${rs.nextPoolNumber} (up to ${rs.maxPoolCap} pools).`;
+
+                if (!state.liveDaemonWallet.walletOpen || state.liveDaemonWallet.walletLocked) {
+                  containerCls = 'border-amber-500/35 bg-amber-950/25 text-amber-100';
+                  icon = (
+                    <AlertTriangle
+                      className="h-3.5 w-3.5 shrink-0 text-amber-400"
+                      aria-hidden="true"
+                    />
+                  );
+                  message = `Auto-Launch armed — waiting for hot wallet to be unlocked before launching Pool #${rs.nextPoolNumber}.`;
+                } else if (hasCreatingPool) {
+                  containerCls = 'border-sky-500/35 bg-sky-950/25 text-sky-100';
+                  icon = <Clock className="h-3.5 w-3.5 shrink-0 text-sky-400" aria-hidden="true" />;
+                  message =
+                    'Auto-Launch armed — waiting for in-flight pool confirmation on Mainnet (~2 min) before next launch.';
+                } else if (
+                  rs.mode === 'auto_fill_pools' &&
+                  rs.autoFillPhase === 'filling_pool'
+                ) {
+                  containerCls = 'border-violet-500/35 bg-violet-950/25 text-violet-100';
+                  icon = (
+                    <Layers className="h-3.5 w-3.5 shrink-0 text-violet-400" aria-hidden="true" />
+                  );
+                  message = `Auto-Launch armed — filling existing pool(s) to ${rs.autoFillTargetSaturationPct}% cap first; will launch Pool #${rs.nextPoolNumber} automatically once full and Staging reaches ${rs.customLaunchThresholdMl.toLocaleString()} ${unit}.`;
+                } else if (
+                  rs.mode === 'auto_fill_pools' &&
+                  rs.autoFillPhase === 'awaiting_pool_or_funds'
+                ) {
+                  containerCls = 'border-amber-500/35 bg-amber-950/25 text-amber-100';
+                  icon = (
+                    <Clock className="h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+                  );
+                  message = `Auto-Launch armed — waiting for active pool readiness/confirmation before launching Pool #${rs.nextPoolNumber}.`;
+                } else if (rs.autoSpawnBlockedReason) {
+                  containerCls = 'border-amber-500/35 bg-amber-950/25 text-amber-100';
+                  icon = (
+                    <AlertTriangle
+                      className="h-3.5 w-3.5 shrink-0 text-amber-400"
+                      aria-hidden="true"
+                    />
+                  );
+                  message = `Auto-Launch armed — paused by safety guard (${rs.autoSpawnBlockedReason}).`;
+                } else if (rs.readyToLaunchPool) {
+                  containerCls = 'border-emerald-500/35 bg-emerald-950/20 text-emerald-200';
+                  icon = (
+                    <CheckCircle2
+                      className="h-3.5 w-3.5 shrink-0 text-emerald-400"
+                      aria-hidden="true"
+                    />
+                  );
+                  message = `Auto-Launch active — will create Pool #${rs.nextPoolNumber} automatically on next eligible tick (1 pool at a time up to Max Pool Cap).`;
+                }
+
+                return (
+                  <div
+                    className={`flex items-center gap-2 rounded-lg border px-3 py-1.5 text-[11px] ${containerCls}`}
+                  >
+                    {icon}
+                    <span>{message}</span>
+                  </div>
+                );
+              })()}
           </div>
         )}
 

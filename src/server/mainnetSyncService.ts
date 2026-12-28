@@ -2926,7 +2926,6 @@ export class MainnetSyncService {
             existing.unbondingStartHeight = preservedStartH;
           }
         } else if (promotedFromCreating) {
-          this.host.clearPendingPoolCreateTimeout?.();
           const startedNow = stakingEnabled || (await this.host.ensureMainnetStakingStarted());
           if (isEpochStale()) {
             return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };

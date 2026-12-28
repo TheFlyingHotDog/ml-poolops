@@ -1060,6 +1060,34 @@ export class MainnetAutopilotService {
           error: `Autonomous staking_create_pool is backing off after a transient UTXO/mempool error (${Math.ceil((this.autoLaunchBackoffUntilMs - Date.now()) / 1000)}s remaining).`,
         };
       }
+      if (state.pools.some((p) => p.state === 'CREATING_POOL')) {
+        return {
+          ok: false,
+          spawnedCount: 0,
+          error:
+            'Autonomous background Mainnet staking_create_pool deferred while an in-flight pool creation is confirming on-chain.',
+        };
+      }
+      if (
+        state.pools.some(
+          (p) => p.state !== 'SWEPT_COMPLETE' && (p.pendingSelfDelegationTargetMl ?? 0) > 0
+        )
+      ) {
+        return {
+          ok: false,
+          spawnedCount: 0,
+          error:
+            'Autonomous background Mainnet staking_create_pool deferred while a self-delegation top-up is queued.',
+        };
+      }
+      if (this.pendingSelfDelegationTxByPool.size > 0) {
+        return {
+          ok: false,
+          spawnedCount: 0,
+          error:
+            'Autonomous background Mainnet staking_create_pool deferred while an in-flight delegation_stake transaction is confirming on-chain.',
+        };
+      }
     }
     if (state.mode === 'mainnet') {
       const gateEpoch = this.host.getModeEpoch();
@@ -3077,32 +3105,21 @@ export class MainnetAutopilotService {
 
         // 4. Pool Creation Gate: autonomous staking_create_pool (only when explicitly confirmed & serialized)
         //    or Notify & Hold when manual_hold is active.
-        if (rs.mode === 'auto_fill_pools' && rs.launchBehavior === 'auto_launch') {
+        if (rs.launchBehavior === 'auto_launch') {
           const timeoutCheckMs = Date.now();
-          const eligibleAutoFillPools =
-            rs.autoFillPoolSelection === 'selected_pool'
-              ? (() => {
-                  const targetKey = (rs.autoFillTargetPoolId || '').trim();
-                  const selected = targetKey
-                    ? state.pools.find(
-                        (p) =>
-                          (p.id === targetKey || p.poolAddress === targetKey) &&
-                          p.state !== 'SWEPT_COMPLETE' &&
-                          p.state !== 'DECOMMISSIONING' &&
-                          p.state !== 'UNBONDING_LOCK'
-                      ) ?? null
-                    : null;
-                  return selected ? [selected] : [];
-                })()
-              : state.pools.filter((p) => p.state === 'STAKING_ACTIVE');
-          for (const p of eligibleAutoFillPools) {
-            const pendingRec = this.pendingSelfDelegationTxByPool.get(p.poolAddress);
+          for (const [poolAddr, pendingRec] of this.pendingSelfDelegationTxByPool.entries()) {
             if (
-              pendingRec?.ambiguousTimeout &&
-              timeoutCheckMs - pendingRec.dispatchedAtMs > AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS
+              pendingRec.ambiguousTimeout &&
+              timeoutCheckMs - pendingRec.dispatchedAtMs >= AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS
             ) {
+              const matchedPool = state.pools.find((p) => p.poolAddress === poolAddr);
+              const poolName = matchedPool?.label || poolAddr;
+              const stakeKind =
+                pendingRec.source === 'auto_fill'
+                  ? 'Auto-Fill delegation_stake'
+                  : 'delegation_stake';
               this.pauseAutoLaunchWithReason(
-                `Paused Auto-Launch because Auto-Fill delegation_stake on ${p.label} timed out more than 10 minutes ago without on-chain confirmation. Sync your wallet and verify ${p.label}'s balance before re-enabling.`,
+                `Paused Auto-Launch because ${stakeKind} on ${poolName} timed out more than 10 minutes ago without on-chain confirmation. Sync your wallet and verify ${poolName}'s balance before re-enabling.`,
                 'critical'
               );
               break;

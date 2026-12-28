@@ -467,7 +467,8 @@ export class HotWalletRpcService {
               : '';
         const errMsg = `Local ${daemonName} at ${endpoint} returned HTTP ${status} for ${method}.${authHint}`;
         recordRpcLatency(false, errMsg, status === 429 ? true : false);
-        const isDefinitiveHttpRejection = status >= 400 && status < 500;
+        const isDefinitiveHttpRejection =
+          status >= 400 && status < 500 && status !== 408 && status !== 499;
         return {
           ok: false,
           error: errMsg,

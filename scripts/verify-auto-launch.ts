@@ -723,6 +723,8 @@ async function runSuite1(): Promise<void> {
       'src/server/orchestratorMath.ts',
       'src/server/userDataStore.ts',
       'src/server/mainnetAutopilotService.ts',
+      'src/server/mainnetSyncService.ts',
+      'src/server/hotWalletRpcService.ts',
       'src/server/orchestratorEngine.ts',
       'server.ts',
       'src/lib/api.ts',
@@ -815,6 +817,11 @@ type AutopilotSvcHandle = {
   recordPendingPoolCreateTimeout: (nowMs?: number, reason?: string) => void;
   clearPendingPoolCreateTimeout: () => boolean;
   resetAutoLaunchRuntimeState: () => void;
+  tryAutoSpawnPoolFromReserveUnlocked: (forceManualLaunch?: boolean) => Promise<{
+    ok: boolean;
+    error?: string;
+    spawnedCount?: number;
+  }>;
   autoLaunchBackoffUntilMs: number;
   pendingSelfDelegationTxByPool: Map<
     string,
@@ -1691,6 +1698,73 @@ async function runSuite2(): Promise<void> {
           engine.getState().rewardStrategy.autoLaunchPausedReason?.includes(pool1.label),
           'Paused reason must mention the affected pool label'
         );
+
+        // Final Audit Finding 1: Aged (>10m) ambiguous delegation_stake timeout must ALSO auto-pause
+        // in hold_and_accumulate, on a non-selected / PAUSED_MAINTENANCE pool, and fall back to poolAddr.
+        svc.pendingSelfDelegationTxByPool.clear();
+        assert.equal(
+          engine.updateRewardStrategy({
+            mode: 'hold_and_accumulate',
+            maxPoolCap: 5,
+            customLaunchThresholdMl: 40_025,
+            autoAdjustWithPrice: false,
+            launchBehavior: 'auto_launch',
+            confirmAutoLaunch: true,
+          }).ok,
+          true
+        );
+        engine.setAutopilot(true);
+        pool1.state = 'PAUSED_MAINTENANCE';
+        svc.pendingSelfDelegationTxByPool.set(pool1Addr, {
+          delegationId: delg1Addr,
+          txId: null,
+          baselineBalanceAtoms: 559_990n * 100_000_000_000n,
+          targetAtoms: 1_000n * 100_000_000_000n,
+          dispatchedAtMs: Date.now() - AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS - 1_000,
+          ambiguousTimeout: true,
+          principalAlreadyCredited: false,
+          source: 'manual_topup',
+        });
+        await svc.stepMainnetAutopilot();
+        assert.equal(
+          engine.getState().rewardStrategy.launchBehavior,
+          'manual_hold',
+          'Aged ambiguous timeout in hold_and_accumulate on PAUSED_MAINTENANCE pool must auto-pause'
+        );
+        assert.ok(
+          engine.getState().rewardStrategy.autoLaunchPausedReason?.includes(pool1.label),
+          'Paused reason in hold_and_accumulate must name the affected pool label'
+        );
+
+        // Also check fallback to raw poolAddr when the pool is not in state.pools, at exact >= 10m boundary
+        svc.pendingSelfDelegationTxByPool.clear();
+        const orphanPoolAddr = makeMainnetAddr('mpool', 0xbe);
+        const orphanDelgAddr = makeMainnetAddr('mdelg', 0xbf);
+        assert.equal(
+          engine.updateRewardStrategy({
+            mode: 'hold_and_accumulate',
+            launchBehavior: 'auto_launch',
+            confirmAutoLaunch: true,
+          }).ok,
+          true
+        );
+        svc.pendingSelfDelegationTxByPool.set(orphanPoolAddr, {
+          delegationId: orphanDelgAddr,
+          txId: null,
+          baselineBalanceAtoms: 0n,
+          targetAtoms: 500n * 100_000_000_000n,
+          dispatchedAtMs: Date.now() - AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS,
+          ambiguousTimeout: true,
+          principalAlreadyCredited: false,
+          source: 'pool_creation',
+        });
+        await svc.stepMainnetAutopilot();
+        assert.equal(engine.getState().rewardStrategy.launchBehavior, 'manual_hold');
+        assert.ok(
+          engine.getState().rewardStrategy.autoLaunchPausedReason?.includes(orphanPoolAddr),
+          'Paused reason must fall back to poolAddr when pool is not in state.pools'
+        );
+        svc.pendingSelfDelegationTxByPool.clear();
       } finally {
         engine.dispose();
         await mockWallet.close();
@@ -1886,10 +1960,276 @@ async function runSuite2(): Promise<void> {
         assert.equal(createCalls, 5, 'Dynamic gas reserve (27 ML for 50 pools) must block 40,026 ML launch');
         // cleanup
         st.pools = st.pools.filter((p) => !extraPools.includes(p));
+
+        // Final Audit Finding 4: Direct tryAutoSpawnPoolFromReserveUnlocked(false) serialization guards
+        spendableMl = 200_000;
+        st.vault.stagingVaultBalanceMl = 200_000;
+        assert.equal((await engine.syncLiveMainnetFromWalletRpc(true)).ok, true);
+        assert.equal(
+          engine.updateRewardStrategy({
+            mode: 'hold_and_accumulate',
+            maxPoolCap: 10,
+            customLaunchThresholdMl: 40_025,
+            autoAdjustWithPrice: false,
+            launchBehavior: 'auto_launch',
+            confirmAutoLaunch: true,
+          }).ok,
+          true
+        );
+        engine.setAutopilot(true);
+        guard.updateConfig({ scalingTier: 'unrestricted', customPoolCap: 10 });
+        svc.autoLaunchBackoffUntilMs = 0;
+
+        // 4a. Blocked while another pool is CREATING_POOL
+        const creatingGuardPool = makeSeededActivePool(coldAddr, {
+          id: 'pool-guard-creating',
+          label: 'Guard Creating Pool',
+          poolAddress: `pending-tx:${'cc'.repeat(32)}`,
+          state: 'CREATING_POOL',
+        });
+        st.pools.push(creatingGuardPool);
+        const directCreatingRes = await svc.tryAutoSpawnPoolFromReserveUnlocked(false);
+        assert.equal(directCreatingRes.ok, false);
+        assert.equal(directCreatingRes.spawnedCount, 0);
+        assert.equal(createCalls, 5, 'Direct call must NOT invoke staking_create_pool during CREATING_POOL');
+        st.pools = st.pools.filter((p) => p !== creatingGuardPool);
+
+        // 4b. Blocked while a non-SWEPT_COMPLETE pool has pendingSelfDelegationTargetMl > 0
+        seedPool.pendingSelfDelegationTargetMl = 500;
+        const directQueuedRes = await svc.tryAutoSpawnPoolFromReserveUnlocked(false);
+        assert.equal(directQueuedRes.ok, false);
+        assert.equal(directQueuedRes.spawnedCount, 0);
+        assert.equal(
+          createCalls,
+          5,
+          'Direct call must NOT invoke staking_create_pool while self-delegation is queued'
+        );
+        seedPool.pendingSelfDelegationTargetMl = null;
+
+        // 4c. Blocked while pendingSelfDelegationTxByPool has an in-flight entry
+        svc.pendingSelfDelegationTxByPool.set(seedPool.poolAddress, {
+          delegationId: makeMainnetAddr('mdelg', 0xce),
+          txId: 'dd'.repeat(32),
+          baselineBalanceAtoms: 0n,
+          targetAtoms: 100n * 100_000_000_000n,
+          dispatchedAtMs: Date.now(),
+          ambiguousTimeout: false,
+          principalAlreadyCredited: false,
+          source: 'auto_fill',
+        });
+        const directInFlightRes = await svc.tryAutoSpawnPoolFromReserveUnlocked(false);
+        assert.equal(directInFlightRes.ok, false);
+        assert.equal(directInFlightRes.spawnedCount, 0);
+        assert.equal(
+          createCalls,
+          5,
+          'Direct call must NOT invoke staking_create_pool while pendingSelfDelegationTxByPool is non-empty'
+        );
+        svc.pendingSelfDelegationTxByPool.clear();
       } finally {
         engine.dispose();
         await mockWallet.close();
         await mockNode.close();
+      }
+    }
+
+    // 7. Final Audit Finding 2: promoting tracked CREATING_POOL does NOT clear pendingPoolCreateTimeoutAtMs;
+    //    discovering a brand-new untracked mpool1... pool DOES clear it.
+    {
+      const poolAAddr = makeMainnetAddr('mpool', 0xd1);
+      const poolBAddr = makeMainnetAddr('mpool', 0xd2);
+      const txA = '1a'.repeat(32);
+      const txB = '2b'.repeat(32);
+      let chainPools: Array<{ poolId: string; pledgeMl: number; balanceMl: number; txId: string }> = [
+        { poolId: poolAAddr, pledgeMl: 40_000, balanceMl: 40_000, txId: txA },
+      ];
+      const mockWallet = await startMockRpcServer(async (method) => {
+        if (method === 'wallet_info') return { result: { wallet_id: 'w-s2-7', account_names: ['default'] } };
+        if (method === 'staking_status') return { result: 'Staking' };
+        if (method === 'address_show') return { result: [{ index: 0, address: hotAddr }] };
+        if (method === 'account_balance') {
+          return { result: { coins: { decimal: '100000' }, locked_coins: { decimal: '0' } } };
+        }
+        if (method === 'staking_list_pools') {
+          return {
+            result: chainPools.map((p) => ({
+              pool_id: p.poolId,
+              pledge: { decimal: String(p.pledgeMl) },
+              staker_balance: { decimal: String(p.pledgeMl) },
+              balance: { decimal: String(p.balanceMl) },
+              decommission_key: coldAddr,
+              creation_tx_id: p.txId,
+            })),
+          };
+        }
+        if (method === 'delegation_list_ids') return { result: [] };
+        if (method === 'staking_list_created_block_ids') return { result: [] };
+        return { result: null };
+      });
+      const mockNode = await startMockRpcServer(async (method) => {
+        if (method === 'chainstate_info') {
+          return { result: { best_block_height: 900_000, is_initial_block_download: false } };
+        }
+        if (method === 'p2p_get_peer_count') return { result: 8 };
+        return { result: null };
+      });
+
+      process.env.ML_POOLOPS_USER_DATA_DIR = path.join(tempRoot, 's2-promoted-timeout-preserve');
+      process.env.MINTLAYER_NODE_RPC_URL = mockNode.url;
+      process.env.MINTLAYER_WALLET_RPC_URL = mockWallet.url;
+      const engine = new OrchestratorEngine();
+      try {
+        assert.equal(engine.updateWalletAddresses(mainAddr, coldAddr).ok, true);
+        const st = getInternalState(engine);
+        st.pools.push(
+          makeSeededActivePool(coldAddr, {
+            id: 'pool-a-creating',
+            label: 'Pool A',
+            poolAddress: `pending-tx:${txA}`,
+            state: 'CREATING_POOL',
+            pendingCreationTxId: txA,
+            pledgeMl: 40_000,
+          })
+        );
+        const svc = getAutopilotSvc(engine);
+        svc.recordPendingPoolCreateTimeout(Date.now(), 'Concurrent Pool B ambiguous timeout');
+        assert.equal(svc.hasActivePoolCreateTimeout(), true);
+
+        // Sync promotes tracked Pool A -> MUST preserve Pool B's timeout hold-off
+        assert.equal((await engine.syncLiveMainnetFromWalletRpc(true)).ok, true);
+        const promotedA = engine.getState().pools.find((p) => p.id === 'pool-a-creating');
+        assert.ok(promotedA);
+        assert.equal(promotedA.poolAddress, poolAAddr);
+        assert.equal(promotedA.state, 'STAKING_ACTIVE');
+        assert.equal(
+          svc.hasActivePoolCreateTimeout(),
+          true,
+          'Promoting an already-tracked CREATING_POOL must NOT clear pendingPoolCreateTimeoutAtMs'
+        );
+
+        // Now chain reveals brand-new untracked Pool B -> MUST clear timeout hold-off
+        chainPools = [
+          ...chainPools,
+          { poolId: poolBAddr, pledgeMl: 40_000, balanceMl: 40_000, txId: txB },
+        ];
+        assert.equal((await engine.syncLiveMainnetFromWalletRpc(true)).ok, true);
+        assert.ok(engine.getState().pools.some((p) => p.poolAddress === poolBAddr));
+        assert.equal(
+          svc.hasActivePoolCreateTimeout(),
+          false,
+          'Discovering a brand-new untracked mpool1... pool MUST clear pendingPoolCreateTimeoutAtMs'
+        );
+      } finally {
+        engine.dispose();
+        await mockWallet.close();
+        await mockNode.close();
+      }
+    }
+
+    // 8. Final Audit Finding 3: HTTP 408 and 499 on staking_create_pool are ambiguousTransport: true
+    {
+      for (const statusCode of [408, 499] as const) {
+        const httpServer = http.createServer((req, res) => {
+          let raw = '';
+          req.on('data', (chunk) => {
+            raw += chunk.toString('utf8');
+          });
+          req.on('end', () => {
+            const parsed = JSON.parse(raw) as { id?: unknown; method?: string };
+            const method = String(parsed.method || '');
+            if (method === 'staking_create_pool') {
+              res.writeHead(statusCode, { 'Content-Type': 'text/plain' });
+              res.end(`HTTP ${statusCode}`);
+              return;
+            }
+            let result: unknown = null;
+            if (method === 'wallet_info') result = { wallet_id: `w-http-${statusCode}`, account_names: ['default'] };
+            else if (method === 'staking_status') result = 'Staking';
+            else if (method === 'address_show') result = [{ index: 0, address: hotAddr }];
+            else if (method === 'account_balance') {
+              result = { coins: { decimal: '100000' }, locked_coins: { decimal: '0' } };
+            } else if (method === 'staking_list_pools') result = [];
+            else if (method === 'delegation_list_ids') result = [];
+            else if (method === 'staking_list_created_block_ids') result = [];
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id ?? 1, result }));
+          });
+        });
+        await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+        const httpPort = (httpServer.address() as net.AddressInfo).port;
+        const mockNode = await startMockRpcServer(async (method) => {
+          if (method === 'chainstate_info') {
+            return { result: { best_block_height: 900_000, is_initial_block_download: false } };
+          }
+          if (method === 'p2p_get_peer_count') return { result: 8 };
+          return { result: null };
+        });
+
+        process.env.ML_POOLOPS_USER_DATA_DIR = path.join(tempRoot, `s2-http-${statusCode}`);
+        process.env.MINTLAYER_NODE_RPC_URL = mockNode.url;
+        process.env.MINTLAYER_WALLET_RPC_URL = `http://127.0.0.1:${httpPort}`;
+        const engine = new OrchestratorEngine();
+        try {
+          assert.equal(engine.updateWalletAddresses(mainAddr, coldAddr).ok, true);
+          assert.equal((await engine.syncLiveMainnetFromWalletRpc(true)).ok, true);
+          assert.equal(
+            engine.updateRewardStrategy({
+              mode: 'hold_and_accumulate',
+              maxPoolCap: 3,
+              customLaunchThresholdMl: 40_025,
+              autoAdjustWithPrice: false,
+              launchBehavior: 'auto_launch',
+              confirmAutoLaunch: true,
+            }).ok,
+            true
+          );
+          engine.setAutopilot(true);
+          const svc = getAutopilotSvc(engine);
+
+          const hostRef = (
+            svc as unknown as {
+              host: {
+                callLocalMintlayerRpc: (
+                  target: 'node' | 'wallet',
+                  method: string,
+                  params: unknown
+                ) => Promise<{
+                  ok: boolean;
+                  rpcResponded?: boolean;
+                  ambiguousTransport?: boolean;
+                }>;
+              };
+            }
+          ).host;
+          const directRpcRes = await hostRef.callLocalMintlayerRpc('wallet', 'staking_create_pool', {});
+          assert.equal(directRpcRes.ok, false);
+          assert.equal(
+            directRpcRes.rpcResponded,
+            false,
+            `HTTP ${statusCode} must set rpcResponded: false`
+          );
+          assert.equal(
+            directRpcRes.ambiguousTransport,
+            true,
+            `HTTP ${statusCode} must set ambiguousTransport: true`
+          );
+
+          await svc.stepMainnetAutopilot();
+          assert.equal(
+            svc.hasActivePoolCreateTimeout(),
+            true,
+            `HTTP ${statusCode} on staking_create_pool must trigger recordPendingPoolCreateTimeout()`
+          );
+          assert.equal(
+            engine.getState().rewardStrategy.launchBehavior,
+            'manual_hold',
+            `HTTP ${statusCode} on staking_create_pool must pause Auto-Launch`
+          );
+        } finally {
+          engine.dispose();
+          await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+          await mockNode.close();
+        }
       }
     }
 
@@ -2143,6 +2483,116 @@ async function runSuite3(): Promise<void> {
       assert.ok(
         html.includes('Paused Auto-Launch after ambiguous staking_create_pool RPC timeout.'),
         'CommandCenter must render autoLaunchPausedReason alert banner'
+      );
+    }
+
+    // 3b. Final Audit Finding 5: Armed Auto-Launch banner reflects live readiness accurately
+    {
+      const makeArmed = () => {
+        const st = structuredClone(baseState);
+        st.autopilotEnabled = true;
+        st.rewardStrategy.launchBehavior = 'auto_launch';
+        st.rewardStrategy.autoLaunchConfirmedAt = '2026-12-27T05:00:00.000Z';
+        st.rewardStrategy.mode = 'hold_and_accumulate';
+        st.rewardStrategy.customLaunchThresholdMl = 45_025;
+        st.rewardStrategy.maxPoolCap = 5;
+        st.rewardStrategy.nextPoolNumber = 2;
+        st.rewardStrategy.autoSpawnBlockedReason = null;
+        st.rewardStrategy.readyToLaunchPool = false;
+        st.liveDaemonWallet.walletOpen = true;
+        st.liveDaemonWallet.walletLocked = false;
+        return st;
+      };
+
+      // Hot wallet locked
+      const lockedSt = makeArmed();
+      lockedSt.liveDaemonWallet.walletLocked = true;
+      lockedSt.rewardStrategy.readyToLaunchPool = true;
+      const lockedHtml = renderCc(lockedSt, true);
+      assert.ok(
+        lockedHtml.includes(
+          'Auto-Launch armed — waiting for hot wallet to be unlocked before launching Pool #2.'
+        ),
+        'Locked wallet must show waiting-for-unlock banner'
+      );
+      assert.equal(lockedHtml.includes('will create Pool #2 automatically on next eligible tick'), false);
+
+      // Active CREATING_POOL
+      const creatingSt = makeArmed();
+      creatingSt.pools = [
+        makeSeededActivePool(coldAddr, {
+          id: 'pool-creating-banner',
+          state: 'CREATING_POOL',
+          poolAddress: `pending-tx:${'ab'.repeat(32)}`,
+        }),
+      ];
+      const creatingHtml = renderCc(creatingSt, true);
+      assert.ok(
+        creatingHtml.includes(
+          'Auto-Launch armed — waiting for in-flight pool confirmation on Mainnet (~2 min) before next launch.'
+        ),
+        'CREATING_POOL must show waiting-for-confirmation banner'
+      );
+      assert.equal(creatingHtml.includes('will create Pool #2 automatically on next eligible tick'), false);
+
+      // Auto-Fill filling_pool
+      const fillingSt = makeArmed();
+      fillingSt.rewardStrategy.mode = 'auto_fill_pools';
+      fillingSt.rewardStrategy.autoFillPhase = 'filling_pool';
+      fillingSt.rewardStrategy.autoFillTargetSaturationPct = 100;
+      const fillingHtml = renderCc(fillingSt, true);
+      assert.ok(
+        fillingHtml.includes(
+          'Auto-Launch armed — filling existing pool(s) to 100% cap first; will launch Pool #2 automatically once full and Staging reaches 45,025 ML.'
+        ),
+        'Auto-Fill filling_pool must show filling-first banner'
+      );
+      assert.equal(fillingHtml.includes('will create Pool #2 automatically on next eligible tick'), false);
+
+      // Auto-Fill awaiting_pool_or_funds
+      const awaitingSt = makeArmed();
+      awaitingSt.rewardStrategy.mode = 'auto_fill_pools';
+      awaitingSt.rewardStrategy.autoFillPhase = 'awaiting_pool_or_funds';
+      const awaitingHtml = renderCc(awaitingSt, true);
+      assert.ok(
+        awaitingHtml.includes(
+          'Auto-Launch armed — waiting for active pool readiness/confirmation before launching Pool #2.'
+        ),
+        'Auto-Fill awaiting_pool_or_funds must show readiness banner'
+      );
+
+      // autoSpawnBlockedReason
+      const blockedSt = makeArmed();
+      blockedSt.rewardStrategy.autoSpawnBlockedReason = 'PC Resource Guard RAM ceiling reached';
+      const blockedHtml = renderCc(blockedSt, true);
+      assert.ok(
+        blockedHtml.includes(
+          'Auto-Launch armed — paused by safety guard (PC Resource Guard RAM ceiling reached).'
+        ),
+        'autoSpawnBlockedReason must show safety guard banner'
+      );
+
+      // Reserve below threshold (accumulating)
+      const accumSt = makeArmed();
+      accumSt.rewardStrategy.readyToLaunchPool = false;
+      const accumHtml = renderCc(accumSt, true);
+      assert.ok(
+        accumHtml.includes(
+          'Auto-Launch armed — accumulating Staging reserve toward 45,025 ML for Pool #2 (up to 5 pools).'
+        ),
+        'Reserve below threshold must show accumulating banner'
+      );
+      assert.equal(accumHtml.includes('will create Pool #2 automatically on next eligible tick'), false);
+
+      // Ready to launch
+      const readySt = makeArmed();
+      readySt.rewardStrategy.readyToLaunchPool = true;
+      const readyHtml = renderCc(readySt, true);
+      assert.ok(
+        readyHtml.includes(
+          'Auto-Launch active — will create Pool #2 automatically on next eligible tick (1 pool at a time up to Max Pool Cap).'
+        ),
+        'readyToLaunchPool: true must show active next-tick launch banner'
       );
     }
 
@@ -2467,6 +2917,8 @@ async function runSuite3(): Promise<void> {
       'src/server/orchestratorMath.ts',
       'src/server/userDataStore.ts',
       'src/server/mainnetAutopilotService.ts',
+      'src/server/mainnetSyncService.ts',
+      'src/server/hotWalletRpcService.ts',
       'src/server/orchestratorEngine.ts',
       'server.ts',
       'src/lib/api.ts',
