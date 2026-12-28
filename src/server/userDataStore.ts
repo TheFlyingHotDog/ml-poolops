@@ -289,6 +289,8 @@ export interface PersistedUserProfile {
   launchPreset?: LaunchThresholdPreset;
   launchSelfCustomUsdAnchor?: number | null;
   launchBehavior?: 'auto_launch' | 'manual_hold';
+  autoLaunchConfirmedAt?: string | null;
+  autoLaunchPausedReason?: string | null;
   autoAdjustWithPrice?: boolean;
   manualBaseMlUsdPrice?: number | null;
   autoFillTargetSaturationPct?: number;
@@ -1139,6 +1141,37 @@ export class LocalUserDataStore {
       if (parsed.schemaVersion !== 1) return null;
       const finiteNum = (v: unknown): number | undefined =>
         typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+      const rewardStrategyMode: RewardStrategyMode | undefined =
+        parsed.rewardStrategyMode === 'sweep_to_wallet' ||
+        parsed.rewardStrategyMode === 'hold_and_accumulate' ||
+        parsed.rewardStrategyMode === 'auto_fill_pools'
+          ? parsed.rewardStrategyMode
+          : undefined;
+      const rawConfirmedAt =
+        typeof parsed.autoLaunchConfirmedAt === 'string'
+          ? parsed.autoLaunchConfirmedAt.trim()
+          : '';
+      const validConfirmedAt =
+        rawConfirmedAt.length > 0 &&
+        rawConfirmedAt.length <= 64 &&
+        !/[\x00-\x1f\x7f]/.test(rawConfirmedAt) &&
+        Number.isFinite(Date.parse(rawConfirmedAt))
+          ? rawConfirmedAt
+          : null;
+      const rawPausedReason =
+        typeof parsed.autoLaunchPausedReason === 'string'
+          ? parsed.autoLaunchPausedReason.trim()
+          : '';
+      const validPausedReason =
+        rawPausedReason.length > 0 &&
+        rawPausedReason.length <= 400 &&
+        !/[\x00-\x1f\x7f]/.test(rawPausedReason)
+          ? rawPausedReason
+          : null;
+      const canHydrateAutoLaunch =
+        parsed.launchBehavior === 'auto_launch' &&
+        validConfirmedAt !== null &&
+        rewardStrategyMode !== 'sweep_to_wallet';
       return {
         schemaVersion: 1,
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
@@ -1150,12 +1183,7 @@ export class LocalUserDataStore {
           typeof parsed.coldDecommissionAddress === 'string'
             ? parsed.coldDecommissionAddress.trim()
             : '',
-        rewardStrategyMode:
-          parsed.rewardStrategyMode === 'sweep_to_wallet' ||
-          parsed.rewardStrategyMode === 'hold_and_accumulate' ||
-          parsed.rewardStrategyMode === 'auto_fill_pools'
-            ? parsed.rewardStrategyMode
-            : undefined,
+        rewardStrategyMode,
         maxPoolCap: finiteNum(parsed.maxPoolCap),
         sweepThresholdMl: finiteNum(parsed.sweepThresholdMl),
         harvestThresholdMl: finiteNum(parsed.harvestThresholdMl),
@@ -1181,10 +1209,13 @@ export class LocalUserDataStore {
           parsed.launchSelfCustomUsdAnchor === null
             ? null
             : finiteNum(parsed.launchSelfCustomUsdAnchor),
-        launchBehavior:
-          parsed.launchBehavior === 'auto_launch' || parsed.launchBehavior === 'manual_hold'
+        launchBehavior: canHydrateAutoLaunch
+          ? 'auto_launch'
+          : parsed.launchBehavior === 'auto_launch' || parsed.launchBehavior === 'manual_hold'
             ? 'manual_hold'
             : undefined,
+        autoLaunchConfirmedAt: canHydrateAutoLaunch ? validConfirmedAt : null,
+        autoLaunchPausedReason: validPausedReason,
         autoAdjustWithPrice:
           typeof parsed.autoAdjustWithPrice === 'boolean'
             ? parsed.autoAdjustWithPrice

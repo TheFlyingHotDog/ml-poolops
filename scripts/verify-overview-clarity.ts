@@ -621,17 +621,21 @@ async function runOverviewClaritySuite(): Promise<void> {
           'updateGlobalConfig must reject increasing targetPoolCount on Mainnet'
         );
 
-        // Reward strategy must preserve manual_hold (Notify & Hold) on Mainnet
-        const stratRes = safetyEngine.updateRewardStrategy({
+        // Reward strategy must reject unconfirmed auto_launch and preserve manual_hold (Notify & Hold)
+        const unconfirmedStratRes = safetyEngine.updateRewardStrategy({
           launchBehavior: 'auto_launch',
           customLaunchThresholdMl: 60_025,
         });
-        assert.equal(stratRes.ok, true);
+        assert.equal(unconfirmedStratRes.ok, false);
         assert.equal(
           safetyEngine.getState().rewardStrategy.launchBehavior,
           'manual_hold',
-          'Mainnet must always enforce manual_hold (Notify & Hold)'
+          'Mainnet must reject unconfirmed auto_launch and preserve manual_hold (Notify & Hold)'
         );
+        const stratRes = safetyEngine.updateRewardStrategy({
+          customLaunchThresholdMl: 60_025,
+        });
+        assert.equal(stratRes.ok, true);
         assert.equal(safetyEngine.getState().rewardStrategy.launchSelfDelegationMl, 20_000);
       } finally {
         safetyEngine.dispose();

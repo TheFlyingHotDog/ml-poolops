@@ -39,6 +39,10 @@ export interface RewardStrategyState {
   launchPreset: LaunchThresholdPreset;
   launchSelfCustomUsdAnchor: number | null;
   launchBehavior: PoolLaunchBehavior; // 'auto_launch' hands-off vs 'manual_hold' green Launch button
+  autoLaunchConfirmedAt: string | null; // ISO timestamp of explicit Mainnet opt-in; null in manual_hold
+  autoLaunchPausedReason: string | null; // persisted reason when Auto-Launch auto-pauses
+  autoLaunchLastCreatedAt: string | null; // ISO timestamp of last autonomous staking_create_pool broadcast
+  autoLaunchTimeoutCooldownRemainingSec: number | null; // remaining seconds of 10m ambiguous staking_create_pool hold-off
   autoAdjustWithPrice: boolean; // auto-recalculates USD-anchored presets when ML USD price changes
   baseMlUsdPrice: number; // live fetched or cached/manual ML price in USD
   effectiveMlUsdPrice: number; // active price used for all USD calculations

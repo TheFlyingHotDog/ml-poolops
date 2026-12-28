@@ -629,11 +629,18 @@ async function runWave1OrchestratorSuite(): Promise<void> {
         );
         completeMainnetPreFlight(engine, mainAddr, coldAddr);
         assert.equal(engine.getState().mode, 'mainnet');
-        engine.updateRewardStrategy({ launchBehavior: 'auto_launch' });
+        const unconfirmedAutoLaunch = engine.updateRewardStrategy({
+          launchBehavior: 'auto_launch',
+        });
+        assert.equal(
+          unconfirmedAutoLaunch.ok,
+          false,
+          'Unconfirmed launchBehavior: auto_launch must be rejected on Mainnet'
+        );
         assert.equal(
           engine.getState().rewardStrategy.launchBehavior,
           'manual_hold',
-          'Mainnet must keep launchBehavior = manual_hold'
+          'Mainnet must keep launchBehavior = manual_hold without confirmAutoLaunch: true'
         );
 
         // Give wallet 120,000 ML spendable, unlock it, enable autopilot, run stepMainnetAutopilot -> ZERO staking_create_pool!

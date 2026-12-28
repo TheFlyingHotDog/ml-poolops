@@ -806,6 +806,7 @@ async function startServer() {
       launchSelfDelegationMl?: number;
       launchPreset?: 'fastest_25_usd' | 'balanced_1000_usd' | 'peak_match_40k' | 'custom';
       launchBehavior?: 'auto_launch' | 'manual_hold';
+      confirmAutoLaunch?: boolean;
       autoAdjustWithPrice?: boolean;
       baseMlUsdPrice?: number;
       autoFillTargetSaturationPct?: number;
@@ -935,6 +936,16 @@ async function startServer() {
       partial.launchBehavior = body.launchBehavior;
     }
 
+    if (body.confirmAutoLaunch !== undefined) {
+      if (typeof body.confirmAutoLaunch !== 'boolean') {
+        res.status(400).json({
+          error: 'confirmAutoLaunch must be a boolean.',
+        });
+        return;
+      }
+      partial.confirmAutoLaunch = body.confirmAutoLaunch;
+    }
+
     if (body.autoAdjustWithPrice !== undefined) {
       partial.autoAdjustWithPrice = Boolean(body.autoAdjustWithPrice);
     }
@@ -1000,7 +1011,7 @@ async function startServer() {
 
     const result = engine.updateRewardStrategy(partial);
     if (!result.ok) {
-      res.status(400).json({ error: result.error });
+      res.status(result.statusCode ?? 400).json({ error: result.error });
       return;
     }
     res.json(engine.getState());

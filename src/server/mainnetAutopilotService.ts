@@ -692,6 +692,17 @@ export class MainnetAutopilotService {
     this.manualHoldNotifiedAtReserve = false;
   }
 
+  // Forward-compatible stubs implemented fully in Task 2.
+  public hasActivePoolCreateTimeout(_nowMs?: number): boolean {
+    return false;
+  }
+
+  public getPoolCreateTimeoutRemainingSec(_nowMs?: number): number | null {
+    return null;
+  }
+
+  public resetAutoLaunchRuntimeState(): void {}
+
   private formatFixedDecimalMl(val: number): string {
     return atomsToFixedDecimal(mlToAtomsFloor(val), 6);
   }

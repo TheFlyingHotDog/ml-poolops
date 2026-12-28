@@ -839,6 +839,10 @@ export class OrchestratorEngine {
         launchPreset: 'balanced_1000_usd',
         launchSelfCustomUsdAnchor: null,
         launchBehavior: 'manual_hold',
+        autoLaunchConfirmedAt: null,
+        autoLaunchPausedReason: null,
+        autoLaunchLastCreatedAt: null,
+        autoLaunchTimeoutCooldownRemainingSec: null,
         autoAdjustWithPrice: true,
         baseMlUsdPrice: 0.085,
         effectiveMlUsdPrice: 0.085,
@@ -1085,9 +1089,41 @@ export class OrchestratorEngine {
           savedProfile.customLaunchThresholdMl
         );
       }
-      if (savedProfile.launchBehavior) {
-        // M11: Mainnet-only v1.6+ enforces manual_hold so Launch Ready Pool button is never hidden
+      if (
+        typeof savedProfile.autoLaunchPausedReason === 'string' &&
+        savedProfile.autoLaunchPausedReason.trim().length > 0 &&
+        savedProfile.autoLaunchPausedReason.trim().length <= 400 &&
+        !/[\x00-\x1f\x7f]/.test(savedProfile.autoLaunchPausedReason)
+      ) {
+        this.state.rewardStrategy.autoLaunchPausedReason =
+          savedProfile.autoLaunchPausedReason.trim();
+      }
+      const hydratedConfirmedAt =
+        typeof savedProfile.autoLaunchConfirmedAt === 'string' &&
+        savedProfile.autoLaunchConfirmedAt.trim().length > 0 &&
+        savedProfile.autoLaunchConfirmedAt.trim().length <= 64 &&
+        !/[\x00-\x1f\x7f]/.test(savedProfile.autoLaunchConfirmedAt) &&
+        Number.isFinite(Date.parse(savedProfile.autoLaunchConfirmedAt.trim()))
+          ? savedProfile.autoLaunchConfirmedAt.trim()
+          : null;
+      const hydratedColdAddr = (this.state.vault.coldDecommissionAddress || '').trim();
+      const hydratedMainAddr = (this.state.vault.mainWalletDepositAddress || '').trim();
+      const hydratedColdValid =
+        validateMintlayerAddress(hydratedColdAddr, ['mtc']).valid &&
+        (!hydratedMainAddr ||
+          hydratedColdAddr.toLowerCase() !== hydratedMainAddr.toLowerCase());
+      if (
+        savedProfile.launchBehavior === 'auto_launch' &&
+        hydratedConfirmedAt !== null &&
+        this.state.rewardStrategy.mode !== 'sweep_to_wallet' &&
+        hydratedColdValid &&
+        !this.mainnetAutopilotService.hasActivePoolCreateTimeout()
+      ) {
+        this.state.rewardStrategy.launchBehavior = 'auto_launch';
+        this.state.rewardStrategy.autoLaunchConfirmedAt = hydratedConfirmedAt;
+      } else {
         this.state.rewardStrategy.launchBehavior = 'manual_hold';
+        this.state.rewardStrategy.autoLaunchConfirmedAt = null;
       }
       if (typeof savedProfile.autoAdjustWithPrice === 'boolean') {
         this.state.rewardStrategy.autoAdjustWithPrice = savedProfile.autoAdjustWithPrice;
@@ -2510,6 +2546,8 @@ export class OrchestratorEngine {
       launchPreset: rs.launchPreset,
       launchSelfCustomUsdAnchor: rs.launchSelfCustomUsdAnchor,
       launchBehavior: rs.launchBehavior,
+      autoLaunchConfirmedAt: rs.autoLaunchConfirmedAt,
+      autoLaunchPausedReason: rs.autoLaunchPausedReason,
       autoAdjustWithPrice: rs.autoAdjustWithPrice,
       manualBaseMlUsdPrice: rs.priceFeedStatus === 'manual' ? rs.baseMlUsdPrice : null,
       autoFillTargetSaturationPct: rs.autoFillTargetSaturationPct,
@@ -2906,6 +2944,8 @@ export class OrchestratorEngine {
 
     const rs = this.state.rewardStrategy;
     rs.minLaunchThresholdMl = minLaunchFloor;
+    rs.autoLaunchTimeoutCooldownRemainingSec =
+      this.mainnetAutopilotService.getPoolCreateTimeoutRemainingSec();
     this.syncPriceAndAdaptiveThresholds();
 
     rs.customLaunchThresholdMl = Math.max(minLaunchFloor, this.roundCleanMl(rs.customLaunchThresholdMl, minLaunchFloor));
@@ -2983,6 +3023,10 @@ export class OrchestratorEngine {
     if (shouldAutoFallback) {
       const wasAutoFill = rs.mode === 'auto_fill_pools';
       rs.mode = 'sweep_to_wallet';
+      rs.launchBehavior = 'manual_hold';
+      rs.autoLaunchConfirmedAt = null;
+      rs.autoLaunchPausedReason = null;
+      this.mainnetAutopilotService.resetAutoLaunchRuntimeState();
       rs.readyToLaunchPool = false;
       rs.readyPoolsCount = 0;
       rs.autoFallbackTriggeredAt = new Date().toISOString();
@@ -3991,21 +4035,20 @@ export class OrchestratorEngine {
     launchSelfDelegationMl?: number;
     launchPreset?: LaunchThresholdPreset;
     launchBehavior?: PoolLaunchBehavior;
+    confirmAutoLaunch?: boolean;
     autoAdjustWithPrice?: boolean;
     baseMlUsdPrice?: number;
     autoFillTargetSaturationPct?: number;
     autoFillPoolSelection?: AutoFillPoolSelection;
     autoFillTargetPoolId?: string | null;
     autoFillMinBatchMl?: number;
-  }): { ok: boolean; error?: string } {
+  }): { ok: boolean; error?: string; statusCode?: number } {
     const rs = this.state.rewardStrategy;
     const prevMode = rs.mode;
     const minFloor = this.getMinLaunchThresholdMl();
-    rs.minLaunchThresholdMl = minFloor;
 
     const changedSummaryParts: string[] = [];
 
-    // 1. Price & Auto-Adjust Controls FIRST so subsequent ML/USD conversions use the updated effective price
     const MAX_REWARD_ML_BOUND = MAINNET_FINAL_SUPPLY_ML;
     const MAX_REWARD_USD_BOUND = 1_000_000_000;
     const parseStrictNumber = (val: unknown): number | null => {
@@ -4013,11 +4056,251 @@ export class OrchestratorEngine {
       return val;
     };
 
+    // Atomic pre-validation pass: validate ALL fields before mutating any property on rs.
+    if (
+      partial.mode !== undefined &&
+      partial.mode !== 'sweep_to_wallet' &&
+      partial.mode !== 'hold_and_accumulate' &&
+      partial.mode !== 'auto_fill_pools'
+    ) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error:
+          'Invalid reward strategy mode. Allowed: "sweep_to_wallet", "hold_and_accumulate", or "auto_fill_pools".',
+      };
+    }
+
     if (partial.baseMlUsdPrice !== undefined) {
       const p = parseStrictNumber(partial.baseMlUsdPrice);
       if (p === null || p < 0.0001 || p > 1_000_000) {
-        return { ok: false, error: 'baseMlUsdPrice must be a finite number between 0.0001 and 1,000,000.' };
+        return {
+          ok: false,
+          statusCode: 400,
+          error: 'baseMlUsdPrice must be a finite number between 0.0001 and 1,000,000.',
+        };
       }
+    }
+
+    if (partial.maxPoolCap !== undefined) {
+      const cap = parseStrictNumber(partial.maxPoolCap);
+      if (cap === null) {
+        return { ok: false, statusCode: 400, error: 'maxPoolCap must be a finite number.' };
+      }
+    }
+
+    if (partial.sweepThresholdMl !== undefined) {
+      const sweepThr = parseStrictNumber(partial.sweepThresholdMl);
+      if (sweepThr === null || sweepThr < 0.5 || sweepThr > MAX_REWARD_ML_BOUND) {
+        return {
+          ok: false,
+          statusCode: 400,
+          error: `sweepThresholdMl must be a finite number between 0.5 and ${MAX_REWARD_ML_BOUND.toLocaleString()} ML.`,
+        };
+      }
+    }
+
+    if (partial.harvestPreset === undefined || partial.harvestPreset === 'custom') {
+      if (partial.harvestThresholdUsd !== undefined) {
+        const rawUsd = parseStrictNumber(partial.harvestThresholdUsd);
+        if (rawUsd === null || rawUsd < 0.01 || rawUsd > MAX_REWARD_USD_BOUND) {
+          return {
+            ok: false,
+            statusCode: 400,
+            error: `harvestThresholdUsd must be a finite number between 0.01 and ${MAX_REWARD_USD_BOUND.toLocaleString()} USD.`,
+          };
+        }
+      } else if (partial.harvestThresholdMl !== undefined) {
+        const rawMl = parseStrictNumber(partial.harvestThresholdMl);
+        if (rawMl === null || rawMl < 1 || rawMl > MAX_REWARD_ML_BOUND) {
+          return {
+            ok: false,
+            statusCode: 400,
+            error: `harvestThresholdMl must be a finite number between 1 and ${MAX_REWARD_ML_BOUND.toLocaleString()} ML.`,
+          };
+        }
+      }
+    }
+
+    if (partial.launchPreset === undefined || partial.launchPreset === 'custom') {
+      if (partial.launchSelfDelegationMl !== undefined) {
+        const rawSelf = parseStrictNumber(partial.launchSelfDelegationMl);
+        if (rawSelf === null || rawSelf < 0 || rawSelf > MAX_REWARD_ML_BOUND - minFloor) {
+          return {
+            ok: false,
+            statusCode: 400,
+            error: `launchSelfDelegationMl must be a finite number between 0 and ${(MAX_REWARD_ML_BOUND - minFloor).toLocaleString()} ML.`,
+          };
+        }
+      } else if (partial.customLaunchThresholdUsd !== undefined) {
+        const rawUsd = parseStrictNumber(partial.customLaunchThresholdUsd);
+        if (rawUsd === null || rawUsd < 0.01 || rawUsd > MAX_REWARD_USD_BOUND) {
+          return {
+            ok: false,
+            statusCode: 400,
+            error: `customLaunchThresholdUsd must be a finite number between 0.01 and ${MAX_REWARD_USD_BOUND.toLocaleString()} USD.`,
+          };
+        }
+      } else if (partial.customLaunchThresholdMl !== undefined) {
+        const rawTotal = parseStrictNumber(partial.customLaunchThresholdMl);
+        if (rawTotal === null || rawTotal < 0 || rawTotal > MAX_REWARD_ML_BOUND) {
+          return {
+            ok: false,
+            statusCode: 400,
+            error: `customLaunchThresholdMl must be a finite number up to ${MAX_REWARD_ML_BOUND.toLocaleString()} ML.`,
+          };
+        }
+      }
+    }
+
+    if (partial.confirmAutoLaunch !== undefined && typeof partial.confirmAutoLaunch !== 'boolean') {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: 'confirmAutoLaunch must be a boolean.',
+      };
+    }
+
+    if (
+      partial.launchBehavior !== undefined &&
+      partial.launchBehavior !== 'auto_launch' &&
+      partial.launchBehavior !== 'manual_hold'
+    ) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: 'Invalid launchBehavior. Allowed: "auto_launch" or "manual_hold".',
+      };
+    }
+
+    const effectiveMode = partial.mode ?? rs.mode;
+    if (partial.launchBehavior === 'auto_launch') {
+      if (partial.confirmAutoLaunch !== true) {
+        return {
+          ok: false,
+          statusCode: 400,
+          error:
+            'Explicit Mainnet confirmation (confirmAutoLaunch: true) is required before enabling Auto-Launch New Pools.',
+        };
+      }
+      if (effectiveMode === 'sweep_to_wallet') {
+        return {
+          ok: false,
+          statusCode: 400,
+          error:
+            'Auto-Launch New Pools cannot be enabled while in Sweep to Main Wallet mode. Switch to Compound & Grow Fleet first.',
+        };
+      }
+      const coldAddr = (this.state.vault.coldDecommissionAddress || '').trim();
+      const mainAddr = (this.state.vault.mainWalletDepositAddress || '').trim();
+      const coldCheck = validateMintlayerAddress(coldAddr, ['mtc']);
+      if (!coldCheck.valid) {
+        return {
+          ok: false,
+          statusCode: 400,
+          error: `Configure a valid external Cold Decommission Address (mtc1...) before enabling Auto-Launch New Pools: ${coldCheck.error}`,
+        };
+      }
+      if (mainAddr && coldAddr.toLowerCase() === mainAddr.toLowerCase()) {
+        return {
+          ok: false,
+          statusCode: 400,
+          error:
+            'Cold Decommission Address must be distinct from your Main Wallet Deposit Address before enabling Auto-Launch New Pools.',
+        };
+      }
+      if (this.mainnetAutopilotService.hasActivePoolCreateTimeout()) {
+        const remSec = this.mainnetAutopilotService.getPoolCreateTimeoutRemainingSec() ?? 0;
+        return {
+          ok: false,
+          statusCode: 409,
+          error: `Cannot re-enable Auto-Launch while an ambiguous staking_create_pool RPC timeout hold-off is active (${remSec}s remaining). Sync your wallet and inspect Active Staking Pools first.`,
+        };
+      }
+    }
+
+    if (partial.autoFillTargetSaturationPct !== undefined) {
+      const sat = parseStrictNumber(partial.autoFillTargetSaturationPct);
+      if (
+        sat === null ||
+        sat < AUTO_FILL_MIN_TARGET_SATURATION_PCT ||
+        sat > AUTO_FILL_MAX_TARGET_SATURATION_PCT
+      ) {
+        return {
+          ok: false,
+          statusCode: 400,
+          error: `autoFillTargetSaturationPct must be a finite number between ${AUTO_FILL_MIN_TARGET_SATURATION_PCT} and ${AUTO_FILL_MAX_TARGET_SATURATION_PCT}%.`,
+        };
+      }
+    }
+
+    if (partial.autoFillMinBatchMl !== undefined) {
+      const batch = parseStrictNumber(partial.autoFillMinBatchMl);
+      if (batch === null || batch < 1 || batch > AUTO_FILL_MAX_MIN_BATCH_ML) {
+        return {
+          ok: false,
+          statusCode: 400,
+          error: `autoFillMinBatchMl must be a finite number between 1 and ${AUTO_FILL_MAX_MIN_BATCH_ML.toLocaleString()} ML.`,
+        };
+      }
+    }
+
+    let validatedAutoFillTargetPool: StakingPool | null | undefined = undefined;
+    if (partial.autoFillTargetPoolId !== undefined) {
+      if (partial.autoFillTargetPoolId === null || partial.autoFillTargetPoolId === '') {
+        validatedAutoFillTargetPool = null;
+      } else {
+        if (
+          typeof partial.autoFillTargetPoolId !== 'string' ||
+          partial.autoFillTargetPoolId.trim().length > 128 ||
+          /[\x00-\x1f\x7f]/.test(partial.autoFillTargetPoolId)
+        ) {
+          return { ok: false, statusCode: 400, error: 'Invalid autoFillTargetPoolId.' };
+        }
+        const cleanId = partial.autoFillTargetPoolId.trim();
+        const matchedPool = this.state.pools.find(
+          (p) => p.id === cleanId || p.poolAddress === cleanId
+        );
+        if (!matchedPool) {
+          return {
+            ok: false,
+            statusCode: 400,
+            error: `Selected Auto-Fill pool "${cleanId}" was not found in your active fleet.`,
+          };
+        }
+        if (
+          matchedPool.state === 'DECOMMISSIONING' ||
+          matchedPool.state === 'UNBONDING_LOCK' ||
+          matchedPool.state === 'SWEPT_COMPLETE'
+        ) {
+          return {
+            ok: false,
+            statusCode: 400,
+            error: `Cannot select ${matchedPool.label} for Auto-Fill because it is ${matchedPool.state.replace(/_/g, ' ')}.`,
+          };
+        }
+        validatedAutoFillTargetPool = matchedPool;
+      }
+    }
+
+    if (
+      partial.autoFillPoolSelection !== undefined &&
+      partial.autoFillPoolSelection !== 'lowest_saturation' &&
+      partial.autoFillPoolSelection !== 'selected_pool'
+    ) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: 'autoFillPoolSelection must be "lowest_saturation" or "selected_pool".',
+      };
+    }
+
+    // All validations succeeded — apply mutations atomically.
+    rs.minLaunchThresholdMl = minFloor;
+
+    // 1. Price & Auto-Adjust Controls FIRST so subsequent ML/USD conversions use the updated effective price
+    if (partial.baseMlUsdPrice !== undefined) {
+      const p = partial.baseMlUsdPrice;
       rs.baseMlUsdPrice = Number(p.toFixed(6));
       rs.priceFeedStatus = 'manual';
       rs.priceFeedSourceLabel = `Manual ML price ($${rs.baseMlUsdPrice.toFixed(4)} USD)`;
@@ -4038,25 +4321,14 @@ export class OrchestratorEngine {
 
     // 2. Pool Cap & Sweep Threshold
     if (partial.maxPoolCap !== undefined) {
-      const cap = parseStrictNumber(partial.maxPoolCap);
-      if (cap === null) {
-        return { ok: false, error: 'maxPoolCap must be a finite number.' };
-      }
       rs.maxPoolCap = Math.max(
         1,
-        Math.min(MAX_GLOBAL_FLEET_POOLS, Math.round(cap))
+        Math.min(MAX_GLOBAL_FLEET_POOLS, Math.round(partial.maxPoolCap))
       );
       changedSummaryParts.push(`Cap: ${rs.maxPoolCap} pools`);
     }
     if (partial.sweepThresholdMl !== undefined) {
-      const sweepThr = parseStrictNumber(partial.sweepThresholdMl);
-      if (sweepThr === null || sweepThr < 0.5 || sweepThr > MAX_REWARD_ML_BOUND) {
-        return {
-          ok: false,
-          error: `sweepThresholdMl must be a finite number between 0.5 and ${MAX_REWARD_ML_BOUND.toLocaleString()} ML.`,
-        };
-      }
-      rs.sweepThresholdMl = sweepThr;
+      rs.sweepThresholdMl = partial.sweepThresholdMl;
       changedSummaryParts.push(`Sweep threshold: ${rs.sweepThresholdMl} ${this.unitLabel()}`);
     }
 
@@ -4075,14 +4347,7 @@ export class OrchestratorEngine {
         `Harvest preset: ${rs.harvestThresholdMl.toLocaleString()} ${this.unitLabel()} (~$${(rs.harvestThresholdMl * effectivePrice).toFixed(0)})`
       );
     } else if (partial.harvestThresholdUsd !== undefined) {
-      const rawUsd = parseStrictNumber(partial.harvestThresholdUsd);
-      if (rawUsd === null || rawUsd < 0.01 || rawUsd > MAX_REWARD_USD_BOUND) {
-        return {
-          ok: false,
-          error: `harvestThresholdUsd must be a finite number between 0.01 and ${MAX_REWARD_USD_BOUND.toLocaleString()} USD.`,
-        };
-      }
-      const usdVal = Math.max(0.01, rawUsd);
+      const usdVal = Math.max(0.01, partial.harvestThresholdUsd);
       rs.harvestPreset = 'custom';
       rs.harvestCustomUsdAnchor = Number(usdVal.toFixed(2));
       rs.harvestThresholdMl = Math.min(MAX_REWARD_ML_BOUND, this.mlFromUsd(usdVal, effectivePrice, 1));
@@ -4090,14 +4355,7 @@ export class OrchestratorEngine {
         `Harvest threshold: ${rs.harvestThresholdMl.toLocaleString()} ${this.unitLabel()} ($${usdVal.toLocaleString()})`
       );
     } else if (partial.harvestThresholdMl !== undefined) {
-      const rawMl = parseStrictNumber(partial.harvestThresholdMl);
-      if (rawMl === null || rawMl < 1 || rawMl > MAX_REWARD_ML_BOUND) {
-        return {
-          ok: false,
-          error: `harvestThresholdMl must be a finite number between 1 and ${MAX_REWARD_ML_BOUND.toLocaleString()} ML.`,
-        };
-      }
-      const mlVal = this.roundCleanMl(rawMl, 1);
+      const mlVal = this.roundCleanMl(partial.harvestThresholdMl, 1);
       rs.harvestPreset = 'custom';
       rs.harvestCustomUsdAnchor = null;
       rs.harvestThresholdMl = mlVal;
@@ -4123,14 +4381,7 @@ export class OrchestratorEngine {
         `Launch preset: ${rs.customLaunchThresholdMl.toLocaleString()} ${this.unitLabel()}`
       );
     } else if (partial.launchSelfDelegationMl !== undefined) {
-      const rawSelf = parseStrictNumber(partial.launchSelfDelegationMl);
-      if (rawSelf === null || rawSelf < 0 || rawSelf > MAX_REWARD_ML_BOUND - minFloor) {
-        return {
-          ok: false,
-          error: `launchSelfDelegationMl must be a finite number between 0 and ${(MAX_REWARD_ML_BOUND - minFloor).toLocaleString()} ML.`,
-        };
-      }
-      const selfMl = Math.max(0, this.roundCleanMl(rawSelf, 0));
+      const selfMl = Math.max(0, this.roundCleanMl(partial.launchSelfDelegationMl, 0));
       rs.launchPreset = 'custom';
       rs.launchSelfCustomUsdAnchor = null;
       rs.launchSelfDelegationMl = selfMl;
@@ -4140,14 +4391,7 @@ export class OrchestratorEngine {
         `Launch threshold: ${rs.customLaunchThresholdMl.toLocaleString()} ${this.unitLabel()} (${selfMl.toLocaleString()} self)`
       );
     } else if (partial.customLaunchThresholdUsd !== undefined) {
-      const rawUsd = parseStrictNumber(partial.customLaunchThresholdUsd);
-      if (rawUsd === null || rawUsd < 0.01 || rawUsd > MAX_REWARD_USD_BOUND) {
-        return {
-          ok: false,
-          error: `customLaunchThresholdUsd must be a finite number between 0.01 and ${MAX_REWARD_USD_BOUND.toLocaleString()} USD.`,
-        };
-      }
-      const targetUsd = Math.max(0.01, rawUsd);
+      const targetUsd = Math.max(0.01, partial.customLaunchThresholdUsd);
       const requestedTotalMl = Math.min(
         MAX_REWARD_ML_BOUND,
         this.mlFromUsd(targetUsd, effectivePrice, minFloor)
@@ -4162,14 +4406,7 @@ export class OrchestratorEngine {
         `Launch threshold: ${rs.customLaunchThresholdMl.toLocaleString()} ${this.unitLabel()} ($${(rs.customLaunchThresholdMl * effectivePrice).toLocaleString(undefined, { maximumFractionDigits: 2 })})`
       );
     } else if (partial.customLaunchThresholdMl !== undefined) {
-      const rawTotal = parseStrictNumber(partial.customLaunchThresholdMl);
-      if (rawTotal === null || rawTotal < 0 || rawTotal > MAX_REWARD_ML_BOUND) {
-        return {
-          ok: false,
-          error: `customLaunchThresholdMl must be a finite number up to ${MAX_REWARD_ML_BOUND.toLocaleString()} ML.`,
-        };
-      }
-      const totalMl = Math.max(minFloor, this.roundCleanMl(rawTotal, minFloor));
+      const totalMl = Math.max(minFloor, this.roundCleanMl(partial.customLaunchThresholdMl, minFloor));
       const selfMl = Math.max(0, Number((totalMl - minFloor).toFixed(2)));
       rs.launchPreset = 'custom';
       rs.launchSelfCustomUsdAnchor = null;
@@ -4181,94 +4418,46 @@ export class OrchestratorEngine {
       );
     }
 
-    // 5. Launch Behavior Toggle (Mainnet enforces manual_hold — autonomous background staking_create_pool is disabled)
-    if (partial.launchBehavior !== undefined) {
-      rs.launchBehavior = 'manual_hold';
+    // 5. Launch Behavior Toggle (Explicit Mainnet opt-in required for auto_launch)
+    if (partial.launchBehavior === 'auto_launch') {
+      rs.launchBehavior = 'auto_launch';
+      rs.autoLaunchConfirmedAt = new Date().toISOString();
+      rs.autoLaunchPausedReason = null;
+      this.mainnetAutopilotService.resetAutoLaunchRuntimeState();
       this.mainnetAutopilotService.resetManualHoldNotified();
-      changedSummaryParts.push(
-        partial.launchBehavior === 'auto_launch'
-          ? 'Launch mode: Notify & Hold (enforced on Live Mainnet)'
-          : 'Launch mode: Notify & Hold (Manual Go)'
+      changedSummaryParts.push('Launch mode: Auto-Launch New Pools (Confirmed)');
+      this.appendLog(
+        'security',
+        'Enabled Auto-Launch New Pools (explicit Mainnet confirmation)',
+        `Threshold: ${rs.customLaunchThresholdMl.toLocaleString()} ${this.unitLabel()} (${rs.launchSelfDelegationMl.toLocaleString()} self-delg) · Max Pool Cap: ${rs.maxPoolCap} · Cold Decommission: ${this.state.vault.coldDecommissionAddress}.`,
+        'warning'
       );
+    } else if (partial.launchBehavior === 'manual_hold') {
+      rs.launchBehavior = 'manual_hold';
+      rs.autoLaunchConfirmedAt = null;
+      rs.autoLaunchPausedReason = null;
+      this.mainnetAutopilotService.resetAutoLaunchRuntimeState();
+      this.mainnetAutopilotService.resetManualHoldNotified();
+      changedSummaryParts.push('Launch mode: Notify & Hold (Manual Go)');
     }
 
     // 6. Auto-Fill Existing Pools Settings
     if (partial.autoFillTargetSaturationPct !== undefined) {
-      const sat = parseStrictNumber(partial.autoFillTargetSaturationPct);
-      if (
-        sat === null ||
-        sat < AUTO_FILL_MIN_TARGET_SATURATION_PCT ||
-        sat > AUTO_FILL_MAX_TARGET_SATURATION_PCT
-      ) {
-        return {
-          ok: false,
-          error: `autoFillTargetSaturationPct must be a finite number between ${AUTO_FILL_MIN_TARGET_SATURATION_PCT} and ${AUTO_FILL_MAX_TARGET_SATURATION_PCT}%.`,
-        };
-      }
-      rs.autoFillTargetSaturationPct = Math.round(sat * 10) / 10;
+      rs.autoFillTargetSaturationPct = Math.round(partial.autoFillTargetSaturationPct * 10) / 10;
       changedSummaryParts.push(
         `Auto-Fill cap: ${rs.autoFillTargetSaturationPct}% (~${computeAutoFillCapMlForPool(rs.autoFillTargetSaturationPct).toLocaleString()} ML)`
       );
     }
 
     if (partial.autoFillMinBatchMl !== undefined) {
-      const batch = parseStrictNumber(partial.autoFillMinBatchMl);
-      if (batch === null || batch < 1 || batch > AUTO_FILL_MAX_MIN_BATCH_ML) {
-        return {
-          ok: false,
-          error: `autoFillMinBatchMl must be a finite number between 1 and ${AUTO_FILL_MAX_MIN_BATCH_ML.toLocaleString()} ML.`,
-        };
-      }
-      rs.autoFillMinBatchMl = Math.min(AUTO_FILL_MAX_MIN_BATCH_ML, this.roundCleanMl(batch, 1));
+      rs.autoFillMinBatchMl = Math.min(
+        AUTO_FILL_MAX_MIN_BATCH_ML,
+        this.roundCleanMl(partial.autoFillMinBatchMl, 1)
+      );
       changedSummaryParts.push(`Auto-Fill min batch: ${rs.autoFillMinBatchMl.toLocaleString()} ML`);
     }
 
-    let validatedAutoFillTargetPool: StakingPool | null | undefined = undefined;
-    if (partial.autoFillTargetPoolId !== undefined) {
-      if (partial.autoFillTargetPoolId === null || partial.autoFillTargetPoolId === '') {
-        validatedAutoFillTargetPool = null;
-      } else {
-        if (
-          typeof partial.autoFillTargetPoolId !== 'string' ||
-          partial.autoFillTargetPoolId.trim().length > 128 ||
-          /[\x00-\x1f\x7f]/.test(partial.autoFillTargetPoolId)
-        ) {
-          return { ok: false, error: 'Invalid autoFillTargetPoolId.' };
-        }
-        const cleanId = partial.autoFillTargetPoolId.trim();
-        const matchedPool = this.state.pools.find(
-          (p) => p.id === cleanId || p.poolAddress === cleanId
-        );
-        if (!matchedPool) {
-          return {
-            ok: false,
-            error: `Selected Auto-Fill pool "${cleanId}" was not found in your active fleet.`,
-          };
-        }
-        if (
-          matchedPool.state === 'DECOMMISSIONING' ||
-          matchedPool.state === 'UNBONDING_LOCK' ||
-          matchedPool.state === 'SWEPT_COMPLETE'
-        ) {
-          return {
-            ok: false,
-            error: `Cannot select ${matchedPool.label} for Auto-Fill because it is ${matchedPool.state.replace(/_/g, ' ')}.`,
-          };
-        }
-        validatedAutoFillTargetPool = matchedPool;
-      }
-    }
-
     if (partial.autoFillPoolSelection !== undefined) {
-      if (
-        partial.autoFillPoolSelection !== 'lowest_saturation' &&
-        partial.autoFillPoolSelection !== 'selected_pool'
-      ) {
-        return {
-          ok: false,
-          error: 'autoFillPoolSelection must be "lowest_saturation" or "selected_pool".',
-        };
-      }
       rs.autoFillPoolSelection = partial.autoFillPoolSelection;
       if (
         partial.autoFillPoolSelection === 'selected_pool' &&
@@ -4332,7 +4521,11 @@ export class OrchestratorEngine {
 
     if (partial.mode !== undefined && partial.mode !== prevMode) {
       const activeCount = this.state.pools.filter((p) => p.state !== 'SWEPT_COMPLETE').length;
-      if (partial.mode === 'hold_and_accumulate' && activeCount >= rs.maxPoolCap) {
+      if (
+        partial.mode === 'hold_and_accumulate' &&
+        prevMode === 'sweep_to_wallet' &&
+        activeCount >= rs.maxPoolCap
+      ) {
         rs.maxPoolCap = Math.min(MAX_GLOBAL_FLEET_POOLS, activeCount + 1);
       } else if (partial.mode === 'auto_fill_pools') {
         const previewAf = this.mainnetAutopilotService.evaluateAutoFillStatus();
@@ -4341,12 +4534,35 @@ export class OrchestratorEngine {
         }
       }
 
+      if (
+        prevMode === 'auto_fill_pools' &&
+        partial.mode === 'hold_and_accumulate' &&
+        rs.launchBehavior === 'auto_launch' &&
+        !(partial.launchBehavior === 'auto_launch' && partial.confirmAutoLaunch === true)
+      ) {
+        rs.launchBehavior = 'manual_hold';
+        rs.autoLaunchConfirmedAt = null;
+        rs.autoLaunchPausedReason =
+          'Paused Auto-Launch when Auto-Fill Existing Pools was turned OFF. Re-enable Auto-Launch if you want Autopilot to create new pools without filling existing pools first.';
+        this.mainnetAutopilotService.resetAutoLaunchRuntimeState();
+        this.appendLog(
+          'lifecycle',
+          'Auto-Launch paused — Auto-Fill Existing Pools turned OFF',
+          rs.autoLaunchPausedReason,
+          'warning'
+        );
+      }
+
       rs.mode = partial.mode;
       rs.lastStrategySwitchAt = new Date().toISOString();
       rs.autoFallbackReason = null;
 
       if (partial.mode === 'sweep_to_wallet') {
         rs.pendingUnlockedSweepMl = 0;
+        rs.launchBehavior = 'manual_hold';
+        rs.autoLaunchConfirmedAt = null;
+        rs.autoLaunchPausedReason = null;
+        this.mainnetAutopilotService.resetAutoLaunchRuntimeState();
         this.appendLog(
           'lifecycle',
           'Switched to Sweep to Main Wallet ("Take Profit Mode") — existing PC hot wallet balance preserved',
@@ -4359,7 +4575,7 @@ export class OrchestratorEngine {
         this.appendLog(
           'lifecycle',
           `Switched to Auto-Fill Existing Pools (Target ${rs.autoFillTargetSaturationPct}% / ~${capMl.toLocaleString()} ML cap)`,
-          `Unfilled target pool(s) compound rewards in-place with zero 10-day harvest lockup; excess rewards from saturated or non-target pools (>= ${rs.harvestThresholdMl.toLocaleString()} ML) harvest to PC Staging Wallet and confirmed spendable ML (>= ${rs.autoFillMinBatchMl.toLocaleString()} ML batch) auto-stakes via delegation_stake into your ${rs.autoFillPoolSelection === 'selected_pool' ? 'selected pool' : 'lowest-saturation active pool'} until full, then accumulates toward Pool #${rs.nextPoolNumber} (Notify & Hold).`,
+          `Unfilled target pool(s) compound rewards in-place with zero 10-day harvest lockup; excess rewards from saturated or non-target pools (>= ${rs.harvestThresholdMl.toLocaleString()} ML) harvest to PC Staging Wallet and confirmed spendable ML (>= ${rs.autoFillMinBatchMl.toLocaleString()} ML batch) auto-stakes via delegation_stake into your ${rs.autoFillPoolSelection === 'selected_pool' ? 'selected pool' : 'lowest-saturation active pool'} until full, then accumulates toward Pool #${rs.nextPoolNumber} (${rs.launchBehavior === 'auto_launch' ? 'Auto-Launch' : 'Notify & Hold'}).`,
           'info'
         );
       } else {
@@ -4367,7 +4583,7 @@ export class OrchestratorEngine {
         this.appendLog(
           'lifecycle',
           `Switched to Hold & Accumulate ("Auto-Grow Fleet Mode") — building up to ${rs.maxPoolCap} pools`,
-          `Withdrawable rewards (>= ${rs.harvestThresholdMl.toLocaleString()} ML batch) and deposits now accumulate until ${rs.customLaunchThresholdMl.toLocaleString()} ML is reached (Notify & Hold).`,
+          `Withdrawable rewards (>= ${rs.harvestThresholdMl.toLocaleString()} ML batch) and deposits now accumulate until ${rs.customLaunchThresholdMl.toLocaleString()} ML is reached (${rs.launchBehavior === 'auto_launch' ? 'Auto-Launch' : 'Notify & Hold'}).`,
           'info'
         );
       }
@@ -5818,8 +6034,25 @@ export class OrchestratorEngine {
       };
     }
 
+    const prevCold = (this.state.vault.coldDecommissionAddress || '').trim();
     this.state.vault.mainWalletDepositAddress = mainClean;
     this.state.vault.coldDecommissionAddress = coldClean;
+    if (
+      this.state.rewardStrategy.launchBehavior === 'auto_launch' &&
+      coldClean.toLowerCase() !== prevCold.toLowerCase()
+    ) {
+      this.state.rewardStrategy.launchBehavior = 'manual_hold';
+      this.state.rewardStrategy.autoLaunchConfirmedAt = null;
+      this.state.rewardStrategy.autoLaunchPausedReason =
+        'Paused Auto-Launch because your Cold Decommission Address changed. Review and re-enable Auto-Launch to confirm the new Cold destination.';
+      this.mainnetAutopilotService.resetAutoLaunchRuntimeState();
+      this.appendLog(
+        'security',
+        'Auto-Launch paused — Cold Decommission Address changed',
+        this.state.rewardStrategy.autoLaunchPausedReason,
+        'warning'
+      );
+    }
     for (const pool of this.state.pools) {
       // On Live Mainnet, a pool's on-chain decommission key is immutable at creation — NEVER mutate
       // coldDecommissionAddress on already-deployed pools (only pre-creation templates).

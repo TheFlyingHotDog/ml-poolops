@@ -205,6 +205,7 @@ export const api = {
     launchSelfDelegationMl?: number;
     launchPreset?: 'fastest_25_usd' | 'balanced_1000_usd' | 'peak_match_40k' | 'custom';
     launchBehavior?: 'auto_launch' | 'manual_hold';
+    confirmAutoLaunch?: boolean;
     autoAdjustWithPrice?: boolean;
     baseMlUsdPrice?: number;
     autoFillTargetSaturationPct?: number;
