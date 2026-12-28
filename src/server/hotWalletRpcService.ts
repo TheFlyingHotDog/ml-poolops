@@ -302,6 +302,7 @@ export class HotWalletRpcService {
     error?: string;
     rpcResponded?: boolean;
     rpcErrorCode?: number;
+    ambiguousTransport?: boolean;
   }> {
     const state = this.host.getState();
     const bindRaw =
@@ -316,6 +317,8 @@ export class HotWalletRpcService {
     if (rawEnvUrl && !isStrictLoopbackRpcEnvUrl(rawEnvUrl)) {
       return {
         ok: false,
+        rpcResponded: false,
+        ambiguousTransport: false,
         error: `Refused Live Mainnet RPC (${method}): ${daemonName} environment RPC URL must be strictly local loopback (127.0.0.1 / localhost).`,
       };
     }
@@ -325,6 +328,8 @@ export class HotWalletRpcService {
     if (!bindCheck.ok) {
       return {
         ok: false,
+        rpcResponded: false,
+        ambiguousTransport: false,
         error: `Refused Live Mainnet RPC (${method}): ${daemonName} ${bindCheck.error}`,
       };
     }
@@ -462,9 +467,12 @@ export class HotWalletRpcService {
               : '';
         const errMsg = `Local ${daemonName} at ${endpoint} returned HTTP ${status} for ${method}.${authHint}`;
         recordRpcLatency(false, errMsg, status === 429 ? true : false);
+        const isDefinitiveHttpRejection = status >= 400 && status < 500;
         return {
           ok: false,
           error: errMsg,
+          rpcResponded: isDefinitiveHttpRejection,
+          ambiguousTransport: !isDefinitiveHttpRejection,
         };
       }
       if (winningAuthHeader) {
@@ -530,9 +538,10 @@ export class HotWalletRpcService {
       const errObj = err as { name?: string; code?: string; cause?: { code?: string }; message?: string };
       const errCode = errObj?.cause?.code || errObj?.code || '';
       const isTimeout = errObj?.name === 'AbortError';
+      const isPreConnectRefusal = !isTimeout && errCode === 'ECONNREFUSED';
       const detail = isTimeout
         ? `Timed out after ${timeoutMs / 1000}s waiting for local ${daemonName} at ${endpoint} (${method}). The daemon may be busy syncing or selecting UTXOs.`
-        : errCode === 'ECONNREFUSED'
+        : isPreConnectRefusal
           ? `Local ${daemonName} is not listening on ${endpoint} (connection refused). Start node-daemon and wallet-rpc-daemon first.`
           : authCandidates.length === 0
             ? `Cannot reach local ${daemonName} at ${endpoint} and no RPC cookie was detected in %LOCALAPPDATA%\\ML-PoolOps\\mainnet-ssd\\ or user-data\\rpc\\.`
@@ -541,6 +550,8 @@ export class HotWalletRpcService {
       return {
         ok: false,
         error: detail,
+        rpcResponded: false,
+        ambiguousTransport: !isPreConnectRefusal,
       };
     } finally {
       clearTimeout(timeout);

@@ -68,7 +68,14 @@ export interface MainnetAutopilotHost {
     method: MintlayerRpcMethod,
     params: unknown[] | Record<string, unknown>,
     timeoutOverrideMs?: number
-  ) => Promise<{ ok: boolean; result?: unknown; error?: string }>;
+  ) => Promise<{
+    ok: boolean;
+    result?: unknown;
+    error?: string;
+    rpcResponded?: boolean;
+    rpcErrorCode?: number;
+    ambiguousTransport?: boolean;
+  }>;
   probeLiveDaemonWallet: () => Promise<{
     ok: boolean;
     liveDaemonWallet: LiveDaemonWalletState;
@@ -841,6 +848,25 @@ export class MainnetAutopilotService {
     );
   }
 
+  private isAmbiguousPoolCreateError(rpcRes: {
+    error?: string;
+    rpcResponded?: boolean;
+    ambiguousTransport?: boolean;
+  }): boolean {
+    const errText = rpcRes.error || '';
+    if (rpcRes.ambiguousTransport === true) return true;
+    if (rpcRes.ambiguousTransport === false) return false;
+    if (/timed out|timeout|abort|socket|econnreset|epipe|und_err_socket/i.test(errText)) {
+      return true;
+    }
+    return (
+      !rpcRes.rpcResponded &&
+      !/connection refused|econnrefused|no rpc cookie|cookie file|returned http (?:401|403|429)\b/i.test(
+        errText
+      )
+    );
+  }
+
   private isAutoLaunchAllowedOnMainnet(): boolean {
     const state = this.host.getState();
     const rs = state.rewardStrategy;
@@ -1340,9 +1366,13 @@ export class MainnetAutopilotService {
           });
           if (!createRpc.ok) {
             const errText = createRpc.error || 'Local daemon unreachable.';
-            const isTimeout = /timed out|timeout|abort|socket|econnreset/i.test(errText);
-            const isLocked = /locked|decrypt|passphrase/i.test(errText);
-            const isTransient = /insufficient|not enough|utxo|mempool|coin|change/i.test(errText);
+            const isTimeout = this.isAmbiguousPoolCreateError(createRpc);
+            const isLocked =
+              /wallet\s+(?:is\s+)?locked|wallet.*decrypt|decrypt.*wallet|passphrase/i.test(errText);
+            const isTransient =
+              /insufficient\s+(?:funds|balance|utxo|confirmed)|not\s+enough\s+(?:funds|balance|utxo|confirmed|coins)|utxo|mempool|unconfirmed\s+(?:change|balance|utxo|funds)/i.test(
+                errText
+              );
             if (isTimeout) {
               this.recordPendingPoolCreateTimeout(
                 Date.now(),
@@ -1769,7 +1799,7 @@ export class MainnetAutopilotService {
           });
           if (!createRpc.ok) {
             const errText = createRpc.error || 'Local daemon unreachable.';
-            if (/timed out|timeout|abort|socket|econnreset/i.test(errText)) {
+            if (this.isAmbiguousPoolCreateError(createRpc)) {
               this.recordPendingPoolCreateTimeout(
                 Date.now(),
                 'Paused Auto-Launch after a manual staking_create_pool RPC timeout to prevent duplicate pool creation. Sync your wallet and inspect Active Staking Pools before re-enabling.'
@@ -1868,6 +1898,7 @@ export class MainnetAutopilotService {
       }
 
       if (loopError) {
+        this.host.recomputeDerivedState();
         return {
           ok: false,
           createdCount: createdPools.length,

@@ -753,8 +753,9 @@ async function runSuite1(): Promise<void> {
 async function startMockRpcServer(
   handler: (
     method: string,
-    params: unknown
-  ) => Promise<Record<string, unknown>> | Record<string, unknown>
+    params: unknown,
+    req: http.IncomingMessage
+  ) => Promise<Record<string, unknown> | null> | Record<string, unknown> | null
 ): Promise<{ url: string; port: number; close: () => Promise<void> }> {
   const server = http.createServer((req, res) => {
     let raw = '';
@@ -766,10 +767,15 @@ async function startMockRpcServer(
       try {
         const parsed = JSON.parse(raw) as { id?: unknown; method?: string; params?: unknown };
         id = parsed.id ?? 1;
-        const reply = await handler(String(parsed.method || ''), parsed.params);
+        const reply = await handler(String(parsed.method || ''), parsed.params, req);
+        if (reply === null) {
+          req.socket.destroy();
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ jsonrpc: '2.0', id, ...reply }));
       } catch (err) {
+        if (req.socket.destroyed || res.destroyed) return;
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -1300,10 +1306,11 @@ async function runSuite2(): Promise<void> {
       }
     }
 
-    // 4. Ambiguous staking_create_pool timeout (autonomous, manual launchReadyPools, manual createMainnetPoolConfirmed, restart persistence, clear on discovery)
+    // 4. Ambiguous staking_create_pool timeout (autonomous, manual launchReadyPools, manual createMainnetPoolConfirmed, socket drop, restart persistence, clear on discovery)
     {
       const discoveredPoolAddr = makeMainnetAddr('mpool', 0xa5);
       let createError: string | null = 'request timed out waiting for wallet-rpc-daemon';
+      let dropSocketOnCreate = false;
       let chainPools: Array<{ poolId: string; pledgeMl: number; balanceMl: number; txId: string }> = [];
       let spendableMl = 200_000;
 
@@ -1329,6 +1336,9 @@ async function runSuite2(): Promise<void> {
         if (method === 'delegation_list_ids') return { result: [] };
         if (method === 'staking_list_created_block_ids') return { result: [] };
         if (method === 'staking_create_pool') {
+          if (dropSocketOnCreate) {
+            return null;
+          }
           if (createError) {
             return { error: { code: -32000, message: createError } };
           }
@@ -1436,6 +1446,138 @@ async function runSuite2(): Promise<void> {
           assert.equal(manualCreateRes.ok, false);
           assert.equal(restarted.getState().rewardStrategy.launchBehavior, 'manual_hold');
           assert.equal(getAutopilotSvc(restarted).hasActivePoolCreateTimeout(), true);
+          assert.equal(
+            manualCreateRes.state.rewardStrategy.launchBehavior,
+            'manual_hold',
+            'createMainnetPoolConfirmed() timeout must return fresh launchBehavior: manual_hold'
+          );
+          assert.ok(
+            typeof manualCreateRes.state.rewardStrategy.autoLaunchTimeoutCooldownRemainingSec ===
+              'number' &&
+              manualCreateRes.state.rewardStrategy.autoLaunchTimeoutCooldownRemainingSec > 0,
+            'createMainnetPoolConfirmed() timeout must return fresh autoLaunchTimeoutCooldownRemainingSec > 0'
+          );
+
+          // Mid-response socket drop on staking_create_pool (post-send disconnect with no JSON-RPC reply)
+          assert.equal(getAutopilotSvc(restarted).clearPendingPoolCreateTimeout(), true);
+          assert.equal(
+            restarted.updateRewardStrategy({
+              launchBehavior: 'auto_launch',
+              confirmAutoLaunch: true,
+            }).ok,
+            true
+          );
+          restarted.setAutopilot(true);
+          dropSocketOnCreate = true;
+          await getAutopilotSvc(restarted).stepMainnetAutopilot();
+          assert.equal(
+            restarted.getState().rewardStrategy.launchBehavior,
+            'manual_hold',
+            'Post-send socket drop on autonomous staking_create_pool must pause Auto-Launch'
+          );
+          assert.equal(getAutopilotSvc(restarted).hasActivePoolCreateTimeout(), true);
+          assert.ok(
+            typeof restarted.getState().rewardStrategy.autoLaunchTimeoutCooldownRemainingSec ===
+              'number' &&
+              restarted.getState().rewardStrategy.autoLaunchTimeoutCooldownRemainingSec! > 0
+          );
+          dropSocketOnCreate = false;
+
+          // Also verify manual createMainnetPoolConfirmed() mid-response socket drop sets cooldown on returned state
+          assert.equal(getAutopilotSvc(restarted).clearPendingPoolCreateTimeout(), true);
+          assert.equal(
+            restarted.updateRewardStrategy({
+              launchBehavior: 'auto_launch',
+              confirmAutoLaunch: true,
+            }).ok,
+            true
+          );
+          dropSocketOnCreate = true;
+          const socketDropManualRes = await restarted.createMainnetPoolConfirmed({ count: 1 });
+          assert.equal(socketDropManualRes.ok, false);
+          assert.equal(socketDropManualRes.state.rewardStrategy.launchBehavior, 'manual_hold');
+          assert.ok(
+            typeof socketDropManualRes.state.rewardStrategy
+              .autoLaunchTimeoutCooldownRemainingSec === 'number' &&
+              socketDropManualRes.state.rewardStrategy.autoLaunchTimeoutCooldownRemainingSec > 0
+          );
+          dropSocketOnCreate = false;
+
+          // Verify fallback classification when rpcResponded/ambiguousTransport are undefined vs ECONNREFUSED
+          const hostRef = (
+            getAutopilotSvc(restarted) as unknown as {
+              host: {
+                callLocalMintlayerRpc: (
+                  target: 'node' | 'wallet',
+                  method: string,
+                  params: unknown
+                ) => Promise<{
+                  ok: boolean;
+                  result?: unknown;
+                  error?: string;
+                  rpcResponded?: boolean;
+                  ambiguousTransport?: boolean;
+                }>;
+              };
+            }
+          ).host;
+          const origCallRpc = hostRef.callLocalMintlayerRpc;
+          try {
+            // Unreachable message without rpcResponded/ambiguousTransport -> ambiguous timeout
+            assert.equal(getAutopilotSvc(restarted).clearPendingPoolCreateTimeout(), true);
+            assert.equal(
+              restarted.updateRewardStrategy({
+                launchBehavior: 'auto_launch',
+                confirmAutoLaunch: true,
+              }).ok,
+              true
+            );
+            restarted.setAutopilot(true);
+            hostRef.callLocalMintlayerRpc = async (target, method, params) => {
+              if (method === 'staking_create_pool') {
+                return {
+                  ok: false,
+                  error:
+                    'Cannot reach local Mintlayer wallet-rpc-daemon at http://127.0.0.1:12345 for staking_create_pool. Verify node-daemon and wallet-rpc-daemon are running.',
+                };
+              }
+              return origCallRpc(target, method, params);
+            };
+            await getAutopilotSvc(restarted).stepMainnetAutopilot();
+            assert.equal(restarted.getState().rewardStrategy.launchBehavior, 'manual_hold');
+            assert.equal(getAutopilotSvc(restarted).hasActivePoolCreateTimeout(), true);
+
+            // Explicit ECONNREFUSED (ambiguousTransport: false) -> must NOT trigger ambiguous timeout hold-off
+            assert.equal(getAutopilotSvc(restarted).clearPendingPoolCreateTimeout(), true);
+            assert.equal(
+              restarted.updateRewardStrategy({
+                launchBehavior: 'auto_launch',
+                confirmAutoLaunch: true,
+              }).ok,
+              true
+            );
+            hostRef.callLocalMintlayerRpc = async (target, method, params) => {
+              if (method === 'staking_create_pool') {
+                return {
+                  ok: false,
+                  rpcResponded: false,
+                  ambiguousTransport: false,
+                  error:
+                    'Local wallet-rpc-daemon is not listening on http://127.0.0.1:12345 (connection refused). Start node-daemon and wallet-rpc-daemon first.',
+                };
+              }
+              return origCallRpc(target, method, params);
+            };
+            await getAutopilotSvc(restarted).stepMainnetAutopilot();
+            assert.equal(
+              getAutopilotSvc(restarted).hasActivePoolCreateTimeout(),
+              false,
+              'Pre-connect ECONNREFUSED must NOT trigger ambiguous timeout hold-off'
+            );
+            assert.equal(restarted.getState().rewardStrategy.launchBehavior, 'auto_launch');
+          } finally {
+            hostRef.callLocalMintlayerRpc = origCallRpc;
+          }
           createError = null;
         } finally {
           restarted.dispose();
@@ -1628,13 +1770,30 @@ async function runSuite2(): Promise<void> {
           'locked'
         );
 
-        // 6c. 3 consecutive hard RPC errors -> pauses Auto-Launch
-        createError = 'Consensus validation rejected transaction';
+        // 6c. 3 consecutive hard RPC errors (including bare "coin", "timelocked", and bare "change") -> pause Auto-Launch without backoff or false lock
+        createError = 'Invalid coin parameter in staking request';
         await svc.stepMainnetAutopilot();
         assert.equal(engine.getState().rewardStrategy.launchBehavior, 'auto_launch');
+        assert.equal(
+          svc.autoLaunchBackoffUntilMs,
+          0,
+          'Non-transient "invalid coin parameter" must NOT trigger 60s transient backoff'
+        );
+        createError = 'Cannot spend timelocked output before maturity';
         await svc.stepMainnetAutopilot();
         assert.equal(engine.getState().rewardStrategy.launchBehavior, 'auto_launch');
+        assert.equal(
+          (engine as unknown as { walletLockState: string }).walletLockState,
+          'unlocked',
+          'On-chain "timelocked output" must NOT falsely mark wallet locked'
+        );
+        createError = 'Rejected pool parameter change';
         await svc.stepMainnetAutopilot();
+        assert.equal(
+          svc.autoLaunchBackoffUntilMs,
+          0,
+          'Non-transient "parameter change" must NOT trigger 60s transient backoff'
+        );
         assert.equal(engine.getState().rewardStrategy.launchBehavior, 'manual_hold');
         assert.ok(engine.getState().rewardStrategy.autoLaunchPausedReason);
         assert.equal(createCalls, 5);
