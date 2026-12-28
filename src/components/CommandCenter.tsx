@@ -1410,6 +1410,147 @@ export function UnstakeSelfDelegationModal({
   );
 }
 
+export interface SweepModeConfirmModalProps {
+  open: boolean;
+  sweepThresholdMl: number;
+  mainWalletDepositAddress: string;
+  busy: boolean;
+  errorMessage?: string | null;
+  onCancel: () => void;
+  onConfirm: () => void;
+}
+
+export function SweepModeConfirmModal({
+  open,
+  sweepThresholdMl,
+  mainWalletDepositAddress,
+  busy,
+  errorMessage = null,
+  onCancel,
+  onConfirm,
+}: SweepModeConfirmModalProps) {
+  return (
+    <NativeModalDialog
+      open={open}
+      labelledBy="sweep-mode-modal-title"
+      borderClassName="border-sky-500/45"
+      busy={busy}
+      onClose={onCancel}
+    >
+      <div className="flex items-start gap-3">
+        <Wallet className="mt-0.5 h-5 w-5 shrink-0 text-sky-400" aria-hidden="true" />
+        <div className="min-w-0 flex-1 space-y-2.5 text-xs text-slate-300">
+          <h1
+            id="sweep-mode-modal-title"
+            className="font-display text-lg font-semibold text-white"
+          >
+            Confirm Sweep to Main Wallet (Live Mainnet)
+          </h1>
+          <p className="leading-relaxed">
+            Routes future harvested rewards above {sweepThresholdMl} ML to{' '}
+            <span className="font-mono text-sky-300">
+              {formatAddressPreviewEnds(mainWalletDepositAddress || '')}
+            </span>.
+          </p>
+          {errorMessage && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-rose-500/50 bg-rose-950/45 px-3 py-2 text-[11px] text-rose-100"
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" aria-hidden="true" />
+              <span className="break-words">{errorMessage}</span>
+            </div>
+          )}
+        </div>
+      </div>
+      <div className="mt-5 flex justify-end gap-2.5">
+        <button
+          type="button"
+          autoFocus
+          disabled={busy}
+          onClick={onCancel}
+          className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={onConfirm}
+          className="rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-40"
+        >
+          {busy ? 'Switching…' : 'Confirm Switch'}
+        </button>
+      </div>
+    </NativeModalDialog>
+  );
+}
+
+export type GrowFleetCardAction = 'switch_hold' | 'open_auto_fill_modal' | 'blocked_at_ceiling';
+
+export function resolveGrowFleetCardAction(params: {
+  activePools: ReadonlyArray<
+    Pick<
+      StakingPool,
+      | 'id'
+      | 'poolAddress'
+      | 'state'
+      | 'oversaturationThresholdPct'
+      | 'totalStakeMl'
+      | 'pendingSelfDelegationTargetMl'
+    >
+  >;
+  maxPoolCap: number;
+  autoFillTargetSaturationPct: number;
+  autoFillPoolSelection: AutoFillPoolSelection;
+  autoFillTargetPoolId: string | null;
+}): GrowFleetCardAction {
+  const {
+    activePools,
+    maxPoolCap,
+    autoFillTargetSaturationPct,
+    autoFillPoolSelection,
+    autoFillTargetPoolId,
+  } = params;
+  if (activePools.length < maxPoolCap) {
+    return 'switch_hold';
+  }
+  const hasPoolHeadroom = (
+    p: Pick<
+      StakingPool,
+      'state' | 'oversaturationThresholdPct' | 'totalStakeMl' | 'pendingSelfDelegationTargetMl'
+    >
+  ): boolean => {
+    if (p.state !== 'STAKING_ACTIVE') return false;
+    const capMl = computeAutoFillCapMlClient(
+      autoFillTargetSaturationPct,
+      p.oversaturationThresholdPct
+    );
+    return p.totalStakeMl + (p.pendingSelfDelegationTargetMl ?? 0) + 1 <= capMl;
+  };
+  let hasUnfilledTargetPool = false;
+  if (autoFillPoolSelection === 'selected_pool') {
+    const targetKey = (autoFillTargetPoolId || '').trim().toLowerCase();
+    const selectedPool = targetKey
+      ? activePools.find(
+          (p) =>
+            p.id.trim().toLowerCase() === targetKey ||
+            p.poolAddress.trim().toLowerCase() === targetKey
+        ) ?? null
+      : null;
+    hasUnfilledTargetPool = Boolean(selectedPool && hasPoolHeadroom(selectedPool));
+  } else {
+    hasUnfilledTargetPool = activePools.some(hasPoolHeadroom);
+  }
+  if (hasUnfilledTargetPool) {
+    return 'open_auto_fill_modal';
+  }
+  if (activePools.length < MAX_GLOBAL_FLEET_POOLS) {
+    return 'switch_hold';
+  }
+  return 'blocked_at_ceiling';
+}
+
 export interface AutoFillModeConfirmModalProps {
   open: boolean;
   targetSaturationPct: number;
@@ -1428,6 +1569,7 @@ export interface AutoFillModeConfirmModalProps {
   reservedPendingSelfDelegationMl?: number;
   autopilotEnabled: boolean;
   busy: boolean;
+  errorMessage?: string | null;
   onCancel: () => void;
   onConfirm: () => void;
 }
@@ -1450,6 +1592,7 @@ export function AutoFillModeConfirmModal({
   reservedPendingSelfDelegationMl = 0,
   autopilotEnabled,
   busy,
+  errorMessage = null,
   onCancel,
   onConfirm,
 }: AutoFillModeConfirmModalProps) {
@@ -1629,6 +1772,15 @@ export function AutoFillModeConfirmModal({
             <div className="rounded-lg border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-[11px] text-amber-100">
               Autopilot is currently OFF — switching saves your Auto-Fill configuration, and no automatic{' '}
               <span className="font-mono">delegation_stake</span> broadcasts will occur until you turn Autopilot ON.
+            </div>
+          )}
+          {errorMessage && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-rose-500/50 bg-rose-950/45 px-3 py-2 text-[11px] text-rose-100"
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" aria-hidden="true" />
+              <span className="break-words">{errorMessage}</span>
             </div>
           )}
         </div>
@@ -2055,7 +2207,9 @@ export function CommandCenter({
     action: 'pause_maintenance' | 'resume_staking' | 'harvest_now';
   } | null>(null);
   const [confirmSweepModalOpen, setConfirmSweepModalOpen] = useState(false);
+  const [sweepModeError, setSweepModeError] = useState<string | null>(null);
   const [confirmAutoFillModalOpen, setConfirmAutoFillModalOpen] = useState(false);
+  const [autoFillModeError, setAutoFillModeError] = useState<string | null>(null);
   const [confirmAutoLaunchModalOpen, setConfirmAutoLaunchModalOpen] = useState(false);
   const [autoLaunchError, setAutoLaunchError] = useState<string | null>(null);
   const [growFleetBlockedNotice, setGrowFleetBlockedNotice] = useState<string | null>(null);
@@ -2293,10 +2447,12 @@ export function CommandCenter({
     if (strategyBusy || rs.mode === mode) return;
     setGrowFleetBlockedNotice(null);
     if (mode === 'sweep_to_wallet') {
+      setSweepModeError(null);
       setConfirmSweepModalOpen(true);
       return;
     }
     if (mode === 'auto_fill_pools') {
+      setAutoFillModeError(null);
       setConfirmAutoFillModalOpen(true);
       return;
     }
@@ -2311,28 +2467,19 @@ export function CommandCenter({
   const handleSelectGrowFleetCard = async () => {
     if (strategyBusy || rs.mode !== 'sweep_to_wallet') return;
     setGrowFleetBlockedNotice(null);
-    if (activePools.length < rs.maxPoolCap) {
-      setStrategyBusy(true);
-      try {
-        await onUpdateRewardStrategy({ mode: 'hold_and_accumulate' });
-      } finally {
-        setStrategyBusy(false);
-      }
-      return;
-    }
-    const hasUnfilledActivePool = activePools.some((p) => {
-      if (p.state !== 'STAKING_ACTIVE') return false;
-      const capMl = computeAutoFillCapMlClient(
-        rs.autoFillTargetSaturationPct,
-        p.oversaturationThresholdPct
-      );
-      return p.totalStakeMl + (p.pendingSelfDelegationTargetMl ?? 0) + 1 <= capMl;
+    const action = resolveGrowFleetCardAction({
+      activePools,
+      maxPoolCap: rs.maxPoolCap,
+      autoFillTargetSaturationPct: rs.autoFillTargetSaturationPct,
+      autoFillPoolSelection: rs.autoFillPoolSelection,
+      autoFillTargetPoolId: rs.autoFillTargetPoolId,
     });
-    if (hasUnfilledActivePool) {
+    if (action === 'open_auto_fill_modal') {
+      setAutoFillModeError(null);
       setConfirmAutoFillModalOpen(true);
       return;
     }
-    if (activePools.length < MAX_GLOBAL_FLEET_POOLS) {
+    if (action === 'switch_hold') {
       setStrategyBusy(true);
       try {
         await onUpdateRewardStrategy({ mode: 'hold_and_accumulate' });
@@ -2351,6 +2498,7 @@ export function CommandCenter({
     if (rs.mode === 'auto_fill_pools') {
       void runStrategySettingUpdate({ mode: 'hold_and_accumulate' });
     } else {
+      setAutoFillModeError(null);
       setConfirmAutoFillModalOpen(true);
     }
   };
@@ -2368,14 +2516,17 @@ export function CommandCenter({
   const confirmMainnetSweepMode = async () => {
     if (strategyBusy) return;
     setStrategyBusy(true);
+    setSweepModeError(null);
     try {
       const outcome = parseActionOutcome(
         await onUpdateRewardStrategy({ mode: 'sweep_to_wallet' }),
         'Could not switch to Sweep to Main Wallet.'
       );
-      if (outcome.ok) {
-        setConfirmSweepModalOpen(false);
+      if (!outcome.ok) {
+        setSweepModeError(outcome.error || 'Could not switch to Sweep to Main Wallet.');
+        return;
       }
+      setConfirmSweepModalOpen(false);
     } finally {
       setStrategyBusy(false);
     }
@@ -2384,14 +2535,17 @@ export function CommandCenter({
   const confirmMainnetAutoFillMode = async () => {
     if (strategyBusy) return;
     setStrategyBusy(true);
+    setAutoFillModeError(null);
     try {
       const outcome = parseActionOutcome(
         await onUpdateRewardStrategy({ mode: 'auto_fill_pools' }),
         'Could not switch to Auto-Fill Existing Pools.'
       );
-      if (outcome.ok) {
-        setConfirmAutoFillModalOpen(false);
+      if (!outcome.ok) {
+        setAutoFillModeError(outcome.error || 'Could not switch to Auto-Fill Existing Pools.');
+        return;
       }
+      setConfirmAutoFillModalOpen(false);
     } finally {
       setStrategyBusy(false);
     }
@@ -6091,44 +6245,18 @@ export function CommandCenter({
       </section>
 
       {/* Modals */}
-      {confirmSweepModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="w-full max-w-lg rounded-xl border border-sky-500/45 bg-[#111827] p-6 shadow-2xl">
-            <div className="flex items-start gap-3">
-              <Wallet className="mt-0.5 h-5 w-5 shrink-0 text-sky-400" />
-              <div className="space-y-2 text-xs text-slate-300">
-                <h3 className="font-display text-lg font-semibold text-white">
-                  Confirm Sweep to Main Wallet (Live Mainnet)
-                </h3>
-                <p>
-                  Routes future harvested rewards above {rs.sweepThresholdMl} ML to{' '}
-                  <span className="font-mono text-sky-300">
-                    {formatAddressPreviewEnds(state.vault.mainWalletDepositAddress || '')}
-                  </span>.
-                </p>
-              </div>
-            </div>
-            <div className="mt-5 flex justify-end gap-2.5">
-              <button
-                type="button"
-                disabled={strategyBusy}
-                onClick={() => setConfirmSweepModalOpen(false)}
-                className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={strategyBusy}
-                onClick={() => void confirmMainnetSweepMode()}
-                className="rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500"
-              >
-                {strategyBusy ? 'Switching…' : 'Confirm Switch'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <SweepModeConfirmModal
+        open={confirmSweepModalOpen}
+        sweepThresholdMl={rs.sweepThresholdMl}
+        mainWalletDepositAddress={state.vault.mainWalletDepositAddress}
+        busy={strategyBusy}
+        errorMessage={sweepModeError}
+        onCancel={() => {
+          setConfirmSweepModalOpen(false);
+          setSweepModeError(null);
+        }}
+        onConfirm={() => void confirmMainnetSweepMode()}
+      />
 
       <LaunchReadyConfirmModal
         open={confirmLaunchReadyOpen}
@@ -6304,7 +6432,11 @@ export function CommandCenter({
         )}
         autopilotEnabled={state.autopilotEnabled}
         busy={strategyBusy}
-        onCancel={() => setConfirmAutoFillModalOpen(false)}
+        errorMessage={autoFillModeError}
+        onCancel={() => {
+          setConfirmAutoFillModalOpen(false);
+          setAutoFillModeError(null);
+        }}
         onConfirm={() => void confirmMainnetAutoFillMode()}
       />
 

@@ -12,6 +12,8 @@ import {
   AutoFillModeConfirmModal,
   AutoLaunchConfirmModal,
   CommandCenter,
+  resolveGrowFleetCardAction,
+  SweepModeConfirmModal,
 } from '../src/components/CommandCenter.tsx';
 import { OperatorGuideModal } from '../src/components/OperatorGuideModal.tsx';
 import { WalletsVault } from '../src/components/WalletsVault.tsx';
@@ -2105,10 +2107,22 @@ async function runSuite3(): Promise<void> {
         `${c.name}: Auto-Launch switch must have aria-checked="${c.autoLaunchChecked}", got ${switchMatches[1]}`
       );
 
-      // 4. Launch Ready Pool button stays visible even when Auto-Launch is ON (preserves M11)
-      assert.ok(
-        html.includes('Launch Ready Pools (2)') || html.includes('Launch Ready Pool'),
-        `${c.name}: Launch Ready Pool button must remain rendered when readyToLaunchPool is true`
+      // 4. Launch Ready Pool <button> stays visible even when Auto-Launch is ON (preserves M11)
+      assert.match(
+        html,
+        /<button[^>]*aria-describedby="launch-ready-btn-desc"[^>]*>[\s\S]*?Launch Ready (?:Pool|Pools \(\d+\))/,
+        `${c.name}: Launch Ready Pool <button> must remain rendered when readyToLaunchPool is true`
+      );
+
+      // Verify the actual <button> is absent when readyToLaunchPool is false (even though #launch-ready-btn-desc text remains)
+      const notReadyState = structuredClone(st);
+      notReadyState.rewardStrategy.readyToLaunchPool = false;
+      notReadyState.rewardStrategy.readyPoolsCount = 0;
+      const notReadyHtml = renderCc(notReadyState, true);
+      assert.equal(
+        /<button[^>]*aria-describedby="launch-ready-btn-desc"/.test(notReadyHtml),
+        false,
+        `${c.name}: Launch Ready Pool <button> must be absent when readyToLaunchPool is false`
       );
 
       // 5. Advanced Parameters footer reflects live launchBehavior
@@ -2236,7 +2250,7 @@ async function runSuite3(): Promise<void> {
       );
     }
 
-    // 7. AutoFillModeConfirmModal reflects launchBehavior
+    // 7. AutoFillModeConfirmModal reflects launchBehavior & renders inline errorMessage; SweepModeConfirmModal renders inline errorMessage
     {
       const afAutoHtml = renderToStaticMarkup(
         React.createElement(AutoFillModeConfirmModal, {
@@ -2251,6 +2265,7 @@ async function runSuite3(): Promise<void> {
           launchBehavior: 'auto_launch',
           autopilotEnabled: true,
           busy: false,
+          errorMessage: 'Backend rejected Auto-Fill switch.',
           onCancel: () => {},
           onConfirm: () => {},
         })
@@ -2258,6 +2273,10 @@ async function runSuite3(): Promise<void> {
       assert.ok(
         afAutoHtml.includes('Auto-Launch next pool at 45,025 ML'),
         'AutoFillModeConfirmModal must reflect Auto-Launch next pool when launchBehavior is auto_launch'
+      );
+      assert.ok(
+        afAutoHtml.includes('role="alert"') && afAutoHtml.includes('Backend rejected Auto-Fill switch.'),
+        'AutoFillModeConfirmModal must render inline role="alert" errorMessage when supplied'
       );
 
       const afManualHtml = renderToStaticMarkup(
@@ -2280,6 +2299,103 @@ async function runSuite3(): Promise<void> {
       assert.ok(
         afManualHtml.includes('Accumulate to 45,025 ML (Notify &amp; Hold)'),
         'AutoFillModeConfirmModal must reflect Notify & Hold when launchBehavior is manual_hold'
+      );
+
+      const sweepErrHtml = renderToStaticMarkup(
+        React.createElement(SweepModeConfirmModal, {
+          open: true,
+          sweepThresholdMl: 25,
+          mainWalletDepositAddress: mainAddr,
+          busy: false,
+          errorMessage: 'Backend rejected Sweep mode switch.',
+          onCancel: () => {},
+          onConfirm: () => {},
+        })
+      );
+      assert.ok(sweepErrHtml.includes('<dialog'));
+      assert.ok(
+        sweepErrHtml.includes('role="alert"') &&
+          sweepErrHtml.includes('Backend rejected Sweep mode switch.'),
+        'SweepModeConfirmModal must render inline role="alert" errorMessage when supplied'
+      );
+
+      // 7b. resolveGrowFleetCardAction scopes selected_pool headroom check strictly to target pool
+      const fullPool = makeSeededActivePool(coldAddr, {
+        id: 'pool-full',
+        poolAddress: makeMainnetAddr('mpool', 0x61),
+        totalStakeMl: 599_990,
+        oversaturationThresholdPct: 105,
+        pendingSelfDelegationTargetMl: null,
+      });
+      const unfilledOtherPool = makeSeededActivePool(coldAddr, {
+        id: 'pool-unfilled',
+        poolAddress: makeMainnetAddr('mpool', 0x62),
+        totalStakeMl: 50_000,
+        oversaturationThresholdPct: 105,
+        pendingSelfDelegationTargetMl: null,
+      });
+      assert.equal(
+        resolveGrowFleetCardAction({
+          activePools: [fullPool, unfilledOtherPool],
+          maxPoolCap: 2,
+          autoFillTargetSaturationPct: 100,
+          autoFillPoolSelection: 'selected_pool',
+          autoFillTargetPoolId: fullPool.id,
+        }),
+        'switch_hold',
+        'selected_pool at cap must NOT open AutoFillModeConfirmModal just because another pool has headroom'
+      );
+      assert.equal(
+        resolveGrowFleetCardAction({
+          activePools: [fullPool, unfilledOtherPool],
+          maxPoolCap: 2,
+          autoFillTargetSaturationPct: 100,
+          autoFillPoolSelection: 'selected_pool',
+          autoFillTargetPoolId: fullPool.poolAddress,
+        }),
+        'switch_hold',
+        'selected_pool matching by poolAddress at cap must NOT open AutoFillModeConfirmModal'
+      );
+      assert.equal(
+        resolveGrowFleetCardAction({
+          activePools: [fullPool, unfilledOtherPool],
+          maxPoolCap: 2,
+          autoFillTargetSaturationPct: 100,
+          autoFillPoolSelection: 'selected_pool',
+          autoFillTargetPoolId: unfilledOtherPool.id,
+        }),
+        'open_auto_fill_modal',
+        'selected_pool with headroom must open AutoFillModeConfirmModal'
+      );
+      assert.equal(
+        resolveGrowFleetCardAction({
+          activePools: [fullPool, unfilledOtherPool],
+          maxPoolCap: 2,
+          autoFillTargetSaturationPct: 100,
+          autoFillPoolSelection: 'lowest_saturation',
+          autoFillTargetPoolId: fullPool.id,
+        }),
+        'open_auto_fill_modal',
+        'lowest_saturation must check all STAKING_ACTIVE pools for headroom'
+      );
+      assert.equal(
+        resolveGrowFleetCardAction({
+          activePools: Array.from({ length: 250 }, (_, idx) =>
+            makeSeededActivePool(coldAddr, {
+              id: `pool-cap-${idx}`,
+              poolAddress: makeMainnetAddr('mpool', (idx % 200) + 1),
+              totalStakeMl: 599_990,
+              oversaturationThresholdPct: 105,
+              pendingSelfDelegationTargetMl: null,
+            })
+          ),
+          maxPoolCap: 250,
+          autoFillTargetSaturationPct: 100,
+          autoFillPoolSelection: 'lowest_saturation',
+          autoFillTargetPoolId: null,
+        }),
+        'blocked_at_ceiling',
+        'At 250/250 with all pools saturated must return blocked_at_ceiling'
       );
     }
 
