@@ -35,6 +35,7 @@ import {
   formatUnbondingCountdown,
   formatUsd,
 } from '../lib/api';
+import { computeAutoFillRedistributionFlow } from '../shared/autoFillFlow';
 import { getAverageBlockRewardOverSpan } from '../shared/blockReward';
 import { validateMintlayerAddress } from '../shared/bech32';
 import { formatAddressPreviewEnds } from '../shared/clipboardSecurity';
@@ -196,6 +197,7 @@ interface CommandCenterProps {
   onOpenGuide?: (topic?: OperatorGuideTopic) => void;
   initialActivePoolsOpen?: boolean;
   initialOversatRulesOpen?: boolean;
+  initialAutoFillFlowOpen?: boolean;
 }
 
 const EFFECTIVE_CAP_ML = 600_000;
@@ -2147,11 +2149,36 @@ export function CommandCenter({
   onOpenGuide,
   initialActivePoolsOpen,
   initialOversatRulesOpen,
+  initialAutoFillFlowOpen,
 }: CommandCenterProps) {
   const rs = state.rewardStrategy;
   const cfg = state.globalConfig;
   const price = rs.effectiveMlUsdPrice || cfg.referenceMlUsdPrice;
   const unit = 'ML';
+  const autoFillFlow =
+    rs.autoFillFlow ??
+    computeAutoFillRedistributionFlow({
+      pools: state.pools,
+      taxLedger: state.taxLedger,
+      unbondingLocks: state.unbondingLocks,
+      mainWalletDepositAddress: state.vault.mainWalletDepositAddress,
+      confirmedSpendableMl: state.liveDaemonWallet.confirmedSpendableMl,
+      persistedAutoFillTotalStakedMl: rs.autoFillTotalStakedMl,
+      persistedAutoFillLastStakedAt: rs.autoFillLastStakedAt,
+      activeTargetPoolId: rs.autoFillActivePoolId,
+    });
+  const formatFlowUtcStamp = (iso: string | null | undefined): string => {
+    if (!iso || typeof iso !== 'string') return '—';
+    const trimmed = iso.trim();
+    if (trimmed.length < 16) return trimmed;
+    return `${trimmed.slice(0, 10)} ${trimmed.slice(11, 16)} UTC`;
+  };
+  const formatFlowPillMl = (value: number): string => {
+    if (!Number.isFinite(value) || value <= 0) return '0';
+    return value.toLocaleString(undefined, {
+      maximumFractionDigits: value >= 100 ? 0 : 2,
+    });
+  };
   const activePools = state.pools.filter((p) => p.state !== 'SWEPT_COMPLETE');
   const pausableFleetPools = state.pools.filter(
     (p) => p.state === 'STAKING_ACTIVE' || p.state === 'OVERSATURATED_HOLD'
@@ -2259,6 +2286,9 @@ export function CommandCenter({
   const [launchingPool, setLaunchingPool] = useState(false);
   const [busyPoolIds, setBusyPoolIds] = useState<Record<string, boolean>>({});
   const [feedOpen, setFeedOpen] = useState(true);
+  const [autoFillFlowOpen, setAutoFillFlowOpen] = useState<boolean>(
+    () => initialAutoFillFlowOpen ?? false
+  );
   const [expandedLogIds, setExpandedLogIds] = useState<Record<string, boolean>>({});
   const [activePoolsOpen, setActivePoolsOpen] = useState<boolean>(
     () =>
@@ -3903,6 +3933,17 @@ export function CommandCenter({
                       </span>
                     </>
                   )}
+                  {autoFillFlow.lastAutoFillAt && (
+                    <>
+                      <span aria-hidden="true" className="text-slate-600">·</span>
+                      <span className="text-slate-400">
+                        Last fill:{' '}
+                        <strong className="text-slate-200">
+                          {formatFlowUtcStamp(autoFillFlow.lastAutoFillAt)}
+                        </strong>
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -4038,6 +4079,291 @@ export function CommandCenter({
                 ))}
               </div>
 
+              {/* Redistribution Flow Summary Bar + Expandable Outflows -> Staging -> Target Drawer */}
+              <div className="mt-1 rounded-lg border border-slate-800/90 bg-[#0b1120]/90">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11px] tabular-nums">
+                    <span className="font-sans text-[11px] font-semibold text-slate-200">
+                      Redistribution Flow:
+                    </span>
+                    <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-emerald-300">
+                      Out {formatFlowPillMl(autoFillFlow.totalHarvestedToStagingMl)} {unit}
+                    </span>
+                    <ArrowRight className="h-3 w-3 text-slate-600" aria-hidden="true" />
+                    <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-amber-200">
+                      10d Lock {formatFlowPillMl(autoFillFlow.maturingHarvestMl)} {unit}
+                    </span>
+                    <ArrowRight className="h-3 w-3 text-slate-600" aria-hidden="true" />
+                    <span className="rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 text-slate-200">
+                      Staging {formatFlowPillMl(autoFillFlow.spendableStagingMl)} {unit}
+                    </span>
+                    <ArrowRight className="h-3 w-3 text-slate-600" aria-hidden="true" />
+                    <span className="rounded border border-violet-500/35 bg-violet-500/15 px-1.5 py-0.5 text-violet-200">
+                      In {formatFlowPillMl(autoFillFlow.totalAutoFilledMl)} {unit}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    aria-expanded={autoFillFlowOpen}
+                    aria-controls="autofill-redistribution-flow-panel"
+                    onClick={() => setAutoFillFlowOpen((v) => !v)}
+                    className="ml-auto inline-flex items-center gap-1 rounded-md border border-slate-700/90 bg-slate-900/90 px-2.5 py-1 text-[11px] font-medium text-sky-300 whitespace-nowrap transition-colors hover:border-sky-500/50 hover:text-sky-200"
+                  >
+                    <span>{autoFillFlowOpen ? 'Hide Flow Details' : 'Flow Details'}</span>
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 motion-safe:transition-transform duration-150 ${
+                        autoFillFlowOpen ? 'rotate-180' : 'rotate-0'
+                      }`}
+                      aria-hidden="true"
+                    />
+                  </button>
+                </div>
+
+                {autoFillFlowOpen && (
+                  <div
+                    id="autofill-redistribution-flow-panel"
+                    className="space-y-3 border-t border-slate-800/90 p-3 text-[11px]"
+                  >
+                    {/* 4-Stage Pipeline Cards */}
+                    <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+                      <div className="rounded-lg border border-emerald-500/25 bg-[#0f172a]/90 p-2.5">
+                        <div className="text-[10px] font-semibold uppercase tracking-wide text-emerald-300">
+                          1. Harvested Out (Sources)
+                        </div>
+                        <div className="mt-1 font-mono text-sm font-bold text-white tabular-nums">
+                          {autoFillFlow.totalHarvestedToStagingMl.toLocaleString(undefined, {
+                            maximumFractionDigits: 2,
+                          })}{' '}
+                          {unit}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[10px] text-slate-400">
+                          {autoFillFlow.harvestedToStagingCount} harvest
+                          {autoFillFlow.harvestedToStagingCount === 1 ? '' : 's'}
+                          {autoFillFlow.lastHarvestToStagingAt
+                            ? ` · ${formatFlowUtcStamp(autoFillFlow.lastHarvestToStagingAt)}`
+                            : ' · None yet'}
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-amber-500/25 bg-[#0f172a]/90 p-2.5">
+                        <div className="text-[10px] font-semibold uppercase tracking-wide text-amber-300">
+                          2. Maturing (10d Lock)
+                        </div>
+                        <div className="mt-1 font-mono text-sm font-bold text-white tabular-nums">
+                          {autoFillFlow.maturingHarvestMl.toLocaleString(undefined, {
+                            maximumFractionDigits: 2,
+                          })}{' '}
+                          {unit}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[10px] text-slate-400">
+                          {autoFillFlow.maturingHarvestCount} lock
+                          {autoFillFlow.maturingHarvestCount === 1 ? '' : 's'}
+                          {autoFillFlow.nextMaturingHarvestBlocks !== null
+                            ? ` · Next ${autoFillFlow.nextMaturingHarvestBlocks.toLocaleString()} blks`
+                            : ' · Clear'}
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-slate-700/80 bg-[#0f172a]/90 p-2.5">
+                        <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-300">
+                          3. Staging Ready
+                        </div>
+                        <div className="mt-1 font-mono text-sm font-bold text-white tabular-nums">
+                          {autoFillFlow.spendableStagingMl.toLocaleString(undefined, {
+                            maximumFractionDigits: 2,
+                          })}{' '}
+                          {unit}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[10px] text-slate-400">
+                          Min batch {rs.autoFillMinBatchMl.toLocaleString()} {unit}
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-violet-500/30 bg-[#0f172a]/90 p-2.5">
+                        <div className="text-[10px] font-semibold uppercase tracking-wide text-violet-300">
+                          4. Auto-Filled In (Targets)
+                        </div>
+                        <div className="mt-1 font-mono text-sm font-bold text-white tabular-nums">
+                          {autoFillFlow.totalAutoFilledMl.toLocaleString(undefined, {
+                            maximumFractionDigits: 2,
+                          })}{' '}
+                          {unit}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[10px] text-slate-400">
+                          {autoFillFlow.autoFillStakeCount} stake
+                          {autoFillFlow.autoFillStakeCount === 1 ? '' : 's'}
+                          {autoFillFlow.lastAutoFillAt
+                            ? ` · ${formatFlowUtcStamp(autoFillFlow.lastAutoFillAt)}`
+                            : ' · None yet'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {rs.harvestThresholdMl > 10_000 && autoFillFlow.harvestedToStagingCount === 0 && (
+                      <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-[11px] text-amber-100">
+                        <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+                        <span>
+                          Auto-harvest is currently waiting for a saturated pool to accumulate at least{' '}
+                          <strong className="font-mono text-white">
+                            {rs.harvestThresholdMl.toLocaleString()} {unit}
+                          </strong>{' '}
+                          above its {rs.autoFillTargetSaturationPct}% cap before moving rewards to Staging.
+                          Lower <strong>Min Harvest Threshold</strong> in Advanced view if you want rewards to circulate sooner.
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Per-Pool Outflow vs Inflow Table */}
+                    {autoFillFlow.perPool.length > 0 && (
+                      <div className="max-h-48 overflow-auto rounded-lg border border-slate-800 bg-[#090d16]/85">
+                        <table className="w-full border-collapse text-left text-[11px]">
+                          <caption className="sr-only">
+                            Per-pool reward harvest outflows and Auto-Fill staking inflows
+                          </caption>
+                          <thead className="sticky top-0 bg-[#111827] text-slate-400">
+                            <tr className="border-b border-slate-800">
+                              <th scope="col" className="px-2.5 py-1.5 font-medium">Pool</th>
+                              <th scope="col" className="px-2.5 py-1.5 text-right font-medium">Sat.</th>
+                              <th scope="col" className="px-2.5 py-1.5 text-right font-medium">Harvested Out</th>
+                              <th scope="col" className="px-2.5 py-1.5 text-right font-medium">Maturing</th>
+                              <th scope="col" className="px-2.5 py-1.5 text-right font-medium">Auto-Filled In</th>
+                              <th scope="col" className="px-2.5 py-1.5 text-right font-medium">Last Flow</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-800/70 font-mono tabular-nums">
+                            {autoFillFlow.perPool.map((pf) => {
+                              const inMs = pf.lastAutoFillInAt ? Date.parse(pf.lastAutoFillInAt) : NaN;
+                              const outMs = pf.lastHarvestOutAt ? Date.parse(pf.lastHarvestOutAt) : NaN;
+                              const lastFlowIso =
+                                Number.isFinite(inMs) && Number.isFinite(outMs)
+                                  ? inMs >= outMs
+                                    ? pf.lastAutoFillInAt
+                                    : pf.lastHarvestOutAt
+                                  : Number.isFinite(inMs)
+                                    ? pf.lastAutoFillInAt
+                                    : Number.isFinite(outMs)
+                                      ? pf.lastHarvestOutAt
+                                      : pf.lastAutoFillInAt || pf.lastHarvestOutAt;
+                              return (
+                                <tr key={pf.poolId} className="hover:bg-slate-800/30">
+                                  <td className="px-2.5 py-1.5 font-sans font-medium text-slate-200 whitespace-nowrap">
+                                    <span>{pf.poolLabel}</span>
+                                    {pf.isAutoFillTarget && (
+                                      <span className="ml-1.5 rounded border border-violet-500/50 bg-violet-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-violet-200">
+                                        TARGET
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="px-2.5 py-1.5 text-right text-slate-300 whitespace-nowrap">
+                                    {formatSaturationPct(pf.saturationPct)}
+                                  </td>
+                                  <td
+                                    className={`px-2.5 py-1.5 text-right whitespace-nowrap ${
+                                      pf.harvestedOutMl > 0 ? 'text-emerald-300' : 'text-slate-500'
+                                    }`}
+                                  >
+                                    {pf.harvestedOutMl > 0
+                                      ? `-${pf.harvestedOutMl.toLocaleString(undefined, { maximumFractionDigits: 2 })} ${unit}`
+                                      : '—'}
+                                  </td>
+                                  <td
+                                    className={`px-2.5 py-1.5 text-right whitespace-nowrap ${
+                                      pf.maturingOutMl > 0 ? 'text-amber-300' : 'text-slate-500'
+                                    }`}
+                                  >
+                                    {pf.maturingOutMl > 0
+                                      ? `${pf.maturingOutMl.toLocaleString(undefined, { maximumFractionDigits: 2 })} ${unit}`
+                                      : '—'}
+                                  </td>
+                                  <td
+                                    className={`px-2.5 py-1.5 text-right whitespace-nowrap ${
+                                      pf.autoFilledInMl > 0 ? 'text-violet-300' : 'text-slate-500'
+                                    }`}
+                                  >
+                                    {pf.autoFilledInMl > 0
+                                      ? `+${pf.autoFilledInMl.toLocaleString(undefined, { maximumFractionDigits: 2 })} ${unit}`
+                                      : '—'}
+                                  </td>
+                                  <td className="px-2.5 py-1.5 text-right text-slate-400 whitespace-nowrap">
+                                    {formatFlowUtcStamp(lastFlowIso)}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+
+                    {/* Recent Harvest Out / Auto-Fill In Transfer Log */}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                        <span>Recent Redistribution Transfers</span>
+                        <span className="font-mono font-normal">
+                          {autoFillFlow.recentTransfers.length === 0
+                            ? '0 recorded'
+                            : `Latest ${Math.min(10, autoFillFlow.recentTransfers.length)}`}
+                        </span>
+                      </div>
+                      {autoFillFlow.recentTransfers.length === 0 ? (
+                        <div className="rounded-lg border border-slate-800/80 bg-[#090d16]/70 px-3 py-2 text-[11px] text-slate-400">
+                          No reward harvests to Staging or Auto-Fill re-stakes recorded yet.
+                        </div>
+                      ) : (
+                        <div className="max-h-36 divide-y divide-slate-800/60 overflow-auto rounded-lg border border-slate-800 bg-[#090d16]/85 font-mono text-[10.5px] tabular-nums">
+                          {autoFillFlow.recentTransfers.slice(0, 10).map((tx) => {
+                            const isIn = tx.direction === 'auto_fill_in';
+                            return (
+                              <div
+                                key={tx.id}
+                                className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5"
+                              >
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className={`rounded border px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                                      isIn
+                                        ? 'border-violet-500/45 bg-violet-500/15 text-violet-200'
+                                        : 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200'
+                                    }`}
+                                  >
+                                    {isIn ? 'AUTO-FILL IN' : 'HARVEST OUT'}
+                                  </span>
+                                  <span className="font-sans font-medium text-slate-200">
+                                    {tx.poolLabel}
+                                  </span>
+                                  <span className="text-slate-500">
+                                    {formatFlowUtcStamp(tx.timestamp)}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className={`font-semibold ${
+                                      isIn ? 'text-violet-300' : 'text-emerald-300'
+                                    }`}
+                                  >
+                                    {isIn ? '+' : '-'}
+                                    {tx.mlAmount.toLocaleString(undefined, {
+                                      maximumFractionDigits: 2,
+                                    })}{' '}
+                                    {unit}
+                                  </span>
+                                  {tx.txHash && (
+                                    <span className="text-slate-500" title={tx.txHash}>
+                                      {tx.txHash.slice(0, 10)}…
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {rs.autoFillPhase === 'saturated_at_cap' && (
                 <div className="flex items-center gap-1.5 text-[11px] text-amber-200">
                   <Info className="h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
@@ -4106,8 +4432,8 @@ export function CommandCenter({
 
       {/* 2. Active Staking Pools */}
       <section className="space-y-3">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5 rounded-xl border border-slate-800/90 bg-gradient-to-r from-[#0d1526]/95 via-[#0d1526]/90 to-[#111b30]/95 px-4 py-3 shadow-sm">
+          <div className="min-w-0 flex-1 basis-[260px]">
             <h2 className="font-display text-base font-semibold text-white">
               <button
                 type="button"
@@ -4134,47 +4460,50 @@ export function CommandCenter({
               </button>
             </h2>
             <p id="fleet-staking-btn-desc" className="mt-0.5 text-xs text-slate-400">
-              All pools share Account 0 on local <span className="font-mono text-slate-300">node-daemon</span> (127.0.0.1) — Pause/Resume affects the entire fleet; card actions apply per pool.
+              Account 0 on <span className="font-mono text-slate-300">127.0.0.1</span> · Pause/Resume affects the full fleet; card buttons act per pool.
             </p>
           </div>
 
-          <div className="flex flex-col items-end gap-1">
-            <div className="flex flex-wrap items-center justify-end gap-2">
+          <div className="ml-auto flex shrink-0 flex-col items-end gap-1">
+            <div className="inline-flex flex-wrap items-center justify-end gap-1.5 rounded-lg border border-slate-800/90 bg-[#090d16]/95 p-1 shadow-inner">
               {hasFleetStakingControl && (
-                <button
-                  type="button"
-                  disabled={fleetStakingBusy}
-                  aria-describedby="fleet-staking-btn-desc"
-                  title={
-                    isFleetPaused
-                      ? `Resume block signing across all ${pausedFleetPools.length} paused Account 0 pool${pausedFleetPools.length === 1 ? '' : 's'} (staking_start)`
-                      : `Pause block signing across all ${pausableFleetPools.length} active Account 0 pool${pausableFleetPools.length === 1 ? '' : 's'} with zero lockup (staking_stop)`
-                  }
-                  onClick={() =>
-                    requestFleetStakingAction(
-                      isFleetPaused ? 'resume_staking' : 'pause_maintenance'
-                    )
-                  }
-                  className={
-                    isFleetPaused
-                      ? 'inline-flex items-center gap-1.5 rounded-lg border border-sky-400/60 bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-sky-500 disabled:opacity-50'
-                      : 'inline-flex items-center gap-1.5 rounded-lg border border-sky-500/45 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-200 whitespace-nowrap hover:bg-sky-500/20 disabled:opacity-50'
-                  }
-                >
-                  {fleetStakingBusy ? (
-                    <span>Working…</span>
-                  ) : isFleetPaused ? (
-                    <>
-                      <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Resume Fleet</span>
-                    </>
-                  ) : (
-                    <>
-                      <Pause className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Pause Fleet</span>
-                    </>
-                  )}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    disabled={fleetStakingBusy}
+                    aria-describedby="fleet-staking-btn-desc"
+                    title={
+                      isFleetPaused
+                        ? `Resume block signing across all ${pausedFleetPools.length} paused Account 0 pool${pausedFleetPools.length === 1 ? '' : 's'} (staking_start)`
+                        : `Pause block signing across all ${pausableFleetPools.length} active Account 0 pool${pausableFleetPools.length === 1 ? '' : 's'} with zero lockup (staking_stop)`
+                    }
+                    onClick={() =>
+                      requestFleetStakingAction(
+                        isFleetPaused ? 'resume_staking' : 'pause_maintenance'
+                      )
+                    }
+                    className={
+                      isFleetPaused
+                        ? 'inline-flex h-8 items-center gap-1.5 rounded-md border border-sky-400/60 bg-sky-600 px-3 text-xs font-semibold text-white whitespace-nowrap shadow-sm hover:bg-sky-500 disabled:opacity-50'
+                        : 'inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-900/90 px-3 text-xs font-medium text-sky-200 whitespace-nowrap transition-colors hover:border-sky-500/50 hover:bg-sky-500/15 disabled:opacity-50'
+                    }
+                  >
+                    {fleetStakingBusy ? (
+                      <span>Working…</span>
+                    ) : isFleetPaused ? (
+                      <>
+                        <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Resume Fleet</span>
+                      </>
+                    ) : (
+                      <>
+                        <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Pause Fleet</span>
+                      </>
+                    )}
+                  </button>
+                  <span aria-hidden="true" className="hidden h-4 w-px bg-slate-800 sm:inline-block" />
+                </>
               )}
               <button
                 type="button"
@@ -4185,7 +4514,7 @@ export function CommandCenter({
                 }}
                 aria-describedby="deploy-mainnet-btn-desc"
                 title={`Manual deploy (always available): uses saved Global Defaults (${manualBreakdown.pledgePerPoolMl.toLocaleString()} ML pledge + ${manualBreakdown.selfDelegationPerPoolMl.toLocaleString()} ML self-delegation + ${manualBreakdown.feeBufferPerPoolMl} ML fee)`}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-emerald-500 disabled:opacity-50"
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-emerald-600 px-3.5 text-xs font-semibold text-white whitespace-nowrap shadow-sm transition-colors hover:bg-emerald-500 disabled:opacity-50"
               >
                 <Rocket className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{deployingPool ? 'Deploying…' : 'Deploy Mainnet Pool'}</span>
@@ -4195,9 +4524,9 @@ export function CommandCenter({
               id="deploy-mainnet-btn-desc"
               className="text-right font-mono text-[10px] text-slate-400"
             >
-              Manual deploy (anytime) · Saved Defaults:{' '}
+              Manual deploy · Defaults:{' '}
               <span className="text-slate-200">
-                {manualBreakdown.pledgePerPoolMl.toLocaleString()} {unit} pledge +{' '}
+                {manualBreakdown.pledgePerPoolMl.toLocaleString()} {unit} +{' '}
                 {manualBreakdown.selfDelegationPerPoolMl.toLocaleString()} {unit} self
               </span>{' '}
               (+{manualBreakdown.feeBufferPerPoolMl} {unit} fee)

@@ -8,6 +8,7 @@ import net from 'net';
 import os from 'os';
 import path from 'path';
 import QRCode from 'qrcode';
+import { computeAutoFillRedistributionFlow } from '../shared/autoFillFlow.ts';
 import { BLOCKS_PER_EMISSION_YEAR, getBlockRewardMl } from '../shared/blockReward.ts';
 import {
   isCoreV151OrNewer,
@@ -3504,6 +3505,65 @@ export class PoolOpsCompanionService {
           total_auto_harvested_ml: dt.harvestQueue.totalAutoHarvestedMl,
           next_autopilot_sync_in_sec: dt.harvestQueue.nextAutopilotSyncInSeconds,
         },
+        reward_strategy: (() => {
+          const rs = st.rewardStrategy;
+          const flow =
+            rs.autoFillFlow ??
+            computeAutoFillRedistributionFlow({
+              pools: st.pools,
+              taxLedger: st.taxLedger,
+              unbondingLocks: st.unbondingLocks,
+              mainWalletDepositAddress: st.vault.mainWalletDepositAddress,
+              confirmedSpendableMl: walletLiquidMl,
+              persistedAutoFillTotalStakedMl: rs.autoFillTotalStakedMl,
+              persistedAutoFillLastStakedAt: rs.autoFillLastStakedAt,
+              activeTargetPoolId: rs.autoFillActivePoolId,
+            });
+          return {
+            mode: rs.mode,
+            launch_behavior: rs.launchBehavior,
+            auto_fill_phase: rs.autoFillPhase,
+            auto_fill_pool_selection: rs.autoFillPoolSelection,
+            auto_fill_target_saturation_pct: Number((rs.autoFillTargetSaturationPct || 100).toFixed(2)),
+            auto_fill_target_cap_ml: Number((rs.autoFillTargetCapMl || 0).toFixed(4)),
+            auto_fill_active_pool_id: rs.autoFillActivePoolId || '',
+            auto_fill_active_pool_label: rs.autoFillActivePoolLabel || '',
+            auto_fill_active_pool_saturation_pct:
+              typeof rs.autoFillActivePoolSaturationPct === 'number' &&
+              Number.isFinite(rs.autoFillActivePoolSaturationPct)
+                ? Number(rs.autoFillActivePoolSaturationPct.toFixed(2))
+                : null,
+            auto_fill_remaining_to_target_ml: Number((rs.autoFillRemainingToTargetMl || 0).toFixed(4)),
+            auto_fill_total_fleet_remaining_ml: Number((rs.autoFillTotalFleetRemainingMl || 0).toFixed(4)),
+            auto_fill_min_batch_ml: Number((rs.autoFillMinBatchMl || 0).toFixed(4)),
+            harvest_threshold_ml: Number((rs.harvestThresholdMl || 0).toFixed(4)),
+            auto_fill_total_staked_ml: flow.totalAutoFilledMl,
+            auto_fill_last_staked_at: flow.lastAutoFillAt,
+            auto_fill_status_summary: rs.autoFillStatusSummary || '',
+            next_pool_number: rs.nextPoolNumber,
+            next_pool_reserve_ml: Number((rs.nextPoolReserveMl || 0).toFixed(4)),
+            next_pool_required_ml: Number((rs.nextPoolRequiredMl || 0).toFixed(4)),
+            next_pool_progress_pct: Number((rs.nextPoolProgressPct || 0).toFixed(2)),
+            ready_to_launch_pool: Boolean(rs.readyToLaunchPool),
+            staging_spendable_ml: flow.spendableStagingMl,
+            flow_harvested_out_ml: flow.totalHarvestedToStagingMl,
+            flow_harvested_out_count: flow.harvestedToStagingCount,
+            flow_last_harvest_out_at: flow.lastHarvestToStagingAt,
+            flow_maturing_harvest_ml: flow.maturingHarvestMl,
+            flow_maturing_harvest_count: flow.maturingHarvestCount,
+            flow_next_maturing_blocks: flow.nextMaturingHarvestBlocks,
+            flow_auto_filled_in_ml: flow.totalAutoFilledMl,
+            flow_auto_filled_in_count: flow.autoFillStakeCount,
+            flow_recent_transfers: flow.recentTransfers.slice(0, 10).map((tx) => ({
+              id: tx.id,
+              timestamp: tx.timestamp,
+              direction: tx.direction,
+              pool_label: tx.poolLabel,
+              amount_ml: tx.mlAmount,
+              tx_hash: tx.txHash,
+            })),
+          };
+        })(),
         rpc_indexer: {
           wallet_rpc_last_latency_ms: dt.rpcIndexer.walletRpcLastLatencyMs,
           wallet_rpc_avg_latency_ms: dt.rpcIndexer.walletRpcAvgLatencyMs,
@@ -3670,6 +3730,25 @@ export class PoolOpsCompanionService {
       harvest24hByPoolLabel.set(key, (harvest24hByPoolLabel.get(key) ?? 0) + (ev.mlAmount || 0));
     }
 
+    const rsForPools = st.rewardStrategy;
+    const poolFlowSummary =
+      rsForPools.autoFillFlow ??
+      computeAutoFillRedistributionFlow({
+        pools: st.pools,
+        taxLedger: st.taxLedger,
+        unbondingLocks: st.unbondingLocks,
+        mainWalletDepositAddress: st.vault.mainWalletDepositAddress,
+        confirmedSpendableMl: st.liveDaemonWallet.confirmedSpendableMl || 0,
+        persistedAutoFillTotalStakedMl: rsForPools.autoFillTotalStakedMl,
+        persistedAutoFillLastStakedAt: rsForPools.autoFillLastStakedAt,
+        activeTargetPoolId: rsForPools.autoFillActivePoolId,
+      });
+    const poolFlowById = new Map<string, (typeof poolFlowSummary.perPool)[number]>();
+    for (const item of poolFlowSummary.perPool) {
+      if (item.poolAddress) poolFlowById.set(item.poolAddress.trim().toLowerCase(), item);
+      if (item.poolId) poolFlowById.set(item.poolId.trim().toLowerCase(), item);
+    }
+
     const pools = st.pools.map((p: StakingPool) => {
       const isDecomm =
         p.state === 'DECOMMISSIONING' ||
@@ -3790,6 +3869,11 @@ export class PoolOpsCompanionService {
           ? Math.max(0, Math.round(unbondingBlocksRemaining * effectiveBlockTimeSec))
           : 0;
 
+      const poolFlow =
+        poolFlowById.get((p.poolAddress || '').trim().toLowerCase()) ??
+        poolFlowById.get((p.id || '').trim().toLowerCase()) ??
+        null;
+
       return {
         pool_id: p.poolAddress || p.id,
         pool_name: p.label,
@@ -3821,6 +3905,13 @@ export class PoolOpsCompanionService {
         unbonding_total_blocks: unbondingTotalBlocks,
         unbonding_unlock_height: unbondingUnlockHeight,
         unbonding_eta_seconds: unbondingEtaSeconds,
+        is_auto_fill_target: Boolean(poolFlow?.isAutoFillTarget),
+        harvested_out_ml: poolFlow?.harvestedOutMl ?? 0,
+        last_harvest_out_at: poolFlow?.lastHarvestOutAt ?? null,
+        maturing_out_ml: poolFlow?.maturingOutMl ?? 0,
+        auto_filled_in_ml: poolFlow?.autoFilledInMl ?? 0,
+        last_auto_fill_in_at: poolFlow?.lastAutoFillInAt ?? null,
+        net_auto_fill_flow_ml: poolFlow?.netFlowMl ?? 0,
         health_flags: healthFlags,
       };
     });

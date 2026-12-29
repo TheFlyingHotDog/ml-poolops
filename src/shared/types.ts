@@ -26,6 +26,47 @@ export type LaunchThresholdPreset =
 
 export type PriceFeedStatus = 'live' | 'cached_fallback' | 'manual';
 
+export interface AutoFillPoolFlowItem {
+  poolId: string;
+  poolAddress: string;
+  poolLabel: string;
+  saturationPct: number;
+  isAutoFillTarget: boolean;
+  harvestedOutMl: number;
+  harvestedOutCount: number;
+  lastHarvestOutAt: string | null;
+  maturingOutMl: number;
+  autoFilledInMl: number;
+  autoFilledInCount: number;
+  lastAutoFillInAt: string | null;
+  netFlowMl: number;
+}
+
+export interface AutoFillTransferEvent {
+  id: string;
+  timestamp: string;
+  direction: 'harvest_out' | 'auto_fill_in';
+  poolLabel: string;
+  mlAmount: number;
+  txHash: string;
+  notes: string;
+}
+
+export interface AutoFillRedistributionFlow {
+  totalHarvestedToStagingMl: number;
+  harvestedToStagingCount: number;
+  lastHarvestToStagingAt: string | null;
+  maturingHarvestMl: number;
+  maturingHarvestCount: number;
+  nextMaturingHarvestBlocks: number | null;
+  spendableStagingMl: number;
+  totalAutoFilledMl: number;
+  autoFillStakeCount: number;
+  lastAutoFillAt: string | null;
+  perPool: AutoFillPoolFlowItem[];
+  recentTransfers: AutoFillTransferEvent[];
+}
+
 export interface RewardStrategyState {
   mode: RewardStrategyMode;
   maxPoolCap: number; // 1 to 250 pools
@@ -88,6 +129,7 @@ export interface RewardStrategyState {
   autoFillStatusSummary: string; // plain-English summary of Auto-Fill progress / status
   autoFillLastStakedAt: string | null; // ISO timestamp of last autonomous auto-fill delegation_stake
   autoFillTotalStakedMl: number; // cumulative ML auto-staked via Auto-Fill Existing Pools
+  autoFillFlow?: AutoFillRedistributionFlow; // live source -> maturing -> staging -> target redistribution breakdown
 }
 
 export type PoolLifecycleState =

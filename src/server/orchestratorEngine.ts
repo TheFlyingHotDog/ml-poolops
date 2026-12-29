@@ -3,6 +3,10 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import {
+  computeAutoFillRedistributionFlow,
+  createEmptyAutoFillFlow,
+} from '../shared/autoFillFlow.ts';
+import {
   generateDeterministicMintlayerAddress,
   validateMintlayerAddress,
 } from '../shared/bech32.ts';
@@ -942,6 +946,7 @@ export class OrchestratorEngine {
         autoFillStatusSummary: 'No active pools yet — accumulating Staging reserve toward Pool #1.',
         autoFillLastStakedAt: null,
         autoFillTotalStakedMl: 0,
+        autoFillFlow: createEmptyAutoFillFlow(),
       },
       globalConfig: {
         targetPoolCount: Math.max(1, initialActivePoolsCount),
@@ -1836,6 +1841,9 @@ export class OrchestratorEngine {
         prevAutoAtoms > opts.targetAtoms ? prevAutoAtoms - opts.targetAtoms : 0n,
         6
       );
+      if (rs.autoFillTotalStakedMl <= 0) {
+        rs.autoFillLastStakedAt = null;
+      }
       if (!this.isHydratingBootState) {
         this.persistLocalUserProfile();
       }
@@ -3042,6 +3050,19 @@ export class OrchestratorEngine {
     rs.autoFillTotalFleetRemainingMl = afStatus.totalFleetRemainingMl;
     rs.autoFillPhase = afStatus.phase;
     rs.autoFillStatusSummary = afStatus.statusSummary;
+    rs.autoFillFlow = computeAutoFillRedistributionFlow({
+      pools: this.state.pools,
+      taxLedger: this.getAllTaxLedgerEvents(),
+      unbondingLocks: this.state.unbondingLocks,
+      mainWalletDepositAddress: this.state.vault.mainWalletDepositAddress,
+      confirmedSpendableMl: this.state.liveDaemonWallet.confirmedSpendableMl,
+      persistedAutoFillTotalStakedMl: rs.autoFillTotalStakedMl,
+      persistedAutoFillLastStakedAt: rs.autoFillLastStakedAt,
+      activeTargetPoolId: afStatus.activePool?.id ?? null,
+    });
+    if (!rs.autoFillLastStakedAt && rs.autoFillFlow.lastAutoFillAt) {
+      rs.autoFillLastStakedAt = rs.autoFillFlow.lastAutoFillAt;
+    }
 
     const remainingCap = Math.max(0, rs.maxPoolCap - activePoolCount);
     const hasEnoughForThreshold = rs.nextPoolReserveMl >= rs.customLaunchThresholdMl;

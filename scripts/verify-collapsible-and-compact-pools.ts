@@ -6,7 +6,13 @@ import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { CommandCenter } from '../src/components/CommandCenter.tsx';
+import { PoolOpsCompanionService } from '../src/server/companionInterop.ts';
 import { OrchestratorEngine } from '../src/server/orchestratorEngine.ts';
+import {
+  computeAutoFillRedistributionFlow,
+  isAutoFillStakeEvent,
+  isStagingRedistributionHarvestEvent,
+} from '../src/shared/autoFillFlow.ts';
 import { encodeBech32m } from '../src/shared/bech32.ts';
 import {
   ACTIVE_POOLS_COLLAPSE_STORAGE_KEY,
@@ -72,6 +78,7 @@ function renderCommandCenter(
     advancedMode?: boolean;
     initialActivePoolsOpen?: boolean;
     initialOversatRulesOpen?: boolean;
+    initialAutoFillFlowOpen?: boolean;
   } = {}
 ): string {
   const noopAsync = async () => {};
@@ -81,6 +88,7 @@ function renderCommandCenter(
       advancedMode: opts.advancedMode ?? false,
       initialActivePoolsOpen: opts.initialActivePoolsOpen,
       initialOversatRulesOpen: opts.initialOversatRulesOpen,
+      initialAutoFillFlowOpen: opts.initialAutoFillFlowOpen,
       onUpdateRewardStrategy: noopAsync,
       onLaunchReadyPool: noopAsync,
       onCreateMainnetPoolConfirmed: noopAsync,
@@ -607,15 +615,342 @@ function run(): void {
     );
 
     // -------------------------------------------------------------------------
+    // 5b. Auto-Fill Redistribution Flow Aggregator, Companion Telemetry & Drawer UI
+    // -------------------------------------------------------------------------
+    const mainAddr = makeMainnetAddr('mtc', 0xbb);
+    const stagingAddr = makeMainnetAddr('mtc', 0xcc);
+    const flowSourcePool = makePool({
+      id: 'pool-src-1',
+      label: 'Pool #01',
+      poolAddress: makeMainnetAddr('mpool', 0x71),
+      saturationPct: 100.04,
+      selfDelegation: {
+        enabled: true,
+        delegationId: makeMainnetAddr('mdelg', 0x81),
+        stakedMl: 560_000,
+        pendingRewardsMl: 80,
+        totalHarvestedMl: 1_200,
+        lastHarvestAt: '2026-12-28T10:00:00.000Z',
+      },
+    });
+    const flowTargetPool = makePool({
+      id: 'pool-tgt-5',
+      label: 'Pool #05',
+      poolAddress: makeMainnetAddr('mpool', 0x75),
+      saturationPct: 86.2,
+      selfDelegation: {
+        enabled: true,
+        delegationId: makeMainnetAddr('mdelg', 0x85),
+        stakedMl: 477_200,
+        pendingRewardsMl: 10,
+        totalHarvestedMl: 0,
+        lastHarvestAt: null,
+      },
+    });
+    const sampleLedger: OrchestratorState['taxLedger'] = [
+      // Included: live ML harvest routed to PC Staging Wallet
+      {
+        id: 'ev-harv-staging',
+        timestamp: '2026-12-28T10:00:00.000Z',
+        eventType: 'reward_harvest',
+        poolLabel: 'Pool #01',
+        mlAmount: 950.5,
+        unit: 'ML',
+        usdPriceAtEvent: 0.05,
+        usdValueAtEvent: 47.52,
+        feeMl: 0.01,
+        txHash: 'aa'.repeat(32),
+        blockHeight: 850_000,
+        destinationAddress: stagingAddr,
+        notes: 'Autopilot harvest routed to PC Staging Wallet for Auto-Fill redistribution',
+      },
+      // Excluded: external Main Wallet sweep
+      {
+        id: 'ev-harv-main',
+        timestamp: '2026-12-28T10:05:00.000Z',
+        eventType: 'reward_harvest',
+        poolLabel: 'Pool #01',
+        mlAmount: 500,
+        unit: 'ML',
+        usdPriceAtEvent: 0.05,
+        usdValueAtEvent: 25,
+        feeMl: 0.01,
+        txHash: 'bb'.repeat(32),
+        blockHeight: 850_001,
+        destinationAddress: mainAddr,
+        notes: 'Swept directly to Main Wallet',
+      },
+      // Excluded: legacy simML demo row (runtime check)
+      {
+        id: 'ev-harv-sim',
+        timestamp: '2026-12-28T10:10:00.000Z',
+        eventType: 'reward_harvest',
+        poolLabel: 'Pool #01',
+        mlAmount: 9_999,
+        unit: 'simML' as unknown as 'ML',
+        usdPriceAtEvent: 0.05,
+        usdValueAtEvent: 500,
+        feeMl: 0,
+        txHash: 'cc'.repeat(32),
+        blockHeight: 850_002,
+        destinationAddress: stagingAddr,
+        notes: 'PC Staging Wallet demo',
+      },
+      // Included: autonomous Auto-Fill delegation_stake
+      {
+        id: 'ev-af-in',
+        timestamp: '2026-12-29T12:30:00.000Z',
+        eventType: 'delegation_stake',
+        poolLabel: 'Pool #05',
+        mlAmount: 600,
+        unit: 'ML',
+        usdPriceAtEvent: 0.05,
+        usdValueAtEvent: 30,
+        feeMl: 0.01,
+        txHash: 'dd'.repeat(32),
+        blockHeight: 850_200,
+        destinationAddress: flowTargetPool.selfDelegation.delegationId!,
+        notes: 'Auto-Fill Existing Pools re-stake into lowest-saturation target',
+      },
+      // Excluded: manual operator top-up
+      {
+        id: 'ev-manual-topup',
+        timestamp: '2026-12-29T13:00:00.000Z',
+        eventType: 'delegation_stake',
+        poolLabel: 'Pool #05',
+        mlAmount: 2_000,
+        unit: 'ML',
+        usdPriceAtEvent: 0.05,
+        usdValueAtEvent: 100,
+        feeMl: 0.01,
+        txHash: 'ee'.repeat(32),
+        blockHeight: 850_210,
+        destinationAddress: flowTargetPool.selfDelegation.delegationId!,
+        notes: 'Manual operator self-delegation top-up',
+      },
+    ];
+    const sampleLocks: NonNullable<OrchestratorState['unbondingLocks']> = [
+      {
+        id: 'lk-staging-1',
+        kind: 'delegation_harvest',
+        status: 'UNBONDING_LOCK',
+        poolId: flowSourcePool.poolAddress,
+        poolLabel: 'Pool #01',
+        delegationId: flowSourcePool.selfDelegation.delegationId,
+        amountMl: 350.5,
+        destinationAddress: stagingAddr,
+        txHash: 'aa'.repeat(32),
+        startHeight: 850_000,
+        totalBlocks: 7_200,
+        blocksRemaining: 4_120,
+        unlockHeight: 857_200,
+        startedAt: '2026-12-28T10:00:00.000Z',
+        maturedAt: null,
+        pendingMempool: false,
+      },
+      // Excluded: harvest heading to external Main Wallet
+      {
+        id: 'lk-main-1',
+        kind: 'delegation_harvest',
+        status: 'UNBONDING_LOCK',
+        poolId: flowSourcePool.poolAddress,
+        poolLabel: 'Pool #01',
+        delegationId: flowSourcePool.selfDelegation.delegationId,
+        amountMl: 500,
+        destinationAddress: mainAddr,
+        txHash: 'bb'.repeat(32),
+        startHeight: 850_001,
+        totalBlocks: 7_200,
+        blocksRemaining: 1_000,
+        unlockHeight: 857_201,
+        startedAt: '2026-12-28T10:05:00.000Z',
+        maturedAt: null,
+        pendingMempool: false,
+      },
+    ];
+
+    assert.equal(isStagingRedistributionHarvestEvent(sampleLedger[0], mainAddr), true);
+    assert.equal(isStagingRedistributionHarvestEvent(sampleLedger[1], mainAddr), false);
+    assert.equal(isStagingRedistributionHarvestEvent(sampleLedger[2], mainAddr), false);
+    // Audit regression: manual unstake to PC Staging Wallet & pre-decommission sweeps must NOT be counted as Autopilot harvests
+    assert.equal(
+      isStagingRedistributionHarvestEvent(
+        {
+          eventType: 'reward_harvest',
+          unit: 'ML',
+          destinationAddress: stagingAddr,
+          notes: 'Accrued self-delegation rewards included in manual unstake to PC Staging Wallet (mdelg1test)',
+        },
+        mainAddr
+      ),
+      false
+    );
+    assert.equal(
+      isStagingRedistributionHarvestEvent(
+        {
+          eventType: 'reward_harvest',
+          unit: 'ML',
+          destinationAddress: stagingAddr,
+          notes: 'Pre-decommission self-delegation reward sweep for Pool #01',
+        },
+        mainAddr
+      ),
+      false
+    );
+    assert.equal(isAutoFillStakeEvent(sampleLedger[3]), true);
+    assert.equal(isAutoFillStakeEvent(sampleLedger[4]), false);
+
+    const computedFlow = computeAutoFillRedistributionFlow({
+      pools: [flowSourcePool, flowTargetPool],
+      taxLedger: sampleLedger,
+      unbondingLocks: sampleLocks,
+      mainWalletDepositAddress: mainAddr,
+      confirmedSpendableMl: 425.25,
+      persistedAutoFillTotalStakedMl: 0,
+      persistedAutoFillLastStakedAt: null,
+      activeTargetPoolId: flowTargetPool.id,
+    });
+    assert.equal(computedFlow.totalHarvestedToStagingMl, 950.5);
+    assert.equal(computedFlow.harvestedToStagingCount, 1);
+    assert.equal(computedFlow.lastHarvestToStagingAt, '2026-12-28T10:00:00.000Z');
+    assert.equal(computedFlow.maturingHarvestMl, 350.5);
+    assert.equal(computedFlow.maturingHarvestCount, 1);
+    assert.equal(computedFlow.nextMaturingHarvestBlocks, 4_120);
+    assert.equal(computedFlow.spendableStagingMl, 425.25);
+    assert.equal(computedFlow.totalAutoFilledMl, 600);
+    assert.equal(computedFlow.autoFillStakeCount, 1);
+    assert.equal(computedFlow.lastAutoFillAt, '2026-12-29T12:30:00.000Z');
+    assert.equal(computedFlow.recentTransfers.length, 2);
+    assert.equal(computedFlow.recentTransfers[0].direction, 'auto_fill_in');
+    assert.equal(computedFlow.recentTransfers[1].direction, 'harvest_out');
+    const srcFlowRow = computedFlow.perPool.find((p) => p.poolId === flowSourcePool.id)!;
+    const tgtFlowRow = computedFlow.perPool.find((p) => p.poolId === flowTargetPool.id)!;
+    assert.equal(srcFlowRow.harvestedOutMl, 950.5);
+    assert.equal(srcFlowRow.maturingOutMl, 350.5);
+    assert.equal(srcFlowRow.netFlowMl, -950.5);
+    assert.equal(srcFlowRow.isAutoFillTarget, false);
+    assert.equal(tgtFlowRow.autoFilledInMl, 600);
+    assert.equal(tgtFlowRow.netFlowMl, 600);
+    assert.equal(tgtFlowRow.isAutoFillTarget, true);
+
+    // Companion Interop additive reward_strategy & per-pool flow fields
+    const flowEngine = new OrchestratorEngine();
+    let companionSvc: PoolOpsCompanionService | null = null;
+    try {
+      const engState = (flowEngine as unknown as { state: OrchestratorState }).state;
+      engState.vault.mainWalletDepositAddress = mainAddr;
+      engState.liveDaemonWallet.confirmedSpendableMl = 425.25;
+      engState.pools = [structuredClone(flowSourcePool), structuredClone(flowTargetPool)];
+      engState.taxLedger = structuredClone(sampleLedger);
+      engState.unbondingLocks = structuredClone(sampleLocks);
+      engState.rewardStrategy.mode = 'auto_fill_pools';
+      engState.rewardStrategy.harvestThresholdMl = 100;
+      (flowEngine as unknown as { recomputeDerivedState: () => void }).recomputeDerivedState();
+
+      assert.equal(
+        flowEngine.getState().rewardStrategy.autoFillLastStakedAt,
+        '2026-12-29T12:30:00.000Z',
+        'recomputeDerivedState must backfill autoFillLastStakedAt from ledger'
+      );
+
+      companionSvc = new PoolOpsCompanionService(flowEngine, 3000);
+      const healthPayload = companionSvc.buildHealthPayload() as {
+        telemetry?: { reward_strategy?: Record<string, unknown> };
+      };
+      const rsPayload = healthPayload.telemetry?.reward_strategy;
+      assert.ok(rsPayload, 'Companion /health must include telemetry.reward_strategy');
+      assert.equal(rsPayload!.mode, 'auto_fill_pools');
+      assert.equal(rsPayload!.auto_fill_active_pool_label, 'Pool #05');
+      assert.equal(rsPayload!.flow_harvested_out_ml, 950.5);
+      assert.equal(rsPayload!.flow_maturing_harvest_ml, 350.5);
+      assert.equal(rsPayload!.flow_next_maturing_blocks, 4_120);
+      assert.equal(rsPayload!.staging_spendable_ml, 425.25);
+      assert.equal(rsPayload!.flow_auto_filled_in_ml, 600);
+      assert.equal(rsPayload!.auto_fill_last_staked_at, '2026-12-29T12:30:00.000Z');
+      assert.equal((rsPayload!.flow_recent_transfers as unknown[]).length, 2);
+
+      const poolsPayload = companionSvc.buildPoolsPayload() as {
+        pools: Array<Record<string, unknown>>;
+      };
+      const compSrc = poolsPayload.pools.find((p) => p.pool_name === 'Pool #01')!;
+      const compTgt = poolsPayload.pools.find((p) => p.pool_name === 'Pool #05')!;
+      assert.equal(compSrc.is_auto_fill_target, false);
+      assert.equal(compSrc.harvested_out_ml, 950.5);
+      assert.equal(compSrc.maturing_out_ml, 350.5);
+      assert.equal(compSrc.net_auto_fill_flow_ml, -950.5);
+      assert.equal(compTgt.is_auto_fill_target, true);
+      assert.equal(compTgt.auto_filled_in_ml, 600);
+      assert.equal(compTgt.net_auto_fill_flow_ml, 600);
+
+      // CommandCenter SSR: Redistribution Flow summary bar, expanded drawer, semantic table & right-pinned toolbar
+      const afUiState = structuredClone(flowEngine.getState());
+      const afCollapsedHtml = renderCommandCenter(afUiState, { initialAutoFillFlowOpen: false });
+      assert.ok(
+        afCollapsedHtml.includes('Redistribution Flow:') &&
+          afCollapsedHtml.includes('aria-controls="autofill-redistribution-flow-panel"') &&
+          afCollapsedHtml.includes('Last fill:'),
+        'Auto-Fill context bar must show Redistribution Flow pills, toggle button, and Last fill timestamp'
+      );
+      assert.equal(
+        afCollapsedHtml.includes('id="autofill-redistribution-flow-panel"'),
+        false,
+        'Redistribution Flow drawer must stay collapsed by default'
+      );
+      assert.ok(
+        afCollapsedHtml.includes('ml-auto flex shrink-0 flex-col items-end gap-1'),
+        'Active Staking Pools Pause Fleet / Deploy Mainnet Pool dock must be pinned cleanly to the right side'
+      );
+
+      const afExpandedHtml = renderCommandCenter(afUiState, { initialAutoFillFlowOpen: true });
+      assert.ok(
+        afExpandedHtml.includes('id="autofill-redistribution-flow-panel"') &&
+          afExpandedHtml.includes('1. Harvested Out (Sources)') &&
+          afExpandedHtml.includes('2. Maturing (10d Lock)') &&
+          afExpandedHtml.includes('3. Staging Ready') &&
+          afExpandedHtml.includes('4. Auto-Filled In (Targets)'),
+        'Expanded Redistribution Flow drawer must render all 4 pipeline stages'
+      );
+      assert.ok(
+        afExpandedHtml.includes('<caption class="sr-only">') &&
+          afExpandedHtml.includes('scope="col"') &&
+          afExpandedHtml.includes('>TARGET<') &&
+          afExpandedHtml.includes('AUTO-FILL IN') &&
+          afExpandedHtml.includes('HARVEST OUT'),
+        'Expanded Redistribution Flow drawer must render accessible semantic per-pool table and recent transfers'
+      );
+
+      // High-threshold warning hint when harvestThresholdMl > 10,000 and 0 harvests recorded
+      const highThreshState = structuredClone(afUiState);
+      highThreshState.rewardStrategy.harvestThresholdMl = 560_000;
+      highThreshState.rewardStrategy.autoFillFlow = {
+        ...computedFlow,
+        totalHarvestedToStagingMl: 0,
+        harvestedToStagingCount: 0,
+        recentTransfers: [],
+      };
+      const highThreshHtml = renderCommandCenter(highThreshState, { initialAutoFillFlowOpen: true });
+      assert.ok(
+        highThreshHtml.includes('560,000 ML') && highThreshHtml.includes('Min Harvest Threshold'),
+        'High harvestThresholdMl (> 10,000 ML) with 0 harvests must display guidance hint'
+      );
+    } finally {
+      companionSvc?.dispose();
+      flowEngine.dispose();
+    }
+
+    // -------------------------------------------------------------------------
     // 6. Source hygiene: LF-only & UTF-8 without BOM
     // -------------------------------------------------------------------------
     for (const rel of [
       'src/shared/collapsibleSections.ts',
+      'src/shared/autoFillFlow.ts',
+      'src/shared/types.ts',
       'src/components/CommandCenter.tsx',
       'src/components/OperatorGuideModal.tsx',
       'src/App.tsx',
       'src/lib/api.ts',
       'src/server/orchestratorEngine.ts',
+      'src/server/companionInterop.ts',
       'server.ts',
       'scripts/verify-collapsible-and-compact-pools.ts',
     ]) {
