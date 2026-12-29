@@ -59,8 +59,36 @@ export interface ActivePoolsCollapsedSummary {
   unsweptSelfDelegationCount: number;
   totalPledgeMl: number;
   totalSelfDelegationMl: number;
+  totalStakeMl: number;
   totalEarnedMl: number;
   maxSaturationPct: number;
+}
+
+/**
+ * Formats pool saturation percentages without colliding across the 100% optimal-cap boundary:
+ * values in `[99.95, 100)` (e.g. `99.99%`) and `(100, 100.05)` (e.g. `100.01%`) render with
+ * 2 decimals so `99.99%` never rounds up to `"100.0%"` and `100.01%` never rounds down to `"100.0%"`.
+ */
+export function formatSaturationPct(pct: number | null | undefined): string {
+  if (typeof pct !== 'number' || !Number.isFinite(pct) || pct <= 0) return '0.0%';
+  const oneDec = pct.toFixed(1);
+  if (pct !== 100 && oneDec === '100.0') {
+    const twoDec = pct.toFixed(2);
+    if (twoDec !== '100.00') return `${twoDec}%`;
+    return pct < 100 ? '99.99%' : '100.01%';
+  }
+  return `${oneDec}%`;
+}
+
+/**
+ * Formats positive oversaturation dilution percentages so sub-0.1% dilution (e.g. `0.02%`)
+ * never rounds down to `"0.0%"` or `"0.00%"`. Returns `null` when dilution is `<= 0` or non-finite.
+ */
+export function formatDilutionPct(pct: number | null | undefined): string | null {
+  if (typeof pct !== 'number' || !Number.isFinite(pct) || pct <= 0) return null;
+  if (pct >= 0.1) return `${pct.toFixed(1)}%`;
+  const twoDec = pct.toFixed(2);
+  return twoDec === '0.00' ? '0.01%' : `${twoDec}%`;
 }
 
 function safeNonNegative(value: number | null | undefined): number {
@@ -78,6 +106,7 @@ export function summarizeActivePoolsCollapsed(pools: StakingPool[]): ActivePools
   let unsweptSelfDelegationCount = 0;
   let totalPledgeMl = 0;
   let totalSelfDelegationMl = 0;
+  let totalStakeMl = 0;
   let totalEarnedMl = 0;
   let maxSaturationPct = 0;
 
@@ -115,6 +144,21 @@ export function summarizeActivePoolsCollapsed(pools: StakingPool[]): ActivePools
 
     if (pool.state !== 'SWEPT_COMPLETE') {
       totalPledgeMl += safeNonNegative(pool.pledgeMl);
+      const declaredTotal = safeNonNegative(pool.totalStakeMl);
+      totalStakeMl +=
+        declaredTotal > 0
+          ? declaredTotal
+          : safeNonNegative(pool.pledgeMl) +
+            safeNonNegative(pool.compoundedPledgeRewardsMl) +
+            safeNonNegative(pool.externalDelegatedMl) +
+            (pool.selfDelegation?.enabled
+              ? safeNonNegative(pool.selfDelegation.stakedMl) +
+                safeNonNegative(pool.selfDelegation.pendingRewardsMl)
+              : 0);
+    } else if (hasUnsweptSelfDelg) {
+      totalStakeMl +=
+        safeNonNegative(pool.selfDelegation?.stakedMl) +
+        safeNonNegative(pool.selfDelegation?.pendingRewardsMl);
     }
     if (pool.selfDelegation?.enabled && (pool.state !== 'SWEPT_COMPLETE' || hasUnsweptSelfDelg)) {
       totalSelfDelegationMl += safeNonNegative(pool.selfDelegation.stakedMl);
@@ -144,6 +188,7 @@ export function summarizeActivePoolsCollapsed(pools: StakingPool[]): ActivePools
     unsweptSelfDelegationCount,
     totalPledgeMl,
     totalSelfDelegationMl,
+    totalStakeMl,
     totalEarnedMl,
     maxSaturationPct,
   };

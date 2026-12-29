@@ -10,12 +10,14 @@ import { OrchestratorEngine } from '../src/server/orchestratorEngine.ts';
 import { encodeBech32m } from '../src/shared/bech32.ts';
 import {
   ACTIVE_POOLS_COLLAPSE_STORAGE_KEY,
+  formatSaturationPct,
   OVERSAT_RULES_COLLAPSE_STORAGE_KEY,
   readCollapsibleSectionOpen,
   summarizeActivePoolsCollapsed,
   summarizeOversatRulesCollapsed,
   writeCollapsibleSectionOpen,
 } from '../src/shared/collapsibleSections.ts';
+import { TopSummaryRibbon } from '../src/components/TopSummaryRibbon.tsx';
 import type { OrchestratorState, StakingPool } from '../src/shared/types.ts';
 
 function makeMainnetAddr(hrp: 'mtc' | 'mpool' | 'mdelg', fillByte: number): string {
@@ -165,8 +167,24 @@ function run(): void {
     assert.equal(emptySummary.stakingCount, 0);
     assert.equal(emptySummary.totalPledgeMl, 0);
     assert.equal(emptySummary.totalSelfDelegationMl, 0);
+    assert.equal(emptySummary.totalStakeMl, 0);
     assert.equal(emptySummary.totalEarnedMl, 0);
     assert.equal(emptySummary.maxSaturationPct, 0);
+
+    // Saturation formatter avoids 99.99% vs 100.01% collision at 100.0%
+    assert.equal(formatSaturationPct(99.99), '99.99%');
+    assert.equal(formatSaturationPct(99.95), '99.95%');
+    assert.equal(formatSaturationPct(99.94), '99.9%');
+    assert.equal(formatSaturationPct(100), '100.0%');
+    assert.equal(formatSaturationPct(100.01), '100.01%');
+    assert.equal(formatSaturationPct(100.03), '100.03%');
+    assert.equal(formatSaturationPct(100.05), '100.05%');
+    assert.equal(formatSaturationPct(100.06), '100.1%');
+    assert.equal(formatSaturationPct(99.999), '99.99%');
+    assert.equal(formatSaturationPct(100.001), '100.01%');
+    assert.equal(formatSaturationPct(112.3), '112.3%');
+    assert.equal(formatSaturationPct(0), '0.0%');
+    assert.equal(formatSaturationPct(Number.NaN), '0.0%');
 
     const mixedPools: StakingPool[] = [
       makePool({
@@ -176,6 +194,8 @@ function run(): void {
         state: 'STAKING_ACTIVE',
         pledgeMl: 40_000,
         compoundedPledgeRewardsMl: 200,
+        externalDelegatedMl: 1_000,
+        totalStakeMl: 531_250,
         saturationPct: 88.5,
         selfDelegation: {
           enabled: true,
@@ -193,6 +213,7 @@ function run(): void {
         state: 'OVERSATURATED_HOLD',
         pledgeMl: 40_000,
         compoundedPledgeRewardsMl: 100,
+        totalStakeMl: 40_100,
         saturationPct: 112.3,
         yieldDilutionPct: 10.9,
         holdRemainingSeconds: 3600 * 24 * 5,
@@ -212,6 +233,7 @@ function run(): void {
         state: 'PAUSED_MAINTENANCE',
         pledgeMl: 40_000,
         compoundedPledgeRewardsMl: 0,
+        totalStakeMl: 50_005,
         saturationPct: Number.NaN,
         selfDelegation: {
           enabled: true,
@@ -229,6 +251,7 @@ function run(): void {
         state: 'DECOMMISSIONING',
         pledgeMl: 40_000,
         compoundedPledgeRewardsMl: 0,
+        totalStakeMl: 40_000,
         saturationPct: 70,
         selfDelegation: {
           enabled: true,
@@ -246,6 +269,7 @@ function run(): void {
         state: 'UNBONDING_LOCK',
         pledgeMl: 40_000,
         compoundedPledgeRewardsMl: 50,
+        totalStakeMl: 52_625,
         saturationPct: 150,
         unbondingBlocksRemaining: 3_600,
         selfDelegation: {
@@ -264,6 +288,7 @@ function run(): void {
         state: 'SWEPT_COMPLETE',
         pledgeMl: 40_000, // historical pledge must NOT be counted as active stake
         compoundedPledgeRewardsMl: 80,
+        totalStakeMl: 40_080, // historical totalStakeMl must NOT be counted as active stake
         saturationPct: 0,
         unbondingBlocksRemaining: 0,
         selfDelegation: {
@@ -289,6 +314,8 @@ function run(): void {
     // Active pledge excludes SWEPT_COMPLETE (5 * 40,000 = 200,000, not 240,000)
     assert.equal(fleetSummary.totalPledgeMl, 200_000);
     assert.equal(fleetSummary.totalSelfDelegationMl, 512_000);
+    // Active totalStakeMl includes compounded, pending, and external stake while excluding SWEPT_COMPLETE
+    assert.equal(fleetSummary.totalStakeMl, 713_980);
     // Lifetime earned includes SWEPT_COMPLETE (1,315 + 80 + 20 = 1,415)
     assert.equal(fleetSummary.totalEarnedMl, 1_415);
     assert.equal(fleetSummary.maxSaturationPct, 112.3);
@@ -373,6 +400,10 @@ function run(): void {
       'Compact card must render saturation progressbar and full saturation metric'
     );
     assert.ok(
+      expandedHtml.includes('Blocks signed') && expandedHtml.includes('12 blocks'),
+      'Compact pool card must render pool.blocksSigned'
+    );
+    assert.ok(
       expandedHtml.includes('Apply Policy to All Pools'),
       'Expanded Hold Rules must display Apply Policy to All Pools button'
     );
@@ -407,9 +438,15 @@ function run(): void {
         collapsedPoolsHtml.includes('1 unswept self-delg'),
       'Collapsed summary bar must surface staking, swept, and urgent hold/unbonding/unswept counts'
     );
+    const ribbonHtml = renderToStaticMarkup(
+      React.createElement(TopSummaryRibbon, {
+        state: baseState,
+        onNavigateTab: () => {},
+      })
+    );
     assert.ok(
-      collapsedPoolsHtml.includes('622,000 ML'),
-      'Collapsed summary bar Stake must exclude SWEPT_COMPLETE historical pledge (120k pledge + 502k self = 622,000 ML)'
+      collapsedPoolsHtml.includes('623,975 ML') && ribbonHtml.includes('623,975 ML'),
+      'Collapsed summary bar Stake must match TopSummaryRibbon Total Staked (including compounded, pending, and external stake while excluding SWEPT_COMPLETE)'
     );
     assert.ok(
       collapsedPoolsHtml.includes('Max sat 112.3%'),

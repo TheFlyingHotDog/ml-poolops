@@ -8,6 +8,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { formatMl, formatUsd } from '../lib/api';
+import { formatSaturationPct } from '../shared/collapsibleSections';
 import type { HudTabId, OrchestratorState } from '../shared/types';
 
 interface TopSummaryRibbonProps {
@@ -319,7 +320,7 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
               ? `Next pool: ${rs.nextPoolProgressPct.toFixed(0)}% (${Math.round(rs.nextPoolReserveMl).toLocaleString()} ML)`
               : rs.mode === 'auto_fill_pools'
                 ? rs.autoFillPhase === 'filling_pool' && rs.autoFillActivePoolLabel
-                  ? `Filling ${rs.autoFillActivePoolLabel} (${(rs.autoFillActivePoolSaturationPct ?? 0).toFixed(1)}% -> ${rs.autoFillTargetSaturationPct}%)`
+                  ? `Filling ${rs.autoFillActivePoolLabel} (${formatSaturationPct(rs.autoFillActivePoolSaturationPct ?? 0)} -> ${rs.autoFillTargetSaturationPct}%)`
                   : rs.autoFillPhase === 'accumulating_next_pool'
                     ? `Filled · Next pool: ${rs.nextPoolProgressPct.toFixed(0)}% (${Math.round(rs.nextPoolReserveMl).toLocaleString()} ML)`
                     : `Auto-fill target: ${rs.autoFillTargetSaturationPct}% (~${rs.autoFillTargetCapMl.toLocaleString()} ML)`

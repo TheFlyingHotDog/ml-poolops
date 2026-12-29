@@ -1,5 +1,6 @@
 import { validateMintlayerAddress } from '../shared/bech32.ts';
 import { getAverageBlockRewardOverSpan, getBlockRewardMl } from '../shared/blockReward.ts';
+import { formatDilutionPct, formatSaturationPct } from '../shared/collapsibleSections.ts';
 import type {
   AuditLogEntry,
   DashboardAnomalyItem,
@@ -11,6 +12,7 @@ import type {
   PoolWalletRegistryState,
   StakingPool,
   TaxEventType,
+  TaxLedgerEvent,
 } from '../shared/types.ts';
 import type { LocalRpcTelemetrySnapshot } from './hotWalletRpcService.ts';
 import {
@@ -48,10 +50,174 @@ export interface MainnetIndexerPoolMetrics {
   pledgeMl: number | null;
   initialPledgeMl?: number | null;
   delegationBalanceMl: number | null;
+  totalStakeAtoms?: bigint | null;
+  pledgeAtoms?: bigint | null;
+  initialPledgeAtoms?: bigint | null;
+  delegationBalanceAtoms?: bigint | null;
   costPerBlockMl: number | null;
   marginRatioPct: number | null;
   decommissionDestination: string | null;
   decommissioned: boolean | null;
+}
+
+export interface PoolBlockWindowCounts {
+  blocks24h: number;
+  blocks7d: number;
+  blocks30d: number;
+  totalBlocks: number;
+  lastBlockHeight: number | null;
+}
+
+const LEDGER_CREATION_TIMESTAMP_WINDOW_MS = 10 * 60_000;
+const BLOCKS_PER_24H = Math.round(86_400 / BLOCK_TIME_SECONDS); // 720 blocks
+const BLOCKS_PER_7D = BLOCKS_PER_24H * 7; // 5,040 blocks
+const BLOCKS_PER_30D = BLOCKS_PER_24H * 30; // 21,600 blocks
+
+/**
+ * Resolves a pool's immutable initial operator pledge (in 10^11 atoms) from Mainnet `rewards.jsonl`
+ * `pool_creation` events. Strictly filters `ev.unit === 'ML'` (never `simML`) and correlates by
+ * `poolLabel`, `coldDecommissionAddress`, and creation timestamp proximity so recycled labels or
+ * legacy simulation rows can never corrupt live Mainnet pledges.
+ */
+export function findInitialPledgeAtomsFromLedger(
+  pool: Pick<StakingPool, 'label' | 'coldDecommissionAddress' | 'createdAt'>,
+  ledgerEvents: readonly TaxLedgerEvent[],
+  maxAllowedAtoms?: bigint | null,
+  allPools?: readonly Pick<StakingPool, 'label'>[]
+): bigint | null {
+  const targetLabel = (pool.label || '').trim().toLowerCase();
+  if (!targetLabel || !Array.isArray(ledgerEvents) || ledgerEvents.length === 0) return null;
+  const poolColdLower = (pool.coldDecommissionAddress || '').trim().toLowerCase();
+  const minPledgeAtoms = mlToAtomsFloor(MIN_PLEDGE_ML);
+
+  const candidates: Array<{ amountAtoms: bigint; tsMs: number }> = [];
+  for (const ev of ledgerEvents) {
+    if (!ev || ev.unit !== 'ML' || ev.eventType !== 'pool_creation') continue;
+    if ((ev.poolLabel || '').trim().toLowerCase() !== targetLabel) continue;
+    if (typeof ev.mlAmount !== 'number' || !Number.isFinite(ev.mlAmount)) continue;
+    const amountAtoms = mlToAtomsFloor(ev.mlAmount);
+    if (amountAtoms < minPledgeAtoms) continue;
+    if (maxAllowedAtoms !== null && maxAllowedAtoms !== undefined && amountAtoms > maxAllowedAtoms) {
+      continue;
+    }
+    const evDestLower = (ev.destinationAddress || '').trim().toLowerCase();
+    if (poolColdLower && evDestLower && evDestLower !== poolColdLower) continue;
+    candidates.push({
+      amountAtoms,
+      tsMs: typeof ev.timestamp === 'string' ? Date.parse(ev.timestamp) : NaN,
+    });
+  }
+  if (candidates.length === 0) return null;
+
+  const poolCreatedMs = typeof pool.createdAt === 'string' ? Date.parse(pool.createdAt) : NaN;
+  if (Number.isFinite(poolCreatedMs)) {
+    const closeMatches = candidates
+      .filter((c) => Number.isFinite(c.tsMs) && Math.abs(c.tsMs - poolCreatedMs) <= LEDGER_CREATION_TIMESTAMP_WINDOW_MS)
+      .sort((a, b) => Math.abs(a.tsMs - poolCreatedMs) - Math.abs(b.tsMs - poolCreatedMs));
+    if (closeMatches.length === 1) {
+      return closeMatches[0].amountAtoms;
+    }
+    if (closeMatches.length > 1) {
+      const bestDiff = Math.abs(closeMatches[0].tsMs - poolCreatedMs);
+      const tiedBest = closeMatches.filter((c) => Math.abs(c.tsMs - poolCreatedMs) === bestDiff);
+      const uniqueAmounts = new Set(tiedBest.map((c) => c.amountAtoms.toString()));
+      if (uniqueAmounts.size === 1) {
+        return tiedBest[0].amountAtoms;
+      }
+      return null;
+    }
+  }
+
+  // Fallback for cold-discovered pools whose `createdAt` is discovery time rather than creation time:
+  // only match when the pool label is unique across both the fleet and ML pool_creation history,
+  // the creation event occurred at or before discovery, AND all ML pool_creation events for this
+  // cold address (within maxAllowedAtoms) agree on a single unambiguous pledge amount so arbitrary
+  // RPC discovery order can never mis-attribute one pool's pledge to a different pool.
+  const sameLabelPoolCount = allPools
+    ? allPools.filter((p) => (p.label || '').trim().toLowerCase() === targetLabel).length
+    : 1;
+  if (candidates.length === 1 && sameLabelPoolCount <= 1) {
+    const only = candidates[0];
+    const walletWideCreationAmounts = new Set<string>();
+    for (const ev of ledgerEvents) {
+      if (!ev || ev.unit !== 'ML' || ev.eventType !== 'pool_creation') continue;
+      if (typeof ev.mlAmount !== 'number' || !Number.isFinite(ev.mlAmount)) continue;
+      const amt = mlToAtomsFloor(ev.mlAmount);
+      if (amt < minPledgeAtoms) continue;
+      if (maxAllowedAtoms !== null && maxAllowedAtoms !== undefined && amt > maxAllowedAtoms) {
+        continue;
+      }
+      const evDestLower = (ev.destinationAddress || '').trim().toLowerCase();
+      if (poolColdLower && evDestLower && evDestLower !== poolColdLower) continue;
+      walletWideCreationAmounts.add(amt.toString());
+    }
+    if (
+      walletWideCreationAmounts.size === 1 &&
+      (!Number.isFinite(poolCreatedMs) ||
+        !Number.isFinite(only.tsMs) ||
+        only.tsMs <= poolCreatedMs + LEDGER_CREATION_TIMESTAMP_WINDOW_MS)
+    ) {
+      return only.amountAtoms;
+    }
+  }
+  return null;
+}
+
+/**
+ * One-time idempotent repair for persisted `mainnet-pools.json` entries whose `pledgeMl` was
+ * overwritten upward with compounded rewards on cold-cache startup sync (or drifted by micro-ML).
+ * Restores `pledgeMl` and transfers the exact difference back into `compoundedPledgeRewardsMl`
+ * while stamping immutable `initialPledgeMl` on each correlated pool.
+ */
+export function repairCorruptedInitialPledgesFromLedger(
+  pools: StakingPool[],
+  ledgerEvents: readonly TaxLedgerEvent[]
+): { repairedCount: number; stampedCount: number; repairedPoolIds: string[] } {
+  let repairedCount = 0;
+  let stampedCount = 0;
+  const repairedPoolIds: string[] = [];
+  if (!Array.isArray(pools) || pools.length === 0) {
+    return { repairedCount, stampedCount, repairedPoolIds };
+  }
+  const minPledgeAtoms = mlToAtomsFloor(MIN_PLEDGE_ML);
+
+  for (const pool of pools) {
+    if (!pool || typeof pool !== 'object') continue;
+    const hasConfirmedInitial =
+      typeof pool.initialPledgeMl === 'number' &&
+      Number.isFinite(pool.initialPledgeMl) &&
+      mlToAtomsFloor(pool.initialPledgeMl) >= minPledgeAtoms;
+    if (hasConfirmedInitial) continue;
+
+    const currentPledgeAtoms = mlToAtomsFloor(pool.pledgeMl);
+    const currentCompoundedAtoms = mlToAtomsFloor(Math.max(0, pool.compoundedPledgeRewardsMl || 0));
+    const totalStakerAtoms = currentPledgeAtoms + currentCompoundedAtoms;
+    if (totalStakerAtoms < minPledgeAtoms) continue;
+
+    const ledgerInitialAtoms = findInitialPledgeAtomsFromLedger(
+      pool,
+      ledgerEvents,
+      totalStakerAtoms,
+      pools
+    );
+    if (ledgerInitialAtoms === null) continue;
+
+    const restoredInitialMl = atomsToMlNumberFloor(ledgerInitialAtoms, 6);
+    pool.initialPledgeMl = restoredInitialMl;
+    if (ledgerInitialAtoms !== currentPledgeAtoms) {
+      pool.pledgeMl = restoredInitialMl;
+      pool.compoundedPledgeRewardsMl = atomsToMlNumberFloor(
+        totalStakerAtoms - ledgerInitialAtoms,
+        6
+      );
+      repairedCount += 1;
+      repairedPoolIds.push(pool.id);
+    } else {
+      stampedCount += 1;
+    }
+  }
+
+  return { repairedCount, stampedCount, repairedPoolIds };
 }
 
 export interface MainnetSyncHost {
@@ -193,6 +359,7 @@ export interface MainnetSyncHost {
     index: number;
     poolAddress: string;
     pledgeMl: number;
+    initialPledgeMl?: number | null;
     selfDelegationMl: number;
     externalDelegatedMl: number;
     costPerBlockMl: number;
@@ -205,6 +372,10 @@ export interface MainnetSyncHost {
     pendingCreationTxId?: string | null;
     pendingSelfDelegationTargetMl?: number | null;
   }) => StakingPool;
+  resolveInitialPledgeAtomsFromLedger?: (
+    pool: Pick<StakingPool, 'label' | 'coldDecommissionAddress' | 'createdAt'>,
+    maxAllowedAtoms: bigint
+  ) => bigint | null;
   recalcPoolMetrics: (pool: StakingPool) => void;
   persistMainnetPoolsSafe: (expectedEpoch?: number) => void;
   recomputeDerivedState: () => void;
@@ -258,9 +429,30 @@ export class MainnetSyncService {
     count: number;
     mode: OperatingMode;
   }> = [];
+  private hasOnChainBlockHistory = false;
+  private onChainFleetBlockWindows: {
+    blocks24h: number;
+    blocks7d: number;
+    blocks30d: number;
+    totalBlocks: number;
+    lastBlockHeight: number | null;
+    lastBlockEstimatedAtMs: number | null;
+  } | null = null;
+  private readonly onChainPoolBlockWindows = new Map<string, PoolBlockWindowCounts>();
 
   constructor(host: MainnetSyncHost) {
     this.host = host;
+  }
+
+  public getPerPoolBlockWindows(): ReadonlyMap<string, PoolBlockWindowCounts> {
+    return this.onChainPoolBlockWindows;
+  }
+
+  public getLastCreatedBlockInfo(): { height: number | null; estimatedAtMs: number | null } {
+    return {
+      height: this.onChainFleetBlockWindows?.lastBlockHeight ?? null,
+      estimatedAtMs: this.onChainFleetBlockWindows?.lastBlockEstimatedAtMs ?? null,
+    };
   }
 
   public deleteIndexerCacheEntry(poolAddress: string): void {
@@ -462,11 +654,19 @@ export class MainnetSyncService {
     let blocks24h = 0;
     let blocks7d = 0;
     let blocks30d = 0;
-    for (const ev of this.blockProductionEvents) {
-      if (ev.mode !== state.mode) continue;
-      if (ev.timestampMs >= cut30d) blocks30d += ev.count;
-      if (ev.timestampMs >= cut7d) blocks7d += ev.count;
-      if (ev.timestampMs >= cut24h) blocks24h += ev.count;
+    let windowSource: 'observed_session' | 'onchain_history' = 'observed_session';
+    if (this.hasOnChainBlockHistory && this.onChainFleetBlockWindows !== null) {
+      blocks24h = this.onChainFleetBlockWindows.blocks24h;
+      blocks7d = this.onChainFleetBlockWindows.blocks7d;
+      blocks30d = this.onChainFleetBlockWindows.blocks30d;
+      windowSource = 'onchain_history';
+    } else {
+      for (const ev of this.blockProductionEvents) {
+        if (ev.mode !== state.mode) continue;
+        if (ev.timestampMs >= cut30d) blocks30d += ev.count;
+        if (ev.timestampMs >= cut7d) blocks7d += ev.count;
+        if (ev.timestampMs >= cut24h) blocks24h += ev.count;
+      }
     }
 
     const networkTotalStakeMl = state.benchmark.liveNetworkStakeMl ?? 200_000_000;
@@ -482,9 +682,17 @@ export class MainnetSyncService {
       const remainder = Math.max(0, grossMonthMl - costFeeMl);
       const marginFeeMl = remainder * (pool.marginRatioPct / 100);
       const delegatorPoolShare = remainder - marginFeeMl;
-      const operatorOwnRatio =
-        (pool.pledgeMl + pool.compoundedPledgeRewardsMl + pool.selfDelegation.stakedMl) /
-        pool.totalStakeMl;
+      const operatorOwnRatio = Math.max(
+        0,
+        Math.min(
+          1,
+          (pool.pledgeMl +
+            pool.compoundedPledgeRewardsMl +
+            pool.selfDelegation.stakedMl +
+            Math.max(0, pool.selfDelegation.pendingRewardsMl || 0)) /
+            pool.totalStakeMl
+        )
+      );
       estMonthlyYieldMl += costFeeMl + marginFeeMl + delegatorPoolShare * operatorOwnRatio;
     }
     estMonthlyYieldMl = Number(estMonthlyYieldMl.toFixed(2));
@@ -797,14 +1005,16 @@ export class MainnetSyncService {
         }
       }
       if (pool.state === 'OVERSATURATED_HOLD') {
+        const satDisplay = formatSaturationPct(pool.saturationPct);
+        const dilDisplay = formatDilutionPct(pool.yieldDilutionPct) ?? '0.0%';
         anomalies.push({
           id: `oversat-${pool.id}`,
           severity: 'warning',
-          title: `${pool.label} Oversaturated (${pool.saturationPct.toFixed(1)}%)`,
+          title: `${pool.label} Oversaturated (${satDisplay})`,
           detail:
             pool.holdPolicy.type === 'indefinite'
-              ? `Holding indefinitely (${pool.yieldDilutionPct.toFixed(1)}% yield dilution).`
-              : `Hold countdown active before auto-decommission (${pool.yieldDilutionPct.toFixed(1)}% dilution).`,
+              ? `Holding indefinitely (${dilDisplay} yield dilution).`
+              : `Hold countdown active before auto-decommission (${dilDisplay} dilution).`,
           targetTab: 'overview',
           poolId: pool.id,
         });
@@ -879,7 +1089,7 @@ export class MainnetSyncService {
         blocks7d,
         blocks30d,
         totalBlocksProduced,
-        windowSource: 'observed_session',
+        windowSource,
         estDailyYieldMl,
         estMonthlyYieldMl,
       },
@@ -949,6 +1159,10 @@ export class MainnetSyncService {
           pledgeMl: cached.pledgeMl,
           initialPledgeMl: cached.initialPledgeMl ?? null,
           delegationBalanceMl: cached.delegationBalanceMl,
+          totalStakeAtoms: cached.totalStakeAtoms ?? null,
+          pledgeAtoms: cached.pledgeAtoms ?? null,
+          initialPledgeAtoms: cached.initialPledgeAtoms ?? null,
+          delegationBalanceAtoms: cached.delegationBalanceAtoms ?? null,
           costPerBlockMl: cached.costPerBlockMl,
           marginRatioPct: cached.marginRatioPct,
           decommissionDestination: cached.decommissionDestination,
@@ -960,6 +1174,10 @@ export class MainnetSyncService {
           pledgeMl: null,
           initialPledgeMl: null,
           delegationBalanceMl: null,
+          totalStakeAtoms: null,
+          pledgeAtoms: null,
+          initialPledgeAtoms: null,
+          delegationBalanceAtoms: null,
           costPerBlockMl: null,
           marginRatioPct: null,
           decommissionDestination: null,
@@ -1006,6 +1224,10 @@ export class MainnetSyncService {
               pledgeMl: prior.pledgeMl,
               initialPledgeMl: prior.initialPledgeMl ?? null,
               delegationBalanceMl: prior.delegationBalanceMl,
+              totalStakeAtoms: prior.totalStakeAtoms ?? null,
+              pledgeAtoms: prior.pledgeAtoms ?? null,
+              initialPledgeAtoms: prior.initialPledgeAtoms ?? null,
+              delegationBalanceAtoms: prior.delegationBalanceAtoms ?? null,
               costPerBlockMl: prior.costPerBlockMl,
               marginRatioPct: prior.marginRatioPct,
               decommissionDestination: prior.decommissionDestination,
@@ -1018,6 +1240,10 @@ export class MainnetSyncService {
               pledgeMl: metrics.pledgeMl,
               initialPledgeMl: metrics.initialPledgeMl ?? null,
               delegationBalanceMl: metrics.delegationBalanceMl,
+              totalStakeAtoms: metrics.totalStakeAtoms ?? null,
+              pledgeAtoms: metrics.pledgeAtoms ?? null,
+              initialPledgeAtoms: metrics.initialPledgeAtoms ?? null,
+              delegationBalanceAtoms: metrics.delegationBalanceAtoms ?? null,
               costPerBlockMl: metrics.costPerBlockMl,
               marginRatioPct: metrics.marginRatioPct,
               decommissionDestination: metrics.decommissionDestination,
@@ -1028,6 +1254,10 @@ export class MainnetSyncService {
               pledgeMl: metrics.pledgeMl,
               initialPledgeMl: metrics.initialPledgeMl ?? null,
               delegationBalanceMl: metrics.delegationBalanceMl,
+              totalStakeAtoms: metrics.totalStakeAtoms ?? null,
+              pledgeAtoms: metrics.pledgeAtoms ?? null,
+              initialPledgeAtoms: metrics.initialPledgeAtoms ?? null,
+              delegationBalanceAtoms: metrics.delegationBalanceAtoms ?? null,
               costPerBlockMl: metrics.costPerBlockMl,
               marginRatioPct: metrics.marginRatioPct,
               decommissionDestination: metrics.decommissionDestination,
@@ -1968,17 +2198,85 @@ export class MainnetSyncService {
     const createdBlocksList = Array.isArray(createdBlocksRpc.result)
       ? createdBlocksRpc.result
       : [];
-    // M23: Attribute per-pool created blocks when staking_list_created_block_ids entries include pool_id
+    // M23: Attribute per-pool created blocks and backfill exact 24h/7d/30d windowed counts
+    // from staking_list_created_block_ids[_paginated] heights so restarts never reset telemetry to 0.
     const createdBlocksByPool = new Map<string, number>();
+    const createdBlockEntries: Array<{
+      poolId: string | null;
+      height: number | null;
+      timestampMs: number | null;
+    }> = [];
+    let validPoolIdCount = 0;
+    let validHeightCount = 0;
+    let validTimestampCount = 0;
+    let maxCreatedBlockHeight: number | null = null;
+    let maxCreatedBlockTimestampMs: number | null = null;
     for (const blk of createdBlocksList) {
       if (blk && typeof blk === 'object') {
         const rec = blk as Record<string, unknown>;
-        const blkPoolId = String(rec.pool_id || rec.poolId || '').trim();
+        const blkPoolId = String(rec.pool_id || rec.poolId || '').trim() || null;
         if (blkPoolId) {
+          validPoolIdCount += 1;
           createdBlocksByPool.set(blkPoolId, (createdBlocksByPool.get(blkPoolId) ?? 0) + 1);
         }
+        const rawH = typeof rec.height === 'number' ? rec.height : Number(rec.height);
+        const height = Number.isFinite(rawH) && rawH > 0 ? Math.round(rawH) : null;
+        if (height !== null) {
+          validHeightCount += 1;
+          if (maxCreatedBlockHeight === null || height > maxCreatedBlockHeight) {
+            maxCreatedBlockHeight = height;
+            maxCreatedBlockTimestampMs = null;
+          }
+        }
+        const rawTsField = rec.timestamp ?? rec.block_timestamp ?? rec.timestamp_sec;
+        const rawTs =
+          rawTsField &&
+          typeof rawTsField === 'object' &&
+          'timestamp' in (rawTsField as Record<string, unknown>)
+            ? (rawTsField as { timestamp?: unknown }).timestamp
+            : rawTsField;
+        let timestampMs: number | null = null;
+        if (typeof rawTs === 'number' && Number.isFinite(rawTs) && rawTs > 1_600_000_000) {
+          timestampMs = rawTs > 1e12 ? Math.round(rawTs) : Math.round(rawTs * 1000);
+        } else if (typeof rawTs === 'string' && rawTs.trim()) {
+          const parsedTs = Date.parse(rawTs);
+          if (Number.isFinite(parsedTs) && parsedTs > 1_600_000_000_000) {
+            timestampMs = parsedTs;
+          }
+        }
+        if (timestampMs !== null) {
+          validTimestampCount += 1;
+          if (height !== null && height === maxCreatedBlockHeight) {
+            maxCreatedBlockTimestampMs = timestampMs;
+          } else if (
+            maxCreatedBlockHeight === null &&
+            (maxCreatedBlockTimestampMs === null || timestampMs > maxCreatedBlockTimestampMs)
+          ) {
+            maxCreatedBlockTimestampMs = timestampMs;
+          }
+        }
+        createdBlockEntries.push({ poolId: blkPoolId, height, timestampMs });
       }
     }
+    const allEntriesHavePoolId =
+      createdBlocksList.length > 0 && validPoolIdCount === createdBlocksList.length;
+    const soleRpcPoolId =
+      rawPools.length === 1 && rawPools[0] && typeof rawPools[0] === 'object'
+        ? String(
+            (rawPools[0] as Record<string, unknown>).pool_id ||
+              (rawPools[0] as Record<string, unknown>).poolId ||
+              ''
+          ).trim() || null
+        : null;
+    const otherDistinctPoolExists =
+      soleRpcPoolId !== null &&
+      state.pools.some(
+        (p) =>
+          Boolean(p.poolAddress) &&
+          validateMintlayerAddress(p.poolAddress, ['mpool']).valid &&
+          p.poolAddress !== soleRpcPoolId
+      );
+    const canAttributeToSolePool = Boolean(soleRpcPoolId && !otherDistinctPoolExists);
     if (createdBlocksRpc.ok) {
       this.host.setMainnetAccountTotalBlocksProduced(createdBlocksList.length);
       if (
@@ -1991,6 +2289,120 @@ export class MainnetSyncService {
         );
       }
       this.lastObservedCreatedBlockCount = createdBlocksList.length;
+
+      // Never treat an unconfirmed IBD partial node height as the Mainnet tip for block-age windows
+      const syncedLocalTip =
+        this.host.getIsInitialBlockDownload() === false
+          ? state.sharedNodeDaemon.chainHeight || 0
+          : 0;
+      const tipHeightForWindows = Math.max(
+        syncedLocalTip,
+        state.benchmark.liveChainHeight || 0,
+        state.configSync?.indexer?.liveChainHeight || 0
+      );
+      if (createdBlocksList.length === 0) {
+        this.onChainPoolBlockWindows.clear();
+        this.hasOnChainBlockHistory = true;
+        this.onChainFleetBlockWindows = {
+          blocks24h: 0,
+          blocks7d: 0,
+          blocks30d: 0,
+          totalBlocks: 0,
+          lastBlockHeight: null,
+          lastBlockEstimatedAtMs: null,
+        };
+      } else if ((validHeightCount > 0 && tipHeightForWindows > 0) || validTimestampCount > 0) {
+        const effectiveTipHeight = Math.max(tipHeightForWindows, maxCreatedBlockHeight ?? 0);
+        const windowNowMs = Date.now();
+        // Only anchor to lastBlockTimestampIso when it matches effectiveTipHeight; otherwise use windowNowMs
+        const tipAnchorMs = (() => {
+          if (
+            this.lastBlockTimestampIso &&
+            syncedLocalTip > 0 &&
+            syncedLocalTip === effectiveTipHeight
+          ) {
+            const parsed = Date.parse(this.lastBlockTimestampIso);
+            if (Number.isFinite(parsed) && parsed > 1_600_000_000_000) return parsed;
+          }
+          return windowNowMs;
+        })();
+        let fleet24h = 0;
+        let fleet7d = 0;
+        let fleet30d = 0;
+        const nextPoolWindows = new Map<string, PoolBlockWindowCounts>();
+        for (const entry of createdBlockEntries) {
+          let in24h = false;
+          let in7d = false;
+          let in30d = false;
+          if (entry.timestampMs !== null) {
+            const ageMs = Math.max(0, windowNowMs - entry.timestampMs);
+            in24h = ageMs <= 86_400_000;
+            in7d = ageMs <= 7 * 86_400_000;
+            in30d = ageMs <= 30 * 86_400_000;
+          } else if (entry.height !== null && effectiveTipHeight > 0) {
+            const ageBlocks = Math.max(0, effectiveTipHeight - entry.height);
+            in24h = ageBlocks < BLOCKS_PER_24H;
+            in7d = ageBlocks < BLOCKS_PER_7D;
+            in30d = ageBlocks < BLOCKS_PER_30D;
+          }
+          if (in24h) fleet24h += 1;
+          if (in7d) fleet7d += 1;
+          if (in30d) fleet30d += 1;
+
+          const attributedPoolId =
+            entry.poolId ??
+            (validPoolIdCount === 0 && canAttributeToSolePool ? soleRpcPoolId : null);
+          if (attributedPoolId) {
+            const prev = nextPoolWindows.get(attributedPoolId) ?? {
+              blocks24h: 0,
+              blocks7d: 0,
+              blocks30d: 0,
+              totalBlocks: 0,
+              lastBlockHeight: null,
+            };
+            prev.totalBlocks += 1;
+            if (in24h) prev.blocks24h += 1;
+            if (in7d) prev.blocks7d += 1;
+            if (in30d) prev.blocks30d += 1;
+            if (
+              entry.height !== null &&
+              (prev.lastBlockHeight === null || entry.height > prev.lastBlockHeight)
+            ) {
+              prev.lastBlockHeight = entry.height;
+            }
+            nextPoolWindows.set(attributedPoolId, prev);
+          }
+        }
+        const lastBlockEstimatedAtMs =
+          maxCreatedBlockTimestampMs !== null
+            ? maxCreatedBlockTimestampMs
+            : maxCreatedBlockHeight !== null && effectiveTipHeight > 0
+              ? Math.max(
+                  0,
+                  tipAnchorMs -
+                    Math.max(0, effectiveTipHeight - maxCreatedBlockHeight) *
+                      BLOCK_TIME_SECONDS *
+                      1000
+                )
+              : null;
+        this.onChainPoolBlockWindows.clear();
+        for (const [k, v] of nextPoolWindows.entries()) {
+          this.onChainPoolBlockWindows.set(k, v);
+        }
+        this.hasOnChainBlockHistory = true;
+        this.onChainFleetBlockWindows = {
+          blocks24h: fleet24h,
+          blocks7d: fleet7d,
+          blocks30d: fleet30d,
+          totalBlocks: createdBlocksList.length,
+          lastBlockHeight: maxCreatedBlockHeight,
+          lastBlockEstimatedAtMs,
+        };
+      } else if (validHeightCount === 0 && validTimestampCount === 0) {
+        this.onChainPoolBlockWindows.clear();
+        this.onChainFleetBlockWindows = null;
+        this.hasOnChainBlockHistory = false;
+      }
     }
 
     // Track ALL Account 0 delegations per pool with exact BigInt atoms so rewards never round up into principal
@@ -2092,6 +2504,7 @@ export class MainnetSyncService {
       poolId: string;
       pledgeMl: number;
       pledgeAtoms: bigint;
+      hasRpcPledge: boolean;
       initialPledgeAtoms: bigint | null;
       rpcTotalBalanceMl: number | null;
       rpcTotalBalanceAtoms: bigint | null;
@@ -2110,8 +2523,31 @@ export class MainnetSyncService {
       const p = item as Record<string, unknown>;
       const poolId = String(p.pool_id || p.poolId || '').trim();
       if (!poolId || !validateMintlayerAddress(poolId, ['mpool']).valid) continue;
-      const rawInitialPledgeAtoms = parseDecimalToAtoms(p.pledge);
-      const parsedPledgeAtoms = parseDecimalToAtoms(p.staker_balance) ?? rawInitialPledgeAtoms;
+      // On live Mintlayer Core v1.5.2 `staking_list_pools`, there is NO `staker_balance` field:
+      // `p.pledge` returns the current compounded staker balance in full 11-decimal atoms.
+      // Only treat `p.pledge` as immutable initial pledge when `p.staker_balance` is ALSO present
+      // AND `p.pledge` is proven distinct (`< staker_balance`) or at the exact 40,000 ML protocol floor,
+      // or when a valid `initial_pledge` field is explicitly returned.
+      const minPledgeAtomsRpc = mlToAtomsFloor(MIN_PLEDGE_ML);
+      const rawRpcStakerBalAtoms = parseDecimalToAtoms(p.staker_balance);
+      const rawRpcPledgeFieldAtoms = parseDecimalToAtoms(p.pledge);
+      const rawExplicitInitialPledgeAtoms = parseDecimalToAtoms(
+        p.initial_pledge ?? p.initialPledge
+      );
+      const parsedPledgeAtoms = rawRpcStakerBalAtoms ?? rawRpcPledgeFieldAtoms;
+      const rawInitialPledgeAtoms =
+        rawExplicitInitialPledgeAtoms !== null &&
+        rawExplicitInitialPledgeAtoms >= minPledgeAtomsRpc &&
+        (parsedPledgeAtoms === null || rawExplicitInitialPledgeAtoms <= parsedPledgeAtoms)
+          ? rawExplicitInitialPledgeAtoms
+          : rawRpcStakerBalAtoms !== null &&
+              rawRpcPledgeFieldAtoms !== null &&
+              rawRpcPledgeFieldAtoms >= minPledgeAtomsRpc &&
+              (rawRpcPledgeFieldAtoms < rawRpcStakerBalAtoms ||
+                (rawRpcPledgeFieldAtoms === rawRpcStakerBalAtoms &&
+                  rawRpcPledgeFieldAtoms === minPledgeAtomsRpc))
+            ? rawRpcPledgeFieldAtoms
+            : null;
       const parsedTotalBalAtoms = parseDecimalToAtoms(p.balance);
       const pledgeAtoms =
         parsedPledgeAtoms !== null
@@ -2146,6 +2582,7 @@ export class MainnetSyncService {
         poolId,
         pledgeMl,
         pledgeAtoms,
+        hasRpcPledge: parsedPledgeAtoms !== null,
         initialPledgeAtoms: rawInitialPledgeAtoms,
         rpcTotalBalanceMl,
         rpcTotalBalanceAtoms,
@@ -2183,6 +2620,7 @@ export class MainnetSyncService {
       const {
         poolId,
         pledgeAtoms,
+        hasRpcPledge,
         initialPledgeAtoms,
         rpcTotalBalanceMl,
         rpcTotalBalanceAtoms,
@@ -2202,18 +2640,68 @@ export class MainnetSyncService {
         pledgeMl: null,
         initialPledgeMl: null,
         delegationBalanceMl: null,
+        totalStakeAtoms: null,
+        pledgeAtoms: null,
+        initialPledgeAtoms: null,
+        delegationBalanceAtoms: null,
         costPerBlockMl: null,
         marginRatioPct: null,
         decommissionDestination: null,
         decommissioned: null,
       };
-      const effectiveStakerBalAtoms =
-        idxMetrics.pledgeMl !== null ? mlToAtomsFloor(idxMetrics.pledgeMl) : pledgeAtoms;
+      // Preserve full 11-decimal BigInt atoms from both local wallet-rpc-daemon and indexer (never drop to 6-dec float).
+      const idxStakerAtoms =
+        idxMetrics.pledgeAtoms !== undefined && idxMetrics.pledgeAtoms !== null
+          ? idxMetrics.pledgeAtoms
+          : idxMetrics.pledgeMl !== null
+            ? mlToAtomsFloor(idxMetrics.pledgeMl)
+            : null;
+      const idxInitialPledgeAtoms =
+        idxMetrics.initialPledgeAtoms !== undefined && idxMetrics.initialPledgeAtoms !== null
+          ? idxMetrics.initialPledgeAtoms
+          : idxMetrics.initialPledgeMl !== null && idxMetrics.initialPledgeMl !== undefined
+            ? mlToAtomsFloor(idxMetrics.initialPledgeMl)
+            : null;
+      const idxDelgAtoms =
+        idxMetrics.delegationBalanceAtoms !== undefined && idxMetrics.delegationBalanceAtoms !== null
+          ? idxMetrics.delegationBalanceAtoms
+          : mlToAtomsFloor(idxMetrics.delegationBalanceMl ?? 0);
+      const idxTotalStakeAtoms =
+        idxMetrics.totalStakeAtoms !== undefined && idxMetrics.totalStakeAtoms !== null
+          ? idxMetrics.totalStakeAtoms
+          : idxMetrics.totalStakeMl !== null
+            ? mlToAtomsFloor(idxMetrics.totalStakeMl)
+            : null;
+
+      // Active pool staker balance is strictly monotonic on-chain: prefer live local RPC 11-decimal atoms
+      // (avoiding 120s-stale indexer cache regressions), while allowing a higher indexer staker_balance if
+      // local RPC omitted staker_balance or returned only a static initial pledge.
+      const effectiveStakerBalAtoms = hasRpcPledge
+        ? idxStakerAtoms !== null && idxStakerAtoms > pledgeAtoms
+          ? idxStakerAtoms
+          : pledgeAtoms
+        : idxStakerAtoms ?? pledgeAtoms;
+      const minPledgeAtomsForMerge = mlToAtomsFloor(MIN_PLEDGE_ML);
+      const validRpcInitialAtoms =
+        initialPledgeAtoms !== null &&
+        initialPledgeAtoms >= minPledgeAtomsForMerge &&
+        initialPledgeAtoms <= effectiveStakerBalAtoms
+          ? initialPledgeAtoms
+          : null;
+      const validIdxInitialAtoms =
+        idxInitialPledgeAtoms !== null &&
+        idxInitialPledgeAtoms >= minPledgeAtomsForMerge &&
+        idxInitialPledgeAtoms <= effectiveStakerBalAtoms
+          ? idxInitialPledgeAtoms
+          : null;
+      // Prefer a valid strictly-distinct (`< effectiveStakerBalAtoms`) initial pledge over an
+      // unverified equal (`=== effectiveStakerBalAtoms`) or invalid candidate from the other source.
       const effectiveInitialPledgeAtoms =
-        initialPledgeAtoms ??
-        (idxMetrics.initialPledgeMl !== null && idxMetrics.initialPledgeMl !== undefined
-          ? mlToAtomsFloor(idxMetrics.initialPledgeMl)
-          : null);
+        validRpcInitialAtoms !== null && validRpcInitialAtoms < effectiveStakerBalAtoms
+          ? validRpcInitialAtoms
+          : validIdxInitialAtoms !== null && validIdxInitialAtoms < effectiveStakerBalAtoms
+            ? validIdxInitialAtoms
+            : validRpcInitialAtoms ?? validIdxInitialAtoms;
       const effectivePledgeAtoms = effectiveStakerBalAtoms;
       const effectivePledgeMl = atomsToMlNumberFloor(effectiveStakerBalAtoms, 6);
       const effectiveCostPerBlockMl = rpcCostPerBlockMl ?? idxMetrics.costPerBlockMl;
@@ -2221,15 +2709,18 @@ export class MainnetSyncService {
       const effectiveDecommissionDest = rpcDecommissionDest ?? idxMetrics.decommissionDestination;
       const effectiveDecommissioned = rpcDecommissioned ?? idxMetrics.decommissioned;
       // ALWAYS prefer live local wallet-rpc-daemon delegation_list_ids balance over stale external indexer cache!
-      const effectiveDelgAtoms = delg
-        ? delg.balanceAtoms
-        : mlToAtomsFloor(idxMetrics.delegationBalanceMl ?? 0);
+      const effectiveDelgAtoms = delg ? delg.balanceAtoms : idxDelgAtoms;
       const effectiveDelgBalMl = atomsToMlNumberFloor(effectiveDelgAtoms, 6);
-      // Fall back to local staking_list_pools `p.balance` when external indexer is offline/429
+      // Prefer live local staking_list_pools `p.balance` when it is fresher/higher than the 120s-stale
+      // indexer cache (or when external indexer is offline/429), while allowing a higher external indexer
+      // total when an older RPC omits delegated balance.
       const confirmedTotalStakeAtoms =
-        idxMetrics.totalStakeMl !== null
-          ? mlToAtomsFloor(idxMetrics.totalStakeMl)
-          : rpcTotalBalanceAtoms;
+        rpcTotalBalanceAtoms !== null &&
+        (idxTotalStakeAtoms === null ||
+          rpcTotalBalanceAtoms > idxTotalStakeAtoms ||
+          idxTotalStakeAtoms < effectivePledgeAtoms + effectiveDelgAtoms)
+          ? rpcTotalBalanceAtoms
+          : idxTotalStakeAtoms ?? rpcTotalBalanceAtoms;
       const confirmedTotalStakeMl =
         confirmedTotalStakeAtoms !== null
           ? atomsToMlNumberFloor(confirmedTotalStakeAtoms, 6)
@@ -2293,21 +2784,7 @@ export class MainnetSyncService {
         }
       }
       if (existing) {
-        // Populate compoundedPledgeRewardsMl accurately on Mainnet (M9):
-        // Separate base operator pledge (`pledge`) from accrued rewards (`staker_balance - pledge`).
-        const resolvedBasePledgeAtoms =
-          effectiveInitialPledgeAtoms !== null && effectiveStakerBalAtoms >= effectiveInitialPledgeAtoms
-            ? effectiveInitialPledgeAtoms
-            : existing.pledgeMl > 0 && effectiveStakerBalAtoms >= mlToAtomsFloor(existing.pledgeMl)
-              ? mlToAtomsFloor(existing.pledgeMl)
-              : effectiveStakerBalAtoms;
-        const resolvedCompoundedAtoms =
-          effectiveStakerBalAtoms > resolvedBasePledgeAtoms
-            ? effectiveStakerBalAtoms - resolvedBasePledgeAtoms
-            : 0n;
-        existing.pledgeMl = atomsToMlNumberFloor(resolvedBasePledgeAtoms, 6);
-        existing.compoundedPledgeRewardsMl = atomsToMlNumberFloor(resolvedCompoundedAtoms, 6);
-        // Sync immutable on-chain parameters onto existing pool so decommission_destination, cost, and margin are authoritative
+        // Sync immutable on-chain parameters first so coldDecommissionAddress is authoritative for ledger correlation
         if (effectiveCostPerBlockMl !== null) {
           existing.costPerBlockMl = effectiveCostPerBlockMl;
         }
@@ -2317,6 +2794,84 @@ export class MainnetSyncService {
         if (effectiveDecommissionDest) {
           existing.coldDecommissionAddress = effectiveDecommissionDest;
         }
+        // Populate compoundedPledgeRewardsMl accurately on Mainnet (M9):
+        // Separate immutable base operator pledge (`initialPledgeMl` / original `pledgeMl`) from accrued rewards
+        // (`effectiveStakerBalAtoms - basePledgeAtoms`) without ever overwriting `pledgeMl` upward with compounded rewards.
+        const minPledgeAtoms = mlToAtomsFloor(MIN_PLEDGE_ML);
+        const existingPledgeAtoms =
+          existing.pledgeMl > 0 ? mlToAtomsFloor(existing.pledgeMl) : 0n;
+        const hasValidExistingPledge = existingPledgeAtoms >= minPledgeAtoms;
+        let persistedInitialPledgeAtoms =
+          typeof existing.initialPledgeMl === 'number' &&
+          Number.isFinite(existing.initialPledgeMl) &&
+          mlToAtomsFloor(existing.initialPledgeMl) >= minPledgeAtoms
+            ? mlToAtomsFloor(existing.initialPledgeMl)
+            : null;
+        // Strict no-upward-overwrite invariant: when a valid existing base pledge (>= MIN_PLEDGE_ML) is already known,
+        // an inferred `effectiveInitialPledgeAtoms` (e.g. duplicate `staker_balance === pledge` alias fields)
+        // can NEVER move `resolvedBasePledgeAtoms` or `existing.initialPledgeMl` upward above `existingPledgeAtoms`.
+        const acceptableInferredInitialAtoms =
+          effectiveInitialPledgeAtoms !== null &&
+          effectiveInitialPledgeAtoms >= minPledgeAtoms &&
+          effectiveStakerBalAtoms >= effectiveInitialPledgeAtoms &&
+          (!hasValidExistingPledge || effectiveInitialPledgeAtoms <= existingPledgeAtoms)
+            ? effectiveInitialPledgeAtoms
+            : null;
+        if (persistedInitialPledgeAtoms === null) {
+          const isProvenInferredInitial =
+            acceptableInferredInitialAtoms !== null &&
+            (acceptableInferredInitialAtoms < effectiveStakerBalAtoms ||
+              acceptableInferredInitialAtoms === minPledgeAtoms);
+          const ledgerInitialAtoms =
+            acceptableInferredInitialAtoms === null ||
+            acceptableInferredInitialAtoms === effectiveStakerBalAtoms ||
+            (hasValidExistingPledge &&
+              acceptableInferredInitialAtoms === existingPledgeAtoms &&
+              acceptableInferredInitialAtoms > minPledgeAtoms)
+              ? (this.host.resolveInitialPledgeAtomsFromLedger?.(
+                  existing,
+                  effectiveStakerBalAtoms
+                ) ?? null)
+              : null;
+          const acceptableLedgerInitialAtoms =
+            ledgerInitialAtoms !== null &&
+            ledgerInitialAtoms >= minPledgeAtoms &&
+            effectiveStakerBalAtoms >= ledgerInitialAtoms &&
+            (!hasValidExistingPledge || ledgerInitialAtoms <= existingPledgeAtoms)
+              ? ledgerInitialAtoms
+              : null;
+          if (
+            isProvenInferredInitial &&
+            acceptableInferredInitialAtoms !== null &&
+            (acceptableLedgerInitialAtoms === null ||
+              acceptableInferredInitialAtoms <= acceptableLedgerInitialAtoms)
+          ) {
+            persistedInitialPledgeAtoms = acceptableInferredInitialAtoms;
+            existing.initialPledgeMl = atomsToMlNumberFloor(acceptableInferredInitialAtoms, 6);
+          } else if (acceptableLedgerInitialAtoms !== null) {
+            persistedInitialPledgeAtoms = acceptableLedgerInitialAtoms;
+            existing.initialPledgeMl = atomsToMlNumberFloor(acceptableLedgerInitialAtoms, 6);
+          }
+        }
+        const resolvedBasePledgeAtoms =
+          persistedInitialPledgeAtoms !== null &&
+          effectiveStakerBalAtoms >= persistedInitialPledgeAtoms
+            ? persistedInitialPledgeAtoms
+            : acceptableInferredInitialAtoms !== null
+              ? acceptableInferredInitialAtoms
+              : hasValidExistingPledge && effectiveStakerBalAtoms >= existingPledgeAtoms
+                ? existingPledgeAtoms
+                : existingPledgeAtoms > 0n &&
+                    existingPledgeAtoms < minPledgeAtoms &&
+                    effectiveStakerBalAtoms >= minPledgeAtoms
+                  ? minPledgeAtoms
+                  : effectiveStakerBalAtoms;
+        const resolvedCompoundedAtoms =
+          effectiveStakerBalAtoms > resolvedBasePledgeAtoms
+            ? effectiveStakerBalAtoms - resolvedBasePledgeAtoms
+            : 0n;
+        existing.pledgeMl = atomsToMlNumberFloor(resolvedBasePledgeAtoms, 6);
+        existing.compoundedPledgeRewardsMl = atomsToMlNumberFloor(resolvedCompoundedAtoms, 6);
         if (allDelegationIds.length > 0) {
           existing.allDelegationIds = allDelegationIds;
         }
@@ -2844,11 +3399,15 @@ export class MainnetSyncService {
           existing.externalDelegatedMl = atomsToMlNumberFloor(externalAtoms, 2);
           existing.lastSaturationConfirmedAtMs = syncNowMs;
         }
-        const perPoolBlocks = createdBlocksByPool.get(poolId);
-        if (perPoolBlocks !== undefined) {
-          existing.blocksSigned = perPoolBlocks;
-        } else if (createdBlocksList.length > 0 && rawPools.length === 1) {
-          existing.blocksSigned = createdBlocksList.length;
+        if (createdBlocksRpc.ok) {
+          const perPoolBlocks = createdBlocksByPool.get(poolId);
+          if (perPoolBlocks !== undefined) {
+            existing.blocksSigned = perPoolBlocks;
+          } else if (createdBlocksList.length === 0 || allEntriesHavePoolId) {
+            existing.blocksSigned = 0;
+          } else if (canAttributeToSolePool) {
+            existing.blocksSigned = createdBlocksList.length;
+          }
         }
         if (effectiveDecommissioned === true) {
           const tipH = this.host.hasConfirmedMainnetTipHeight()
@@ -2968,10 +3527,47 @@ export class MainnetSyncService {
                 2
               )
             : 0;
-        const createdBasePledgeAtoms =
-          effectiveInitialPledgeAtoms !== null && effectiveStakerBalAtoms >= effectiveInitialPledgeAtoms
+        const candidateLabel = `Pool #${String(nextNum).padStart(2, '0')}`;
+        const resolvedColdDest =
+          effectiveDecommissionDest || this.host.getEffectiveColdAddressForPool();
+        const minCreatedPledgeAtoms = mlToAtomsFloor(MIN_PLEDGE_ML);
+        const validInferredCreatedInitialAtoms =
+          effectiveInitialPledgeAtoms !== null &&
+          effectiveInitialPledgeAtoms >= minCreatedPledgeAtoms &&
+          effectiveStakerBalAtoms >= effectiveInitialPledgeAtoms
             ? effectiveInitialPledgeAtoms
-            : effectiveStakerBalAtoms;
+            : null;
+        const isProvenCreatedInitial =
+          validInferredCreatedInitialAtoms !== null &&
+          (validInferredCreatedInitialAtoms < effectiveStakerBalAtoms ||
+            validInferredCreatedInitialAtoms === minCreatedPledgeAtoms);
+        const ledgerInitialPledgeAtoms =
+          validInferredCreatedInitialAtoms === null ||
+          validInferredCreatedInitialAtoms === effectiveStakerBalAtoms
+            ? (this.host.resolveInitialPledgeAtomsFromLedger?.(
+                {
+                  label: candidateLabel,
+                  coldDecommissionAddress: resolvedColdDest,
+                  createdAt: new Date(syncNowMs).toISOString(),
+                },
+                effectiveStakerBalAtoms
+              ) ?? null)
+            : null;
+        const validLedgerCreatedInitialAtoms =
+          ledgerInitialPledgeAtoms !== null &&
+          ledgerInitialPledgeAtoms >= minCreatedPledgeAtoms &&
+          effectiveStakerBalAtoms >= ledgerInitialPledgeAtoms
+            ? ledgerInitialPledgeAtoms
+            : null;
+        const confirmedCreatedInitialPledgeAtoms =
+          isProvenCreatedInitial &&
+          validInferredCreatedInitialAtoms !== null &&
+          (validLedgerCreatedInitialAtoms === null ||
+            validInferredCreatedInitialAtoms <= validLedgerCreatedInitialAtoms)
+            ? validInferredCreatedInitialAtoms
+            : validLedgerCreatedInitialAtoms;
+        const createdBasePledgeAtoms =
+          confirmedCreatedInitialPledgeAtoms ?? effectiveStakerBalAtoms;
         const createdCompoundedAtoms =
           effectiveStakerBalAtoms > createdBasePledgeAtoms
             ? effectiveStakerBalAtoms - createdBasePledgeAtoms
@@ -2980,14 +3576,17 @@ export class MainnetSyncService {
           index: nextNum,
           poolAddress: poolId,
           pledgeMl: atomsToMlNumberFloor(createdBasePledgeAtoms, 6),
+          initialPledgeMl:
+            confirmedCreatedInitialPledgeAtoms !== null
+              ? atomsToMlNumberFloor(confirmedCreatedInitialPledgeAtoms, 6)
+              : null,
           selfDelegationMl: effectiveDelgBalMl,
           externalDelegatedMl: extDelegated,
           costPerBlockMl: effectiveCostPerBlockMl ?? cfg.defaultCostPerBlockMl,
           marginRatioPct: effectiveMarginRatioPct ?? cfg.defaultMarginRatioPct,
           oversaturationThresholdPct: cfg.defaultOversaturationThresholdPct,
           holdPolicy: cfg.defaultHoldPolicy,
-          coldDecommissionAddress:
-            effectiveDecommissionDest || this.host.getEffectiveColdAddressForPool(),
+          coldDecommissionAddress: resolvedColdDest,
           delegationId: delg?.delegationId ?? null,
           state:
             effectiveDecommissioned === true
@@ -2999,10 +3598,11 @@ export class MainnetSyncService {
         created.compoundedPledgeRewardsMl = atomsToMlNumberFloor(createdCompoundedAtoms, 6);
         created.allDelegationIds = allDelegationIds;
         const perPoolCreatedBlocks = createdBlocksByPool.get(poolId);
-        created.blocksSigned =
-          perPoolCreatedBlocks !== undefined
+        created.blocksSigned = !createdBlocksRpc.ok
+          ? 0
+          : perPoolCreatedBlocks !== undefined
             ? perPoolCreatedBlocks
-            : rawPools.length === 1
+            : !allEntriesHavePoolId && canAttributeToSolePool
               ? createdBlocksList.length
               : 0;
         if (effectiveDecommissioned === true) {
@@ -3083,6 +3683,12 @@ export class MainnetSyncService {
     for (const pool of state.pools) {
       if (isEpochStale()) {
         return { ok: false, error: 'Aborted Live Mainnet sync due to operating mode change.' };
+      }
+      if (createdBlocksRpc.ok && !onChainPoolIds.has(pool.poolAddress)) {
+        const historicalBlocks = createdBlocksByPool.get(pool.poolAddress);
+        if (historicalBlocks !== undefined) {
+          pool.blocksSigned = historicalBlocks;
+        }
       }
       const broadcastMeta = this.host.getBroadcastColdDecommMeta?.(pool.poolAddress) ?? null;
       let externallyDecommissioned = false;

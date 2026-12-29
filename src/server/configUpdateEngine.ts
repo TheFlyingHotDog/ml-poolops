@@ -896,7 +896,7 @@ export class ConfigUpdateEngine {
         }),
       },
       appUpdater: (() => {
-        const installedAppVersion = normalizeAppVersionTag(readPoolOpsPackageVersion()) || 'v1.7.6';
+        const installedAppVersion = normalizeAppVersionTag(readPoolOpsPackageVersion()) || 'v1.7.7';
         return {
           installedVersion: installedAppVersion,
           latestVersion: installedAppVersion,

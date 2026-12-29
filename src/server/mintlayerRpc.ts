@@ -207,7 +207,7 @@ export const BABBAGE_TESTNET_DATADIR_NOTE =
  * (forwarded by Electron main for packaged builds) before reading `package.json` or fallback.
  */
 export function readPoolOpsPackageVersion(): string {
-  const fallback = '1.7.6';
+  const fallback = '1.7.7';
   const envVer = (process.env.ML_POOLOPS_APP_VERSION || '').trim().replace(/^v/i, '');
   if (/^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?$/.test(envVer)) {
     return envVer;
@@ -1690,6 +1690,25 @@ export function buildMintlayerRpcPayload(
   };
 }
 
+function expandPositiveScientificDecimalForAtoms(raw: string): string | null {
+  const m = /^(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(raw);
+  if (!m) return null;
+  const intPart = m[1];
+  const fracPart = m[2] || '';
+  const exp = Number.parseInt(m[3], 10);
+  if (!Number.isInteger(exp) || exp > 100) return null;
+  if (exp < -100) return '0';
+  const digits = `${intPart}${fracPart}`;
+  const decimalPos = intPart.length + exp;
+  if (decimalPos <= 0) {
+    return `0.${'0'.repeat(-decimalPos)}${digits}`;
+  }
+  if (decimalPos >= digits.length) {
+    return `${digits}${'0'.repeat(decimalPos - digits.length)}`;
+  }
+  return `${digits.slice(0, decimalPos)}.${digits.slice(decimalPos)}`;
+}
+
 /**
  * Exact BigInt atoms (10^11) parser for Mintlayer RPC / Indexer decimal or atom values.
  * Avoids Float64 rounding drift on Mainnet balances and rejects negative/malformed inputs.
@@ -1714,8 +1733,10 @@ export function parseDecimalToAtoms(raw: unknown): bigint | null {
   }
   if (typeof raw === 'number') {
     if (!Number.isFinite(raw) || raw < 0) return null;
-    const fixed12 = raw.toFixed(12);
-    return parseDecimalToAtoms(fixed12.slice(0, -1));
+    if (raw === 0) return 0n;
+    const str = String(raw);
+    const normalized = /[eE]/.test(str) ? expandPositiveScientificDecimalForAtoms(str) : str;
+    return normalized ? parseDecimalToAtoms(normalized) : null;
   }
   if (typeof raw !== 'string') return null;
   const clean = raw.trim();
@@ -1905,6 +1926,8 @@ export async function probeMainnetPoolAndDelegationIndexer(
           delegations_balance?: { decimal?: string; atoms?: string } | string | number;
           balance?: { decimal?: string; atoms?: string } | string | number;
           pledge?: { decimal?: string; atoms?: string } | string | number;
+          initial_pledge?: { decimal?: string; atoms?: string } | string | number;
+          initialPledge?: { decimal?: string; atoms?: string } | string | number;
           cost_per_block?: { decimal?: string; atoms?: string } | string | number;
           margin_ratio_per_thousand?: unknown;
           margin_ratio?: unknown;
@@ -1913,14 +1936,36 @@ export async function probeMainnetPoolAndDelegationIndexer(
           decommission_address?: string;
           decommissioned?: boolean;
         };
-        const rawInitialPledgeAtoms = parseDecimalToAtoms(pj?.pledge);
-        if (rawInitialPledgeAtoms !== null) {
-          initialPledgeAtoms = rawInitialPledgeAtoms;
-          initialPledgeMl = atomsToMlNumberExact(rawInitialPledgeAtoms, 6);
+        const MIN_POOL_PLEDGE_ATOMS = 40_000n * ATOMS_PER_ML;
+        const rawStakerBalanceAtoms = parseDecimalToAtoms(pj?.staker_balance);
+        const rawPledgeFieldAtoms = parseDecimalToAtoms(pj?.pledge);
+        const rawExplicitInitialPledgeAtoms = parseDecimalToAtoms(
+          pj?.initial_pledge ?? pj?.initialPledge
+        );
+        const stakerAtoms = rawStakerBalanceAtoms ?? rawPledgeFieldAtoms;
+        // Only treat `pledge` as immutable initial pledge when `staker_balance` is ALSO present
+        // AND `pledge` is proven distinct (`< staker_balance`) or at the exact 40,000 ML protocol floor
+        // (or when a valid `initial_pledge` field is explicitly returned). Never promote an ambiguous
+        // duplicate alias (`staker_balance === pledge > 40,000 ML`) into `initialPledgeAtoms`, because
+        // a 120s-stale indexer response could otherwise compare `<` against a fresher live RPC staker balance.
+        if (
+          rawExplicitInitialPledgeAtoms !== null &&
+          rawExplicitInitialPledgeAtoms >= MIN_POOL_PLEDGE_ATOMS &&
+          (stakerAtoms === null || rawExplicitInitialPledgeAtoms <= stakerAtoms)
+        ) {
+          initialPledgeAtoms = rawExplicitInitialPledgeAtoms;
+          initialPledgeMl = atomsToMlNumberExact(rawExplicitInitialPledgeAtoms, 6);
+        } else if (
+          rawStakerBalanceAtoms !== null &&
+          rawPledgeFieldAtoms !== null &&
+          rawPledgeFieldAtoms >= MIN_POOL_PLEDGE_ATOMS &&
+          (rawPledgeFieldAtoms < rawStakerBalanceAtoms ||
+            (rawPledgeFieldAtoms === rawStakerBalanceAtoms &&
+              rawPledgeFieldAtoms === MIN_POOL_PLEDGE_ATOMS))
+        ) {
+          initialPledgeAtoms = rawPledgeFieldAtoms;
+          initialPledgeMl = atomsToMlNumberExact(rawPledgeFieldAtoms, 6);
         }
-        const stakerAtoms =
-          parseDecimalToAtoms(pj?.staker_balance) ??
-          rawInitialPledgeAtoms;
         const delgsAtoms = parseDecimalToAtoms(pj?.delegations_balance) ?? 0n;
         const totalBalAtoms = parseDecimalToAtoms(pj?.balance);
         if (stakerAtoms !== null) {
@@ -2004,6 +2049,8 @@ export async function probeMainnetPoolAndDelegationIndexer(
       marginRatioPct: null,
       decommissionDestination: null,
       decommissioned: null,
+      initialPledgeMl: null,
+      initialPledgeAtoms: null,
       http429Count,
       http503Count,
       errorCount: Math.max(1, errorCount),

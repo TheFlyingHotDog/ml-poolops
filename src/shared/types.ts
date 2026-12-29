@@ -170,7 +170,8 @@ export interface StakingPool {
   poolAddress: string; // mpool1...
   label: string;
   state: PoolLifecycleState;
-  pledgeMl: number; // >= 40,000 ML
+  pledgeMl: number; // >= 40,000 ML (original operator pledge; never overwritten upward by compounded rewards)
+  initialPledgeMl?: number | null; // immutable original operator pledge persisted at creation or repaired from ML ledger
   compoundedPledgeRewardsMl: number; // compounds inside pool until decommission
   externalDelegatedMl: number; // third-party delegators
   totalStakeMl: number; // pledge + compounded + selfDelegation + externalDelegated
@@ -1058,7 +1059,7 @@ export interface DashboardTelemetryState {
     blocks7d: number;
     blocks30d: number;
     totalBlocksProduced: number;
-    windowSource: 'observed_session';
+    windowSource: 'observed_session' | 'onchain_history';
     estDailyYieldMl: number;
     estMonthlyYieldMl: number;
   };

@@ -6,6 +6,7 @@ import {
   generateDeterministicMintlayerAddress,
   validateMintlayerAddress,
 } from '../shared/bech32.ts';
+import { formatSaturationPct } from '../shared/collapsibleSections.ts';
 import {
   MAX_GLOBAL_FLEET_POOLS,
   type AuditLogEntry,
@@ -54,7 +55,12 @@ import { ConfigUpdateEngine } from './configUpdateEngine.ts';
 import { DaemonManager } from './daemonManager.ts';
 import { HotWalletRpcService } from './hotWalletRpcService.ts';
 import { MainnetAutopilotService } from './mainnetAutopilotService.ts';
-import { MainnetSyncService } from './mainnetSyncService.ts';
+import {
+  findInitialPledgeAtomsFromLedger,
+  MainnetSyncService,
+  type PoolBlockWindowCounts,
+  repairCorruptedInitialPledgesFromLedger,
+} from './mainnetSyncService.ts';
 import { PcResourceGuard } from './pcResourceGuard.ts';
 import {
   buildTaxLedgerCsv,
@@ -342,6 +348,13 @@ export class OrchestratorEngine {
       advancePendingMainnetSelfDelegation: (pool) => this.advancePendingMainnetSelfDelegation(pool),
       getNextPoolNumber: () => this.getNextPoolNumber(),
       createMainnetPoolObject: (opts) => this.createMainnetPoolObject(opts),
+      resolveInitialPledgeAtomsFromLedger: (pool, maxAllowedAtoms) =>
+        findInitialPledgeAtomsFromLedger(
+          pool,
+          this.getAllTaxLedgerEvents(),
+          maxAllowedAtoms,
+          this.state.pools
+        ),
       recalcPoolMetrics: (pool) => this.recalcPoolMetrics(pool),
       persistMainnetPoolsSafe: (expectedEpoch) => this.persistMainnetPoolsSafe(expectedEpoch),
       recomputeDerivedState: () => this.recomputeDerivedState(),
@@ -664,6 +677,44 @@ export class OrchestratorEngine {
         .toFixed(4)
     );
     const initialMainnetPools = this.userDataStore.loadMainnetPools();
+    // Safe one-time repair for persisted pools whose pledgeMl was previously overwritten upward
+    // with compounded rewards (strictly cross-referenced against unit === 'ML' pool_creation rows),
+    // plus refreshing any persisted yieldDilutionPct values from the old oversaturation cliff.
+    {
+      const pledgeRepair = repairCorruptedInitialPledgesFromLedger(
+        initialMainnetPools,
+        this.allMainnetTaxLedger
+      );
+      const repairedSet = new Set(pledgeRepair.repairedPoolIds);
+      const zAtoms = MAINNET_FINAL_SUPPLY_ATOMS / POOL_SATURATION_K;
+      let refreshedMetrics = false;
+      for (const pool of initialMainnetPools) {
+        if (repairedSet.has(pool.id)) {
+          this.recalcPoolMetrics(pool);
+          refreshedMetrics = true;
+        } else if (pool.state !== 'SWEPT_COMPLETE') {
+          const componentTotalAtoms =
+            mlToAtomsFloor(pool.pledgeMl) +
+            mlToAtomsFloor(Math.max(0, pool.compoundedPledgeRewardsMl || 0)) +
+            mlToAtomsFloor(pool.selfDelegation?.stakedMl || 0) +
+            mlToAtomsFloor(Math.max(0, pool.selfDelegation?.pendingRewardsMl || 0)) +
+            mlToAtomsFloor(pool.externalDelegatedMl || 0);
+          const totalAtoms =
+            componentTotalAtoms > 0n ? componentTotalAtoms : mlToAtomsFloor(pool.totalStakeMl);
+          const expectedDilution =
+            totalAtoms > zAtoms && totalAtoms > 0n
+              ? Number(((totalAtoms - zAtoms) * 10_000n + totalAtoms / 2n) / totalAtoms) / 100
+              : 0;
+          if ((pool.yieldDilutionPct || 0) !== expectedDilution) {
+            pool.yieldDilutionPct = expectedDilution;
+            refreshedMetrics = true;
+          }
+        }
+      }
+      if (pledgeRepair.repairedCount > 0 || pledgeRepair.stampedCount > 0 || refreshedMetrics) {
+        this.userDataStore.saveMainnetPools(initialMainnetPools);
+      }
+    }
     const initialUnbondingLocks = this.userDataStore.loadUnbondingLocks();
     const knownMainnetHeight = initialBenchmark.liveChainHeight ?? 0;
     // Backfill recent Mainnet reward_harvest ledger rows into unbondingLocks on boot if not already tracked
@@ -2627,6 +2678,7 @@ export class OrchestratorEngine {
     index: number;
     poolAddress: string;
     pledgeMl: number;
+    initialPledgeMl?: number | null;
     selfDelegationMl: number;
     externalDelegatedMl: number;
     costPerBlockMl: number;
@@ -2640,6 +2692,14 @@ export class OrchestratorEngine {
     pendingSelfDelegationTargetMl?: number | null;
   }): StakingPool {
     const safePledge = Number(Math.max(0, Number.isFinite(opts.pledgeMl) ? opts.pledgeMl : 0).toFixed(6));
+    const safeInitialPledge =
+      opts.initialPledgeMl === undefined
+        ? safePledge
+        : opts.initialPledgeMl !== null &&
+            Number.isFinite(opts.initialPledgeMl) &&
+            opts.initialPledgeMl > 0
+          ? Number(opts.initialPledgeMl.toFixed(6))
+          : null;
     const safeSelf = Number(
       Math.max(0, Number.isFinite(opts.selfDelegationMl) ? opts.selfDelegationMl : 0).toFixed(6)
     );
@@ -2653,6 +2713,7 @@ export class OrchestratorEngine {
       label: `Pool #${String(opts.index).padStart(2, '0')}`,
       state: opts.state ?? 'STAKING_ACTIVE',
       pledgeMl: safePledge,
+      initialPledgeMl: safeInitialPledge,
       compoundedPledgeRewardsMl: 0,
       externalDelegatedMl: safeExt,
       totalStakeMl: 0,
@@ -2706,9 +2767,13 @@ export class OrchestratorEngine {
     const effectiveAtoms = computeEffectivePoolBalanceAtoms(operatorPledgeAtoms, totalAtoms);
     pool.effectiveBalanceMl = atomsToMlNumberFloor(effectiveAtoms, 2);
     pool.saturationPct = computePoolSaturationPercent(pool.totalStakeMl);
+    // Continuous oversaturation dilution above optimal cap z = final_supply / 1000 (599,990.8 ML):
+    // for totalStake > z, effectiveBalance is capped at effectiveBalance(pledge, z), so excess stake
+    // above z dilutes per-ML yield continuously by (totalStake - z) / totalStake (zero step cliff at z).
+    const zAtoms = MAINNET_FINAL_SUPPLY_ATOMS / POOL_SATURATION_K;
     pool.yieldDilutionPct =
-      pool.totalStakeMl > OPTIMAL_POOL_SATURATION_CAP_ML && totalAtoms > 0n
-        ? Number(((1 - pool.effectiveBalanceMl / pool.totalStakeMl) * 100).toFixed(2))
+      totalAtoms > zAtoms && totalAtoms > 0n
+        ? Number(((totalAtoms - zAtoms) * 10_000n + totalAtoms / 2n) / totalAtoms) / 100
         : 0;
   }
 
@@ -3728,6 +3793,14 @@ export class OrchestratorEngine {
     this.recomputeDerivedState();
     this.state.daemonManager = this.daemonManager.getState();
     return this.state;
+  }
+
+  public getPerPoolBlockWindows(): ReadonlyMap<string, PoolBlockWindowCounts> {
+    return this.mainnetSyncService.getPerPoolBlockWindows();
+  }
+
+  public getLastCreatedBlockInfo(): { height: number | null; estimatedAtMs: number | null } {
+    return this.mainnetSyncService.getLastCreatedBlockInfo();
   }
 
   public setAutopilot(enabled: boolean): { ok: boolean; error?: string } {
@@ -5006,7 +5079,7 @@ export class OrchestratorEngine {
     );
     this.appendLog(
       'rpc',
-      `Topped up ${pool.label} self-delegation by +${deltaMl.toLocaleString()} ML (${pool.saturationPct.toFixed(1)}% sat.)`,
+      `Topped up ${pool.label} self-delegation by +${deltaMl.toLocaleString()} ML (${formatSaturationPct(pool.saturationPct)} sat.)`,
       `Executed delegation_stake (${delegationId}) via local wallet-rpc-daemon${stakeTxId ? ` (tx ${stakeTxId})` : ''}.`,
       'success',
       'delegation_stake',
@@ -5531,7 +5604,7 @@ export class OrchestratorEngine {
         'rpc',
         isDecommissionedEligible
           ? `Manually swept remaining self-delegation (${withdrawMl.toLocaleString()} ML) from decommissioned ${pool.label}`
-          : `Unstaked ${withdrawMl.toLocaleString()} ML self-delegation from ${pool.label} (${pool.saturationPct.toFixed(1)}% sat.)`,
+          : `Unstaked ${withdrawMl.toLocaleString()} ML self-delegation from ${pool.label} (${formatSaturationPct(pool.saturationPct)} sat.)`,
         `Executed ${rpcMethod} (${delegationId}) -> ${destLabel} ${destAddress}${realTxId ? ` (tx ${realTxId})` : ''}. 7,200-block (~10-day) maturity lock queued.${isActiveEligible ? ' Pool remains active.' : ''}`,
         'success',
         rpcMethod,

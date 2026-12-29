@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish (e.g. v1.7.6). Leave blank to derive v<version> from package.json.'
+        description: 'Release tag to publish (e.g. v1.7.7). Leave blank to derive v<version> from package.json.'
         required: false
         default: ''
         type: string
@@ -157,7 +157,7 @@ jobs:
             fail(`GitHub Release '${existing.tag_name || tag}' already exists (${existing.html_url || 'draft/unknown URL'}). Refusing to overwrite an existing release.`);
           }
 
-          // Reject case-variant git tags (e.g. V1.7.6 vs v1.7.6) and ensure any existing tag points to HEAD.
+          // Reject case-variant git tags (e.g. V1.7.7 vs v1.7.7) and ensure any existing tag points to HEAD.
           const allTags = execFileSync('git', ['tag', '--list'], { encoding: 'utf8' })
             .split(/\r?\n/)
             .map((t) => t.trim())
@@ -257,7 +257,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           node -e "const fs = require('node:fs'); const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); if (!String(pkg.scripts?.test || '').includes('scripts/verify-clock-drift-guard.ts')) { throw new Error('npm test must execute scripts/verify-clock-drift-guard.ts'); }"
 
-      - name: Run TypeScript type-check & full 21-suite security/regression test pipeline
+      - name: Run TypeScript type-check & full 22-suite security/regression test pipeline
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -655,7 +655,7 @@ jobs:
             changeSection.trimEnd(),
             '',
             '### Verification',
-            '- `npm audit --omit=dev --audit-level=high`, `tsc --noEmit`, full 21-suite security/regression test pipeline (`npm test`), 6 `@electron/fuses`, ASAR-embedded `dist-server/server.mjs` SHA-256, and zero-leak package scan verified clean in GitHub Actions (`environment: release`).',
+            '- `npm audit --omit=dev --audit-level=high`, `tsc --noEmit`, full 22-suite security/regression test pipeline (`npm test`), 6 `@electron/fuses`, ASAR-embedded `dist-server/server.mjs` SHA-256, and zero-leak package scan verified clean in GitHub Actions (`environment: release`).',
             '- Community builds are not commercially Authenticode-signed; verify the SHA-256 checksum below against `SHA256SUMS.txt` before installing.',
             '',
             '### Verify Installer Checksum (Windows PowerShell)',

@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { validateMintlayerAddress } from '../shared/bech32.ts';
+import { formatDilutionPct, formatSaturationPct } from '../shared/collapsibleSections.ts';
 import { writeJsonAtomically } from './userDataStore.ts';
 import {
   MAX_GLOBAL_FLEET_POOLS,
@@ -535,7 +536,7 @@ export class MainnetAutopilotService {
           totalFleetRemainingMl: h.remainingMl,
           phase: 'filling_pool',
           hasUnfilledTarget: true,
-          statusSummary: `Routing spendable Staging ML into ${selected.label} (${selected.saturationPct.toFixed(1)}% -> ${effectiveSelectedPct}% cap · ~${Math.round(h.remainingMl).toLocaleString()} ML left).`,
+          statusSummary: `Routing spendable Staging ML into ${selected.label} (${formatSaturationPct(selected.saturationPct)} -> ${effectiveSelectedPct}% cap · ~${Math.round(h.remainingMl).toLocaleString()} ML left).`,
         };
       }
       const pendingSelected = describePendingFill(selected);
@@ -597,7 +598,7 @@ export class MainnetAutopilotService {
         totalFleetRemainingMl,
         phase: 'filling_pool',
         hasUnfilledTarget: true,
-        statusSummary: `Routing spendable Staging ML into lowest-saturation ${top.pool.label} (${top.pool.saturationPct.toFixed(1)}% -> ${effectiveTopPct}% cap · ~${Math.round(top.headroom.remainingMl).toLocaleString()} ML left${unfilledActive.length > 1 ? ` · ${unfilledActive.length} pools under cap` : ''}).`,
+        statusSummary: `Routing spendable Staging ML into lowest-saturation ${top.pool.label} (${formatSaturationPct(top.pool.saturationPct)} -> ${effectiveTopPct}% cap · ~${Math.round(top.headroom.remainingMl).toLocaleString()} ML left${unfilledActive.length > 1 ? ` · ${unfilledActive.length} pools under cap` : ''}).`,
       };
     }
 
@@ -2784,7 +2785,7 @@ export class MainnetAutopilotService {
     );
     this.host.appendLog(
       'harvest',
-      `Auto-Fill staked +${stakeMl.toLocaleString()} ML into ${chosenPool.label} (${chosenPool.saturationPct.toFixed(1)}% sat.)`,
+      `Auto-Fill staked +${stakeMl.toLocaleString()} ML into ${chosenPool.label} (${formatSaturationPct(chosenPool.saturationPct)} sat.)`,
       `Dispatched delegation_stake (${delegationId}) from PC Staging Wallet (retained ${atomsToFixedDecimal(totalReservedAtoms, 6)} ML reserve${stakeTxId ? `, tx ${stakeTxId}` : ''}).`,
       'success',
       'delegation_stake',
@@ -2839,9 +2840,9 @@ export class MainnetAutopilotService {
                   : null;
               this.host.appendLog(
                 'oversaturation',
-                `${pool.label} crossed ${pool.oversaturationThresholdPct}% oversaturation (${pool.saturationPct.toFixed(1)}%) on Live Mainnet`,
+                `${pool.label} crossed ${pool.oversaturationThresholdPct}% oversaturation (${formatSaturationPct(pool.saturationPct)}) on Live Mainnet`,
                 pool.holdPolicy.type === 'indefinite'
-                  ? `Hold policy is Indefinite — pool stays online while tracking ${pool.yieldDilutionPct.toFixed(1)}% yield dilution.`
+                  ? `Hold policy is Indefinite — pool stays online while tracking ${formatDilutionPct(pool.yieldDilutionPct) ?? '0.0%'} yield dilution.`
                   : `Started real-time ${pool.holdPolicy.days}-day oversaturation hold countdown before triggering Cold Decommission request.`,
                 'warning',
                 undefined,
@@ -2866,7 +2867,7 @@ export class MainnetAutopilotService {
                 } else {
                   await this.host.initiateDecommissionUnlocked(
                     pool,
-                    `Live Mainnet oversaturation hold timer (${pool.holdPolicy.days}d) expired at ${pool.saturationPct.toFixed(1)}% saturation.`
+                    `Live Mainnet oversaturation hold timer (${pool.holdPolicy.days}d) expired at ${formatSaturationPct(pool.saturationPct)} saturation.`
                   );
                   if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) return;
                 }
@@ -2880,7 +2881,7 @@ export class MainnetAutopilotService {
             this.host.appendLog(
               'oversaturation',
               `${pool.label} dropped below ${pool.oversaturationThresholdPct}% — hold timer auto-reset`,
-              `Current saturation is ${pool.saturationPct.toFixed(1)}%. Resumed normal active staking.`,
+              `Current saturation is ${formatSaturationPct(pool.saturationPct)}. Resumed normal active staking.`,
               'success',
               undefined,
               pool.id

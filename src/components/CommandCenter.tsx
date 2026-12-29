@@ -40,6 +40,8 @@ import { validateMintlayerAddress } from '../shared/bech32';
 import { formatAddressPreviewEnds } from '../shared/clipboardSecurity';
 import {
   ACTIVE_POOLS_COLLAPSE_STORAGE_KEY,
+  formatDilutionPct,
+  formatSaturationPct,
   OVERSAT_RULES_COLLAPSE_STORAGE_KEY,
   readCollapsibleSectionOpen,
   summarizeActivePoolsCollapsed,
@@ -813,7 +815,7 @@ export function TopUpSelfDelegationModal({
                       : 'font-semibold text-emerald-400'
                 }
               >
-                {preview.currentSaturationPct.toFixed(1)}% → {preview.projectedSaturationPct.toFixed(1)}%
+                {formatSaturationPct(preview.currentSaturationPct)} → {formatSaturationPct(preview.projectedSaturationPct)}
               </span>
             </div>
           </div>
@@ -870,7 +872,7 @@ export function TopUpSelfDelegationModal({
               <span>
                 <strong className="text-amber-300">Oversaturation warning:</strong>{' '}
                 Adding {effectiveAddMl.toLocaleString()} ML raises {pool.label} to{' '}
-                <span className="font-mono text-white">{preview.projectedSaturationPct.toFixed(1)}%</span>
+                <span className="font-mono text-white">{formatSaturationPct(preview.projectedSaturationPct)}</span>
                 {preview.willExceedOptimalCap
                   ? ` (above Mintlayer's ${OPTIMAL_POOL_SATURATION_CAP_ML_UI.toLocaleString()} ML effective balance cap — excess stake dilutes yield)`
                   : ''}
@@ -1293,7 +1295,7 @@ export function UnstakeSelfDelegationModal({
                 <div className="flex justify-between gap-2">
                   <span className="text-slate-400">Projected Pool Saturation</span>
                   <span className="text-emerald-300">
-                    {preview.currentSaturationPct.toFixed(1)}% → {preview.projectedSaturationPct.toFixed(1)}%
+                    {formatSaturationPct(preview.currentSaturationPct)} → {formatSaturationPct(preview.projectedSaturationPct)}
                   </span>
                 </div>
               </>
@@ -3884,7 +3886,7 @@ export function CommandCenter({
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-400">
                     <span>
-                      Current: {(rs.autoFillActivePoolSaturationPct ?? 0).toFixed(1)}% · Remaining on target:{' '}
+                      Current: {formatSaturationPct(rs.autoFillActivePoolSaturationPct ?? 0)} · Remaining on target:{' '}
                       <strong className="text-violet-200">
                         ~{Math.round(rs.autoFillRemainingToTargetMl).toLocaleString()} {unit}
                       </strong>
@@ -3970,7 +3972,7 @@ export function CommandCenter({
                       )
                       .map((p) => (
                         <option key={p.id} value={p.id}>
-                          {p.label} ({p.saturationPct.toFixed(1)}% sat.)
+                          {p.label} ({formatSaturationPct(p.saturationPct)} sat.)
                         </option>
                       ))}
                   </select>
@@ -4167,7 +4169,7 @@ export function CommandCenter({
 
         {!activePoolsOpen && (() => {
           const fleetSummary = summarizeActivePoolsCollapsed(state.pools);
-          const totalStakedMl = fleetSummary.totalPledgeMl + fleetSummary.totalSelfDelegationMl;
+          const totalStakedMl = Math.round(fleetSummary.totalStakeMl);
           const satTone =
             fleetSummary.maxSaturationPct > 100
               ? 'text-rose-400'
@@ -4248,7 +4250,7 @@ export function CommandCenter({
                     </span>
                     {fleetSummary.maxSaturationPct > 0 && (
                       <span className={`font-semibold ${satTone}`}>
-                        Max sat {fleetSummary.maxSaturationPct.toFixed(1)}%
+                        Max sat {formatSaturationPct(fleetSummary.maxSaturationPct)}
                       </span>
                     )}
                     <span className="font-sans font-medium text-sky-400">Expand</span>
@@ -4327,6 +4329,14 @@ export function CommandCenter({
                   Number.isFinite(pool.saturationPct) && pool.saturationPct >= 0
                     ? pool.saturationPct
                     : 0;
+                const formattedSatPct = formatSaturationPct(safeSatPct);
+                const safeBlocksSigned =
+                  typeof pool.blocksSigned === 'number' &&
+                  Number.isFinite(pool.blocksSigned) &&
+                  pool.blocksSigned >= 0
+                    ? Math.floor(pool.blocksSigned)
+                    : 0;
+                const formattedDilutionPct = formatDilutionPct(pool.yieldDilutionPct);
                 const satBarWidth = Math.min(100, Math.max(2, safeSatPct));
                 const satColor =
                   safeSatPct > 100
@@ -4414,6 +4424,17 @@ export function CommandCenter({
                       </div>
                     )}
 
+                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px]">
+                      <span className="text-slate-400">Blocks signed</span>
+                      <span
+                        className={`font-mono font-semibold tabular-nums ${
+                          safeBlocksSigned > 0 ? 'text-slate-200' : 'text-slate-500'
+                        }`}
+                      >
+                        {safeBlocksSigned.toLocaleString()} {safeBlocksSigned === 1 ? 'block' : 'blocks'}
+                      </span>
+                    </div>
+
                     <div className="mt-2">
                       <div className="flex items-center justify-between gap-2 text-[10px]">
                         <span className="text-slate-400" title="Saturation (600,000 ML Cap)">
@@ -4428,9 +4449,9 @@ export function CommandCenter({
                                 : 'text-emerald-400'
                           }`}
                         >
-                          {safeSatPct.toFixed(1)}%
-                          {pool.yieldDilutionPct > 0
-                            ? ` · -${pool.yieldDilutionPct.toFixed(1)}% dilution`
+                          {formattedSatPct}
+                          {formattedDilutionPct !== null
+                            ? ` · -${formattedDilutionPct} dilution`
                             : ''}
                         </span>
                       </div>
@@ -4441,7 +4462,7 @@ export function CommandCenter({
                         aria-valuenow={Math.min(100, Math.round(safeSatPct))}
                         aria-valuemin={0}
                         aria-valuemax={100}
-                        aria-valuetext={`${safeSatPct.toFixed(1)}%`}
+                        aria-valuetext={formattedSatPct}
                       >
                         <div
                           className={`h-full rounded-full transition-all duration-300 ${satColor}`}
@@ -5779,7 +5800,7 @@ export function CommandCenter({
                         )
                         .map((p) => (
                           <option key={p.id} value={p.id}>
-                            {p.label} ({p.saturationPct.toFixed(1)}% sat.)
+                            {p.label} ({formatSaturationPct(p.saturationPct)} sat.)
                           </option>
                         ))}
                     </select>
@@ -6105,7 +6126,9 @@ export function CommandCenter({
                       {modeledAnnualRoiPct.toFixed(1)}%
                     </div>
                     <div className="text-[11px] text-slate-400">
-                      {dilutionPct > 0 ? `-${dilutionPct.toFixed(1)}% diluted` : `${saturationPct.toFixed(0)}% sat.`}
+                      {formatDilutionPct(dilutionPct) !== null
+                        ? `-${formatDilutionPct(dilutionPct)} diluted`
+                        : `${formatSaturationPct(saturationPct)} sat.`}
                     </div>
                   </div>
                 </div>
@@ -6332,7 +6355,7 @@ export function CommandCenter({
                               <div>
                                 <span className="font-semibold text-white">{pool.label}</span>
                                 <span className="ml-2 font-mono text-slate-400">
-                                  {pool.saturationPct.toFixed(1)}% sat.
+                                  {formatSaturationPct(pool.saturationPct)} sat.
                                 </span>
                               </div>
 

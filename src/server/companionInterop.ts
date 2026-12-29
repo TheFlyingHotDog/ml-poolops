@@ -24,6 +24,7 @@ import {
   computePoolSaturationPercent,
   type OrchestratorEngine,
 } from './orchestratorEngine.ts';
+import { atomsToMlNumberFloor, mlToAtomsFloor } from './orchestratorMath.ts';
 import {
   POOLOPS_SSE_EVENT_TYPES,
   type AuditLogEntry,
@@ -3426,6 +3427,19 @@ export class PoolOpsCompanionService {
       dt.rpcIndexer.indexerFreshPoolCount + dt.rpcIndexer.indexerStalePoolCount
     );
 
+    const onChainLastBlock = this.engine.getLastCreatedBlockInfo?.() ?? {
+      height: null,
+      estimatedAtMs: null,
+    };
+    const onChainLastH = onChainLastBlock.height ?? 0;
+    const effectiveLastBlockHeight = Math.max(this.lastBlockProducedHeight, onChainLastH);
+    const effectiveLastBlockAtMs =
+      onChainLastH > this.lastBlockProducedHeight
+        ? (onChainLastBlock.estimatedAtMs ?? this.lastBlockProducedAtMs)
+        : this.lastBlockProducedAtMs > 0
+          ? this.lastBlockProducedAtMs
+          : (onChainLastBlock.estimatedAtMs ?? 0);
+
     return {
       schema_version: 1,
       timestamp_ms: nowMs,
@@ -3447,8 +3461,8 @@ export class PoolOpsCompanionService {
         staking_enabled: stakingEnabled,
         active_pools_operated: activePoolsOperated,
         wallet_locked: walletLocked,
-        last_block_produced_height: this.lastBlockProducedHeight,
-        last_block_produced_at_ms: this.lastBlockProducedAtMs,
+        last_block_produced_height: effectiveLastBlockHeight,
+        last_block_produced_at_ms: effectiveLastBlockAtMs,
         blocks_produced_24h: dt.fleetYield.blocks24h,
         blocks_produced_7d: dt.fleetYield.blocks7d,
         blocks_produced_30d: dt.fleetYield.blocks30d,
@@ -3642,10 +3656,9 @@ export class PoolOpsCompanionService {
         ? rawOperatorAddress.trim()
         : '';
 
-    // M23: Precompute active fleet stake & 24h harvest ledger totals for accurate per-pool metrics
-    const activeFleetEffectiveStakeMl = st.pools
-      .filter((p) => p.state === 'STAKING_ACTIVE' || p.state === 'OVERSATURATED_HOLD')
-      .reduce((sum, p) => sum + (p.effectiveBalanceMl || 0), 0);
+    // M23: Read actual per-pool windowed created-block counts from staking_list_created_block_ids[_paginated]
+    // plus 24h harvest ledger totals so Companion reflects real per-pool block production without stake-share rounding.
+    const perPoolBlockWindows = this.engine.getPerPoolBlockWindows?.() ?? null;
     const cut24hMs = nowMs - 86_400_000;
     const harvest24hByPoolLabel = new Map<string, number>();
     for (const ev of st.taxLedger || []) {
@@ -3699,34 +3712,53 @@ export class PoolOpsCompanionService {
       const delegatedBalance = Number(
         ((p.selfDelegation?.stakedMl || 0) + (p.externalDelegatedMl || 0)).toFixed(4)
       );
-      const isPoolActiveStaking =
-        p.state === 'STAKING_ACTIVE' || p.state === 'OVERSATURATED_HOLD';
       const ownDelegatorCount = Math.max(
         p.selfDelegation?.enabled ? 1 : 0,
         Array.isArray(p.allDelegationIds) ? p.allDelegationIds.length : 0
       );
       const delegatorCount = ownDelegatorCount + (p.externalDelegatedMl > 0 ? 1 : 0);
-      // M23: Derive windowed 24h/7d per-pool blocks from fleet windowed counters apportioned by active stake share
-      // (never misreport lifetime blocksSigned as 7d or round(lifetime/7) as 24h)
-      const stakeShare =
-        isPoolActiveStaking && activeFleetEffectiveStakeMl > 0
-          ? Math.max(0, Math.min(1, effectiveBalanceMl / activeFleetEffectiveStakeMl))
-          : 0;
-      const poolBlocks24h = isPoolActiveStaking
-        ? Math.round((dt.fleetYield.blocks24h || 0) * stakeShare)
-        : 0;
-      const poolBlocks7d = isPoolActiveStaking
-        ? Math.round((dt.fleetYield.blocks7d || 0) * stakeShare)
-        : 0;
-      // M23: Report actual 24h harvested rewards (or realized 24h block-share yield ONLY when blocks were produced);
+      const poolLookupKey = p.poolAddress || p.id;
+      const poolWindow = perPoolBlockWindows?.get(poolLookupKey) ?? null;
+      const poolBlocks24h = poolWindow ? poolWindow.blocks24h : 0;
+      const poolBlocks7d = poolWindow ? poolWindow.blocks7d : 0;
+      const poolBlocks30d = poolWindow ? poolWindow.blocks30d : 0;
+      const poolBlocksTotal =
+        typeof p.blocksSigned === 'number' && Number.isFinite(p.blocksSigned) && p.blocksSigned > 0
+          ? Math.floor(p.blocksSigned)
+          : poolWindow
+            ? poolWindow.totalBlocks
+            : 0;
+      // M23: Compute realized 24h operator rewards from actual per-pool blocks produced in the last 24h
+      // (falling back to 24h harvested ledger total when 0 attributed blocks were produced in 24h);
       // never misreport multi-week unharvested pendingRewardsMl or fabricate 24h earnings on 0 blocks.
       const harvested24hMl = harvest24hByPoolLabel.get((p.label || '').trim().toLowerCase()) ?? 0;
+      const costFeePerBlockMl = Math.min(blockSubsidyMl, costPerBlockMl);
+      const remAfterCostMl = Math.max(0, blockSubsidyMl - costFeePerBlockMl);
+      const marginFeePerBlockMl = remAfterCostMl * ((p.marginRatioPct || 0) / 100);
+      const delgSharePerBlockMl = remAfterCostMl - marginFeePerBlockMl;
+      const operatorOwnRatio =
+        totalStakedMl > 0
+          ? Math.max(
+              0,
+              Math.min(
+                1,
+                (operatorPledgeMl +
+                  (p.selfDelegation?.stakedMl || 0) +
+                  Math.max(0, p.selfDelegation?.pendingRewardsMl || 0)) /
+                  totalStakedMl
+              )
+            )
+          : 1;
+      const operatorRewardPerBlockMl =
+        costFeePerBlockMl + marginFeePerBlockMl + delgSharePerBlockMl * operatorOwnRatio;
       const realized24hFromBlocksMl =
-        isPoolActiveStaking && poolBlocks24h > 0
-          ? Number(((dt.fleetYield.estDailyYieldMl || 0) * stakeShare).toFixed(4))
-          : 0;
+        poolBlocks24h > 0 ? Number((poolBlocks24h * operatorRewardPerBlockMl).toFixed(4)) : 0;
       const rewards24hMl =
-        harvested24hMl > 0 ? Number(harvested24hMl.toFixed(4)) : realized24hFromBlocksMl;
+        realized24hFromBlocksMl > 0
+          ? realized24hFromBlocksMl
+          : harvested24hMl > 0
+            ? Number(harvested24hMl.toFixed(4))
+            : 0;
 
       const unbondingTotalBlocks = Math.max(1, Math.round(Number(p.unbondingTotalBlocks) || 7200));
       const storedPoolRemaining =
@@ -3780,6 +3812,8 @@ export class PoolOpsCompanionService {
         delegator_count: delegatorCount,
         blocks_produced_24h: poolBlocks24h,
         blocks_produced_7d: poolBlocks7d,
+        blocks_produced_30d: poolBlocks30d,
+        blocks_signed_total: poolBlocksTotal,
         rewards_earned_24h_ml: rewards24hMl,
         last_parameter_change_height: 0,
         unbonding_start_height: unbondingStartHeight,
@@ -4294,6 +4328,11 @@ export class PoolOpsCompanionService {
       st.benchmark.liveChainHeight ||
       st.sharedNodeDaemon.chainHeight ||
       0;
+    const perPoolBlockWindows = this.engine.getPerPoolBlockWindows?.() ?? null;
+    const onChainLastBlock = this.engine.getLastCreatedBlockInfo?.() ?? {
+      height: null,
+      estimatedAtMs: null,
+    };
 
     for (const p of st.pools) {
       const poolKey = p.poolAddress || p.id;
@@ -4306,6 +4345,10 @@ export class PoolOpsCompanionService {
           (p.state === 'DECOMMISSIONING' || p.state === 'UNBONDING_LOCK')
         ) {
           const awaitingColdSig = p.state === 'DECOMMISSIONING';
+          const decommStakerMl = atomsToMlNumberFloor(
+            mlToAtomsFloor(p.pledgeMl) + mlToAtomsFloor(p.compoundedPledgeRewardsMl),
+            6
+          );
           this.emitEvent({
             event_type: 'pool_decommissioned',
             severity: 'CRITICAL',
@@ -4314,8 +4357,8 @@ export class PoolOpsCompanionService {
             delegation_id: p.selfDelegation?.delegationId || '',
             tx_hash: '',
             direction: 'UNBONDING',
-            amount_ml: p.pledgeMl,
-            previous_value: p.pledgeMl,
+            amount_ml: decommStakerMl,
+            previous_value: decommStakerMl,
             new_value: 0,
             title: awaitingColdSig
               ? `Action Required: Sign Cold Decommission (${p.label})`
@@ -4379,14 +4422,26 @@ export class PoolOpsCompanionService {
           });
         }
 
-        const isInitialLiveSyncHydration =
-          this.prevLastSyncedAt === null &&
-          Boolean(st.liveDaemonWallet.lastSyncedAt) &&
-          prev.blocksSigned === 0;
+        const isFirstLiveSyncAfterBoot =
+          this.prevLastSyncedAt === null && Boolean(st.liveDaemonWallet.lastSyncedAt);
+        const isInitialLiveSyncHydration = isFirstLiveSyncAfterBoot && prev.blocksSigned === 0;
         if (p.blocksSigned > prev.blocksSigned && !isInitialLiveSyncHydration) {
           const deltaBlocks = p.blocksSigned - prev.blocksSigned;
-          this.lastBlockProducedHeight = liveTipHeight;
-          this.lastBlockProducedAtMs = Date.now();
+          const actualBlockHeight =
+            perPoolBlockWindows?.get(poolKey)?.lastBlockHeight ??
+            onChainLastBlock.height ??
+            liveTipHeight;
+          if (actualBlockHeight > 0 && actualBlockHeight >= this.lastBlockProducedHeight) {
+            this.lastBlockProducedHeight = actualBlockHeight;
+          } else if (this.lastBlockProducedHeight === 0 && actualBlockHeight > 0) {
+            this.lastBlockProducedHeight = actualBlockHeight;
+          }
+          this.lastBlockProducedAtMs =
+            isFirstLiveSyncAfterBoot &&
+            onChainLastBlock.estimatedAtMs !== null &&
+            onChainLastBlock.estimatedAtMs > 0
+              ? onChainLastBlock.estimatedAtMs
+              : Date.now();
           this.emitEvent({
             event_type: 'block_produced',
             severity: 'INFO',

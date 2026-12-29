@@ -286,12 +286,9 @@ export function mlToAtomsFloor(raw: number | string | null | undefined): bigint 
   if (raw === null || raw === undefined) return 0n;
   if (typeof raw === 'number') {
     if (!Number.isFinite(raw) || raw <= 0) return 0n;
-    if (raw >= 1e20) {
-      const expanded = expandScientificDecimalString(raw.toExponential());
-      return expanded ? mlToAtomsFloor(expanded) : 0n;
-    }
-    const fixed12 = raw.toFixed(12);
-    return mlToAtomsFloor(fixed12.slice(0, -1));
+    const str = String(raw);
+    const expanded = /[eE]/.test(str) ? expandScientificDecimalString(str) : str;
+    return expanded ? mlToAtomsFloor(expanded) : 0n;
   }
   const clean = raw.trim();
   if (!clean || clean.startsWith('-')) return 0n;

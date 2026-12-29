@@ -29,6 +29,7 @@ const VERIFICATION_SCRIPTS = [
   'scripts/verify-self-delegation-unstake.ts',
   'scripts/verify-auto-launch.ts',
   'scripts/verify-collapsible-and-compact-pools.ts',
+  'scripts/verify-rewards-blocks-accuracy.ts',
 ];
 
 function runStep(label, command, args) {
