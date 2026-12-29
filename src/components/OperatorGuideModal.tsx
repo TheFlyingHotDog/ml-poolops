@@ -503,9 +503,15 @@ export function OperatorGuideModal({
               </div>
               <ul className="list-disc space-y-1 pl-5 text-slate-300">
                 <li>
-                  <strong className="text-white">Pause Fleet (No Lock) vs. Decommission:</strong> Pausing temporarily stops
-                  block signing with zero lockup. Permanent Decommission creates an unsigned transaction for your Cold Vault
-                  to sign offline and enters Mintlayer&apos;s <span className="font-mono">7,200-block (~10-day)</span> unbonding lock.
+                  <strong className="text-white">Pause Fleet (No Lock) vs. Decommission:</strong> Mintlayer&apos;s{' '}
+                  <span className="font-mono">wallet-rpc-daemon</span> only pauses/resumes staking account-wide
+                  (<span className="font-mono">Account 0</span>), so <strong className="text-white">Pause Fleet / Resume Fleet</strong>{' '}
+                  lives in the Active Staking Pools header and pauses all active pools together with zero lockup.
+                  Individual pool card buttons (<strong className="text-white">Top Up</strong>,{' '}
+                  <strong className="text-white">Unstake</strong>, <strong className="text-white">Harvest</strong>, and{' '}
+                  <strong className="text-white">Decommission</strong>) act strictly on that single pool; Permanent Decommission
+                  creates an unsigned transaction for your Cold Vault to sign offline and enters Mintlayer&apos;s{' '}
+                  <span className="font-mono">7,200-block (~10-day)</span> unbonding lock.
                 </li>
                 <li>
                   <strong className="text-white">Mainnet Safety Policy:</strong> Autonomous background{' '}

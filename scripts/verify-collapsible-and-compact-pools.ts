@@ -404,6 +404,26 @@ function run(): void {
       'Compact pool card must render pool.blocksSigned'
     );
     assert.ok(
+      expandedHtml.includes('aria-describedby="fleet-staking-btn-desc"') &&
+        expandedHtml.includes('>Pause Fleet<'),
+      'Active Staking Pools header must render a single fleet-level Pause Fleet button'
+    );
+    assert.equal(
+      (expandedHtml.match(/aria-describedby="fleet-staking-btn-desc"/g) ?? []).length,
+      1,
+      'Pause Fleet button must appear exactly once at the fleet header level, never duplicated per pool card'
+    );
+    assert.equal(
+      /aria-label="(?:Pause|Resume) Pool #/.test(expandedHtml),
+      false,
+      'Individual pool cards must NOT render per-pool Pause/Resume buttons'
+    );
+    assert.equal(
+      expandedHtml.includes('>Pause<') || expandedHtml.includes('>Resume<'),
+      false,
+      'Individual pool cards must not show ambiguous bare Pause/Resume labels'
+    );
+    assert.ok(
       expandedHtml.includes('Apply Policy to All Pools'),
       'Expanded Hold Rules must display Apply Policy to All Pools button'
     );
@@ -424,6 +444,10 @@ function run(): void {
     assert.ok(
       collapsedPoolsHtml.includes('Deploy Mainnet Pool'),
       'Deploy Mainnet Pool must remain accessible in header when pools are collapsed'
+    );
+    assert.ok(
+      collapsedPoolsHtml.includes('>Pause Fleet<'),
+      'Fleet-level Pause Fleet button must remain accessible in header when pools are collapsed'
     );
     assert.equal(
       collapsedPoolsHtml.includes('id="active-staking-pools-panel"'),
@@ -472,6 +496,68 @@ function run(): void {
       false,
       'Collapsed empty fleet must not display bogus Max sat 0.0%'
     );
+    assert.equal(
+      emptyCollapsedHtml.includes('>Pause Fleet<') || emptyCollapsedHtml.includes('>Resume Fleet<'),
+      false,
+      'Empty fleet must hide fleet Pause/Resume control'
+    );
+
+    // Fleet-paused state: header switches to Resume Fleet, status banner is visible even when collapsed,
+    // and paused pool cards explicitly state "Fleet Paused (No Lockup)".
+    const pausedFleetState = structuredClone(baseState);
+    pausedFleetState.liveDaemonWallet.stakingStatus = 'paused';
+    pausedFleetState.pools = [
+      makePool({ id: 'p-paused-1', label: 'Pool #1', state: 'PAUSED_MAINTENANCE' }),
+      makePool({ id: 'p-paused-2', label: 'Pool #2', state: 'PAUSED_MAINTENANCE' }),
+    ];
+    const pausedExpandedHtml = renderCommandCenter(pausedFleetState, {
+      advancedMode: false,
+      initialActivePoolsOpen: true,
+    });
+    assert.equal(
+      (pausedExpandedHtml.match(/aria-describedby="fleet-staking-btn-desc"/g) ?? []).length,
+      1,
+      'Paused fleet header must render exactly one Resume Fleet button'
+    );
+    assert.ok(
+      pausedExpandedHtml.includes('>Resume Fleet</span></button>'),
+      'Paused fleet header button must be labeled Resume Fleet'
+    );
+    assert.ok(
+      pausedExpandedHtml.includes('Fleet Staking Paused (Account 0 · 2 pools · Zero Lockup):'),
+      'Paused fleet must display prominent Account 0 Fleet Staking Paused status banner'
+    );
+    assert.ok(
+      pausedExpandedHtml.includes('Fleet Paused (No Lockup)'),
+      'Paused pool cards must label their state as Fleet Paused (No Lockup)'
+    );
+    assert.equal(
+      /aria-label="(?:Pause|Resume) Pool #/.test(pausedExpandedHtml),
+      false,
+      'Paused pool cards must not render per-pool Resume buttons'
+    );
+    const pausedCollapsedHtml = renderCommandCenter(pausedFleetState, {
+      advancedMode: false,
+      initialActivePoolsOpen: false,
+    });
+    assert.ok(
+      pausedCollapsedHtml.includes('>Resume Fleet<') &&
+        pausedCollapsedHtml.includes('Fleet Staking Paused (Account 0 · 2 pools · Zero Lockup):'),
+      'Paused fleet banner and Resume Fleet button must remain visible when pools list is collapsed'
+    );
+
+    // Unbonding/swept-only fleet hides fleet Pause/Resume control
+    const unbondingOnlyState = structuredClone(baseState);
+    unbondingOnlyState.pools = [mixedPools[4], mixedPools[5]];
+    const unbondingOnlyHtml = renderCommandCenter(unbondingOnlyState, {
+      advancedMode: false,
+      initialActivePoolsOpen: true,
+    });
+    assert.equal(
+      unbondingOnlyHtml.includes('>Pause Fleet<') || unbondingOnlyHtml.includes('>Resume Fleet<'),
+      false,
+      'Unbonding/swept-only fleet must hide fleet Pause/Resume control'
+    );
 
     // -------------------------------------------------------------------------
     // 5. CommandCenter SSR: Collapsed Oversaturation Hold Rules
@@ -501,12 +587,36 @@ function run(): void {
       'Hold Rules body must not render while collapsed'
     );
 
+    // Source security & concurrency invariants for fleet staking route/UI
+    const serverSrc = fs.readFileSync(path.join(repoRoot, 'server.ts'), 'utf8');
+    assert.ok(
+      serverSrc.includes("'/api/fleet/staking'") &&
+        serverSrc.includes('enforceFleetStakingRateLimit') &&
+        serverSrc.includes('performFleetStakingAction'),
+      'server.ts must mount /api/fleet/staking with rate limiting and performFleetStakingAction'
+    );
+    const appSrc = fs.readFileSync(path.join(repoRoot, 'src/App.tsx'), 'utf8');
+    assert.ok(
+      appSrc.includes("const lockKey = 'fleet:staking';"),
+      'App.tsx must serialize pause and resume behind a shared fleet:staking in-flight lock key'
+    );
+    const ccSrc = fs.readFileSync(path.join(repoRoot, 'src/components/CommandCenter.tsx'), 'utf8');
+    assert.ok(
+      ccSrc.includes('liveActionSubmittingRef') && ccSrc.includes('liveActionStaleNotice'),
+      'CommandCenter.tsx must enforce synchronous double-click ref lock and stale-state modal guard'
+    );
+
     // -------------------------------------------------------------------------
     // 6. Source hygiene: LF-only & UTF-8 without BOM
     // -------------------------------------------------------------------------
     for (const rel of [
       'src/shared/collapsibleSections.ts',
       'src/components/CommandCenter.tsx',
+      'src/components/OperatorGuideModal.tsx',
+      'src/App.tsx',
+      'src/lib/api.ts',
+      'src/server/orchestratorEngine.ts',
+      'server.ts',
       'scripts/verify-collapsible-and-compact-pools.ts',
     ]) {
       const buf = fs.readFileSync(path.join(repoRoot, rel));

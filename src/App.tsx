@@ -662,6 +662,25 @@ export default function App() {
     }
   };
 
+  const handleFleetStakingAction = async (
+    action: 'pause_maintenance' | 'resume_staking'
+  ): Promise<boolean> => {
+    const lockKey = 'fleet:staking';
+    if (inFlightKeysRef.current.has(lockKey)) return false;
+    inFlightKeysRef.current.add(lockKey);
+    pollEpochRef.current += 1;
+    try {
+      const next = await api.fleetStakingAction(action);
+      applyMutationState(next);
+      return true;
+    } catch (err) {
+      showError(err);
+      return false;
+    } finally {
+      inFlightKeysRef.current.delete(lockKey);
+    }
+  };
+
   const handlePoolAction = async (
     poolId: string,
     action:
@@ -1491,6 +1510,7 @@ export default function App() {
                 onApplyOptimalPreset={handleApplyOptimal}
                 onApplyFairMarketPreset={handleApplyFairMarket}
                 onUpdatePoolPolicy={handleUpdatePoolPolicy}
+                onFleetStakingAction={handleFleetStakingAction}
                 onPoolAction={handlePoolAction}
                 onTopUpPoolSelfDelegation={handleTopUpPoolSelfDelegation}
                 onUnstakePoolSelfDelegation={handleUnstakePoolSelfDelegation}

@@ -150,6 +150,9 @@ interface CommandCenterProps {
       selfDelegationMl?: number;
     }
   ) => Promise<boolean | void>;
+  onFleetStakingAction?: (
+    action: 'pause_maintenance' | 'resume_staking'
+  ) => Promise<boolean | void>;
   onPoolAction: (
     poolId: string,
     action:
@@ -2076,7 +2079,7 @@ function getTrafficLightMeta(
       };
     case 'PAUSED_MAINTENANCE':
       return {
-        label: 'Paused (No Lockup)',
+        label: 'Fleet Paused (No Lockup)',
         toneText: 'text-sky-400',
         toneBorder: 'border-sky-500/40',
       };
@@ -2132,6 +2135,7 @@ export function CommandCenter({
   onApplyOptimalPreset,
   onApplyFairMarketPreset,
   onUpdatePoolPolicy,
+  onFleetStakingAction,
   onPoolAction,
   onTopUpPoolSelfDelegation,
   onUnstakePoolSelfDelegation,
@@ -2149,6 +2153,14 @@ export function CommandCenter({
   const price = rs.effectiveMlUsdPrice || cfg.referenceMlUsdPrice;
   const unit = 'ML';
   const activePools = state.pools.filter((p) => p.state !== 'SWEPT_COMPLETE');
+  const pausableFleetPools = state.pools.filter(
+    (p) => p.state === 'STAKING_ACTIVE' || p.state === 'OVERSATURATED_HOLD'
+  );
+  const pausedFleetPools = state.pools.filter((p) => p.state === 'PAUSED_MAINTENANCE');
+  const hasFleetStakingControl = pausableFleetPools.length > 0 || pausedFleetPools.length > 0;
+  const isFleetPaused =
+    pausedFleetPools.length > 0 &&
+    (pausableFleetPools.length === 0 || state.liveDaemonWallet.stakingStatus === 'paused');
   const unbondingPools = state.pools
     .filter((p) => p.state === 'UNBONDING_LOCK')
     .sort((a, b) => a.unbondingBlocksRemaining - b.unbondingBlocksRemaining);
@@ -2216,10 +2228,13 @@ export function CommandCenter({
 
   // Lifecycle & pool action states
   const [confirmDecommissionId, setConfirmDecommissionId] = useState<string | null>(null);
-  const [confirmLivePoolAction, setConfirmLivePoolAction] = useState<{
-    pool: StakingPool;
-    action: 'pause_maintenance' | 'resume_staking' | 'harvest_now';
-  } | null>(null);
+  const [fleetStakingBusy, setFleetStakingBusy] = useState(false);
+  const liveActionSubmittingRef = useRef(false);
+  const [confirmLivePoolAction, setConfirmLivePoolAction] = useState<
+    | { scope: 'pool'; pool: StakingPool; action: 'harvest_now' }
+    | { scope: 'fleet'; action: 'pause_maintenance' | 'resume_staking' }
+    | null
+  >(null);
   const [confirmSweepModalOpen, setConfirmSweepModalOpen] = useState(false);
   const [sweepModeError, setSweepModeError] = useState<string | null>(null);
   const [confirmAutoFillModalOpen, setConfirmAutoFillModalOpen] = useState(false);
@@ -2698,12 +2713,37 @@ export function CommandCenter({
     }
   };
 
-  const requestPoolAction = (
-    pool: StakingPool,
-    action: 'pause_maintenance' | 'resume_staking' | 'harvest_now'
-  ) => {
+  const runFleetStakingActionLocked = async (
+    action: 'pause_maintenance' | 'resume_staking'
+  ): Promise<boolean> => {
+    if (liveActionSubmittingRef.current || fleetStakingBusy) return false;
+    liveActionSubmittingRef.current = true;
+    setFleetStakingBusy(true);
+    try {
+      if (onFleetStakingAction) {
+        await onFleetStakingAction(action);
+      } else {
+        const fallbackPool =
+          action === 'resume_staking' ? pausedFleetPools[0] : pausableFleetPools[0];
+        if (fallbackPool) {
+          await onPoolAction(fallbackPool.id, action);
+        }
+      }
+      return true;
+    } finally {
+      liveActionSubmittingRef.current = false;
+      setFleetStakingBusy(false);
+    }
+  };
+
+  const requestFleetStakingAction = (action: 'pause_maintenance' | 'resume_staking') => {
+    if (liveActionSubmittingRef.current || fleetStakingBusy) return;
+    setConfirmLivePoolAction({ scope: 'fleet', action });
+  };
+
+  const requestPoolAction = (pool: StakingPool, action: 'harvest_now') => {
     if (busyPoolIds[pool.id]) return;
-    setConfirmLivePoolAction({ pool, action });
+    setConfirmLivePoolAction({ scope: 'pool', pool, action });
   };
 
   const handleConfirmTopUpSelfDelegation = async (amountMl: number) => {
@@ -4093,13 +4133,49 @@ export function CommandCenter({
                 </span>
               </button>
             </h2>
-            <p className="mt-0.5 text-xs text-slate-400">
-              All pools share one local <span className="font-mono text-slate-300">node-daemon</span> on 127.0.0.1.
+            <p id="fleet-staking-btn-desc" className="mt-0.5 text-xs text-slate-400">
+              All pools share Account 0 on local <span className="font-mono text-slate-300">node-daemon</span> (127.0.0.1) — Pause/Resume affects the entire fleet; card actions apply per pool.
             </p>
           </div>
 
           <div className="flex flex-col items-end gap-1">
             <div className="flex flex-wrap items-center justify-end gap-2">
+              {hasFleetStakingControl && (
+                <button
+                  type="button"
+                  disabled={fleetStakingBusy}
+                  aria-describedby="fleet-staking-btn-desc"
+                  title={
+                    isFleetPaused
+                      ? `Resume block signing across all ${pausedFleetPools.length} paused Account 0 pool${pausedFleetPools.length === 1 ? '' : 's'} (staking_start)`
+                      : `Pause block signing across all ${pausableFleetPools.length} active Account 0 pool${pausableFleetPools.length === 1 ? '' : 's'} with zero lockup (staking_stop)`
+                  }
+                  onClick={() =>
+                    requestFleetStakingAction(
+                      isFleetPaused ? 'resume_staking' : 'pause_maintenance'
+                    )
+                  }
+                  className={
+                    isFleetPaused
+                      ? 'inline-flex items-center gap-1.5 rounded-lg border border-sky-400/60 bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap hover:bg-sky-500 disabled:opacity-50'
+                      : 'inline-flex items-center gap-1.5 rounded-lg border border-sky-500/45 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-200 whitespace-nowrap hover:bg-sky-500/20 disabled:opacity-50'
+                  }
+                >
+                  {fleetStakingBusy ? (
+                    <span>Working…</span>
+                  ) : isFleetPaused ? (
+                    <>
+                      <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Resume Fleet</span>
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Pause Fleet</span>
+                    </>
+                  )}
+                </button>
+              )}
               <button
                 type="button"
                 disabled={deployingPool || state.resourceGuard.lowDiskBrake.emergencyBrakeActive}
@@ -4128,6 +4204,25 @@ export function CommandCenter({
             </span>
           </div>
         </div>
+
+        {isFleetPaused && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/45 bg-sky-950/35 px-3.5 py-2.5 text-xs text-sky-100"
+          >
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              <Pause className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" aria-hidden="true" />
+              <span>
+                <strong className="text-white">
+                  Fleet Staking Paused (Account 0 · {pausedFleetPools.length} pool
+                  {pausedFleetPools.length === 1 ? '' : 's'} · Zero Lockup):
+                </strong>{' '}
+                Block signing is stopped across all Account 0 pools and Autopilot will not auto-resume until you click{' '}
+                <strong className="text-sky-200">Resume Fleet</strong> above.
+              </span>
+            </div>
+          </div>
+        )}
 
         {topUpNoticeBanner && (
           <div
@@ -4351,7 +4446,6 @@ export function CommandCenter({
                   isAwaitingColdSign ||
                   pool.state === 'UNBONDING_LOCK' ||
                   pool.state === 'SWEPT_COMPLETE';
-                const isPaused = pool.state === 'PAUSED_MAINTENANCE';
 
                 return (
                   <article
@@ -4716,31 +4810,6 @@ export function CommandCenter({
                       <footer className="mt-auto pt-2.5">
                         <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-800/80 pt-2">
                           <div className="flex flex-wrap items-center gap-1">
-                            <button
-                              type="button"
-                              disabled={Boolean(busyPoolIds[pool.id])}
-                              title={isPaused ? 'Resume Fleet' : 'Pause Fleet (No Lock)'}
-                              aria-label={isPaused ? `Resume ${pool.label}` : `Pause ${pool.label} (No Lock)`}
-                              onClick={() =>
-                                requestPoolAction(pool, isPaused ? 'resume_staking' : 'pause_maintenance')
-                              }
-                              className="inline-flex min-h-[26px] items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[11px] font-medium text-sky-300 whitespace-nowrap hover:bg-sky-500/20 disabled:opacity-50"
-                            >
-                              {busyPoolIds[pool.id] ? (
-                                <span>Working…</span>
-                              ) : isPaused ? (
-                                <>
-                                  <Play className="h-3 w-3" aria-hidden="true" />
-                                  <span>Resume</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Pause className="h-3 w-3" aria-hidden="true" />
-                                  <span>Pause</span>
-                                </>
-                              )}
-                            </button>
-
                             <button
                               type="button"
                               disabled={
@@ -6604,49 +6673,180 @@ export function CommandCenter({
         onConfirm={() => void runLaunchReady()}
       />
 
-      {confirmLivePoolAction && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="w-full max-w-lg rounded-xl border border-amber-500/45 bg-[#111827] p-6 shadow-2xl">
-            <div className="flex items-start gap-3">
-              <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
-              <div className="space-y-2 text-xs text-slate-300">
-                <h3 className="font-display text-lg font-semibold text-white">
-                  {confirmLivePoolAction.action === 'harvest_now'
-                    ? `Confirm Harvest — ${confirmLivePoolAction.pool.label}`
-                    : confirmLivePoolAction.action === 'pause_maintenance'
-                      ? 'Confirm Pause Fleet (Account 0)'
-                      : 'Confirm Resume Fleet (Account 0)'}
-                </h3>
-                <p>
-                  Executes live Mainnet RPC via local <span className="font-mono">wallet-rpc-daemon</span>.
-                </p>
-              </div>
-            </div>
-            <div className="mt-5 flex justify-end gap-2.5">
-              <button
-                type="button"
-                disabled={Boolean(busyPoolIds[confirmLivePoolAction.pool.id])}
-                onClick={() => setConfirmLivePoolAction(null)}
-                className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={Boolean(busyPoolIds[confirmLivePoolAction.pool.id])}
-                onClick={async () => {
-                  const target = confirmLivePoolAction;
-                  await runPoolActionLocked(target.pool.id, target.action);
-                  setConfirmLivePoolAction(null);
-                }}
-                className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
-              >
-                Confirm
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {(() => {
+        const livePoolTarget =
+          confirmLivePoolAction?.scope === 'pool'
+            ? state.pools.find((p) => p.id === confirmLivePoolAction.pool.id) ?? null
+            : null;
+        const liveActionBusy = confirmLivePoolAction
+          ? confirmLivePoolAction.scope === 'fleet'
+            ? fleetStakingBusy
+            : Boolean(busyPoolIds[confirmLivePoolAction.pool.id])
+          : false;
+        const fleetTargetCount =
+          confirmLivePoolAction?.scope === 'fleet'
+            ? confirmLivePoolAction.action === 'pause_maintenance'
+              ? pausableFleetPools.length
+              : pausedFleetPools.length
+            : 0;
+        const fleetPoolWord = fleetTargetCount === 1 ? 'pool' : 'pools';
+        const liveActionStaleNotice =
+          confirmLivePoolAction?.scope === 'fleet'
+            ? fleetTargetCount === 0
+              ? confirmLivePoolAction.action === 'pause_maintenance'
+                ? 'No active Account 0 pools remain to pause.'
+                : 'Fleet staking is no longer paused.'
+              : null
+            : confirmLivePoolAction?.scope === 'pool'
+              ? !livePoolTarget ||
+                (livePoolTarget.state !== 'STAKING_ACTIVE' &&
+                  livePoolTarget.state !== 'OVERSATURATED_HOLD')
+                ? `${confirmLivePoolAction.pool.label} is no longer in an active harvestable state.`
+                : null
+              : null;
+
+        return (
+          <NativeModalDialog
+            open={Boolean(confirmLivePoolAction)}
+            labelledBy="live-pool-action-modal-title"
+            borderClassName={
+              confirmLivePoolAction?.scope === 'fleet'
+                ? 'border-sky-500/45'
+                : 'border-amber-500/45'
+            }
+            busy={liveActionBusy}
+            onClose={() => {
+              if (!liveActionSubmittingRef.current) setConfirmLivePoolAction(null);
+            }}
+          >
+            {confirmLivePoolAction && (
+              <>
+                <div className="flex items-start gap-3">
+                  <ShieldAlert
+                    className={`mt-0.5 h-5 w-5 shrink-0 ${
+                      confirmLivePoolAction.scope === 'fleet'
+                        ? 'text-sky-400'
+                        : 'text-amber-400'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0 flex-1 space-y-2 text-xs text-slate-300">
+                    <h1
+                      id="live-pool-action-modal-title"
+                      className="font-display text-lg font-semibold text-white"
+                    >
+                      {confirmLivePoolAction.scope === 'pool'
+                        ? `Confirm Harvest — ${livePoolTarget?.label ?? confirmLivePoolAction.pool.label}`
+                        : confirmLivePoolAction.action === 'pause_maintenance'
+                          ? 'Confirm Pause Entire Fleet (Account 0)'
+                          : 'Confirm Resume Entire Fleet (Account 0)'}
+                    </h1>
+                    {confirmLivePoolAction.scope === 'pool' ? (
+                      <p className="leading-relaxed">
+                        Executes <span className="font-mono text-slate-200">delegation_withdraw</span>{' '}
+                        for <strong className="text-white">{livePoolTarget?.label ?? confirmLivePoolAction.pool.label}</strong>{' '}
+                        only via local <span className="font-mono text-slate-200">wallet-rpc-daemon</span>.
+                        All other pools remain unaffected.
+                      </p>
+                    ) : confirmLivePoolAction.action === 'pause_maintenance' ? (
+                      <>
+                        <p className="leading-relaxed">
+                          Mintlayer&apos;s <span className="font-mono text-slate-200">wallet-rpc-daemon</span>{' '}
+                          only supports account-wide pause/resume (<span className="font-mono text-slate-200">staking_stop</span>{' '}
+                          on Account 0) — individual pools cannot be paused separately.
+                        </p>
+                        <div className="space-y-1 rounded-lg border border-sky-500/30 bg-sky-950/25 px-3 py-2 text-[11px] text-sky-100">
+                          <div>
+                            <strong className="text-white">Affects:</strong> All{' '}
+                            <span className="font-mono text-white">
+                              {fleetTargetCount} active {fleetPoolWord}
+                            </span>{' '}
+                            on Account 0 simultaneously.
+                          </div>
+                          <div>
+                            <strong className="text-white">No lockup / 0 ML fee:</strong> Zero unbonding
+                            penalty, and Autopilot will stay paused until you click{' '}
+                            <strong className="text-sky-200">Resume Fleet</strong>.
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <p className="leading-relaxed">
+                        Executes account-wide <span className="font-mono text-slate-200">staking_start</span>{' '}
+                        on Account 0 via local <span className="font-mono text-slate-200">wallet-rpc-daemon</span>,
+                        resuming block signing across all{' '}
+                        <strong className="text-white">
+                          {fleetTargetCount} paused {fleetPoolWord}
+                        </strong>{' '}
+                        at once.
+                      </p>
+                    )}
+                    {liveActionStaleNotice && (
+                      <div
+                        role="status"
+                        className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200"
+                      >
+                        {liveActionStaleNotice}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <div className="mt-5 flex justify-end gap-2.5">
+                  <button
+                    type="button"
+                    autoFocus
+                    disabled={liveActionBusy}
+                    onClick={() => {
+                      if (!liveActionSubmittingRef.current) setConfirmLivePoolAction(null);
+                    }}
+                    className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={liveActionBusy || Boolean(liveActionStaleNotice)}
+                    onClick={async () => {
+                      if (liveActionSubmittingRef.current || liveActionStaleNotice) return;
+                      const target = confirmLivePoolAction;
+                      if (target.scope === 'fleet') {
+                        const ran = await runFleetStakingActionLocked(target.action);
+                        if (ran) setConfirmLivePoolAction(null);
+                      } else {
+                        liveActionSubmittingRef.current = true;
+                        try {
+                          await runPoolActionLocked(target.pool.id, target.action);
+                        } finally {
+                          liveActionSubmittingRef.current = false;
+                        }
+                        setConfirmLivePoolAction(null);
+                      }
+                    }}
+                    className={`rounded-lg px-4 py-2 text-xs font-semibold text-white disabled:opacity-40 ${
+                      confirmLivePoolAction.scope === 'fleet' &&
+                      confirmLivePoolAction.action === 'pause_maintenance'
+                        ? 'bg-sky-600 hover:bg-sky-500'
+                        : 'bg-emerald-600 hover:bg-emerald-500'
+                    }`}
+                  >
+                    {liveActionBusy
+                      ? 'Working…'
+                      : confirmLivePoolAction.scope === 'pool'
+                        ? 'Confirm Harvest'
+                        : confirmLivePoolAction.action === 'pause_maintenance'
+                          ? fleetTargetCount > 1
+                            ? `Pause All ${fleetTargetCount} Pools`
+                            : 'Pause Fleet'
+                          : fleetTargetCount > 1
+                            ? `Resume All ${fleetTargetCount} Pools`
+                            : 'Resume Fleet'}
+                  </button>
+                </div>
+              </>
+            )}
+          </NativeModalDialog>
+        );
+      })()}
 
       {(() => {
         const decommTarget = confirmDecommissionId

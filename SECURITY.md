@@ -2,7 +2,7 @@
 
 > **Independent Project Notice:** ML-PoolOps is an independent, community-built open-source Windows desktop application. It is not affiliated with, sponsored by, or officially endorsed by Mintlayer or RBB S.r.l.
 
-This document describes ML-PoolOps's **v1.7.7** security architecture, threat model, defense-in-depth controls, explicit operational boundaries, and automated verification suite.
+This document describes ML-PoolOps's **v1.7.8** security architecture, threat model, defense-in-depth controls, explicit operational boundaries, and automated verification suite.
 
 ---
 
@@ -105,7 +105,7 @@ Run the complete verification pipeline locally via `npm test` (which executes `t
 | `scripts/verify-autofill-and-topup.ts` | Manual per-pool Top Up Self-Delegation (`delegation_stake` + HTTP `200`/`400`/`409`/`429`, H9 double-stake/eviction rollback), Strategy #3 Auto-Fill Existing Pools (BigInt saturation cap math, zero-churn cap-preserving harvesting, Phase B transition, dynamic gas reserve, modal disclosures, and LF/no-BOM hygiene) |
 | `scripts/verify-self-delegation-unstake.ts` | Post-decommission live `delegation_list_ids` reconciliation, exponential-backoff sweep retry & manual recovery, active-pool partial (`delegation_withdraw`) & full (`staking_sweep_delegation`) self-delegation unstaking, rewards-first tax separation, mempool mutual exclusion, eviction/timeout guards, HTTP `200`/`400`/`409`/`429` routes, and React SSR + LF/no-BOM hygiene |
 | `scripts/verify-auto-launch.ts` | Explicit Mainnet `confirmAutoLaunch: true` opt-in contract, legacy M11 upgrade coercion, Cold-edit/Sweep/Auto-Fill-OFF revocation, autonomous `staking_create_pool` + Auto-Fill multi-pool serialization, 10-minute ambiguous timeout hold-off (auto & manual, socket drops, HTTP `408`/`499`), and merged 2-card UI + `AutoLaunchConfirmModal` SSR & LF/no-BOM hygiene |
-| `scripts/verify-collapsible-and-compact-pools.ts` | SSR- and error-safe collapsible section `localStorage` persistence, collapsed fleet & hold-policy summary rollups (excluding swept historical pledge while surfacing urgent states), accessible `<h2><button aria-expanded>` disclosure semantics, compact 3-column `Active Staking Pools` card completeness & ARIA progressbar clamping, and LF/no-BOM hygiene |
+| `scripts/verify-collapsible-and-compact-pools.ts` | SSR- and error-safe collapsible section `localStorage` persistence, collapsed fleet & hold-policy summary rollups (excluding swept historical pledge while surfacing urgent states), accessible `<h2><button aria-expanded>` disclosure semantics, compact 3-column `Active Staking Pools` card completeness, single fleet-level Account 0 `Pause Fleet`/`Resume Fleet` header control & route/concurrency invariants, ARIA progressbar clamping, and LF/no-BOM hygiene |
 | `scripts/verify-rewards-blocks-accuracy.ts` | Zero IEEE-754 micro-ML drift in `mlToAtomsFloor` / `parseDecimalToAtoms`, Core v1.5.2 compounded `p.pledge` & strict no-upward-overwrite pledge invariants, safe `unit === 'ML'` ledger repair (`simML`-immune, fail-closed, idempotent), on-chain 24h/7d/30d per-pool block window backfill, continuous oversaturation dilution & non-colliding `99.99%`/`100.01%` saturation formatting, and Companion per-pool block/decommission payload parity |
 
 ---
@@ -115,10 +115,10 @@ Run the complete verification pipeline locally via `npm test` (which executes `t
 Always download Windows installers from the [**Releases**](https://github.com/TheFlyingHotDog/ml-poolops/releases) section of this GitHub repository and verify the SHA-256 hash against the `SHA256SUMS.txt` attached to the release before running it:
 
 ```powershell
-Get-FileHash .\ML-PoolOps-Setup-1.7.7-x64.exe -Algorithm SHA256
+Get-FileHash .\ML-PoolOps-Setup-1.7.8-x64.exe -Algorithm SHA256
 ```
 
-*(Replace `1.7.7` with the exact release version you downloaded.)*
+*(Replace `1.7.8` with the exact release version you downloaded.)*
 
 ---
 

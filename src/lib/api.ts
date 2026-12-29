@@ -237,6 +237,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(updates),
     }),
+  fleetStakingAction: (action: 'pause_maintenance' | 'resume_staking') =>
+    requestJson<OrchestratorState>('/api/fleet/staking', {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    }),
   poolAction: (
     poolId: string,
     action:

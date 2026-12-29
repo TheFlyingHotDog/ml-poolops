@@ -5738,6 +5738,108 @@ export class OrchestratorEngine {
     return { ok: true };
   }
 
+  public async performFleetStakingAction(
+    action: 'pause_maintenance' | 'resume_staking'
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (action !== 'pause_maintenance' && action !== 'resume_staking') {
+      return { ok: false, error: 'Unsupported fleet staking action.' };
+    }
+    return await this.withMainnetTxLock(async () => {
+      if (action === 'pause_maintenance') {
+        const hasPausablePool = this.state.pools.some(
+          (p) => p.state === 'STAKING_ACTIVE' || p.state === 'OVERSATURATED_HOLD'
+        );
+        if (!hasPausablePool && this.state.liveDaemonWallet.stakingStatus !== 'staking') {
+          return { ok: false, error: 'No active staking pools are currently running to pause.' };
+        }
+        const rpc = await this.callLocalMintlayerRpc('wallet', 'staking_stop', { account: 0 });
+        if (!rpc.ok) {
+          this.appendLog(
+            'rpc',
+            `Live Mainnet staking_stop failed for Account 0`,
+            rpc.error || 'Local daemon unreachable.',
+            'warning',
+            'staking_stop'
+          );
+          return { ok: false, error: rpc.error };
+        }
+        this.operatorPausedMainnetStaking = true;
+        this.state.liveDaemonWallet.stakingStatus = 'paused';
+        let pausedCount = 0;
+        for (const p of this.state.pools) {
+          if (p.state === 'STAKING_ACTIVE' || p.state === 'OVERSATURATED_HOLD') {
+            p.state = 'PAUSED_MAINTENANCE';
+            pausedCount += 1;
+          }
+        }
+        this.userDataStore.saveMainnetPools(this.state.pools);
+        this.recomputeDerivedState();
+        this.appendLog(
+          'rpc',
+          `Account 0 Maintenance Pause enabled across ${pausedCount} pool(s) (Zero Lockup)`,
+          `Executed account-wide staking_stop({ account: 0 }). All ${pausedCount} active Mainnet pool(s) on Account 0 paused cleanly; Autopilot will not auto-resume until you click Resume Fleet.`,
+          'warning',
+          'staking_stop'
+        );
+        return { ok: true };
+      }
+
+      const hasPausedPool = this.state.pools.some((p) => p.state === 'PAUSED_MAINTENANCE');
+      if (
+        !hasPausedPool &&
+        !this.operatorPausedMainnetStaking &&
+        this.state.liveDaemonWallet.stakingStatus !== 'paused'
+      ) {
+        return { ok: false, error: 'Fleet staking is not currently paused.' };
+      }
+      const rpc = await this.callLocalMintlayerRpc('wallet', 'staking_start', { account: 0 });
+      if (!rpc.ok) {
+        this.appendLog(
+          'rpc',
+          `Live Mainnet staking_start failed for Account 0`,
+          rpc.error || 'Local daemon unreachable.',
+          'warning',
+          'staking_start'
+        );
+        return { ok: false, error: rpc.error };
+      }
+      this.operatorPausedMainnetStaking = false;
+      this.state.liveDaemonWallet.stakingStatus = 'staking';
+      let resumedCount = 0;
+      const resumeNowMs = Date.now();
+      for (const p of this.state.pools) {
+        if (p.state === 'PAUSED_MAINTENANCE') {
+          // M12: Preserve active OVERSATURATED_HOLD timer across pause_maintenance -> resume_staking
+          const hasActiveHoldTimer =
+            (p.oversaturatedSinceWallMs !== null || p.oversaturationDeadlineMs !== null) &&
+            p.saturationPct >= p.oversaturationThresholdPct;
+          if (hasActiveHoldTimer) {
+            p.state = 'OVERSATURATED_HOLD';
+            if (typeof p.oversaturationDeadlineMs === 'number') {
+              p.holdRemainingSeconds = Math.max(
+                0,
+                Math.round((p.oversaturationDeadlineMs - resumeNowMs) / 1000)
+              );
+            }
+          } else {
+            p.state = 'STAKING_ACTIVE';
+          }
+          resumedCount += 1;
+        }
+      }
+      this.userDataStore.saveMainnetPools(this.state.pools);
+      this.recomputeDerivedState();
+      this.appendLog(
+        'rpc',
+        `Account 0 block signing resumed across ${resumedCount} pool(s)`,
+        `Executed account-wide staking_start({ account: 0 }). All ${resumedCount} paused Mainnet pool(s) resumed.`,
+        'success',
+        'staking_start'
+      );
+      return { ok: true };
+    });
+  }
+
   public async performPoolAction(
     poolId: string,
     action:
@@ -5756,95 +5858,14 @@ export class OrchestratorEngine {
         if (pool.state === 'UNBONDING_LOCK' || pool.state === 'SWEPT_COMPLETE') {
           return { ok: false, error: 'Cannot pause a pool that is already decommissioning or swept.' };
         }
-        return await this.withMainnetTxLock(async () => {
-          const rpc = await this.callLocalMintlayerRpc('wallet', 'staking_stop', { account: 0 });
-          if (!rpc.ok) {
-            this.appendLog(
-              'rpc',
-              `Live Mainnet staking_stop failed for Account 0`,
-              rpc.error || 'Local daemon unreachable.',
-              'warning',
-              'staking_stop',
-              pool.id
-            );
-            return { ok: false, error: rpc.error };
-          }
-          this.operatorPausedMainnetStaking = true;
-          this.state.liveDaemonWallet.stakingStatus = 'paused';
-          let pausedCount = 0;
-          for (const p of this.state.pools) {
-            if (p.state === 'STAKING_ACTIVE' || p.state === 'OVERSATURATED_HOLD') {
-              p.state = 'PAUSED_MAINTENANCE';
-              pausedCount += 1;
-            }
-          }
-          this.userDataStore.saveMainnetPools(this.state.pools);
-          this.recomputeDerivedState();
-          this.appendLog(
-            'rpc',
-            `Account 0 Maintenance Pause enabled across ${pausedCount} pool(s) (Zero Lockup)`,
-            `Executed account-wide staking_stop({ account: 0 }). All ${pausedCount} active Mainnet pool(s) on Account 0 paused cleanly; Autopilot will not auto-resume until you click Resume Staking.`,
-            'warning',
-            'staking_stop',
-            pool.id
-          );
-          return { ok: true };
-        });
+        return await this.performFleetStakingAction('pause_maintenance');
       }
 
       case 'resume_staking': {
         if (pool.state !== 'PAUSED_MAINTENANCE') {
           return { ok: false, error: 'Pool is not currently paused.' };
         }
-        return await this.withMainnetTxLock(async () => {
-          const rpc = await this.callLocalMintlayerRpc('wallet', 'staking_start', { account: 0 });
-          if (!rpc.ok) {
-            this.appendLog(
-              'rpc',
-              `Live Mainnet staking_start failed for Account 0`,
-              rpc.error || 'Local daemon unreachable.',
-              'warning',
-              'staking_start',
-              pool.id
-            );
-            return { ok: false, error: rpc.error };
-          }
-          this.operatorPausedMainnetStaking = false;
-          this.state.liveDaemonWallet.stakingStatus = 'staking';
-          let resumedCount = 0;
-          const resumeNowMs = Date.now();
-          for (const p of this.state.pools) {
-            if (p.state === 'PAUSED_MAINTENANCE') {
-              // M12: Preserve active OVERSATURATED_HOLD timer across pause_maintenance -> resume_staking
-              const hasActiveHoldTimer =
-                (p.oversaturatedSinceWallMs !== null || p.oversaturationDeadlineMs !== null) &&
-                p.saturationPct >= p.oversaturationThresholdPct;
-              if (hasActiveHoldTimer) {
-                p.state = 'OVERSATURATED_HOLD';
-                if (typeof p.oversaturationDeadlineMs === 'number') {
-                  p.holdRemainingSeconds = Math.max(
-                    0,
-                    Math.round((p.oversaturationDeadlineMs - resumeNowMs) / 1000)
-                  );
-                }
-              } else {
-                p.state = 'STAKING_ACTIVE';
-              }
-              resumedCount += 1;
-            }
-          }
-          this.userDataStore.saveMainnetPools(this.state.pools);
-          this.recomputeDerivedState();
-          this.appendLog(
-            'rpc',
-            `Account 0 block signing resumed across ${resumedCount} pool(s)`,
-            `Executed account-wide staking_start({ account: 0 }). All ${resumedCount} paused Mainnet pool(s) resumed.`,
-            'success',
-            'staking_start',
-            pool.id
-          );
-          return { ok: true };
-        });
+        return await this.performFleetStakingAction('resume_staking');
       }
 
       case 'decommission_permanent': {

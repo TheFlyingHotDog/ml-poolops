@@ -1644,6 +1644,30 @@ async function runAuditFixesSuite(): Promise<void> {
         assert.equal(pOver.oversaturatedSinceWallMs, origSince, 'M12: oversaturatedSinceWallMs must survive pause/resume');
         assert.equal(pOver.oversaturationDeadlineMs, origDeadline, 'M12: oversaturationDeadlineMs must survive pause/resume');
 
+        // Fleet-level Account 0 staking action (performFleetStakingAction) + concurrent TOCTOU guard
+        const [concPauseA, concPauseB] = await Promise.all([
+          eng1.performFleetStakingAction('pause_maintenance'),
+          eng1.performFleetStakingAction('pause_maintenance'),
+        ]);
+        assert.equal(
+          [concPauseA.ok, concPauseB.ok].filter(Boolean).length,
+          1,
+          'Concurrent fleet pause calls must serialize inside withMainnetTxLock and reject duplicate RPC'
+        );
+        assert.equal(pOver.state, 'PAUSED_MAINTENANCE', 'Fleet pause must pause all active/hold Account 0 pools');
+        assert.equal((await eng1.performFleetStakingAction('pause_maintenance')).ok, false, 'Redundant fleet pause must reject when no active pools remain');
+        const [concResumeA, concResumeB] = await Promise.all([
+          eng1.performFleetStakingAction('resume_staking'),
+          eng1.performFleetStakingAction('resume_staking'),
+        ]);
+        assert.equal(
+          [concResumeA.ok, concResumeB.ok].filter(Boolean).length,
+          1,
+          'Concurrent fleet resume calls must serialize inside withMainnetTxLock and reject duplicate RPC'
+        );
+        assert.equal(pOver.state, 'OVERSATURATED_HOLD', 'Fleet resume must restore OVERSATURATED_HOLD and preserve hold timer');
+        assert.equal((await eng1.performFleetStakingAction('resume_staking')).ok, false, 'Redundant fleet resume must reject when fleet is not paused');
+
         // H12 + H13: Nested Rust transaction_inspect works; 0-conf DECOMMISSIONING -> mempool eviction rollback -> re-broadcast & confirmation logs txId & feeMl!
         const req1 = await eng1.requestColdDecommissionHex(poolId);
         assert.equal(req1.ok, true, req1.error);

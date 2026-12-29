@@ -188,6 +188,12 @@ const enforceUnstakeRateLimit = createRouteRateLimiter({
   label: 'self-delegation unstake',
 });
 
+const enforceFleetStakingRateLimit = createRouteRateLimiter({
+  maxRequests: 12,
+  windowMs: 60_000,
+  label: 'fleet staking',
+});
+
 // Rate limiter for OS-process-spawning & external-probe routes (M16)
 const enforceOsProbeRateLimit = createRouteRateLimiter({
   maxRequests: 10,
@@ -1102,6 +1108,29 @@ async function startServer() {
         holdPolicy: validHold,
         selfDelegationMl: validatedSelfDelegation,
       });
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      res.json(engine.getState());
+    })
+  );
+
+  app.post(
+    '/api/fleet/staking',
+    enforceFleetStakingRateLimit,
+    asyncHandler(async (req, res) => {
+      const body = req.body;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ error: 'Request body must be a JSON object.' });
+        return;
+      }
+      const action = body.action;
+      if (action !== 'pause_maintenance' && action !== 'resume_staking') {
+        res.status(400).json({ error: 'Unsupported fleet staking action.' });
+        return;
+      }
+      const result = await engine.performFleetStakingAction(action);
       if (!result.ok) {
         res.status(400).json({ error: result.error });
         return;
