@@ -771,9 +771,13 @@ async function main(): Promise<void> {
           onNavigateTab: () => {},
         })
       );
-      assert.ok(ccHtml.includes('Pool Unbonding Countdown'), 'CommandCenter must render pool unbonding countdown');
-      assert.ok(ccHtml.includes('Delegation Unstaking Countdown'), 'CommandCenter must render delegation countdown');
-      assert.ok(ccHtml.includes('Unbonding &amp; Unstaking Countdowns'), 'CommandCenter must render overview section');
+      assert.ok(ccHtml.includes('Pool Unbonding Countdown'), 'CommandCenter must render pool unbonding countdown popover');
+      assert.ok(ccHtml.includes('Unbonding &amp; Unstaking (3)'), 'CommandCenter must merge pool unbonding + delegation locks into one unified card popover');
+      assert.equal(
+        ccHtml.includes('Unbonding &amp; Unstaking Countdowns'),
+        false,
+        'CommandCenter must NOT render duplicate bottom Unbonding & Unstaking Countdowns section when all locks belong to pool cards'
+      );
       assert.ok(ccHtml.includes('807,200'), 'CommandCenter must display unlock block height');
       assert.ok(ccHtml.includes('Mempool · ~10d 0h 0m'), 'CommandCenter must display pending mempool badge');
       assert.equal(ccHtml.includes('Matured left'), false, 'CommandCenter must NEVER render "Matured left"');
@@ -880,23 +884,74 @@ async function main(): Promise<void> {
       );
       assert.ok(
         ccCustomHtml.includes('+2 more active delegation locks'),
-        'Pool card must display +N more indicator when >3 active delegation locks exist'
+        'Pool card popover must display +N more indicator when >3 active delegation locks exist'
       );
       assert.ok(
         ccCustomHtml.includes('Show all 5'),
-        'Pool card must offer inline Show all 5 toggle when >3 active delegation locks exist'
+        'Pool card popover must offer inline Show all 5 toggle when >3 active delegation locks exist'
+      );
+      assert.equal(
+        ccCustomHtml.includes('Unbonding &amp; Unstaking Countdowns'),
+        false,
+        'Overview must NOT render duplicate bottom Unbonding & Unstaking Countdowns panel when all locks belong to pool cards'
+      );
+      assert.equal(
+        ccCustomHtml.includes('id="orphan-unbonding-locks-strip"'),
+        false,
+        'Orphan fallback strip must NOT render when all 10 delegation locks match visible pools'
+      );
+
+      // Verify orphan external locks surface via compact fallback strip with +N more pagination when >3 orphans exist
+      const orphanState = structuredClone(customState);
+      const orphanPoolAddr = generateDeterministicMintlayerAddress('mpool', 'ssr-orphan-ext');
+      orphanState.unbondingLocks = [
+        ...(orphanState.unbondingLocks ?? []),
+        ...Array.from({ length: 4 }, (_, idx) => ({
+          id: `ssr-orphan-${idx + 1}`,
+          kind: 'delegation_unstake' as const,
+          status: 'UNBONDING_LOCK' as const,
+          poolId: orphanPoolAddr,
+          poolLabel: 'External Decommissioned Pool',
+          delegationId: generateDeterministicMintlayerAddress('mdelg', `ssr-orphan-d-${idx}`),
+          amountMl: 250 + idx * 25,
+          destinationAddress: mainAddr,
+          txHash: `${String(idx + 50).padStart(2, '0')}`.repeat(32),
+          startHeight: 800_000,
+          totalBlocks: 7200,
+          blocksRemaining: 3600 + idx * 10,
+          unlockHeight: 807_200 + idx * 10,
+          startedAt: new Date().toISOString(),
+          maturedAt: null,
+          pendingMempool: false,
+        })),
+      ];
+      const ccOrphanHtml = renderToStaticMarkup(
+        React.createElement(CommandCenter, {
+          state: orphanState,
+          advancedMode: false,
+          onUpdateRewardStrategy: noopAsync,
+          onLaunchReadyPool: noopAsync,
+          onCreateMainnetPoolConfirmed: noopAsync,
+          onRefreshLiveMlPrice: noopAsync,
+          onRefreshIndexer: noopAsync,
+          onUpdateGlobalConfig: noopAsync,
+          onApplyOptimalPreset: noopAsync,
+          onApplyFairMarketPreset: noopAsync,
+          onUpdatePoolPolicy: noopAsync,
+          onPoolAction: noopAsync,
+          onInstallCore: noopAsync,
+          onStartCore: noopAsync,
+          onStopCore: noopAsync,
+          onRestartCore: noopAsync,
+          onNavigateTab: () => {},
+        })
       );
       assert.ok(
-        ccCustomHtml.includes('+4 more active delegation unbonding locks'),
-        'Overview section must display +N more indicator when >6 active delegation locks exist'
-      );
-      assert.ok(
-        ccCustomHtml.includes('Show all 10'),
-        'Overview section must offer inline Show all 10 toggle when 10 active delegation locks exist'
-      );
-      assert.ok(
-        ccCustomHtml.includes('Open Full Maturity Queue (12)'),
-        'Overview truncation footer button must match total queue count (2 unbonding pools + 10 active delegations = 12)'
+        ccOrphanHtml.includes('id="orphan-unbonding-locks-strip"') &&
+          ccOrphanHtml.includes('External Unbonding Locks (4)') &&
+          ccOrphanHtml.includes('+1 more active delegation lock') &&
+          ccOrphanHtml.includes('Show all 4'),
+        'Orphan external locks (>3) must surface via compact fallback strip with +1 more and Show all 4 pagination'
       );
 
       // 4c. Verify WalletsVault prefers live state.pools unbondingBlocksRemaining over stale poolWalletRegistry snapshot,
@@ -1006,7 +1061,7 @@ async function main(): Promise<void> {
         'WalletsVault must pass live anchor elapsed seconds to formatUnbondingCountdown'
       );
 
-      return 'Verified SSR markup for CommandCenter (Show all 10 + Show all 5), AuditLogs, WalletsVault (active delegation locks + live pool precedence), anchor-key hygiene (zero chainHeight resets), and primitive useEffect timer deps.';
+      return 'Verified SSR markup for CommandCenter (unified pool+delegation popover, Show all 5 + orphan Show all 4), AuditLogs, WalletsVault (active delegation locks + live pool precedence), anchor-key hygiene (zero chainHeight resets), and primitive useEffect timer deps.';
     } finally {
       eng?.dispose();
       if (prevEnv === undefined) delete process.env.ML_POOLOPS_USER_DATA_DIR;

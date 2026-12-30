@@ -91,7 +91,7 @@ input:user-invalid {
   border-color: rgb(244 63 94 / 0.75);
 }
 
-/* Floating top-layer popover for per-pool Delegation Unstaking / Harvest Locks (Modern Web Guidance) */
+/* Floating top-layer popover for per-pool Unbonding / Delegation Unstaking Locks (Modern Web Guidance) */
 .pool-delg-popover[popover] {
   background-color: #0d1424;
   color: #f1f5f9;
@@ -104,6 +104,11 @@ input:user-invalid {
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
+}
+
+.pool-delg-popover--rose[popover] {
+  border-color: rgb(244 63 94 / 0.48);
+  box-shadow: 0 20px 44px -12px rgb(0 0 0 / 0.82), 0 0 0 1px rgb(244 63 94 / 0.16);
 }
 
 @supports (position-area: block-end) {

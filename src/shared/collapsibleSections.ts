@@ -57,6 +57,7 @@ export interface ActivePoolsCollapsedSummary {
   unbondingCount: number;
   sweptCount: number;
   unsweptSelfDelegationCount: number;
+  activeDelegationLockCount: number;
   totalPledgeMl: number;
   totalSelfDelegationMl: number;
   totalStakeMl: number;
@@ -95,7 +96,10 @@ function safeNonNegative(value: number | null | undefined): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
-export function summarizeActivePoolsCollapsed(pools: StakingPool[]): ActivePoolsCollapsedSummary {
+export function summarizeActivePoolsCollapsed(
+  pools: StakingPool[],
+  activeUnbondingLocks: UnbondingMaturityLock[] = []
+): ActivePoolsCollapsedSummary {
   let stakingCount = 0;
   let pausedCount = 0;
   let oversaturatedHoldCount = 0;
@@ -176,6 +180,10 @@ export function summarizeActivePoolsCollapsed(pools: StakingPool[]): ActivePools
     }
   }
 
+  const activeDelegationLockCount = activeUnbondingLocks.filter(
+    (lk) => lk.status === 'UNBONDING_LOCK'
+  ).length;
+
   return {
     totalPools: pools.length,
     stakingCount,
@@ -186,6 +194,7 @@ export function summarizeActivePoolsCollapsed(pools: StakingPool[]): ActivePools
     unbondingCount,
     sweptCount,
     unsweptSelfDelegationCount,
+    activeDelegationLockCount,
     totalPledgeMl,
     totalSelfDelegationMl,
     totalStakeMl,
@@ -463,5 +472,263 @@ export function summarizePoolDelegationLocks(
     compactAmountLabel,
     compactSummaryLabel,
     nextLock,
+  };
+}
+
+export interface OverviewOrderedPools {
+  orderedPools: StakingPool[];
+  operatingCount: number;
+  decommissioningCount: number;
+  unbondingCount: number;
+  sweptCount: number;
+}
+
+/**
+ * Orders all fleet pools for the single unified Overview grid: active/operating pools first
+ * in their original numeric order, followed by retiring pools ordered by lifecycle priority
+ * (`DECOMMISSIONING` -> `UNBONDING_LOCK` -> `SWEPT_COMPLETE`).
+ */
+export function orderOverviewPools(pools: StakingPool[]): OverviewOrderedPools {
+  const {
+    operatingPools,
+    retiringPools,
+    decommissioningCount,
+    unbondingCount,
+    sweptCount,
+  } = partitionOverviewPools(pools);
+
+  return {
+    orderedPools: [...operatingPools, ...retiringPools],
+    operatingCount: operatingPools.length,
+    decommissioningCount,
+    unbondingCount,
+    sweptCount,
+  };
+}
+
+export interface OverviewUnbondingLocksPartition {
+  locksByPoolId: Record<string, UnbondingMaturityLock[]>;
+  orphanLocks: UnbondingMaturityLock[];
+}
+
+/**
+ * Attributes each active unbonding lock to at most one pool card (normalized `poolId` match
+ * against `poolAddress`/`id` takes precedence over `selfDelegation.delegationId`), routing
+ * any unmatched external/historical locks into `orphanLocks` so nothing is duplicated or lost.
+ */
+export function partitionOverviewUnbondingLocks(
+  pools: StakingPool[],
+  locks: UnbondingMaturityLock[]
+): OverviewUnbondingLocksPartition {
+  const poolByPoolKey = new Map<string, string>();
+  const poolByDelegationKey = new Map<string, string>();
+
+  for (const pool of pools) {
+    const addrKey = (pool.poolAddress || '').trim().toLowerCase();
+    if (addrKey && !poolByPoolKey.has(addrKey)) {
+      poolByPoolKey.set(addrKey, pool.id);
+    }
+    const idKey = (pool.id || '').trim().toLowerCase();
+    if (idKey && !poolByPoolKey.has(idKey)) {
+      poolByPoolKey.set(idKey, pool.id);
+    }
+    const delgKey = (pool.selfDelegation?.delegationId || '').trim().toLowerCase();
+    if (delgKey && !poolByDelegationKey.has(delgKey)) {
+      poolByDelegationKey.set(delgKey, pool.id);
+    }
+    for (const extraDelgId of pool.allDelegationIds ?? []) {
+      const extraKey = (extraDelgId || '').trim().toLowerCase();
+      if (extraKey && !poolByDelegationKey.has(extraKey)) {
+        poolByDelegationKey.set(extraKey, pool.id);
+      }
+    }
+  }
+
+  const locksByPoolId: Record<string, UnbondingMaturityLock[]> = {};
+  const orphanLocks: UnbondingMaturityLock[] = [];
+
+  for (const lock of locks) {
+    const lkPoolKey = (lock.poolId || '').trim().toLowerCase();
+    const lkDelgKey = (lock.delegationId || '').trim().toLowerCase();
+    const matchedPoolId =
+      (lkPoolKey ? poolByPoolKey.get(lkPoolKey) : undefined) ??
+      (lkDelgKey ? poolByDelegationKey.get(lkDelgKey) : undefined);
+
+    if (matchedPoolId) {
+      if (!locksByPoolId[matchedPoolId]) {
+        locksByPoolId[matchedPoolId] = [];
+      }
+      locksByPoolId[matchedPoolId].push(lock);
+    } else {
+      orphanLocks.push(lock);
+    }
+  }
+
+  return { locksByPoolId, orphanLocks };
+}
+
+/**
+ * Reconciles effective remaining blocks for a decommissioned pool's 7,200-block unbonding lock
+ * using `unbondingStartHeight + unbondingTotalBlocks - currentHeight` whenever confirmed heights
+ * are available, preventing stale stored `unbondingBlocksRemaining` from skewing ETAs.
+ */
+export function getEffectivePoolUnbondingBlocksRemaining(
+  pool: Pick<
+    StakingPool,
+    'unbondingBlocksRemaining' | 'unbondingTotalBlocks' | 'unbondingStartHeight'
+  >,
+  currentHeight?: number | null
+): number {
+  const safeTotal = Math.max(1, Math.round(Number(pool.unbondingTotalBlocks) || 7200));
+  const startH =
+    typeof pool.unbondingStartHeight === 'number' &&
+    Number.isFinite(pool.unbondingStartHeight) &&
+    pool.unbondingStartHeight > 0
+      ? Math.round(pool.unbondingStartHeight)
+      : null;
+  const curH =
+    typeof currentHeight === 'number' &&
+    Number.isFinite(currentHeight) &&
+    currentHeight > 0
+      ? Math.round(currentHeight)
+      : null;
+
+  if (startH !== null && curH !== null) {
+    return Math.max(0, startH + safeTotal - curH);
+  }
+  return typeof pool.unbondingBlocksRemaining === 'number' &&
+    Number.isFinite(pool.unbondingBlocksRemaining) &&
+    pool.unbondingBlocksRemaining >= 0
+    ? Math.round(pool.unbondingBlocksRemaining)
+    : safeTotal;
+}
+
+/**
+ * Returns true when any confirmed unbonding pool or delegation lock is within 30 blocks
+ * (~1 hour) of maturing — reconciling both pool and delegation remaining blocks against
+ * `currentHeight` so 1-second timer cadence activates accurately even if stored counts lag.
+ */
+export function hasImminentOverviewUnbonding(
+  unbondingPools: Array<
+    Pick<
+      StakingPool,
+      'unbondingBlocksRemaining' | 'unbondingTotalBlocks' | 'unbondingStartHeight'
+    >
+  >,
+  activeLocks: Array<
+    Pick<
+      UnbondingMaturityLock,
+      'blocksRemaining' | 'totalBlocks' | 'startHeight' | 'unlockHeight' | 'pendingMempool'
+    >
+  >,
+  currentHeight?: number | null
+): boolean {
+  const poolImminent = unbondingPools.some((p) => {
+    const rem = getEffectivePoolUnbondingBlocksRemaining(p, currentHeight);
+    return rem > 0 && rem <= 30;
+  });
+  if (poolImminent) return true;
+  return activeLocks.some((lk) => {
+    if (lk.pendingMempool) return false;
+    const rem = getEffectiveLockBlocksRemaining(lk, currentHeight);
+    return rem > 0 && rem <= 30;
+  });
+}
+
+export interface PoolMaturitySummary {
+  totalCount: number;
+  hasPoolUnbonding: boolean;
+  delegationCount: number;
+  maturedCount: number;
+  allMatured: boolean;
+  allPendingMempool: boolean;
+  soonestSource: 'pool' | 'delegation' | null;
+  soonestBlocksRemaining: number;
+  nextDelegationLock: UnbondingMaturityLock | null;
+  compactSummaryLabel: string;
+  tone: 'rose' | 'amber';
+}
+
+export function summarizePoolMaturityPopover(opts: {
+  poolUnbonding?: {
+    amountMl: number;
+    blocksRemaining: number;
+    totalBlocks: number;
+    startHeight: number | null;
+  } | null;
+  delegationLocks: UnbondingMaturityLock[];
+  currentHeight?: number | null;
+}): PoolMaturitySummary {
+  const { poolUnbonding = null, delegationLocks, currentHeight } = opts;
+  const delgSum = summarizePoolDelegationLocks(delegationLocks, currentHeight);
+
+  if (!poolUnbonding) {
+    const soonestBlocksRemaining = delgSum.nextLock
+      ? getEffectiveLockBlocksRemaining(delgSum.nextLock, currentHeight)
+      : Number.POSITIVE_INFINITY;
+    return {
+      totalCount: delgSum.count,
+      hasPoolUnbonding: false,
+      delegationCount: delgSum.count,
+      maturedCount: delgSum.maturedCount,
+      allMatured: delgSum.allMatured,
+      allPendingMempool: delgSum.allPendingMempool,
+      soonestSource: delgSum.nextLock ? 'delegation' : null,
+      soonestBlocksRemaining,
+      nextDelegationLock: delgSum.nextLock,
+      compactSummaryLabel: delgSum.compactSummaryLabel,
+      tone: 'amber',
+    };
+  }
+
+  const poolRemBlocks = getEffectivePoolUnbondingBlocksRemaining(
+    {
+      unbondingBlocksRemaining: poolUnbonding.blocksRemaining,
+      unbondingTotalBlocks: poolUnbonding.totalBlocks,
+      unbondingStartHeight: poolUnbonding.startHeight,
+    },
+    currentHeight
+  );
+  const poolMatured = poolRemBlocks === 0;
+  const totalCount = 1 + delgSum.count;
+  const maturedCount = (poolMatured ? 1 : 0) + delgSum.maturedCount;
+  const allMatured = maturedCount === totalCount;
+
+  let soonestSource: 'pool' | 'delegation' = 'pool';
+  let soonestBlocksRemaining = poolRemBlocks;
+  if (delgSum.nextLock && !delgSum.nextLock.pendingMempool) {
+    const delgRemBlocks = getEffectiveLockBlocksRemaining(delgSum.nextLock, currentHeight);
+    if (delgRemBlocks < poolRemBlocks) {
+      soonestSource = 'delegation';
+      soonestBlocksRemaining = delgRemBlocks;
+    }
+  }
+
+  let compactSummaryLabel: string;
+  if (delgSum.count === 0) {
+    compactSummaryLabel = `Pool unbonding · ${formatCompactLockMl(poolUnbonding.amountMl)}`;
+  } else {
+    const n = delgSum.count;
+    if (delgSum.unstakeCount === n) {
+      compactSummaryLabel = `Pool + ${n} unstaking`;
+    } else if (delgSum.harvestCount === n) {
+      compactSummaryLabel = `Pool + ${n} harvest ${n === 1 ? 'lock' : 'locks'}`;
+    } else {
+      compactSummaryLabel = `Pool + ${n} ${n === 1 ? 'lock' : 'locks'}`;
+    }
+  }
+
+  return {
+    totalCount,
+    hasPoolUnbonding: true,
+    delegationCount: delgSum.count,
+    maturedCount,
+    allMatured,
+    allPendingMempool: false,
+    soonestSource,
+    soonestBlocksRemaining,
+    nextDelegationLock: delgSum.nextLock,
+    compactSummaryLabel,
+    tone: 'rose',
   };
 }
