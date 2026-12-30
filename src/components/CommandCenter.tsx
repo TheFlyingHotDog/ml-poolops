@@ -4595,7 +4595,7 @@ export function CommandCenter({
           const fleetSummary = summarizeActivePoolsCollapsed(state.pools);
           const totalStakedMl = Math.round(fleetSummary.totalStakeMl);
           const satTone =
-            fleetSummary.maxSaturationPct > 100
+            fleetSummary.maxSaturationPct >= 100
               ? 'text-rose-400'
               : fleetSummary.maxSaturationPct >= 85
                 ? 'text-amber-300'
@@ -4763,7 +4763,7 @@ export function CommandCenter({
                 const formattedDilutionPct = formatDilutionPct(pool.yieldDilutionPct);
                 const satBarWidth = Math.min(100, Math.max(2, safeSatPct));
                 const satColor =
-                  safeSatPct > 100
+                  safeSatPct >= 100
                     ? 'bg-rose-500'
                     : safeSatPct >= 85
                       ? 'bg-amber-400'
@@ -4865,7 +4865,7 @@ export function CommandCenter({
                         </span>
                         <span
                           className={`font-mono font-semibold tabular-nums ${
-                            safeSatPct > 100
+                            safeSatPct >= 100
                               ? 'text-rose-400'
                               : safeSatPct >= 85
                                 ? 'text-amber-300'

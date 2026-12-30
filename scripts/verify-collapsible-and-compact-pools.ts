@@ -882,6 +882,77 @@ function run(): void {
       assert.equal(compTgt.auto_filled_in_ml, 600);
       assert.equal(compTgt.net_auto_fill_flow_ml, 600);
 
+      // Companion health_flags saturation gating: mutually exclusive NEAR_SATURATION (85..99.99%) vs
+      // OVERSATURATED (>= 100%), and never emitted on decommissioned/unbonding pools
+      const satBoundaryPools = [
+        makePool({
+          id: 'sat-healthy',
+          label: 'Sat Healthy',
+          poolAddress: makeMainnetAddr('mpool', 0x91),
+          totalStakeMl: 450_000, // 75%
+          saturationPct: 75,
+        }),
+        makePool({
+          id: 'sat-near',
+          label: 'Sat Near',
+          poolAddress: makeMainnetAddr('mpool', 0x92),
+          totalStakeMl: 599_990, // 99.99%
+          saturationPct: 99.99,
+        }),
+        makePool({
+          id: 'sat-exact-100',
+          label: 'Sat Exact 100',
+          poolAddress: makeMainnetAddr('mpool', 0x93),
+          totalStakeMl: 599_991, // floors to 100.0% (diluting above z = 599,990.8)
+          saturationPct: 100,
+        }),
+        makePool({
+          id: 'sat-over',
+          label: 'Sat Over',
+          poolAddress: makeMainnetAddr('mpool', 0x94),
+          totalStakeMl: 600_668, // 100.11%
+          saturationPct: 100.11,
+        }),
+        makePool({
+          id: 'sat-decomm',
+          label: 'Sat Decomm',
+          poolAddress: makeMainnetAddr('mpool', 0x95),
+          state: 'UNBONDING_LOCK',
+          totalStakeMl: 600_500,
+          saturationPct: 100.08,
+        }),
+      ];
+      const prevPoolsForSatTest = engState.pools;
+      engState.pools = satBoundaryPools;
+      try {
+        const satPayload = companionSvc.buildPoolsPayload() as {
+          pools: Array<{ pool_name: string; health_flags: string[] }>;
+        };
+        const flagsByName = new Map(satPayload.pools.map((p) => [p.pool_name, p.health_flags]));
+        assert.equal(flagsByName.get('Sat Healthy')!.includes('NEAR_SATURATION'), false);
+        assert.equal(flagsByName.get('Sat Healthy')!.includes('OVERSATURATED'), false);
+        assert.equal(flagsByName.get('Sat Near')!.includes('NEAR_SATURATION'), true);
+        assert.equal(flagsByName.get('Sat Near')!.includes('OVERSATURATED'), false);
+        assert.equal(flagsByName.get('Sat Exact 100')!.includes('OVERSATURATED'), true);
+        assert.equal(flagsByName.get('Sat Exact 100')!.includes('NEAR_SATURATION'), false);
+        assert.equal(flagsByName.get('Sat Over')!.includes('OVERSATURATED'), true);
+        assert.equal(flagsByName.get('Sat Over')!.includes('NEAR_SATURATION'), false);
+        assert.equal(flagsByName.get('Sat Decomm')!.includes('NEAR_SATURATION'), false);
+        assert.equal(flagsByName.get('Sat Decomm')!.includes('OVERSATURATED'), false);
+        assert.equal(flagsByName.get('Sat Decomm')!.includes('DECOMMISSIONED'), true);
+      } finally {
+        engState.pools = prevPoolsForSatTest;
+      }
+
+      // Desktop CommandCenter SSR: exact 100.0% saturation (>= 100) uses rose styling (not amber)
+      const exact100State = structuredClone(flowEngine.getState());
+      exact100State.pools = [satBoundaryPools[2]];
+      const exact100ExpandedHtml = renderCommandCenter(exact100State, { initialActivePoolsOpen: true });
+      assert.ok(
+        exact100ExpandedHtml.includes('bg-rose-500') && exact100ExpandedHtml.includes('text-rose-400'),
+        'Pool at exact 100.0% (>= 100) must render rose saturation styling on desktop'
+      );
+
       // CommandCenter SSR: Redistribution Flow summary bar, expanded drawer, semantic table & right-pinned toolbar
       const afUiState = structuredClone(flowEngine.getState());
       const afCollapsedHtml = renderCommandCenter(afUiState, { initialAutoFillFlowOpen: false });

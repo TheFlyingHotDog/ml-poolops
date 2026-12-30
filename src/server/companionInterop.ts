@@ -3784,7 +3784,13 @@ export class PoolOpsCompanionService {
       } else if (!isDecomm && blockSubsidyMl > 0 && costPerBlockMl >= blockSubsidyMl * 0.5) {
         healthFlags.push('HIGH_COST');
       }
-      if (computedSatPct >= 85) healthFlags.push('NEAR_SATURATION');
+      if (!isDecomm) {
+        if (computedSatPct >= 100) {
+          healthFlags.push('OVERSATURATED');
+        } else if (computedSatPct >= 85) {
+          healthFlags.push('NEAR_SATURATION');
+        }
+      }
       if (lowPeers) healthFlags.push('LOW_PEERS');
       if (!isSynced) healthFlags.push('TIP_LAGGING');
 
