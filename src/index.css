@@ -90,3 +90,45 @@ dialog::backdrop {
 input:user-invalid {
   border-color: rgb(244 63 94 / 0.75);
 }
+
+/* Floating top-layer popover for per-pool Delegation Unstaking / Harvest Locks (Modern Web Guidance) */
+.pool-delg-popover[popover] {
+  background-color: #0d1424;
+  color: #f1f5f9;
+  border: 1px solid rgb(245 158 11 / 0.45);
+  border-radius: 0.75rem;
+  padding: 0.75rem;
+  box-shadow: 0 20px 44px -12px rgb(0 0 0 / 0.82), 0 0 0 1px rgb(245 158 11 / 0.14);
+  inline-size: min(25rem, calc(100dvw - 2rem));
+  max-block-size: min(26rem, calc(100dvb - 2rem));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+@supports (position-area: block-end) {
+  .pool-delg-popover[popover] {
+    inset: auto;
+    margin: 0;
+    margin-block: 6px;
+    position-area: block-end span-inline-end;
+    position-try-order: most-block-size;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline, block-end span-all, block-start span-all;
+    position-visibility: anchors-visible;
+    inline-size: max(anchor-size(inline), 25rem);
+    max-inline-size: min(30rem, calc(100dvw - 2rem));
+    max-block-size: min(26rem, calc(100% - 1rem));
+  }
+}
+
+@supports not (position-area: block-end) {
+  .pool-delg-popover[popover] {
+    inset: 0;
+    margin: auto;
+    block-size: fit-content;
+  }
+
+  .pool-delg-popover[popover]::backdrop {
+    background: rgb(0 0 0 / 0.45);
+  }
+}

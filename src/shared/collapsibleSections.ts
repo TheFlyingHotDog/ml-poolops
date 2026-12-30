@@ -1,5 +1,5 @@
 import { hasUnsweptPostDecommissionSelfDelegation } from './overviewClarity';
-import type { StakingPool } from './types';
+import type { StakingPool, UnbondingMaturityLock } from './types';
 
 export const ACTIVE_POOLS_COLLAPSE_STORAGE_KEY = 'ml-poolops:section:active-pools-open';
 export const OVERSAT_RULES_COLLAPSE_STORAGE_KEY = 'ml-poolops:section:oversat-rules-open';
@@ -220,5 +220,248 @@ export function summarizeOversatRulesCollapsed(
     poolCount: pools.length,
     inHoldCount: pools.filter((p) => p.state === 'OVERSATURATED_HOLD').length,
     globalPolicyLabel: `${safeThreshold}% · ${holdText}`,
+  };
+}
+
+export function isRetiringOverviewPool(pool: Pick<StakingPool, 'state'>): boolean {
+  return (
+    pool.state === 'DECOMMISSIONING' ||
+    pool.state === 'UNBONDING_LOCK' ||
+    pool.state === 'SWEPT_COMPLETE'
+  );
+}
+
+export interface OverviewPoolsPartition {
+  operatingPools: StakingPool[];
+  retiringPools: StakingPool[];
+  decommissioningCount: number;
+  unbondingCount: number;
+  sweptCount: number;
+}
+
+function retiringStatePriority(state: StakingPool['state']): number {
+  switch (state) {
+    case 'DECOMMISSIONING':
+      return 0;
+    case 'UNBONDING_LOCK':
+      return 1;
+    case 'SWEPT_COMPLETE':
+      return 2;
+    default:
+      return 3;
+  }
+}
+
+/**
+ * Splits fleet pools for the Overview grid so retiring pools (DECOMMISSIONING, UNBONDING_LOCK,
+ * SWEPT_COMPLETE) render in their own sub-section below live signing pools without stretching
+ * active cards. Operating pools keep exact original numeric order; retiring pools sort by
+ * actionable lifecycle priority (DECOMMISSIONING -> UNBONDING_LOCK -> SWEPT_COMPLETE) while
+ * preserving original order within each state.
+ */
+export function partitionOverviewPools(pools: StakingPool[]): OverviewPoolsPartition {
+  const operatingPools: StakingPool[] = [];
+  const retiringIndexed: Array<{ pool: StakingPool; index: number }> = [];
+  let decommissioningCount = 0;
+  let unbondingCount = 0;
+  let sweptCount = 0;
+
+  for (let i = 0; i < pools.length; i += 1) {
+    const pool = pools[i];
+    if (isRetiringOverviewPool(pool)) {
+      retiringIndexed.push({ pool, index: i });
+      if (pool.state === 'DECOMMISSIONING') decommissioningCount += 1;
+      else if (pool.state === 'UNBONDING_LOCK') unbondingCount += 1;
+      else if (pool.state === 'SWEPT_COMPLETE') sweptCount += 1;
+    } else {
+      operatingPools.push(pool);
+    }
+  }
+
+  retiringIndexed.sort((a, b) => {
+    const diff = retiringStatePriority(a.pool.state) - retiringStatePriority(b.pool.state);
+    return diff !== 0 ? diff : a.index - b.index;
+  });
+
+  return {
+    operatingPools,
+    retiringPools: retiringIndexed.map((entry) => entry.pool),
+    decommissioningCount,
+    unbondingCount,
+    sweptCount,
+  };
+}
+
+export interface PoolDelegationLocksSummary {
+  count: number;
+  totalAmountMl: number;
+  unstakeCount: number;
+  harvestCount: number;
+  decommissionCount: number;
+  pendingMempoolCount: number;
+  allPendingMempool: boolean;
+  maturedCount: number;
+  allMatured: boolean;
+  compactAmountLabel: string;
+  compactSummaryLabel: string;
+  nextLock: UnbondingMaturityLock | null;
+}
+
+/**
+ * Reconciles effective remaining blocks for an unbonding lock using `unlockHeight - currentHeight`
+ * (or `startHeight + totalBlocks - currentHeight`) whenever confirmed heights are available,
+ * matching `formatUnbondingCountdown` so stale stored `blocksRemaining` never distorts sort order
+ * or soonest-unlock selection.
+ */
+export function getEffectiveLockBlocksRemaining(
+  lock: Pick<
+    UnbondingMaturityLock,
+    'blocksRemaining' | 'totalBlocks' | 'startHeight' | 'unlockHeight' | 'pendingMempool'
+  >,
+  currentHeight?: number | null
+): number {
+  const safeTotal = Math.max(1, Math.round(Number(lock.totalBlocks) || 7200));
+  const isPending = lock.pendingMempool === true;
+  if (isPending) {
+    return typeof lock.blocksRemaining === 'number' &&
+      Number.isFinite(lock.blocksRemaining) &&
+      lock.blocksRemaining > 0
+      ? Math.round(lock.blocksRemaining)
+      : safeTotal;
+  }
+
+  const explicitUnlockH =
+    typeof lock.unlockHeight === 'number' &&
+    Number.isFinite(lock.unlockHeight) &&
+    lock.unlockHeight > 0
+      ? Math.round(lock.unlockHeight)
+      : null;
+  const startH =
+    typeof lock.startHeight === 'number' &&
+    Number.isFinite(lock.startHeight) &&
+    lock.startHeight > 0
+      ? Math.round(lock.startHeight)
+      : null;
+  const curH =
+    typeof currentHeight === 'number' &&
+    Number.isFinite(currentHeight) &&
+    currentHeight > 0
+      ? Math.round(currentHeight)
+      : null;
+  const unlockH = explicitUnlockH !== null ? explicitUnlockH : startH !== null ? startH + safeTotal : null;
+
+  if (unlockH !== null && curH !== null) {
+    return Math.max(0, unlockH - curH);
+  }
+  return typeof lock.blocksRemaining === 'number' &&
+    Number.isFinite(lock.blocksRemaining) &&
+    lock.blocksRemaining >= 0
+    ? Math.round(lock.blocksRemaining)
+    : Number.POSITIVE_INFINITY;
+}
+
+function formatCompactLockMl(amountMl: number): string {
+  const safe = safeNonNegative(amountMl);
+  if (safe > 0 && safe < 0.01) {
+    return `${safe.toLocaleString(undefined, { maximumFractionDigits: 4 })} ML`;
+  }
+  return `${safe.toLocaleString(undefined, { maximumFractionDigits: 2 })} ML`;
+}
+
+/**
+ * Summarizes active delegation unstaking / harvest locks on a single pool card for the
+ * compact 1-line popover trigger bar, selecting the soonest confirmed unlock (reconciled
+ * against `currentHeight` when available, or first mempool lock when all locks are unconfirmed).
+ */
+export function summarizePoolDelegationLocks(
+  locks: UnbondingMaturityLock[],
+  currentHeight?: number | null
+): PoolDelegationLocksSummary {
+  if (locks.length === 0) {
+    return {
+      count: 0,
+      totalAmountMl: 0,
+      unstakeCount: 0,
+      harvestCount: 0,
+      decommissionCount: 0,
+      pendingMempoolCount: 0,
+      allPendingMempool: false,
+      maturedCount: 0,
+      allMatured: false,
+      compactAmountLabel: '0 ML',
+      compactSummaryLabel: '0 locks',
+      nextLock: null,
+    };
+  }
+
+  let totalAmountMl = 0;
+  let unstakeCount = 0;
+  let harvestCount = 0;
+  let decommissionCount = 0;
+  let pendingMempoolCount = 0;
+  let maturedCount = 0;
+  let nextLock: UnbondingMaturityLock | null = null;
+  let nextLockPending = 2;
+  let nextLockBlocks = Number.POSITIVE_INFINITY;
+
+  for (const lk of locks) {
+    totalAmountMl += safeNonNegative(lk.amountMl);
+    if (lk.kind === 'delegation_unstake') unstakeCount += 1;
+    else if (lk.kind === 'delegation_harvest') harvestCount += 1;
+    else if (lk.kind === 'pool_decommission') decommissionCount += 1;
+
+    const isPending = lk.pendingMempool === true;
+    if (isPending) pendingMempoolCount += 1;
+
+    const pendingRank = isPending ? 1 : 0;
+    const remBlocks = getEffectiveLockBlocksRemaining(lk, currentHeight);
+    if (!isPending && remBlocks === 0) {
+      maturedCount += 1;
+    }
+    if (
+      nextLock === null ||
+      pendingRank < nextLockPending ||
+      (pendingRank === nextLockPending && remBlocks < nextLockBlocks)
+    ) {
+      nextLock = lk;
+      nextLockPending = pendingRank;
+      nextLockBlocks = remBlocks;
+    }
+  }
+
+  const count = locks.length;
+  const compactAmountLabel = formatCompactLockMl(totalAmountMl);
+  let compactSummaryLabel: string;
+  if (count === 1) {
+    const singleKind =
+      locks[0].kind === 'delegation_unstake'
+        ? 'unstaking'
+        : locks[0].kind === 'delegation_harvest'
+          ? 'harvest lock'
+          : 'unbonding';
+    compactSummaryLabel = `${compactAmountLabel} ${singleKind}`;
+  } else {
+    const groupKind =
+      unstakeCount === count
+        ? 'unstaking'
+        : harvestCount === count
+          ? 'harvest locks'
+          : 'locks';
+    compactSummaryLabel = `${count} ${groupKind} · ${compactAmountLabel}`;
+  }
+
+  return {
+    count,
+    totalAmountMl,
+    unstakeCount,
+    harvestCount,
+    decommissionCount,
+    pendingMempoolCount,
+    allPendingMempool: pendingMempoolCount === count,
+    maturedCount,
+    allMatured: maturedCount === count,
+    compactAmountLabel,
+    compactSummaryLabel,
+    nextLock,
   };
 }

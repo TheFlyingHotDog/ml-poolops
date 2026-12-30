@@ -27,8 +27,9 @@ import {
   Square,
   TrendingUp,
   Wallet,
+  X,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   formatCountdownSeconds,
   formatMl,
@@ -43,10 +44,13 @@ import {
   ACTIVE_POOLS_COLLAPSE_STORAGE_KEY,
   formatDilutionPct,
   formatSaturationPct,
+  getEffectiveLockBlocksRemaining,
   OVERSAT_RULES_COLLAPSE_STORAGE_KEY,
+  partitionOverviewPools,
   readCollapsibleSectionOpen,
   summarizeActivePoolsCollapsed,
   summarizeOversatRulesCollapsed,
+  summarizePoolDelegationLocks,
   writeCollapsibleSectionOpen,
 } from '../shared/collapsibleSections';
 import {
@@ -103,6 +107,7 @@ import {
   type PoolLaunchBehavior,
   type RewardStrategyMode,
   type StakingPool,
+  type UnbondingMaturityLock,
   type UnstakeSelfDelegationDestination,
   type UnstakeSelfDelegationMode,
 } from '../shared/types';
@@ -266,6 +271,298 @@ function NativeModalDialog({
     >
       {children}
     </dialog>
+  );
+}
+
+interface PoolDelegationUnbondingPopoverProps {
+  poolLabel: string;
+  locks: UnbondingMaturityLock[];
+  mode: OrchestratorState['mode'];
+  activeChainHeight: number | null;
+  observedBlockTimeSec: number;
+  elapsedSinceAnchorSec: number;
+  unbondingAnchorMs: number;
+  countdownNowMs: number;
+  expanded: boolean;
+  onToggleExpanded: () => void;
+  onOpenMaturityQueue: () => void;
+}
+
+function PoolDelegationUnbondingPopover({
+  poolLabel,
+  locks,
+  mode,
+  activeChainHeight,
+  observedBlockTimeSec,
+  elapsedSinceAnchorSec,
+  unbondingAnchorMs,
+  countdownNowMs,
+  expanded,
+  onToggleExpanded,
+  onOpenMaturityQueue,
+}: PoolDelegationUnbondingPopoverProps) {
+  const rawId = useId();
+  const safeId = rawId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const popoverId = `pool-delg-popover-${safeId}`;
+  const headingId = `pool-delg-popover-title-${safeId}`;
+  const anchorName = `--pool-delg-anchor-${safeId}`;
+  const [isOpen, setIsOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const restoreFocusOnCloseRef = useRef(false);
+
+  // Dismiss cleanly if the user scrolls the trigger button behind the sticky top header or out of view.
+  useEffect(() => {
+    if (!isOpen || typeof window === 'undefined') return;
+    const handleScroll = () => {
+      const trigger = triggerRef.current;
+      const popover = popoverRef.current;
+      if (!trigger || !popover) return;
+      const rect = trigger.getBoundingClientRect();
+      const stickyHeader = document.querySelector('header.sticky');
+      const stickyBottom = stickyHeader ? Math.max(0, stickyHeader.getBoundingClientRect().bottom) : 0;
+      if (rect.bottom < stickyBottom || rect.top > window.innerHeight) {
+        try {
+          popover.hidePopover?.();
+        } catch {
+          // Ignore if already closed
+        }
+      }
+    };
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', handleScroll);
+    };
+  }, [isOpen]);
+
+  if (locks.length === 0) return null;
+
+  const summary = summarizePoolDelegationLocks(locks, activeChainHeight);
+  const nextLock = summary.nextLock;
+  const nextCd = nextLock
+    ? formatUnbondingCountdown({
+        blocksRemaining: nextLock.blocksRemaining,
+        totalBlocks: nextLock.totalBlocks,
+        startHeight: nextLock.startHeight,
+        unlockHeight: nextLock.unlockHeight,
+        currentHeight: activeChainHeight,
+        blockTimeSeconds: observedBlockTimeSec,
+        elapsedSinceAnchorSec: nextLock.pendingMempool ? 0 : elapsedSinceAnchorSec,
+        anchorMs: unbondingAnchorMs,
+        nowMs: countdownNowMs,
+        pendingMempool: nextLock.pendingMempool === true,
+      })
+    : null;
+  const compactEtaLabel =
+    summary.allPendingMempool || !nextCd
+      ? 'Mempool'
+      : summary.allMatured || (summary.count === 1 && nextCd.isMatured)
+        ? 'Matured'
+        : summary.maturedCount > 0 || nextCd.isMatured
+          ? `${Math.max(1, summary.maturedCount)}/${summary.count} matured`
+          : summary.count > 1
+            ? `Next ${nextCd.etaShort}`
+            : nextCd.etaShort;
+
+  const closePopoverAndOpenQueue = () => {
+    try {
+      popoverRef.current?.hidePopover?.();
+    } catch {
+      // Ignore if already closed
+    }
+    onOpenMaturityQueue();
+  };
+
+  return (
+    <div className="mt-2">
+      <button
+        ref={triggerRef}
+        type="button"
+        popoverTarget={popoverId}
+        aria-expanded={isOpen}
+        aria-controls={popoverId}
+        title={`View ${locks.length} delegation unstaking/harvest lock countdown${locks.length === 1 ? '' : 's'} for ${poolLabel}`}
+        style={{ ['anchorName' as string]: anchorName } as React.CSSProperties}
+        className={`flex h-8 w-full items-center justify-between gap-2 rounded-lg border px-2.5 text-[11px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 ${
+          isOpen
+            ? 'border-amber-400/70 bg-amber-500/20 text-amber-100'
+            : 'border-amber-500/35 bg-amber-500/10 text-amber-200 hover:border-amber-400/55 hover:bg-amber-500/15'
+        }`}
+      >
+        <span className="flex min-w-0 items-center gap-1.5">
+          <Clock className="h-3 w-3 shrink-0 text-amber-400" aria-hidden="true" />
+          <span className="truncate font-medium tabular-nums">
+            {summary.compactSummaryLabel}
+          </span>
+        </span>
+        <span className="flex shrink-0 items-center gap-1 font-mono text-[10px] font-semibold text-amber-300 whitespace-nowrap tabular-nums">
+          <span>{compactEtaLabel}</span>
+          <ChevronDown
+            className={`h-3 w-3 shrink-0 text-amber-300/80 motion-safe:transition-transform duration-150 ${
+              isOpen ? 'rotate-180' : 'rotate-0'
+            }`}
+            aria-hidden="true"
+          />
+        </span>
+      </button>
+
+      <div
+        ref={popoverRef}
+        id={popoverId}
+        popover="auto"
+        role="region"
+        aria-labelledby={headingId}
+        style={{ ['positionAnchor' as string]: anchorName } as React.CSSProperties}
+        onToggle={(e) => {
+          const nextState =
+            e.newState ??
+            (e.nativeEvent as unknown as { newState?: string } | undefined)?.newState;
+          const opened = nextState === 'open';
+          setIsOpen(opened);
+          if (!opened && restoreFocusOnCloseRef.current) {
+            restoreFocusOnCloseRef.current = false;
+            triggerRef.current?.focus({ preventScroll: true });
+          }
+        }}
+        className="pool-delg-popover"
+      >
+        <div className="space-y-2">
+          <div className="flex items-start justify-between gap-2 border-b border-amber-500/20 pb-2 text-[11px]">
+            <div className="flex min-h-5 min-w-0 flex-1 flex-wrap items-center justify-between gap-x-2 gap-y-1">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <Clock className="h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+                <span
+                  id={headingId}
+                  className="font-semibold text-amber-200 whitespace-nowrap"
+                >
+                  Delegation Unstaking Countdown ({locks.length})
+                </span>
+              </div>
+              <span className="font-mono text-[10px] text-amber-300/90 whitespace-nowrap">
+                7,200-block lock
+              </span>
+            </div>
+            <button
+              type="button"
+              popoverTarget={popoverId}
+              popoverTargetAction="hide"
+              aria-label={`Close delegation countdown details for ${poolLabel}`}
+              onClick={() => {
+                restoreFocusOnCloseRef.current = true;
+              }}
+              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded border border-slate-700/80 bg-slate-900/90 text-slate-400 hover:border-amber-500/40 hover:text-amber-200 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-amber-400"
+            >
+              <X className="h-3 w-3" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="space-y-1.5">
+            {(expanded ? locks : locks.slice(0, 3)).map((lk) => {
+              const cd = formatUnbondingCountdown({
+                blocksRemaining: lk.blocksRemaining,
+                totalBlocks: lk.totalBlocks,
+                startHeight: lk.startHeight,
+                unlockHeight: lk.unlockHeight,
+                currentHeight: activeChainHeight,
+                blockTimeSeconds: observedBlockTimeSec,
+                elapsedSinceAnchorSec: lk.pendingMempool ? 0 : elapsedSinceAnchorSec,
+                anchorMs: unbondingAnchorMs,
+                nowMs: countdownNowMs,
+                pendingMempool: lk.pendingMempool === true,
+              });
+              return (
+                <div
+                  key={lk.id}
+                  className="rounded-md border border-amber-500/20 bg-[#0b1120]/90 px-2.5 py-2 text-[10px]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="font-mono font-semibold text-white tabular-nums">
+                      {formatMl(lk.amountMl, mode, 2)}{' '}
+                      <span className="font-normal text-slate-400">
+                        ({lk.kind === 'delegation_unstake'
+                          ? 'Unstake Sweep'
+                          : lk.kind === 'pool_decommission'
+                            ? 'Pool Decommission'
+                            : 'Harvest Lock'})
+                      </span>
+                    </span>
+                    <span className="font-mono font-semibold text-amber-300 tabular-nums">
+                      {lk.pendingMempool
+                        ? `Mempool · ~${cd.etaShort}`
+                        : cd.isMatured
+                          ? 'Matured · Spendable'
+                          : `${cd.etaShort} (${cd.remainingBlocks.toLocaleString()} blks)`}
+                    </span>
+                  </div>
+                  <div
+                    className="mt-1 h-1 w-full overflow-hidden rounded-full bg-slate-800"
+                    role="progressbar"
+                    aria-label={`${lk.poolLabel} delegation unbonding progress`}
+                    aria-valuenow={Math.round(cd.progressPct)}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                  >
+                    <div
+                      className="h-full rounded-full bg-amber-400 transition-all duration-300"
+                      style={{ width: `${cd.progressPct}%` }}
+                    />
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center justify-between gap-1 font-mono text-[10px] text-slate-400 tabular-nums">
+                    <span>
+                      {lk.delegationId
+                        ? `${lk.delegationId.slice(0, 11)}…${lk.delegationId.slice(-5)}`
+                        : lk.poolLabel}
+                    </span>
+                    <span>
+                      {lk.pendingMempool
+                        ? 'Countdown starts on confirmation'
+                        : `${cd.unlockHeight !== null ? `Unlock #${cd.unlockHeight.toLocaleString()}` : ''}${cd.unlockDateLabel ? `${cd.unlockHeight !== null ? ' · ' : ''}Est. ${cd.unlockDateLabel}` : ''}`}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {locks.length > 3 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-1.5 text-[10px] text-amber-200/90">
+              <span className="font-mono">
+                {expanded
+                  ? `Showing all ${locks.length} active delegation locks`
+                  : `+${locks.length - 3} more active delegation lock${locks.length - 3 === 1 ? '' : 's'}`}
+              </span>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={onToggleExpanded}
+                  className="font-semibold text-amber-300 underline decoration-amber-400/60 underline-offset-2 hover:text-amber-200"
+                >
+                  {expanded ? 'Show fewer' : `Show all ${locks.length}`}
+                </button>
+                <button
+                  type="button"
+                  onClick={closePopoverAndOpenQueue}
+                  className="font-medium text-amber-300 underline decoration-amber-400/60 underline-offset-2 hover:text-amber-200"
+                >
+                  View all in Maturity Queue
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between gap-2 border-t border-slate-800/80 pt-1.5 text-[10px] text-slate-400">
+              <span className="truncate">{poolLabel} · Esc or click outside to close</span>
+              <button
+                type="button"
+                onClick={closePopoverAndOpenQueue}
+                className="shrink-0 font-medium text-amber-300 underline decoration-amber-400/60 underline-offset-2 hover:text-amber-200 whitespace-nowrap"
+              >
+                Maturity Queue
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -2188,6 +2485,10 @@ export function CommandCenter({
   const isFleetPaused =
     pausedFleetPools.length > 0 &&
     (pausableFleetPools.length === 0 || state.liveDaemonWallet.stakingStatus === 'paused');
+  const activeChainHeight =
+    state.benchmark.liveChainHeight ??
+    state.configSync.indexer.liveChainHeight ??
+    state.sharedNodeDaemon.chainHeight;
   const unbondingPools = state.pools
     .filter((p) => p.state === 'UNBONDING_LOCK')
     .sort((a, b) => a.unbondingBlocksRemaining - b.unbondingBlocksRemaining);
@@ -2208,18 +2509,19 @@ export function CommandCenter({
       const aPending = a.pendingMempool === true ? 1 : 0;
       const bPending = b.pendingMempool === true ? 1 : 0;
       if (aPending !== bPending) return aPending - bPending;
-      return a.blocksRemaining - b.blocksRemaining;
+      return (
+        getEffectiveLockBlocksRemaining(a, activeChainHeight) -
+        getEffectiveLockBlocksRemaining(b, activeChainHeight)
+      );
     });
   const hasActiveUnbonding = unbondingPools.length > 0 || activeUnbondingDelegations.length > 0;
   const hasImminentUnbonding =
     unbondingPools.some((p) => p.unbondingBlocksRemaining > 0 && p.unbondingBlocksRemaining <= 30) ||
-    activeUnbondingDelegations.some(
-      (lk) => !lk.pendingMempool && lk.blocksRemaining > 0 && lk.blocksRemaining <= 30
-    );
-  const activeChainHeight =
-    state.benchmark.liveChainHeight ??
-    state.configSync.indexer.liveChainHeight ??
-    state.sharedNodeDaemon.chainHeight;
+    activeUnbondingDelegations.some((lk) => {
+      if (lk.pendingMempool) return false;
+      const rem = getEffectiveLockBlocksRemaining(lk, activeChainHeight);
+      return rem > 0 && rem <= 30;
+    });
   // Anchor multi-day unbonding countdowns to Mintlayer's protocol target (120s/block) so
   // short-term PoS block-time streaks never skew 7,200-block maturity ETAs by days.
   const observedBlockTimeSec =
@@ -4724,19 +5026,20 @@ export function CommandCenter({
               </div>
             )}
 
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-              {state.pools.length === 0 && (
-                <div className="rounded-xl border border-slate-800 bg-[#111827] p-6 text-center text-xs text-slate-400 md:col-span-2 xl:col-span-3">
-                  <p className="font-medium text-slate-200">
-                    No Live Mainnet staking pools deployed yet.
-                  </p>
-                  <p className="mt-1">
-                    Fund Account 0 in Wallets &amp; Custody with &gt;= {manualBreakdown.totalPerPoolMl.toLocaleString()} ML (saved Default Pledge + Self-Delegation + {manualBreakdown.feeBufferPerPoolMl} ML fee buffer), then click Deploy Mainnet Pool above.
-                  </p>
-                </div>
-              )}
+            {(() => {
+              const {
+                operatingPools,
+                retiringPools,
+                decommissioningCount,
+                unbondingCount,
+                sweptCount,
+              } = partitionOverviewPools(state.pools);
+              const retiringHeadingLabel =
+                decommissioningCount + unbondingCount > 0
+                  ? 'Decommissioning & Unbonding'
+                  : 'Decommissioned & Swept';
 
-              {state.pools.map((pool) => {
+              const renderPoolCard = (pool: StakingPool) => {
                 const traffic = getTrafficLightMeta(
                   pool,
                   observedBlockTimeSec,
@@ -4775,6 +5078,16 @@ export function CommandCenter({
                   isAwaitingColdSign ||
                   pool.state === 'UNBONDING_LOCK' ||
                   pool.state === 'SWEPT_COMPLETE';
+                const poolUnbondingDelgs = activeUnbondingDelegations.filter(
+                  (lk) =>
+                    (lk.poolId &&
+                      (lk.poolId.toLowerCase() === pool.poolAddress.toLowerCase() ||
+                        lk.poolId.toLowerCase() === pool.id.toLowerCase())) ||
+                    (pool.selfDelegation.delegationId &&
+                      lk.delegationId &&
+                      lk.delegationId.toLowerCase() ===
+                        pool.selfDelegation.delegationId.toLowerCase())
+                );
 
                 return (
                   <article
@@ -4909,7 +5222,7 @@ export function CommandCenter({
                         <div className="mt-2 rounded-lg border border-rose-500/35 bg-rose-500/10 p-2.5">
                           <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
                             <span className="inline-flex items-center gap-1.5 font-semibold text-rose-200">
-                              <Clock className="h-3.5 w-3.5 text-rose-400" aria-hidden="true" />
+                              <Clock className="h-3.5 w-3.5 shrink-0 text-rose-400" aria-hidden="true" />
                               <span>Pool Unbonding Countdown</span>
                             </span>
                             <span className="font-mono font-semibold text-rose-300 tabular-nums">
@@ -4991,132 +5304,26 @@ export function CommandCenter({
                         </div>
                       )}
 
-                    {(() => {
-                      const poolUnbondingDelgs = activeUnbondingDelegations.filter(
-                        (lk) =>
-                          (lk.poolId &&
-                            (lk.poolId.toLowerCase() === pool.poolAddress.toLowerCase() ||
-                              lk.poolId.toLowerCase() === pool.id.toLowerCase())) ||
-                          (pool.selfDelegation.delegationId &&
-                            lk.delegationId &&
-                            lk.delegationId.toLowerCase() ===
-                              pool.selfDelegation.delegationId.toLowerCase())
-                      );
-                      if (poolUnbondingDelgs.length === 0) return null;
-                      return (
-                        <div className="mt-2 space-y-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5">
-                          <div className="flex items-center justify-between text-[10px]">
-                            <span className="inline-flex items-center gap-1.5 font-semibold text-amber-200">
-                              <Clock className="h-3 w-3 text-amber-400" aria-hidden="true" />
-                              <span>
-                                Delegation Unstaking Countdown ({poolUnbondingDelgs.length})
-                              </span>
-                            </span>
-                            <span className="font-mono text-amber-300/90">7,200-block lock</span>
-                          </div>
-                          {(expandedPoolUnbondingIds[pool.id]
-                            ? poolUnbondingDelgs
-                            : poolUnbondingDelgs.slice(0, 3)
-                          ).map((lk) => {
-                            const cd = formatUnbondingCountdown({
-                              blocksRemaining: lk.blocksRemaining,
-                              totalBlocks: lk.totalBlocks,
-                              startHeight: lk.startHeight,
-                              unlockHeight: lk.unlockHeight,
-                              currentHeight: activeChainHeight,
-                              blockTimeSeconds: observedBlockTimeSec,
-                              elapsedSinceAnchorSec: lk.pendingMempool ? 0 : elapsedSinceAnchorSec,
-                              anchorMs: unbondingAnchorMs,
-                              nowMs: countdownNowMs,
-                              pendingMempool: lk.pendingMempool === true,
-                            });
-                            return (
-                              <div
-                                key={lk.id}
-                                className="rounded-md border border-amber-500/20 bg-[#0b1120]/80 px-2 py-1.5 text-[10px]"
-                              >
-                                <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                  <span className="font-mono font-semibold text-white tabular-nums">
-                                    {formatMl(lk.amountMl, state.mode, 2)}{' '}
-                                    <span className="font-normal text-slate-400">
-                                      ({lk.kind === 'delegation_unstake'
-                                        ? 'Unstake Sweep'
-                                        : lk.kind === 'pool_decommission'
-                                          ? 'Pool Decommission'
-                                          : 'Harvest Lock'})
-                                    </span>
-                                  </span>
-                                  <span className="font-mono font-semibold text-amber-300 tabular-nums">
-                                    {lk.pendingMempool
-                                      ? `Mempool · ~${cd.etaShort}`
-                                      : cd.isMatured
-                                        ? 'Matured · Spendable'
-                                        : `${cd.etaShort} (${cd.remainingBlocks.toLocaleString()} blks)`}
-                                  </span>
-                                </div>
-                                <div
-                                  className="mt-1 h-1 w-full overflow-hidden rounded-full bg-slate-800"
-                                  role="progressbar"
-                                  aria-label={`${lk.poolLabel} delegation unbonding progress`}
-                                  aria-valuenow={Math.round(cd.progressPct)}
-                                  aria-valuemin={0}
-                                  aria-valuemax={100}
-                                >
-                                  <div
-                                    className="h-full rounded-full bg-amber-400 transition-all duration-300"
-                                    style={{ width: `${cd.progressPct}%` }}
-                                  />
-                                </div>
-                                <div className="mt-1 flex flex-wrap items-center justify-between gap-1 font-mono text-[10px] text-slate-400 tabular-nums">
-                                  <span>
-                                    {lk.delegationId
-                                      ? `${lk.delegationId.slice(0, 11)}…${lk.delegationId.slice(-5)}`
-                                      : lk.poolLabel}
-                                  </span>
-                                  <span>
-                                    {lk.pendingMempool
-                                      ? 'Countdown starts on confirmation'
-                                      : `${cd.unlockHeight !== null ? `Unlock #${cd.unlockHeight.toLocaleString()}` : ''}${cd.unlockDateLabel ? `${cd.unlockHeight !== null ? ' · ' : ''}Est. ${cd.unlockDateLabel}` : ''}`}
-                                  </span>
-                                </div>
-                              </div>
-                            );
-                          })}
-                          {poolUnbondingDelgs.length > 3 && (
-                            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[10px] text-amber-200/90">
-                              <span className="font-mono">
-                                {expandedPoolUnbondingIds[pool.id]
-                                  ? `Showing all ${poolUnbondingDelgs.length} active delegation locks`
-                                  : `+${poolUnbondingDelgs.length - 3} more active delegation lock${poolUnbondingDelgs.length - 3 === 1 ? '' : 's'}`}
-                              </span>
-                              <div className="flex items-center gap-3">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setExpandedPoolUnbondingIds((prev) => ({
-                                      ...prev,
-                                      [pool.id]: !prev[pool.id],
-                                    }))
-                                  }
-                                  className="font-semibold text-amber-300 underline decoration-amber-400/60 underline-offset-2 hover:text-amber-200"
-                                >
-                                  {expandedPoolUnbondingIds[pool.id]
-                                    ? 'Show fewer'
-                                    : `Show all ${poolUnbondingDelgs.length}`}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => onNavigateTab('activity')}
-                                  className="font-medium text-amber-300 underline decoration-amber-400/60 underline-offset-2 hover:text-amber-200"
-                                >
-                                  View all in Maturity Queue
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })()}
+                    {poolUnbondingDelgs.length > 0 && (
+                      <PoolDelegationUnbondingPopover
+                        poolLabel={pool.label}
+                        locks={poolUnbondingDelgs}
+                        mode={state.mode}
+                        activeChainHeight={activeChainHeight}
+                        observedBlockTimeSec={observedBlockTimeSec}
+                        elapsedSinceAnchorSec={elapsedSinceAnchorSec}
+                        unbondingAnchorMs={unbondingAnchorMs}
+                        countdownNowMs={countdownNowMs}
+                        expanded={Boolean(expandedPoolUnbondingIds[pool.id])}
+                        onToggleExpanded={() =>
+                          setExpandedPoolUnbondingIds((prev) => ({
+                            ...prev,
+                            [pool.id]: !prev[pool.id],
+                          }))
+                        }
+                        onOpenMaturityQueue={() => onNavigateTab('activity')}
+                      />
+                    )}
 
                     {isAwaitingColdSign && (
                       <footer className="mt-auto pt-2.5">
@@ -5233,8 +5440,110 @@ export function CommandCenter({
                     )}
                   </article>
                 );
-              })}
-            </div>
+              };
+
+              return (
+                <>
+                  {state.pools.length === 0 ? (
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+                      <div className="rounded-xl border border-slate-800 bg-[#111827] p-6 text-center text-xs text-slate-400 md:col-span-2 xl:col-span-3">
+                        <p className="font-medium text-slate-200">
+                          No Live Mainnet staking pools deployed yet.
+                        </p>
+                        <p className="mt-1">
+                          Fund Account 0 in Wallets &amp; Custody with &gt;= {manualBreakdown.totalPerPoolMl.toLocaleString()} ML (saved Default Pledge + Self-Delegation + {manualBreakdown.feeBufferPerPoolMl} ML fee buffer), then click Deploy Mainnet Pool above.
+                        </p>
+                      </div>
+                    </div>
+                  ) : operatingPools.length > 0 ? (
+                    <div
+                      id="operating-staking-pools-grid"
+                      className="grid grid-cols-1 items-stretch gap-3 md:grid-cols-2 xl:grid-cols-3"
+                    >
+                      {operatingPools.map((pool) => renderPoolCard(pool))}
+                    </div>
+                  ) : (
+                    <div
+                      role="status"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#111827] px-4 py-2.5 text-xs text-slate-300"
+                    >
+                      <span>
+                        No active signing pools right now — all{' '}
+                        <strong className="font-mono text-white">{retiringPools.length}</strong>{' '}
+                        pool{retiringPools.length === 1 ? ' is' : 's are'} in{' '}
+                        <strong
+                          className={
+                            decommissioningCount + unbondingCount > 0
+                              ? 'text-rose-300'
+                              : 'text-slate-200'
+                          }
+                        >
+                          {retiringHeadingLabel}
+                        </strong>{' '}
+                        below.
+                      </span>
+                    </div>
+                  )}
+
+                  {retiringPools.length > 0 && (
+                    <div
+                      id="retiring-staking-pools-section"
+                      role="region"
+                      aria-labelledby="retiring-pools-heading"
+                      className="space-y-2.5 border-t border-slate-800/80 pt-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Clock
+                            className={`h-3.5 w-3.5 shrink-0 ${
+                              decommissioningCount > 0
+                                ? 'text-amber-400'
+                                : unbondingCount > 0
+                                  ? 'text-rose-400'
+                                  : 'text-slate-400'
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <h3
+                            id="retiring-pools-heading"
+                            className="font-display text-xs font-semibold tracking-wide text-slate-200 uppercase"
+                          >
+                            {retiringHeadingLabel} ({retiringPools.length})
+                          </h3>
+                          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                            {decommissioningCount > 0 && (
+                              <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-semibold text-amber-200">
+                                {decommissioningCount} awaiting cold sign
+                              </span>
+                            )}
+                            {unbondingCount > 0 && (
+                              <span className="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 font-semibold text-rose-300">
+                                {unbondingCount} unbonding
+                              </span>
+                            )}
+                            {sweptCount > 0 && (
+                              <span className="rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 font-semibold text-slate-300">
+                                {sweptCount} swept
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <span className="text-[11px] text-slate-400">
+                          Separated below live signing pools so unbonding countdowns never stretch active rows.
+                        </span>
+                      </div>
+
+                      <div
+                        id="retiring-staking-pools-grid"
+                        className="grid grid-cols-1 items-start gap-3 md:grid-cols-2 xl:grid-cols-3"
+                      >
+                        {retiringPools.map((pool) => renderPoolCard(pool))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
         )}
 

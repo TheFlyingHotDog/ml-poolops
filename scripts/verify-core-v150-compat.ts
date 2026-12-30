@@ -1475,8 +1475,8 @@ async function runCoreV150CompatAudit(): Promise<void> {
             };
           };
           assert.ok(
-            String(health160.poolops_version || '').includes('1.7.11'),
-            `Companion poolops_version must dynamically report 1.7.11 (got ${health160.poolops_version})`
+            String(health160.poolops_version || '').includes('1.7.12'),
+            `Companion poolops_version must dynamically report 1.7.12 (got ${health160.poolops_version})`
           );
           assert.equal(health160.telemetry.core_upgrade.supported_core_range, SUPPORTED_CORE_RANGE_LABEL);
           assert.equal(health160.telemetry.core_upgrade.compatibility_status, 'unsupported_newer_core');
@@ -1573,7 +1573,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
     // SUITE 8: Live TheFlyingHotDog/ml-poolops GitHub Release Checker & SHA256SUMS
     // -------------------------------------------------------------------------
     {
-      assert.equal(readPoolOpsPackageVersion(), '1.7.11');
+      assert.equal(readPoolOpsPackageVersion(), '1.7.12');
 
       // URL allowlist & SSRF hardening
       assert.equal(
@@ -1656,7 +1656,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
       results.push({
         suite: 'V150-8 App Release URLs, SHA256SUMS Helpers & Zero Placeholder URLs',
         detail:
-          'Verified v1.7.11 package version, allowlisted GitHub release/asset URLs, Get-FileHash command, and zero releases.mintlayer-poolops.org references.',
+          'Verified v1.7.12 package version, allowlisted GitHub release/asset URLs, Get-FileHash command, and zero releases.mintlayer-poolops.org references.',
       });
     }
 
@@ -1816,7 +1816,7 @@ foreach ($c in $cases) {
       }
 
       const readmeSrc = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
-      assert.ok(readmeSrc.includes('ML-PoolOps-Setup-1.7.11-x64.exe'), 'README.md must reference v1.7.11 installer');
+      assert.ok(readmeSrc.includes('ML-PoolOps-Setup-1.7.12-x64.exe'), 'README.md must reference v1.7.12 installer');
       assert.ok(
         readmeSrc.includes('Updates & Mintlayer Core Compatibility'),
         'README.md must include Updates & Mintlayer Core Compatibility section'
@@ -1848,7 +1848,7 @@ foreach ($c in $cases) {
       const pkgJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as {
         version?: string;
       };
-      assert.equal(pkgJson.version, '1.7.11', 'package.json version must be 1.7.11');
+      assert.equal(pkgJson.version, '1.7.12', 'package.json version must be 1.7.12');
 
       // Verify redundant parallel help attributes/components are removed and no HTTP 409 jargon appears in UI
       const uiSrcFiles = [
@@ -1877,7 +1877,7 @@ foreach ($c in $cases) {
       results.push({
         suite: 'V150-10 PowerShell Range Execution, Offline Boot, UTF-8 Task XML & Honest Copy',
         detail:
-          'Verified live PowerShell Test-CoreVersionSupportedRange (8 cases), local-first watchdog boot, valid UTF-8 LogonTrigger XML, removed parallel help attributes, and honest v1.7.11 UI/README copy.',
+          'Verified live PowerShell Test-CoreVersionSupportedRange (8 cases), local-first watchdog boot, valid UTF-8 LogonTrigger XML, removed parallel help attributes, and honest v1.7.12 UI/README copy.',
       });
     }
 

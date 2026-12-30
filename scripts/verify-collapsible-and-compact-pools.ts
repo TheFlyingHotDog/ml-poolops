@@ -17,14 +17,22 @@ import { encodeBech32m } from '../src/shared/bech32.ts';
 import {
   ACTIVE_POOLS_COLLAPSE_STORAGE_KEY,
   formatSaturationPct,
+  getEffectiveLockBlocksRemaining,
+  isRetiringOverviewPool,
   OVERSAT_RULES_COLLAPSE_STORAGE_KEY,
+  partitionOverviewPools,
   readCollapsibleSectionOpen,
   summarizeActivePoolsCollapsed,
   summarizeOversatRulesCollapsed,
+  summarizePoolDelegationLocks,
   writeCollapsibleSectionOpen,
 } from '../src/shared/collapsibleSections.ts';
 import { TopSummaryRibbon } from '../src/components/TopSummaryRibbon.tsx';
-import type { OrchestratorState, StakingPool } from '../src/shared/types.ts';
+import type {
+  OrchestratorState,
+  StakingPool,
+  UnbondingMaturityLock,
+} from '../src/shared/types.ts';
 
 function makeMainnetAddr(hrp: 'mtc' | 'mpool' | 'mdelg', fillByte: number): string {
   if (hrp === 'mtc') {
@@ -554,7 +562,7 @@ function run(): void {
       'Paused fleet banner and Resume Fleet button must remain visible when pools list is collapsed'
     );
 
-    // Unbonding/swept-only fleet hides fleet Pause/Resume control
+    // Unbonding/swept-only fleet hides fleet Pause/Resume control and renders retiring-only status cleanly
     const unbondingOnlyState = structuredClone(baseState);
     unbondingOnlyState.pools = [mixedPools[4], mixedPools[5]];
     const unbondingOnlyHtml = renderCommandCenter(unbondingOnlyState, {
@@ -565,6 +573,381 @@ function run(): void {
       unbondingOnlyHtml.includes('>Pause Fleet<') || unbondingOnlyHtml.includes('>Resume Fleet<'),
       false,
       'Unbonding/swept-only fleet must hide fleet Pause/Resume control'
+    );
+    assert.equal(
+      unbondingOnlyHtml.includes('No Live Mainnet staking pools deployed yet.'),
+      false,
+      'Retiring-only fleet must NOT show the empty-fleet deployment placeholder'
+    );
+    assert.ok(
+      unbondingOnlyHtml.includes('No active signing pools right now') &&
+        unbondingOnlyHtml.includes('id="retiring-staking-pools-section"') &&
+        unbondingOnlyHtml.includes('Decommissioning &amp; Unbonding (2)'),
+      'Retiring-only fleet must show retiring-only status notice and the Decommissioning & Unbonding section'
+    );
+
+    // -------------------------------------------------------------------------
+    // 4b. Partitioning Operating vs. Retiring pools + Compact Delegation Lock Popover
+    // -------------------------------------------------------------------------
+    const emptyPartition = partitionOverviewPools([]);
+    assert.equal(emptyPartition.operatingPools.length, 0);
+    assert.equal(emptyPartition.retiringPools.length, 0);
+    assert.equal(emptyPartition.decommissioningCount, 0);
+    assert.equal(emptyPartition.unbondingCount, 0);
+    assert.equal(emptyPartition.sweptCount, 0);
+
+    const extraUnbondPool = makePool({
+      id: 'p-unbond-early',
+      label: 'Pool #01',
+      poolAddress: makeMainnetAddr('mpool', 0x39),
+      state: 'UNBONDING_LOCK',
+      unbondingBlocksRemaining: 2126,
+    });
+    const partitioned = partitionOverviewPools([
+      mixedPools[5], // SWEPT_COMPLETE
+      extraUnbondPool, // UNBONDING_LOCK (#01)
+      mixedPools[0], // STAKING_ACTIVE (#1)
+      mixedPools[3], // DECOMMISSIONING (#4)
+      mixedPools[1], // OVERSATURATED_HOLD (#2)
+      mixedPools[4], // UNBONDING_LOCK (#5)
+      mixedPools[2], // PAUSED_MAINTENANCE (#3)
+    ]);
+    assert.deepEqual(
+      partitioned.operatingPools.map((p) => p.id),
+      ['p-active', 'p-hold', 'p-paused'],
+      'Operating pools must preserve exact original numeric order'
+    );
+    assert.deepEqual(
+      partitioned.retiringPools.map((p) => p.id),
+      ['p-cold', 'p-unbond-early', 'p-unbond-unswept', 'p-swept'],
+      'Retiring pools must order DECOMMISSIONING -> UNBONDING_LOCK -> SWEPT_COMPLETE while preserving order within each state'
+    );
+    assert.equal(partitioned.decommissioningCount, 1);
+    assert.equal(partitioned.unbondingCount, 2);
+    assert.equal(partitioned.sweptCount, 1);
+    assert.equal(isRetiringOverviewPool(mixedPools[0]), false);
+    assert.equal(isRetiringOverviewPool(mixedPools[3]), true);
+    assert.equal(isRetiringOverviewPool(mixedPools[4]), true);
+    assert.equal(isRetiringOverviewPool(mixedPools[5]), true);
+
+    // summarizePoolDelegationLocks unit cases
+    const emptyLockSummary = summarizePoolDelegationLocks([]);
+    assert.equal(emptyLockSummary.count, 0);
+    assert.equal(emptyLockSummary.nextLock, null);
+
+    const makeLock = (overrides: Partial<UnbondingMaturityLock> = {}): UnbondingMaturityLock => ({
+      id: 'lk-1',
+      kind: 'delegation_unstake',
+      status: 'UNBONDING_LOCK',
+      poolId: mixedPools[0].poolAddress,
+      poolLabel: 'Pool #1',
+      delegationId: mixedPools[0].selfDelegation.delegationId,
+      amountMl: 100.51,
+      destinationAddress: makeMainnetAddr('mtc', 0xbb),
+      txHash: 'aa'.repeat(32),
+      startHeight: 800_000,
+      totalBlocks: 7200,
+      blocksRemaining: 2127,
+      unlockHeight: 807_200,
+      startedAt: '2026-12-28T00:00:00.000Z',
+      maturedAt: null,
+      pendingMempool: false,
+      ...overrides,
+    });
+
+    const singleUnstakeSum = summarizePoolDelegationLocks([makeLock()]);
+    assert.equal(singleUnstakeSum.count, 1);
+    assert.equal(singleUnstakeSum.compactSummaryLabel, '100.51 ML unstaking');
+    assert.equal(singleUnstakeSum.allPendingMempool, false);
+
+    const singleHarvestSum = summarizePoolDelegationLocks([
+      makeLock({ id: 'lk-h', kind: 'delegation_harvest', amountMl: 75 }),
+    ]);
+    assert.equal(singleHarvestSum.compactSummaryLabel, '75 ML harvest lock');
+
+    const dustLockSum = summarizePoolDelegationLocks([
+      makeLock({ id: 'lk-dust', amountMl: 0.004 }),
+    ]);
+    assert.equal(dustLockSum.compactAmountLabel, '0.004 ML');
+
+    const multiLocksUnsorted = summarizePoolDelegationLocks([
+      makeLock({ id: 'lk-mem', pendingMempool: true, blocksRemaining: 7200, amountMl: 50 }),
+      makeLock({ id: 'lk-far', blocksRemaining: 5000, amountMl: 200 }),
+      makeLock({ id: 'lk-near', blocksRemaining: 1200, amountMl: 150 }),
+    ]);
+    assert.equal(multiLocksUnsorted.count, 3);
+    assert.equal(multiLocksUnsorted.totalAmountMl, 400);
+    assert.equal(multiLocksUnsorted.nextLock?.id, 'lk-near');
+    assert.equal(multiLocksUnsorted.compactSummaryLabel, '3 unstaking · 400 ML');
+
+    const mixedKindLocks = summarizePoolDelegationLocks([
+      makeLock({ id: 'lk-m1', kind: 'delegation_unstake', amountMl: 100 }),
+      makeLock({ id: 'lk-m2', kind: 'delegation_harvest', amountMl: 25.5 }),
+    ]);
+    assert.equal(mixedKindLocks.compactSummaryLabel, '2 locks · 125.5 ML');
+
+    const allMempoolLocks = summarizePoolDelegationLocks([
+      makeLock({ id: 'lk-p1', pendingMempool: true, amountMl: 10 }),
+      makeLock({ id: 'lk-p2', pendingMempool: true, amountMl: -5 }), // negative defensively clamped
+    ]);
+    assert.equal(allMempoolLocks.allPendingMempool, true);
+    assert.equal(allMempoolLocks.totalAmountMl, 10);
+    assert.equal(allMempoolLocks.maturedCount, 0);
+    assert.equal(allMempoolLocks.allMatured, false);
+
+    // BUG 11 parity: getEffectiveLockBlocksRemaining & summarizePoolDelegationLocks reconcile
+    // stale blocksRemaining against unlockHeight - currentHeight and track partial vs full maturity
+    const staleSoonestLock = makeLock({
+      id: 'lk-stale-soonest',
+      amountMl: 250.25,
+      startHeight: 800_000,
+      unlockHeight: 807_200,
+      blocksRemaining: 7200, // stale! real remaining at height 806,700 is 500 blocks
+    });
+    const freshLaterLock = makeLock({
+      id: 'lk-fresh-later',
+      amountMl: 100,
+      startHeight: 801_500,
+      unlockHeight: 808_700,
+      blocksRemaining: 2000,
+    });
+    assert.equal(getEffectiveLockBlocksRemaining(staleSoonestLock, 806_700), 500);
+    assert.equal(
+      getEffectiveLockBlocksRemaining(
+        makeLock({ pendingMempool: true, unlockHeight: 800_100, blocksRemaining: 7200 }),
+        806_700
+      ),
+      7200,
+      'Pending mempool lock must never decrement from currentHeight'
+    );
+    const reconciledSum = summarizePoolDelegationLocks(
+      [freshLaterLock, staleSoonestLock],
+      806_700
+    );
+    assert.equal(
+      reconciledSum.nextLock?.id,
+      'lk-stale-soonest',
+      'summarizePoolDelegationLocks must select the soonest lock reconciled against currentHeight'
+    );
+    assert.equal(reconciledSum.maturedCount, 0);
+    assert.equal(reconciledSum.allMatured, false);
+
+    const partialMaturedSum = summarizePoolDelegationLocks(
+      [
+        makeLock({ id: 'lk-mat', unlockHeight: 806_600, blocksRemaining: 100, amountMl: 50 }),
+        makeLock({ id: 'lk-act', unlockHeight: 810_700, blocksRemaining: 4000, amountMl: 500 }),
+      ],
+      806_700
+    );
+    assert.equal(partialMaturedSum.maturedCount, 1);
+    assert.equal(partialMaturedSum.allMatured, false);
+    assert.equal(partialMaturedSum.nextLock?.id, 'lk-mat');
+
+    const fullMaturedSum = summarizePoolDelegationLocks(
+      [
+        makeLock({ id: 'lk-mat-1', unlockHeight: 806_600, blocksRemaining: 0, amountMl: 50 }),
+        makeLock({ id: 'lk-mat-2', unlockHeight: 806_700, blocksRemaining: 0, amountMl: 75 }),
+      ],
+      806_700
+    );
+    assert.equal(fullMaturedSum.maturedCount, 2);
+    assert.equal(fullMaturedSum.allMatured, true);
+
+    // Mixed fleet SSR: Operating grid (`items-stretch`) appears BEFORE Retiring section (`items-start`)
+    const opGridIdx = expandedHtml.indexOf('id="operating-staking-pools-grid"');
+    const retiringSecIdx = expandedHtml.indexOf('id="retiring-staking-pools-section"');
+    const retiringGridIdx = expandedHtml.indexOf('id="retiring-staking-pools-grid"');
+    const unbondingSummaryIdx = expandedHtml.indexOf('Unbonding &amp; Unstaking Countdowns', retiringGridIdx);
+    assert.ok(
+      opGridIdx > 0 && retiringSecIdx > opGridIdx && retiringGridIdx > retiringSecIdx && unbondingSummaryIdx > retiringGridIdx,
+      'Operating pools grid must render BEFORE the separate Decommissioning & Unbonding sub-section'
+    );
+    const operatingSlice = expandedHtml.slice(opGridIdx, retiringSecIdx);
+    const retiringSlice = expandedHtml.slice(retiringSecIdx, unbondingSummaryIdx);
+    assert.ok(
+      operatingSlice.includes('items-stretch') &&
+        operatingSlice.includes('>Pool #1<') &&
+        operatingSlice.includes('>Pool #2<') &&
+        !operatingSlice.includes('>Pool #5<') &&
+        !operatingSlice.includes('>Pool #6 (Swept)<'),
+      'Operating grid must use items-stretch and contain only operating pools'
+    );
+    assert.ok(
+      retiringSlice.includes('items-start') &&
+        retiringSlice.includes('Decommissioning &amp; Unbonding (2)') &&
+        retiringSlice.includes('>Pool #5<') &&
+        retiringSlice.includes('>Pool #6 (Swept)<') &&
+        retiringSlice.includes('Pool Unbonding Countdown') &&
+        retiringSlice.includes('Unswept Self-Delegation Remaining') &&
+        !retiringSlice.includes('>Pool #1<'),
+      'Retiring sub-section must use items-start, keep Pool Unbonding & Unswept Self-Delegation expanded, and contain only retiring pools'
+    );
+
+    // All-operating fleet hides retiring sub-section completely
+    const operatingOnlyState = structuredClone(baseState);
+    operatingOnlyState.pools = [mixedPools[0], mixedPools[1]];
+    const operatingOnlyHtml = renderCommandCenter(operatingOnlyState, {
+      advancedMode: false,
+      initialActivePoolsOpen: true,
+    });
+    assert.ok(operatingOnlyHtml.includes('id="operating-staking-pools-grid"'));
+    assert.equal(
+      operatingOnlyHtml.includes('id="retiring-staking-pools-section"'),
+      false,
+      'Retiring sub-section must NOT render when 0 retiring pools exist'
+    );
+
+    // Swept-only fleet adapts sub-section title cleanly
+    const sweptOnlyState = structuredClone(baseState);
+    sweptOnlyState.pools = [mixedPools[5]];
+    const sweptOnlyHtml = renderCommandCenter(sweptOnlyState, {
+      advancedMode: false,
+      initialActivePoolsOpen: true,
+    });
+    assert.ok(
+      sweptOnlyHtml.includes('Decommissioned &amp; Swept (1)'),
+      'Swept-only retiring sub-section must label itself Decommissioned & Swept (1)'
+    );
+
+    // Compact 1-line Delegation Unstaking bar + floating native popover SSR assertions
+    const popoverTestState = structuredClone(baseState);
+    popoverTestState.benchmark.liveChainHeight = 805_073;
+    popoverTestState.sharedNodeDaemon.chainHeight = 805_073;
+    popoverTestState.pools = [extraUnbondPool, mixedPools[0]];
+    popoverTestState.unbondingLocks = [
+      makeLock({
+        id: 'lk-pop-single',
+        poolId: extraUnbondPool.poolAddress,
+        poolLabel: 'Pool #01',
+        delegationId: makeMainnetAddr('mdelg', 0x91),
+        amountMl: 100.51,
+        blocksRemaining: 2127,
+        startHeight: 800_000,
+        unlockHeight: 807_200,
+      }),
+      ...Array.from({ length: 5 }, (_, idx) =>
+        makeLock({
+          id: `lk-pop-multi-${idx}`,
+          kind: idx % 2 === 0 ? 'delegation_unstake' : 'delegation_harvest',
+          poolId: mixedPools[0].poolAddress,
+          poolLabel: 'Pool #1',
+          delegationId: mixedPools[0].selfDelegation.delegationId,
+          amountMl: 100 + idx * 10,
+          blocksRemaining: 1000 + idx * 100,
+          startHeight: 800_000,
+          unlockHeight: 806_073 + idx * 100,
+        })
+      ),
+    ];
+    const popoverHtml = renderCommandCenter(popoverTestState, {
+      advancedMode: false,
+      initialActivePoolsOpen: true,
+    });
+    assert.ok(
+      popoverHtml.includes('100.51 ML unstaking') &&
+        popoverHtml.includes('5 locks · 600 ML') &&
+        popoverHtml.includes('popover="auto"') &&
+        popoverHtml.includes('class="pool-delg-popover"') &&
+        popoverHtml.includes('popoverTarget="pool-delg-popover-') &&
+        popoverHtml.includes('popoverTargetAction="hide"') &&
+        popoverHtml.includes('anchor-name:--pool-delg-anchor-') &&
+        popoverHtml.includes('position-anchor:--pool-delg-anchor-'),
+      'Pool cards with delegation locks must render a compact 1-line bar paired with an anchored top-layer [popover="auto"]'
+    );
+    assert.ok(
+      popoverHtml.includes('class="font-semibold text-amber-200 whitespace-nowrap">Delegation Unstaking Countdown (1)<') &&
+        popoverHtml.includes('class="font-mono text-[10px] text-amber-300/90 whitespace-nowrap">7,200-block lock<'),
+      'Popover header must apply whitespace-nowrap to both title and 7,200-block lock badge to prevent orphan wrapping'
+    );
+    assert.equal(
+      popoverHtml.includes('aria-haspopup='),
+      false,
+      'Popover trigger must not declare aria-haspopup without a matching ARIA menu/listbox role'
+    );
+
+    // SSR reconciliation & partial-maturity badge verification
+    const reconciledSsrState = structuredClone(baseState);
+    reconciledSsrState.benchmark.liveChainHeight = 806_700;
+    reconciledSsrState.sharedNodeDaemon.chainHeight = 806_700;
+    reconciledSsrState.pools = [mixedPools[0], mixedPools[1]];
+    reconciledSsrState.unbondingLocks = [
+      makeLock({
+        id: 'lk-ssr-stale',
+        poolId: mixedPools[0].poolAddress,
+        poolLabel: 'Pool #1',
+        delegationId: mixedPools[0].selfDelegation.delegationId,
+        amountMl: 250.25,
+        startHeight: 800_000,
+        unlockHeight: 807_200, // 500 blocks = 16h 40m
+        blocksRemaining: 7200, // stale!
+      }),
+      makeLock({
+        id: 'lk-ssr-later',
+        poolId: mixedPools[0].poolAddress,
+        poolLabel: 'Pool #1',
+        delegationId: mixedPools[0].selfDelegation.delegationId,
+        amountMl: 100,
+        startHeight: 801_500,
+        unlockHeight: 808_700, // 2000 blocks = 2d 18h 40m
+        blocksRemaining: 2000,
+      }),
+      makeLock({
+        id: 'lk-ssr-mat-1',
+        poolId: mixedPools[1].poolAddress,
+        poolLabel: 'Pool #2',
+        delegationId: makeMainnetAddr('mdelg', 0x95),
+        amountMl: 50,
+        startHeight: 799_400,
+        unlockHeight: 806_600, // matured
+        blocksRemaining: 0,
+      }),
+      makeLock({
+        id: 'lk-ssr-mat-2',
+        poolId: mixedPools[1].poolAddress,
+        poolLabel: 'Pool #2',
+        delegationId: makeMainnetAddr('mdelg', 0x95),
+        amountMl: 500,
+        startHeight: 803_500,
+        unlockHeight: 810_700, // 4000 blocks remaining
+        blocksRemaining: 4000,
+      }),
+    ];
+    const reconciledSsrHtml = renderCommandCenter(reconciledSsrState, {
+      advancedMode: false,
+      initialActivePoolsOpen: true,
+    });
+    assert.ok(
+      reconciledSsrHtml.includes('Next 16h 40m') &&
+        !reconciledSsrHtml.includes('Next 2d 18h 40m'),
+      'Compact trigger bar must reconcile stale blocksRemaining against unlockHeight - currentHeight'
+    );
+    assert.ok(
+      reconciledSsrHtml.includes('1/2 matured'),
+      'Multi-lock trigger bar with 1 matured and 1 unbonding lock must show 1/2 matured instead of misleading Matured'
+    );
+    assert.ok(
+      reconciledSsrHtml.indexOf('250.25 ML') < reconciledSsrHtml.indexOf('100.00 ML'),
+      'Popover lock list must sort reconciled soonest-unlocking lock first'
+    );
+
+    // CSS anchor positioning & popover progressive-enhancement invariants
+    const indexCss = fs.readFileSync(path.join(repoRoot, 'src/index.css'), 'utf8');
+    assert.ok(
+      indexCss.includes('@supports (position-area: block-end)') &&
+        indexCss.includes('@supports not (position-area: block-end)') &&
+        indexCss.includes('position-try-order: most-block-size;') &&
+        indexCss.includes(
+          'position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline, block-end span-all, block-start span-all;'
+        ) &&
+        indexCss.includes('position-visibility: anchors-visible;') &&
+        indexCss.includes('max-block-size: min(26rem, calc(100% - 1rem));') &&
+        indexCss.includes('block-size: fit-content;'),
+      'src/index.css must gate anchor positioning with @supports, cap popover block-size to the position-area IMCB, hide off-screen anchors, and configure full viewport edge flip + centered fallbacks'
+    );
+    const basePopoverRuleMatch = indexCss.match(/\.pool-delg-popover\[popover\]\s*\{([^}]*)\}/);
+    assert.ok(
+      basePopoverRuleMatch && !/\bdisplay\s*:/.test(basePopoverRuleMatch[1]),
+      'Base .pool-delg-popover[popover] CSS rule must NOT set display so closed popovers remain hidden'
     );
 
     // -------------------------------------------------------------------------
@@ -1016,6 +1399,7 @@ function run(): void {
       'src/shared/collapsibleSections.ts',
       'src/shared/autoFillFlow.ts',
       'src/shared/types.ts',
+      'src/index.css',
       'src/components/CommandCenter.tsx',
       'src/components/OperatorGuideModal.tsx',
       'src/App.tsx',
