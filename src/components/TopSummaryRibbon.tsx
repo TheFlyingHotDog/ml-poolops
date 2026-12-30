@@ -79,6 +79,7 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
   const clockDriftAlert = clockDrift.alertActive || clockDrift.status === 'warning_drift_exceeded';
   const clockDriftAmber = clockDrift.status === 'amber_drift_warning';
   const clockDriftUnknown = clockDrift.status === 'unknown';
+  const clockDriftSyncing = clockDrift.status === 'syncing';
 
   const cpuCritical = state.resourceGuard.metrics.cpuStatus === 'red';
   const meetsMinimumRam = state.resourceGuard.hardwareLimit.meetsMinimumRam;
@@ -130,6 +131,7 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
           onBatteryPower ||
           clockDriftAmber ||
           clockDriftUnknown ||
+          clockDriftSyncing ||
           lowPeers
         ? 'amber'
         : 'green';
@@ -182,7 +184,9 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
                         ? `Syncing Node (${effectiveSyncPct.toFixed(0)}%) · ${activePeers} Peers`
                         : !pcGuardHealthy
                           ? `Attention: High RAM or Low SSD · ${activePeers} Peers`
-                          : `Clock Unchecked · ${activePeers} Peers`
+                          : clockDriftSyncing
+                            ? `Syncing Clock · ${activePeers} Peers`
+                            : `Clock Unchecked · ${activePeers} Peers`
         : `Healthy: Node Synced · ${activePeers} Peers · 127.0.0.1`;
 
   const healthTargetTab: HudTabId =

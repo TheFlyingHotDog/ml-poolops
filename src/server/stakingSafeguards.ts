@@ -2,6 +2,7 @@ import { execFile, execFileSync } from 'child_process';
 import crypto from 'crypto';
 import dgram from 'dgram';
 import dns from 'dns';
+import net from 'net';
 import path from 'path';
 import type {
   AuditLogEntry,
@@ -116,11 +117,25 @@ export const WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET = [
   '$activeAlias = if ($chosenProf -and $null -ne $chosenProf.InterfaceAlias -and ([string]$chosenProf.InterfaceAlias).Trim() -ne "") { ([string]$chosenProf.InterfaceAlias).Trim() } else { $null }',
 ].join('\n');
 
-const SNTP_POOL_HOSTS = [
+export const SNTP_POOL_HOSTS = Object.freeze([
   'time.cloudflare.com',
   'time.google.com',
   'pool.ntp.org',
-] as const;
+] as const);
+
+// DNS-independent static IPv4 NTP fallback pools across 3 independent operators
+// (queried only when DNS-based SNTP pools fail; avoids single-provider quorum majority)
+export const SNTP_IPV4_FALLBACK_HOSTS = Object.freeze([
+  '162.159.200.1', // Cloudflare Anycast NTP
+  '216.239.35.0', // Google Public NTP (time1.google.com)
+  '132.163.96.1', // NIST Stratum-1 NTP (time-a-b.nist.gov)
+] as const);
+
+export const W32TM_STRIPCHART_HOST = 'time.cloudflare.com';
+export const W32TM_STRIPCHART_IPV4_FALLBACK = '162.159.200.1';
+export const W32TM_STRIPCHART_SAMPLES = 3;
+export const W32TM_STRIPCHART_PERIOD_SECONDS = 1;
+export const W32TM_STRIPCHART_TIMEOUT_MS = 8_000;
 
 // Strict uncached HTTPS fallback allowlist for reference time check (only used if SNTP & w32tm stripchart fail).
 // Never include CDN-cached endpoints such as https://api.github.com/ (Cache-Control: public, max-age=60, s-maxage=60),
@@ -129,6 +144,20 @@ export const ALLOWED_TIME_CHECK_URLS = Object.freeze([
   'https://api-server.mintlayer.org/api/v2/chain/tip',
   'https://www.google.com/generate_204',
 ] as const);
+
+export interface Ipv4TimeCheckEndpoint {
+  readonly url: string;
+  readonly method: 'HEAD' | 'GET';
+}
+
+// DNS-independent IPv4-literal uncached HTTPS fallback endpoints (queried only when SNTP, w32tm, and
+// hostname HTTPS probes all fail — e.g. during a transient DNS outage when UDP/123 is also blocked).
+// https://8.8.8.8/generate_204 returns 204 No Content directly on HEAD;
+// https://1.1.1.1/cdn-cgi/trace redirects 302 on HEAD so it uses GET with immediate body cancellation.
+export const ALLOWED_IPV4_TIME_CHECK_ENDPOINTS: readonly Ipv4TimeCheckEndpoint[] = Object.freeze([
+  Object.freeze({ url: 'https://8.8.8.8/generate_204', method: 'HEAD' }),
+  Object.freeze({ url: 'https://1.1.1.1/cdn-cgi/trace', method: 'GET' }),
+]);
 
 // Tightened so worst-case HTTP Date uncertainty ±(500 + rtt/2) = ±1,250 ms stays safely inside the 1,500 ms PoS limit.
 export const MAX_HTTPS_DATE_PROBE_RTT_MS = 1_500;
@@ -315,7 +344,7 @@ export function parseW32tmStripchartOutput(
   const median = computeMedianNumber(offsetsMs);
   if (median === null) return null;
   return {
-    driftMs: Math.round(median),
+    driftMs: Math.round(median) || 0,
     sampleCount: offsetsMs.length,
   };
 }
@@ -733,7 +762,11 @@ export function parseHttpsDateProbeResponse(
       ? 'Mintlayer HTTPS Date Fallback (1s resolution)'
       : hostname === 'google.com' || hostname.endsWith('.google.com')
         ? 'Google HTTPS Date Fallback (1s resolution)'
-        : 'HTTPS Date Fallback (1s resolution)';
+        : hostname === '1.1.1.1' || hostname === '1.0.0.1'
+          ? 'Cloudflare IPv4 HTTPS Date Fallback (1s resolution)'
+          : hostname === '8.8.8.8' || hostname === '8.8.4.4'
+            ? 'Google IPv4 HTTPS Date Fallback (1s resolution)'
+            : 'HTTPS Date Fallback (1s resolution)';
 
   return {
     driftMs,
@@ -1139,17 +1172,24 @@ export function buildTaxLedgerCsv(events: TaxLedgerEvent[]): string {
   return [headers.map(escapeSafeCsvCell).join(','), ...rows].join('\r\n');
 }
 
-function querySingleSntpHost(
+export function querySingleSntpHost(
   host: string,
-  timeoutMs = 3000
+  timeoutMs = 3000,
+  port = 123,
+  signal?: AbortSignal
 ): Promise<{ driftMs: number; roundTripDelayMs: number; host: string } | null> {
+  if (signal?.aborted) {
+    return Promise.resolve(null);
+  }
   return new Promise((resolve) => {
     let settled = false;
     let sock: dgram.Socket | null = null;
+    const onAbort = () => finish(null);
     const finish = (val: { driftMs: number; roundTripDelayMs: number; host: string } | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       if (sock) {
         try {
           sock.close();
@@ -1163,14 +1203,10 @@ function querySingleSntpHost(
 
     const timer = setTimeout(() => finish(null), timeoutMs);
     timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
 
-    // M25: Resolve DNS BEFORE capturing t1SendMs so async DNS latency does not inject -D/2 clock skew
-    dns.lookup(host, { family: 4 }, (dnsErr, ipAddress) => {
+    const sendSntpToIp = (ipAddress: string) => {
       if (settled) return;
-      if (dnsErr || !ipAddress) {
-        finish(null);
-        return;
-      }
       try {
         sock = dgram.createSocket('udp4');
         const t1SendMs = Date.now();
@@ -1178,7 +1214,8 @@ function querySingleSntpHost(
         const expectedOriginate = Buffer.from(reqPacket.subarray(40, 48));
 
         sock.once('error', () => finish(null));
-        sock.on('message', (msg) => {
+        sock.on('message', (msg, rinfo) => {
+          if (rinfo.address !== ipAddress || rinfo.port !== port) return;
           const t4RecvMs = Date.now();
           const parsed = parseSntpResponsePacket(msg, t1SendMs, t4RecvMs, expectedOriginate);
           if (parsed) {
@@ -1190,62 +1227,235 @@ function querySingleSntpHost(
           }
         });
 
-        sock.send(reqPacket, 0, reqPacket.length, 123, ipAddress, (err) => {
+        sock.send(reqPacket, 0, reqPacket.length, port, ipAddress, (err) => {
           if (err) finish(null);
         });
       } catch {
         finish(null);
       }
+    };
+
+    // Bypass OS DNS completely for IPv4-literal NTP fallback hosts
+    if (net.isIPv4(host)) {
+      sendSntpToIp(host);
+      return;
+    }
+
+    // M25: Resolve DNS BEFORE capturing t1SendMs so async DNS latency does not inject -D/2 clock skew
+    dns.lookup(host, { family: 4 }, (dnsErr, ipAddress) => {
+      if (settled) return;
+      if (dnsErr || !ipAddress) {
+        finish(null);
+        return;
+      }
+      sendSntpToIp(ipAddress);
     });
   });
 }
 
-async function querySntpPools(): Promise<ClockProbeMeasurement | null> {
-  const results = await Promise.all(SNTP_POOL_HOSTS.map((host) => querySingleSntpHost(host, 3000)));
+export async function querySntpPools(
+  probeHost: (
+    host: string,
+    timeoutMs?: number
+  ) => Promise<{ driftMs: number; roundTripDelayMs: number; host: string } | null> = querySingleSntpHost,
+  isDisposed?: () => boolean
+): Promise<ClockProbeMeasurement | null> {
+  if (isDisposed?.()) return null;
+  const results = await Promise.all(SNTP_POOL_HOSTS.map((host) => probeHost(host, 3000)));
   const valid = results.filter(
     (r): r is { driftMs: number; roundTripDelayMs: number; host: string } => r !== null
   );
-  if (valid.length === 0) return null;
-  const median = computeMedianNumber(valid.map((v) => v.driftMs));
-  if (median === null) return null;
+  if (valid.length > 0) {
+    const median = computeMedianNumber(valid.map((v) => v.driftMs));
+    if (median !== null) {
+      return {
+        driftMs: Math.round(median),
+        sourceLabel: `RFC 4330 SNTP UDP/123 (${valid.length}/${SNTP_POOL_HOSTS.length} pools: ${valid.map((v) => v.host).join(', ')})`,
+        measurementMethod: 'sntp',
+        measuredSampleCount: valid.length,
+      };
+    }
+  }
+
+  if (isDisposed?.()) return null;
+
+  // Fallback to static IPv4 anycast NTP servers so transient DNS stalls do not trigger false offline alerts
+  const ipv4Results = await Promise.all(SNTP_IPV4_FALLBACK_HOSTS.map((ip) => probeHost(ip, 3000)));
+  const ipv4Valid = ipv4Results.filter(
+    (r): r is { driftMs: number; roundTripDelayMs: number; host: string } => r !== null
+  );
+  if (ipv4Valid.length === 0) return null;
+  const ipv4Median = computeMedianNumber(ipv4Valid.map((v) => v.driftMs));
+  if (ipv4Median === null) return null;
   return {
-    driftMs: Math.round(median),
-    sourceLabel: `RFC 4330 SNTP UDP/123 (${valid.length}/${SNTP_POOL_HOSTS.length} pools: ${valid.map((v) => v.host).join(', ')})`,
+    driftMs: Math.round(ipv4Median),
+    sourceLabel: `RFC 4330 SNTP UDP/123 IPv4 fallback (${ipv4Valid.length}/${SNTP_IPV4_FALLBACK_HOSTS.length}: ${ipv4Valid.map((v) => v.host).join(', ')})`,
     measurementMethod: 'sntp',
-    measuredSampleCount: valid.length,
+    measuredSampleCount: ipv4Valid.length,
   };
 }
 
-function queryW32tmStripchartAsync(): Promise<ClockProbeMeasurement | null> {
-  if (process.platform !== 'win32') return Promise.resolve(null);
+export function buildW32tmStripchartArgs(target: string): string[] {
+  return [
+    '/stripchart',
+    `/computer:${target}`,
+    `/samples:${W32TM_STRIPCHART_SAMPLES}`,
+    `/period:${W32TM_STRIPCHART_PERIOD_SECONDS}`,
+    '/dataonly',
+  ];
+}
+
+const RESOLVED_IPV4_NTP_BRACKET_RE =
+  /\[(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d):123\]/;
+
+export interface W32tmStripchartTargetResult {
+  measurement: ClockProbeMeasurement | null;
+  stdout: string;
+  stderr: string;
+  errMessage: string | undefined;
+}
+
+export function shouldFallbackW32tmToIpLiteral(
+  stdout: string,
+  stderr: string,
+  errMessage?: string
+): boolean {
+  const out = String(stdout || '');
+  const combined = `${out}\n${String(stderr || '')}\n${String(errMessage || '')}`;
+  if (/0x80072af9|0x80072afc|no such host|wsahost_not_found|wsatry_again/i.test(combined)) {
+    return true;
+  }
+  // Locale-independent check: once w32tm resolves the target hostname to IPv4, it prints `[a.b.c.d:123]`.
+  // Fall back to the static IPv4 literal if DNS failed/hung OR only resolved an unreachable IPv6 address
+  // (e.g. VPN IPv6 leak blocking).
+  return !RESOLVED_IPV4_NTP_BRACKET_RE.test(out);
+}
+
+export function queryW32tmStripchartTargetAsync(
+  target: string,
+  signal?: AbortSignal
+): Promise<W32tmStripchartTargetResult> {
+  if (signal?.aborted) {
+    return Promise.resolve({ measurement: null, stdout: '', stderr: '', errMessage: 'Aborted' });
+  }
   return new Promise((resolve) => {
     try {
       const w32tmExe = resolveSystem32Binary('w32tm.exe');
       execFile(
         w32tmExe,
-        ['/stripchart', '/computer:time.cloudflare.com', '/samples:3', '/dataonly'],
-        { encoding: 'utf8', timeout: 6000, windowsHide: true, env: buildSanitizedChildEnv() },
-        (err, stdout) => {
-          if (err && !stdout) {
-            resolve(null);
+        buildW32tmStripchartArgs(target),
+        {
+          encoding: 'utf8',
+          timeout: W32TM_STRIPCHART_TIMEOUT_MS,
+          windowsHide: true,
+          env: buildSanitizedChildEnv(),
+          signal,
+        },
+        (err, stdout, stderr) => {
+          if (signal?.aborted) {
+            resolve({ measurement: null, stdout: '', stderr: '', errMessage: 'Aborted' });
             return;
           }
-          const parsed = parseW32tmStripchartOutput(String(stdout || ''));
+          const outStr = String(stdout || '');
+          const errStr = String(stderr || '');
+          if (err && !outStr) {
+            resolve({ measurement: null, stdout: outStr, stderr: errStr, errMessage: err.message });
+            return;
+          }
+          const parsed = parseW32tmStripchartOutput(outStr);
           if (!parsed) {
-            resolve(null);
+            resolve({
+              measurement: null,
+              stdout: outStr,
+              stderr: errStr,
+              errMessage: err?.message,
+            });
             return;
           }
           resolve({
-            driftMs: parsed.driftMs,
-            sourceLabel: `Windows Time Stripchart (time.cloudflare.com, ${parsed.sampleCount} samples)`,
-            measurementMethod: 'w32tm_stripchart',
-            measuredSampleCount: parsed.sampleCount,
+            measurement: {
+              driftMs: parsed.driftMs,
+              sourceLabel: `Windows Time Stripchart (${target}, ${parsed.sampleCount} samples)`,
+              measurementMethod: 'w32tm_stripchart',
+              measuredSampleCount: parsed.sampleCount,
+            },
+            stdout: outStr,
+            stderr: errStr,
+            errMessage: err?.message,
           });
         }
       );
-    } catch {
-      resolve(null);
+    } catch (err) {
+      resolve({
+        measurement: null,
+        stdout: '',
+        stderr: '',
+        errMessage: err instanceof Error ? err.message : undefined,
+      });
     }
+  });
+}
+
+export async function queryW32tmStripchartAsync(
+  isDisposed?: () => boolean,
+  runTarget: (target: string) => Promise<W32tmStripchartTargetResult> = queryW32tmStripchartTargetAsync,
+  primaryHost: string = W32TM_STRIPCHART_HOST,
+  fallbackHost: string = W32TM_STRIPCHART_IPV4_FALLBACK
+): Promise<ClockProbeMeasurement | null> {
+  if (process.platform !== 'win32' || isDisposed?.()) return null;
+  const primary = await runTarget(primaryHost);
+  if (primary.measurement) return primary.measurement;
+  if (isDisposed?.()) return null;
+  if (!shouldFallbackW32tmToIpLiteral(primary.stdout, primary.stderr, primary.errMessage)) {
+    return null;
+  }
+  const fallback = await runTarget(fallbackHost);
+  return fallback.measurement;
+}
+
+function getHttpsTimeProviderKey(url: string): string | null {
+  let host = '';
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  if (
+    host === 'google.com' ||
+    host.endsWith('.google.com') ||
+    host === '8.8.8.8' ||
+    host === '8.8.4.4'
+  ) {
+    return 'google';
+  }
+  if (
+    host === 'cloudflare.com' ||
+    host.endsWith('.cloudflare.com') ||
+    host === '1.1.1.1' ||
+    host === '1.0.0.1'
+  ) {
+    return 'cloudflare';
+  }
+  return host || null;
+}
+
+/**
+ * Filters candidate HTTPS time-check endpoints symmetrically so a single provider
+ * (e.g. www.google.com <-> 8.8.8.8, or *.cloudflare.com <-> 1.1.1.1) cannot self-confirm
+ * across hostname and IPv4 endpoints during confirmation re-probes.
+ */
+export function filterIndependentHttpsTimeEndpoints(
+  endpoints: readonly Ipv4TimeCheckEndpoint[],
+  excludeUrl?: string
+): Ipv4TimeCheckEndpoint[] {
+  if (!excludeUrl) return [...endpoints];
+  const excludedProvider = getHttpsTimeProviderKey(excludeUrl);
+  return endpoints.filter((ep) => {
+    if (ep.url === excludeUrl) return false;
+    if (excludedProvider && getHttpsTimeProviderKey(ep.url) === excludedProvider) {
+      return false;
+    }
+    return true;
   });
 }
 
@@ -1969,13 +2179,13 @@ export class StakingSafeguardsManager {
     }
   }
 
-  private async measureHttpsDateFallback(excludeUrl?: string): Promise<ClockProbeMeasurement | null> {
-    const candidateUrls =
-      excludeUrl && ALLOWED_TIME_CHECK_URLS.length > 1
-        ? ALLOWED_TIME_CHECK_URLS.filter((u) => u !== excludeUrl)
-        : [...ALLOWED_TIME_CHECK_URLS];
+  private async measureHttpsDateEndpoints(
+    endpoints: readonly Ipv4TimeCheckEndpoint[],
+    excludeUrl?: string
+  ): Promise<ClockProbeMeasurement | null> {
+    const candidateEndpoints = filterIndependentHttpsTimeEndpoints(endpoints, excludeUrl);
 
-    for (const url of candidateUrls) {
+    for (const endpoint of candidateEndpoints) {
       if (this.disposed) {
         return null;
       }
@@ -1984,8 +2194,8 @@ export class StakingSafeguardsManager {
       const timeout = setTimeout(() => controller.abort(), MAX_HTTPS_DATE_PROBE_RTT_MS);
       try {
         const perfStart = performance.now();
-        const res = await fetch(url, {
-          method: 'HEAD',
+        const res = await fetch(endpoint.url, {
+          method: endpoint.method,
           cache: 'no-store',
           redirect: 'error',
           signal: controller.signal,
@@ -1996,12 +2206,23 @@ export class StakingSafeguardsManager {
           },
         });
         const perfEnd = performance.now();
+        try {
+          void res.body?.cancel?.().catch(() => {});
+        } catch {
+          // ignore stream cleanup error
+        }
         if (this.disposed) {
           return null;
         }
         const wallEnd = Date.now();
         const rttMs = perfEnd - perfStart;
-        const parsed = parseHttpsDateProbeResponse(res, wallEnd - rttMs, wallEnd, url, rttMs);
+        const parsed = parseHttpsDateProbeResponse(
+          res,
+          wallEnd - rttMs,
+          wallEnd,
+          endpoint.url,
+          rttMs
+        );
         if (parsed) {
           return parsed;
         }
@@ -2015,6 +2236,19 @@ export class StakingSafeguardsManager {
     return null;
   }
 
+  private async measureHttpsDateFallback(excludeUrl?: string): Promise<ClockProbeMeasurement | null> {
+    return this.measureHttpsDateEndpoints(
+      ALLOWED_TIME_CHECK_URLS.map((url) => ({ url, method: 'HEAD' as const })),
+      excludeUrl
+    );
+  }
+
+  private async measureIpv4HttpsDateFallback(
+    excludeUrl?: string
+  ): Promise<ClockProbeMeasurement | null> {
+    return this.measureHttpsDateEndpoints(ALLOWED_IPV4_TIME_CHECK_ENDPOINTS, excludeUrl);
+  }
+
   private async measureNetworkClockDrift(opts?: {
     excludeHttpsUrl?: string;
     allowHttpsFallback?: boolean;
@@ -2024,21 +2258,47 @@ export class StakingSafeguardsManager {
       return this.clockProbeOverride(opts);
     }
 
-    // 1. Primary: RFC 4330 SNTP UDP/123 millisecond median across 3 independent pools
-    const sntp = await querySntpPools();
+    // 1. Primary: RFC 4330 SNTP UDP/123 millisecond median across 3 hostname pools
+    //    (with automatic IPv4-literal 3-operator fallback if DNS resolution fails)
+    const sntpController = new AbortController();
+    this.activeAbortControllers.add(sntpController);
+    let sntp: ClockProbeMeasurement | null = null;
+    try {
+      sntp = await querySntpPools(
+        (host, timeoutMs) => querySingleSntpHost(host, timeoutMs, 123, sntpController.signal),
+        () => this.disposed
+      );
+    } finally {
+      this.activeAbortControllers.delete(sntpController);
+    }
     if (this.disposed) return null;
     if (sntp) return sntp;
 
     // 2. Secondary (Windows): unprivileged w32tm /stripchart millisecond probe
-    const stripchart = await queryW32tmStripchartAsync();
+    //    (/period:1, 8s timeout, with IPv4-literal fallback on DNS/IPv6 failure)
+    const w32tmController = new AbortController();
+    this.activeAbortControllers.add(w32tmController);
+    let stripchart: ClockProbeMeasurement | null = null;
+    try {
+      stripchart = await queryW32tmStripchartAsync(
+        () => this.disposed,
+        (target) => queryW32tmStripchartTargetAsync(target, w32tmController.signal)
+      );
+    } finally {
+      this.activeAbortControllers.delete(w32tmController);
+    }
     if (this.disposed) return null;
     if (stripchart) return stripchart;
 
-    // 3. Tertiary: allowlisted uncached HTTPS Date fallback (redirect: 'error', cache headers rejected)
+    // 3. Tertiary: allowlisted uncached HTTPS Date fallback (hostname endpoints first, then IPv4-literal endpoints)
     if (opts?.allowHttpsFallback === false) {
       return null;
     }
-    return this.measureHttpsDateFallback(opts?.excludeHttpsUrl);
+    const httpsHostname = await this.measureHttpsDateFallback(opts?.excludeHttpsUrl);
+    if (this.disposed) return null;
+    if (httpsHostname) return httpsHostname;
+
+    return this.measureIpv4HttpsDateFallback(opts?.excludeHttpsUrl);
   }
 
   private queryW32TimeStatus(): Promise<W32TimeServiceStatus> {

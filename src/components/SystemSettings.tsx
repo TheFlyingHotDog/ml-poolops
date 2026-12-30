@@ -301,24 +301,28 @@ export function SystemSettings({
         ? Math.round(effectiveSyncPct)
         : null;
 
-  // L10: Distinguish critical, amber warning, unknown, and verified healthy clock states cleanly
+  // L10: Distinguish critical, amber warning, unknown, syncing, and verified healthy clock states cleanly
   const clockCritical = cd.alertActive || cd.status === 'warning_drift_exceeded';
   const clockAmber = !clockCritical && cd.status === 'amber_drift_warning';
   const clockUnknown = !clockCritical && !clockAmber && cd.status === 'unknown';
-  const clockOk = !clockCritical && !clockAmber && !clockUnknown;
+  const clockSyncing = !clockCritical && !clockAmber && !clockUnknown && cd.status === 'syncing';
+  const clockOk = !clockCritical && !clockAmber && !clockUnknown && !clockSyncing;
+  const clockNeedsSync = clockCritical || clockAmber;
   const clockToneClass = clockCritical
     ? 'text-rose-400'
     : clockAmber
       ? 'text-amber-300'
-      : clockUnknown
+      : clockUnknown || clockSyncing
         ? 'text-slate-400'
         : 'text-emerald-400';
   const clockStatusLabel =
     cd.status === 'unknown'
       ? 'Not Checked Yet'
-      : `${cd.driftMs >= 0 ? '+' : ''}${
-          cd.absDriftMs >= 1000 ? `${(cd.driftMs / 1000).toFixed(2)}s` : `${Math.round(cd.driftMs)} ms`
-        }`;
+      : cd.status === 'syncing'
+        ? 'Syncing…'
+        : `${cd.driftMs >= 0 ? '+' : ''}${
+            cd.absDriftMs >= 1000 ? `${(cd.driftMs / 1000).toFixed(2)}s` : `${Math.round(cd.driftMs)} ms`
+          }`;
   const peersOk = !pf.peerWarningActive && pf.activePeerCount >= pf.minHealthyPeers;
   const diskOk = !rg.lowDiskBrake.emergencyBrakeActive && !rg.lowDiskBrake.warningActive;
   // H20: Fail-closed loopback audit — NEVER green/verified unless an audit actually succeeded with zero probe errors
@@ -1113,13 +1117,22 @@ export function SystemSettings({
               {/* Clock Drift */}
               <div className="flex flex-col justify-between space-y-3 rounded-lg border border-slate-800 bg-[#0b1120] p-4 text-xs">
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-white">Clock Drift (SNTP / w32tm)</span>
-                    <span className={`font-mono font-semibold ${clockToneClass}`}>
+                    <span className={`shrink-0 font-mono font-semibold ${clockToneClass}`}>
                       {clockStatusLabel}
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-400">{cd.plainEnglishSummary}</p>
+                  <p className="text-[10px] leading-relaxed text-slate-400">
+                    {clockOk
+                      ? 'Clock drift is already healthy — Windows Time sync is not needed. Sync Clock (Admin) requires Administrator elevation.'
+                      : clockUnknown
+                        ? 'Use Check Clock to re-verify drift (no Admin required). Sync Clock (Admin) requires Administrator elevation and is only needed if drift exceeds tolerance.'
+                        : clockSyncing
+                          ? 'Running Windows Time resync and post-sync clock verification…'
+                          : 'Sync Clock (Admin) runs w32tm /resync /force and requires Administrator elevation under a standard Windows account.'}
+                  </p>
                   {clockRemediationCmd && (
                     <div className="flex items-center justify-between gap-2 rounded border border-amber-500/40 bg-amber-950/25 px-2 py-1.5 font-mono text-[10px] text-amber-200">
                       <span className="break-all">{clockRemediationCmd}</span>
@@ -1133,7 +1146,7 @@ export function SystemSettings({
                     </div>
                   )}
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
                     disabled={busyKey !== null}
@@ -1141,15 +1154,32 @@ export function SystemSettings({
                       void runAction('clock_check', async () => {
                         const next = await api.checkClockDriftNow();
                         onStateChange(next);
+                        const nextCd = next.safeguards.clockDrift;
+                        if (nextCd.status === 'warning_drift_exceeded' || nextCd.alertActive) {
+                          setFeedback({ type: 'err', text: nextCd.plainEnglishSummary });
+                        } else if (nextCd.status === 'healthy') {
+                          setFeedback({ type: 'ok', text: nextCd.plainEnglishSummary });
+                        } else {
+                          setFeedback({ type: 'warn', text: nextCd.plainEnglishSummary });
+                        }
                       })
                     }
-                    className="flex-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-45"
+                    className={`flex-1 min-w-fit whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs disabled:opacity-45 ${
+                      clockNeedsSync
+                        ? 'border-slate-700 bg-slate-800 font-medium text-slate-200 hover:bg-slate-700'
+                        : 'border-emerald-500/40 bg-emerald-500/15 font-semibold text-emerald-300 hover:bg-emerald-500/25'
+                    }`}
                   >
-                    Check Clock
+                    {busyKey === 'clock_check' ? 'Checking…' : 'Check Clock'}
                   </button>
                   <button
                     type="button"
                     disabled={busyKey !== null}
+                    title={
+                      clockOk
+                        ? 'Clock drift is already healthy — Windows Time sync is not needed. Sync Clock (Admin) runs w32tm /resync /force and requires Administrator elevation.'
+                        : 'Runs w32tm /resync /force (requires Administrator elevation under a standard Windows user session).'
+                    }
                     onClick={() =>
                       void runAction('clock_sync', async () => {
                         const res = await api.syncWindowsClockNow();
@@ -1163,9 +1193,13 @@ export function SystemSettings({
                         }
                       })
                     }
-                    className="flex-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-45"
+                    className={`flex-1 min-w-fit whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs disabled:opacity-45 ${
+                      clockNeedsSync
+                        ? 'border-amber-500/50 bg-amber-500/15 font-semibold text-amber-200 hover:bg-amber-500/25'
+                        : 'border-slate-700 bg-slate-800 font-medium text-slate-300 hover:bg-slate-700'
+                    }`}
                   >
-                    Sync Clock
+                    {busyKey === 'clock_sync' ? 'Syncing…' : 'Sync Clock (Admin)'}
                   </button>
                 </div>
               </div>

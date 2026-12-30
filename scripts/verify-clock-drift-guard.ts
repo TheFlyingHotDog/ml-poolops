@@ -1,21 +1,44 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import dgram from 'node:dgram';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { SystemSettings } from '../src/components/SystemSettings.tsx';
+import { TopSummaryRibbon } from '../src/components/TopSummaryRibbon.tsx';
 import { resolveWindowsPowerShellPath } from '../src/server/dpapi.ts';
 import {
+  ALLOWED_IPV4_TIME_CHECK_ENDPOINTS,
   ALLOWED_TIME_CHECK_URLS,
   MAX_HTTPS_DATE_PROBE_RTT_MS,
+  NTP_EPOCH_OFFSET_SECONDS,
+  SNTP_IPV4_FALLBACK_HOSTS,
+  SNTP_POOL_HOSTS,
   StakingSafeguardsManager,
+  W32TM_STRIPCHART_HOST,
+  W32TM_STRIPCHART_IPV4_FALLBACK,
+  W32TM_STRIPCHART_PERIOD_SECONDS,
+  W32TM_STRIPCHART_SAMPLES,
+  W32TM_STRIPCHART_TIMEOUT_MS,
   WINDOWS_ACTIVE_PHYSICAL_PROFILE_PS_SNIPPET,
   WINDOWS_TIME_RESYNC_REMEDIATION,
+  buildW32tmStripchartArgs,
+  filterIndependentHttpsTimeEndpoints,
   normalizeHostNetworkProfile,
   parseFirewallAuditJson,
   parseHttpsDateProbeResponse,
+  parseW32tmStripchartOutput,
+  querySingleSntpHost,
+  querySntpPools,
+  queryW32tmStripchartAsync,
+  queryW32tmStripchartTargetAsync,
+  shouldFallbackW32tmToIpLiteral,
   type ClockProbeMeasurement,
 } from '../src/server/stakingSafeguards.ts';
-import type { AuditLogEntry } from '../src/shared/types.ts';
+import type { AuditLogEntry, ClockDriftGuardState, OrchestratorState } from '../src/shared/types.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -1786,10 +1809,881 @@ async function main() {
     passed += 1;
   }
 
-  // 9. LF / UTF-8 without BOM hygiene across all modified files
+  // 9. DNS-independent IPv4 SNTP/HTTPS fallbacks, w32tm /period:1 + IPv4 fallback, & Sync Clock (Admin) UX
+  {
+    // 9a. Frozen allowlists & w32tm stripchart timing/arg configuration
+    assert.equal(Object.isFrozen(SNTP_POOL_HOSTS), true, 'SNTP_POOL_HOSTS must be frozen');
+    assert.ok(SNTP_POOL_HOSTS.length >= 3, 'SNTP_POOL_HOSTS must include >= 3 pools');
+    assert.equal(Object.isFrozen(SNTP_IPV4_FALLBACK_HOSTS), true, 'SNTP_IPV4_FALLBACK_HOSTS must be frozen');
+    assert.ok(SNTP_IPV4_FALLBACK_HOSTS.length >= 3, 'SNTP_IPV4_FALLBACK_HOSTS must include >= 3 IPv4 literals');
+    for (const ip of SNTP_IPV4_FALLBACK_HOSTS) {
+      assert.equal(net.isIPv4(ip), true, `SNTP IPv4 fallback must be a valid IPv4 literal: ${ip}`);
+    }
+    assert.ok(
+      SNTP_IPV4_FALLBACK_HOSTS.includes('162.159.200.1') &&
+        SNTP_IPV4_FALLBACK_HOSTS.includes('216.239.35.0') &&
+        SNTP_IPV4_FALLBACK_HOSTS.includes('132.163.96.1'),
+      'SNTP_IPV4_FALLBACK_HOSTS must span 3 independent operators (Cloudflare + Google + NIST) so no single operator controls the median'
+    );
+    assert.equal(
+      new Set(SNTP_IPV4_FALLBACK_HOSTS.map((ip) => ip.split('.').slice(0, 2).join('.'))).size,
+      SNTP_IPV4_FALLBACK_HOSTS.length,
+      'SNTP_IPV4_FALLBACK_HOSTS must not give a single network/operator multiple votes in the median'
+    );
+
+    assert.equal(
+      Object.isFrozen(ALLOWED_IPV4_TIME_CHECK_ENDPOINTS),
+      true,
+      'ALLOWED_IPV4_TIME_CHECK_ENDPOINTS must be frozen'
+    );
+    assert.ok(
+      ALLOWED_IPV4_TIME_CHECK_ENDPOINTS.length >= 2,
+      'ALLOWED_IPV4_TIME_CHECK_ENDPOINTS must include >= 2 independent IPv4 HTTPS endpoints'
+    );
+    for (const ep of ALLOWED_IPV4_TIME_CHECK_ENDPOINTS) {
+      assert.equal(Object.isFrozen(ep), true, `IPv4 HTTPS endpoint entry must be frozen: ${ep.url}`);
+      assert.ok(ep.url.startsWith('https://'), `IPv4 time check URL must be HTTPS: ${ep.url}`);
+      assert.equal(
+        net.isIPv4(new URL(ep.url).hostname),
+        true,
+        `IPv4 time check endpoint hostname must be an IPv4 literal: ${ep.url}`
+      );
+      assert.ok(ep.method === 'HEAD' || ep.method === 'GET', `Unexpected HTTP method: ${ep.method}`);
+    }
+
+    assert.equal(W32TM_STRIPCHART_PERIOD_SECONDS, 1, 'w32tm stripchart must use /period:1');
+    assert.equal(W32TM_STRIPCHART_SAMPLES, 3, 'w32tm stripchart must collect 3 samples');
+    assert.ok(
+      W32TM_STRIPCHART_TIMEOUT_MS >= 8_000,
+      `w32tm stripchart timeout must be >= 8000ms (got ${W32TM_STRIPCHART_TIMEOUT_MS})`
+    );
+    assert.equal(net.isIPv4(W32TM_STRIPCHART_IPV4_FALLBACK), true);
+    assert.deepEqual(buildW32tmStripchartArgs(W32TM_STRIPCHART_HOST), [
+      '/stripchart',
+      `/computer:${W32TM_STRIPCHART_HOST}`,
+      '/samples:3',
+      '/period:1',
+      '/dataonly',
+    ]);
+    assert.deepEqual(buildW32tmStripchartArgs(W32TM_STRIPCHART_IPV4_FALLBACK), [
+      '/stripchart',
+      `/computer:${W32TM_STRIPCHART_IPV4_FALLBACK}`,
+      '/samples:3',
+      '/period:1',
+      '/dataonly',
+    ]);
+
+    // 9b. querySntpPools: hostname-first, DNS-outage IPv4 fallback, disposal short-circuit, fail-closed offline
+    {
+      const queriedWhenHealthy: string[] = [];
+      const primaryOk = await querySntpPools(async (host) => {
+        queriedWhenHealthy.push(host);
+        return { driftMs: -8, roundTripDelayMs: 22, host };
+      });
+      assert.ok(primaryOk !== null);
+      assert.equal(primaryOk.driftMs, -8);
+      assert.equal(primaryOk.measuredSampleCount, SNTP_POOL_HOSTS.length);
+      assert.deepEqual(
+        queriedWhenHealthy,
+        [...SNTP_POOL_HOSTS],
+        'Healthy hostname SNTP pools must NOT trigger unnecessary IPv4 fallback queries'
+      );
+
+      const queriedOnDnsFailure: string[] = [];
+      const dnsOutageFallback = await querySntpPools(async (host) => {
+        queriedOnDnsFailure.push(host);
+        if (!net.isIPv4(host)) return null; // Simulate total DNS failure
+        if (host === SNTP_IPV4_FALLBACK_HOSTS[0]) return { driftMs: -12, roundTripDelayMs: 25, host };
+        if (host === SNTP_IPV4_FALLBACK_HOSTS[1]) return { driftMs: -6, roundTripDelayMs: 24, host };
+        return { driftMs: -9, roundTripDelayMs: 30, host };
+      });
+      assert.ok(dnsOutageFallback !== null, 'IPv4 SNTP fallback must succeed when hostname DNS fails');
+      assert.equal(dnsOutageFallback.measurementMethod, 'sntp');
+      assert.equal(dnsOutageFallback.driftMs, -9, 'Must compute median across IPv4 SNTP responses');
+      assert.equal(dnsOutageFallback.measuredSampleCount, 3);
+      assert.ok(
+        dnsOutageFallback.sourceLabel.includes('IPv4 fallback'),
+        `Expected IPv4 fallback sourceLabel, got: ${dnsOutageFallback.sourceLabel}`
+      );
+      assert.deepEqual(queriedOnDnsFailure, [...SNTP_POOL_HOSTS, ...SNTP_IPV4_FALLBACK_HOSTS]);
+
+      // Disposal between primary & IPv4 fallback must stop before issuing IPv4 probes
+      let disposedFlag = false;
+      const queriedWhenDisposed: string[] = [];
+      const disposedRes = await querySntpPools(
+        async (host) => {
+          queriedWhenDisposed.push(host);
+          disposedFlag = true;
+          return null;
+        },
+        () => disposedFlag
+      );
+      assert.equal(disposedRes, null);
+      assert.deepEqual(queriedWhenDisposed, [...SNTP_POOL_HOSTS]);
+
+      // Truly offline (both hostname & IPv4 fail) -> fails closed to null
+      const offlineRes = await querySntpPools(async () => null);
+      assert.equal(offlineRes, null, 'Must fail closed to null when both hostname and IPv4 SNTP fail');
+    }
+
+    // 9c. Direct IPv4-literal RFC 4330 SNTP UDP round-trip against local loopback mock server (bypasses DNS)
+    {
+      const writeNtpTs = (buf: Buffer, offset: number, unixMs: number) => {
+        const sec = Math.floor(unixMs / 1000) + NTP_EPOCH_OFFSET_SECONDS;
+        const frac = Math.floor(((unixMs % 1000) / 1000) * 0x100000000) >>> 0;
+        buf.writeUInt32BE(sec >>> 0, offset);
+        buf.writeUInt32BE(frac, offset + 4);
+      };
+
+      const startMockSntpServer = (opts: { offsetMs: number; corruptOriginate?: boolean; stratum?: number }) =>
+        new Promise<{ server: dgram.Socket; port: number }>((resolve, reject) => {
+          const server = dgram.createSocket('udp4');
+          server.once('error', reject);
+          server.on('message', (req, rinfo) => {
+            if (req.length < 48) return;
+            const resp = Buffer.alloc(48, 0);
+            // LI=0, VN=4, Mode=4 (server) => 0x24
+            resp[0] = 0x24;
+            resp[1] = opts.stratum ?? 2;
+            // Echo client transmit timestamp (40..47) into originate timestamp (24..31)
+            req.copy(resp, 24, 40, 48);
+            if (opts.corruptOriginate) {
+              resp[24] ^= 0xff;
+            }
+            const serverNowMs = Date.now() + opts.offsetMs;
+            writeNtpTs(resp, 32, serverNowMs);
+            writeNtpTs(resp, 40, serverNowMs);
+            server.send(resp, rinfo.port, rinfo.address);
+          });
+          server.bind(0, '127.0.0.1', () => {
+            const addr = server.address();
+            if (typeof addr === 'string') {
+              reject(new Error('Unexpected socket address'));
+              return;
+            }
+            resolve({ server, port: addr.port });
+          });
+        });
+
+      const goodMock = await startMockSntpServer({ offsetMs: 250 });
+      try {
+        const sntpRes = await querySingleSntpHost('127.0.0.1', 2000, goodMock.port);
+        assert.ok(sntpRes !== null, 'Direct IPv4-literal SNTP loopback round-trip must succeed');
+        assert.equal(sntpRes.host, '127.0.0.1');
+        // Server clock is +250ms ahead => local - server ≈ -250ms
+        assert.ok(
+          Math.abs(sntpRes.driftMs - -250) < 150,
+          `Expected driftMs near -250ms, got ${sntpRes.driftMs}ms`
+        );
+      } finally {
+        goodMock.server.close();
+      }
+
+      // Spoofed/corrupted originate echo must be rejected (fails closed to null)
+      const badMock = await startMockSntpServer({ offsetMs: 0, corruptOriginate: true });
+      try {
+        const badRes = await querySingleSntpHost('127.0.0.1', 250, badMock.port);
+        assert.equal(badRes, null, 'SNTP packet with mismatched originate timestamp must be rejected');
+      } finally {
+        badMock.server.close();
+      }
+
+      // Stray UDP reply from an unexpected source port must be ignored (rinfo validation)
+      {
+        const targetSink = dgram.createSocket('udp4');
+        const straySender = dgram.createSocket('udp4');
+        await new Promise<void>((resolve) => targetSink.bind(0, '127.0.0.1', () => resolve()));
+        await new Promise<void>((resolve) => straySender.bind(0, '127.0.0.1', () => resolve()));
+        try {
+          const targetPort = (targetSink.address() as net.AddressInfo).port;
+          targetSink.on('message', (req, rinfo) => {
+            if (req.length < 48) return;
+            const resp = Buffer.alloc(48, 0);
+            resp[0] = 0x24;
+            resp[1] = 2;
+            req.copy(resp, 24, 40, 48);
+            const nowMs = Date.now();
+            writeNtpTs(resp, 32, nowMs);
+            writeNtpTs(resp, 40, nowMs);
+            // Send valid-looking SNTP reply from a DIFFERENT port (straySender)
+            straySender.send(resp, rinfo.port, rinfo.address);
+          });
+          const strayRes = await querySingleSntpHost('127.0.0.1', 250, targetPort);
+          assert.equal(strayRes, null, 'SNTP response from unexpected UDP source port must be ignored');
+        } finally {
+          targetSink.close();
+          straySender.close();
+        }
+      }
+
+      // AbortSignal cancels in-flight SNTP probe immediately instead of waiting for full timeout
+      {
+        const silentSink = dgram.createSocket('udp4');
+        await new Promise<void>((resolve) => silentSink.bind(0, '127.0.0.1', () => resolve()));
+        try {
+          const silentPort = (silentSink.address() as net.AddressInfo).port;
+          const ac = new AbortController();
+          const t0 = performance.now();
+          setTimeout(() => ac.abort(), 40);
+          const abortedRes = await querySingleSntpHost('127.0.0.1', 3000, silentPort, ac.signal);
+          const elapsed = performance.now() - t0;
+          assert.equal(abortedRes, null, 'Aborted SNTP query must resolve null');
+          assert.ok(elapsed < 800, `Aborted SNTP query must finish promptly (took ${Math.round(elapsed)}ms)`);
+
+          const preAborted = await querySingleSntpHost('127.0.0.1', 3000, silentPort, ac.signal);
+          assert.equal(preAborted, null, 'Pre-aborted SNTP query must immediately return null');
+        } finally {
+          silentSink.close();
+        }
+      }
+    }
+
+    // 9d. shouldFallbackW32tmToIpLiteral heuristics & end-to-end queryW32tmStripchartAsync orchestration
+    {
+      assert.equal(
+        shouldFallbackW32tmToIpLiteral(
+          'The following error occurred: No such host is known. (0x80072AF9)',
+          ''
+        ),
+        true,
+        'Must fall back to IPv4 literal on WSAHOST_NOT_FOUND (0x80072AF9)'
+      );
+      assert.equal(
+        shouldFallbackW32tmToIpLiteral('Error: 0x80072AFC', ''),
+        true,
+        'Must fall back to IPv4 literal on WSATRY_AGAIN (0x80072AFC)'
+      );
+      assert.equal(
+        shouldFallbackW32tmToIpLiteral('', '', 'Command timed out'),
+        true,
+        'Must fall back to IPv4 literal when hanging DNS produces empty stdout'
+      );
+      assert.equal(
+        shouldFallbackW32tmToIpLiteral(
+          'Der folgende Fehler ist aufgetreten: Der Host ist unbekannt.',
+          ''
+        ),
+        true,
+        'Must fall back to IPv4 literal on localized DNS error with no resolved IPv4 [a.b.c.d:123]'
+      );
+      assert.equal(
+        shouldFallbackW32tmToIpLiteral(
+          'Tracking time.cloudflare.com [162.159.200.123:123].\nCollecting 3 samples.\n18:48:53, error: 0x800705B4',
+          ''
+        ),
+        false,
+        'Must NOT waste time retrying IPv4 literal when DNS already resolved IPv4 [a.b.c.d:123] and UDP/123 timed out'
+      );
+      assert.equal(
+        shouldFallbackW32tmToIpLiteral(
+          'Tracking time.cloudflare.com [2606:4700:f1::1:123].\n18:48:53, error: 0x800705B4',
+          ''
+        ),
+        true,
+        'Must fall back to IPv4 literal when hostname only resolved unreachable IPv6 (e.g. VPN IPv6 leak blocking)'
+      );
+      assert.equal(
+        shouldFallbackW32tmToIpLiteral(
+          'Tracking time.cloudflare.com [999.999.999.999:123].\n18:48:53, error: 0x800705B4',
+          ''
+        ),
+        true,
+        'Must fall back to IPv4 literal when bracket contains invalid IPv4 octets'
+      );
+
+      // parseW32tmStripchartOutput must normalize tiny positive offsets to +0 (never -0)
+      {
+        const zeroRes = parseW32tmStripchartOutput('19:15:22, +00.0002000s');
+        assert.ok(zeroRes !== null && Object.is(zeroRes.driftMs, 0), 'Must normalize -0 to +0');
+      }
+
+      // Pre-aborted AbortSignal skips spawning w32tm.exe entirely
+      {
+        const ac = new AbortController();
+        ac.abort();
+        const abortedTarget = await queryW32tmStripchartTargetAsync(W32TM_STRIPCHART_HOST, ac.signal);
+        assert.equal(abortedTarget.measurement, null);
+        assert.equal(abortedTarget.errMessage, 'Aborted');
+      }
+
+      // End-to-end queryW32tmStripchartAsync orchestration tests (platform-conditional only on win32)
+      if (process.platform === 'win32') {
+        // Primary succeeds -> no fallback invoked
+        const calledOk: string[] = [];
+        const okRes = await queryW32tmStripchartAsync(undefined, async (target) => {
+          calledOk.push(target);
+          return {
+            measurement: {
+              driftMs: -5,
+              sourceLabel: `Windows Time Stripchart (${target}, 3 samples)`,
+              measurementMethod: 'w32tm_stripchart',
+              measuredSampleCount: 3,
+            },
+            stdout: `Tracking ${target} [162.159.200.123:123].`,
+            stderr: '',
+            errMessage: undefined,
+          };
+        });
+        assert.ok(okRes !== null && okRes.driftMs === -5);
+        assert.deepEqual(calledOk, [W32TM_STRIPCHART_HOST]);
+
+        // DNS failure (0x80072AF9) -> automatically falls back to 162.159.200.1
+        const calledDns: string[] = [];
+        const dnsFallbackRes = await queryW32tmStripchartAsync(undefined, async (target) => {
+          calledDns.push(target);
+          if (target === W32TM_STRIPCHART_HOST) {
+            return {
+              measurement: null,
+              stdout: 'The following error occurred: No such host is known. (0x80072AF9)',
+              stderr: '',
+              errMessage: 'Command failed',
+            };
+          }
+          return {
+            measurement: {
+              driftMs: -4,
+              sourceLabel: `Windows Time Stripchart (${target}, 3 samples)`,
+              measurementMethod: 'w32tm_stripchart',
+              measuredSampleCount: 3,
+            },
+            stdout: `Tracking ${target} [${target}:123].`,
+            stderr: '',
+            errMessage: undefined,
+          };
+        });
+        assert.ok(dnsFallbackRes !== null && dnsFallbackRes.driftMs === -4);
+        assert.deepEqual(calledDns, [W32TM_STRIPCHART_HOST, W32TM_STRIPCHART_IPV4_FALLBACK]);
+
+        // IPv6 timeout -> automatically falls back to 162.159.200.1
+        const calledIpv6: string[] = [];
+        const ipv6FallbackRes = await queryW32tmStripchartAsync(undefined, async (target) => {
+          calledIpv6.push(target);
+          if (target === W32TM_STRIPCHART_HOST) {
+            return {
+              measurement: null,
+              stdout: 'Tracking time.cloudflare.com [2606:4700:f1::1:123].\n18:48:53, error: 0x800705B4',
+              stderr: '',
+              errMessage: undefined,
+            };
+          }
+          return {
+            measurement: {
+              driftMs: -3,
+              sourceLabel: `Windows Time Stripchart (${target}, 3 samples)`,
+              measurementMethod: 'w32tm_stripchart',
+              measuredSampleCount: 3,
+            },
+            stdout: `Tracking ${target} [${target}:123].`,
+            stderr: '',
+            errMessage: undefined,
+          };
+        });
+        assert.ok(ipv6FallbackRes !== null && ipv6FallbackRes.driftMs === -3);
+        assert.deepEqual(calledIpv6, [W32TM_STRIPCHART_HOST, W32TM_STRIPCHART_IPV4_FALLBACK]);
+
+        // IPv4 resolved + UDP/123 timeout -> skips redundant IPv4 fallback
+        const calledUdpBlocked: string[] = [];
+        const udpBlockedRes = await queryW32tmStripchartAsync(undefined, async (target) => {
+          calledUdpBlocked.push(target);
+          return {
+            measurement: null,
+            stdout: 'Tracking time.cloudflare.com [162.159.200.123:123].\n18:48:53, error: 0x800705B4',
+            stderr: '',
+            errMessage: undefined,
+          };
+        });
+        assert.equal(udpBlockedRes, null);
+        assert.deepEqual(calledUdpBlocked, [W32TM_STRIPCHART_HOST]);
+
+        // Disposal after primary DNS failure stops before launching IPv4 fallback
+        let disposedMidFlight = false;
+        const calledDisposed: string[] = [];
+        const disposedStripRes = await queryW32tmStripchartAsync(
+          () => disposedMidFlight,
+          async (target) => {
+            calledDisposed.push(target);
+            disposedMidFlight = true;
+            return {
+              measurement: null,
+              stdout: 'The following error occurred: No such host is known. (0x80072AF9)',
+              stderr: '',
+              errMessage: 'Command failed',
+            };
+          }
+        );
+        assert.equal(disposedStripRes, null);
+        assert.deepEqual(calledDisposed, [W32TM_STRIPCHART_HOST]);
+      }
+    }
+
+    // 9e. parseHttpsDateProbeResponse IPv4 sourceLabel accuracy & spoof resistance
+    {
+      const baseNow = Date.parse('2026-12-29T18:55:00.500Z');
+      const freshDate = 'Tue, 29 Dec 2026 18:55:00 GMT';
+      const cfIpRes = parseHttpsDateProbeResponse(
+        { status: 200, headers: new Headers({ date: freshDate }) },
+        baseNow - 60,
+        baseNow,
+        'https://1.1.1.1/cdn-cgi/trace'
+      );
+      assert.ok(cfIpRes !== null);
+      assert.equal(cfIpRes.sourceLabel, 'Cloudflare IPv4 HTTPS Date Fallback (1s resolution)');
+
+      const googleIpRes = parseHttpsDateProbeResponse(
+        { status: 204, headers: new Headers({ date: freshDate }) },
+        baseNow - 40,
+        baseNow,
+        'https://8.8.8.8/generate_204'
+      );
+      assert.ok(googleIpRes !== null);
+      assert.equal(googleIpRes.sourceLabel, 'Google IPv4 HTTPS Date Fallback (1s resolution)');
+
+      for (const spoofIpUrl of [
+        'https://evil.example/1.1.1.1',
+        'https://1.1.1.1.evil.com/cdn-cgi/trace',
+        'https://evil.example/8.8.8.8',
+        'https://8.8.8.8.evil.com/generate_204',
+      ]) {
+        const spoofRes = parseHttpsDateProbeResponse(
+          { status: 200, headers: new Headers({ date: freshDate }) },
+          baseNow - 40,
+          baseNow,
+          spoofIpUrl
+        );
+        assert.ok(spoofRes !== null);
+        assert.equal(
+          spoofRes.sourceLabel,
+          'HTTPS Date Fallback (1s resolution)',
+          `Spoofed IPv4 URL ${spoofIpUrl} must NOT receive Cloudflare/Google IPv4 sourceLabel`
+        );
+      }
+    }
+
+    // 9f. End-to-end measureIpv4HttpsDateFallback: method HEAD/GET, body cancel, cross-origin exclusion
+    {
+      const origFetch = globalThis.fetch;
+      try {
+        const seen: Array<{ url: string; method?: string; redirect?: RequestRedirect; cache?: RequestCache }> = [];
+        let bodyCancelled = false;
+        const nowMs = Date.now();
+        const freshUtc = new Date(nowMs).toUTCString();
+
+        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          seen.push({ url, method: init?.method, redirect: init?.redirect, cache: init?.cache });
+          if (url === ALLOWED_IPV4_TIME_CHECK_ENDPOINTS[0].url) {
+            return new Response(null, { status: 503, headers: { date: freshUtc } });
+          }
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('ts=1798599000.000\n'));
+              controller.close();
+            },
+            cancel() {
+              bodyCancelled = true;
+            },
+          });
+          return new Response(stream, { status: 200, headers: { date: freshUtc } });
+        }) as typeof fetch;
+
+        const sg = new StakingSafeguardsManager(() => {}, makeDefaultContext, {
+          disableAutoStartupProbes: true,
+        });
+        try {
+          const res = await (
+            sg as unknown as {
+              measureIpv4HttpsDateFallback: (excludeUrl?: string) => Promise<ClockProbeMeasurement | null>;
+            }
+          ).measureIpv4HttpsDateFallback();
+          assert.ok(res !== null, 'Must fall through from failing IPv4 endpoint #0 to endpoint #1');
+          assert.equal(res.probeUrl, ALLOWED_IPV4_TIME_CHECK_ENDPOINTS[1].url);
+          assert.equal(res.measurementMethod, 'https_date');
+          assert.equal(seen.length, 2);
+          assert.equal(seen[0].method, ALLOWED_IPV4_TIME_CHECK_ENDPOINTS[0].method);
+          assert.equal(seen[1].method, ALLOWED_IPV4_TIME_CHECK_ENDPOINTS[1].method);
+          assert.equal(seen[0].redirect, 'error');
+          assert.equal(seen[1].redirect, 'error');
+          assert.equal(seen[1].cache, 'no-store');
+          await delay(10);
+          assert.equal(bodyCancelled, true, 'GET IPv4 fallback must cancel response body stream promptly');
+        } finally {
+          sg.dispose();
+        }
+
+        // Cross-origin confirmation on IPv4 HTTPS endpoints: single skewed 8.8.8.8 cannot self-confirm
+        const requestedIpv4: string[] = [];
+        const skewedUtc = new Date(Date.now() - 6000).toUTCString();
+        globalThis.fetch = (async (input: RequestInfo | URL) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          requestedIpv4.push(url);
+          if (url === ALLOWED_IPV4_TIME_CHECK_ENDPOINTS[0].url) {
+            return new Response(null, { status: 204, headers: { date: skewedUtc } });
+          }
+          return new Response(null, { status: 503, headers: { date: skewedUtc } });
+        }) as typeof fetch;
+
+        const sg2 = new StakingSafeguardsManager(() => {}, makeDefaultContext, {
+          disableAutoStartupProbes: true,
+          clockProbeOverride: async (opts) =>
+            (
+              sg2 as unknown as {
+                measureIpv4HttpsDateFallback: (excludeUrl?: string) => Promise<ClockProbeMeasurement | null>;
+              }
+            ).measureIpv4HttpsDateFallback(opts?.excludeHttpsUrl),
+          w32TimeStatusOverride: async () => 'running',
+        });
+        try {
+          await sg2.checkClockDrift(false);
+          assert.deepEqual(requestedIpv4, [
+            ALLOWED_IPV4_TIME_CHECK_ENDPOINTS[0].url,
+            ALLOWED_IPV4_TIME_CHECK_ENDPOINTS[1].url,
+          ]);
+          assert.equal(
+            sg2.getState().clockDrift.status,
+            'unknown',
+            'Single skewed IPv4 HTTPS origin must NOT self-confirm when independent IPv4 origin fails'
+          );
+          assert.equal(sg2.getState().clockDrift.alertActive, false);
+        } finally {
+          sg2.dispose();
+        }
+
+        // Symmetric cross-provider exclusion:
+        // 1) Excluding www.google.com excludes 8.8.8.8 in measureIpv4HttpsDateFallback
+        // 2) Excluding 8.8.8.8 ALSO excludes www.google.com in measureHttpsDateFallback (no Google self-confirmation!)
+        // 3) Single-element list whose only endpoint matches excludeUrl returns [] (fail closed, never self-confirms)
+        assert.deepEqual(
+          filterIndependentHttpsTimeEndpoints(
+            [{ url: 'https://8.8.8.8/generate_204', method: 'HEAD' }],
+            'https://www.google.com/generate_204'
+          ),
+          [],
+          'Single-endpoint list matching excluded provider must return empty (fail closed)'
+        );
+        assert.deepEqual(
+          filterIndependentHttpsTimeEndpoints(
+            ALLOWED_TIME_CHECK_URLS.map((url) => ({ url, method: 'HEAD' as const })),
+            'https://8.8.8.8/generate_204'
+          ).map((e) => e.url),
+          ['https://api-server.mintlayer.org/api/v2/chain/tip'],
+          'Excluding 8.8.8.8 must symmetrically exclude www.google.com from hostname endpoints'
+        );
+
+        const requestedOnGoogleExclude: string[] = [];
+        globalThis.fetch = (async (input: RequestInfo | URL) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          requestedOnGoogleExclude.push(url);
+          return new Response(null, { status: 200, headers: { date: freshUtc } });
+        }) as typeof fetch;
+
+        const sg3 = new StakingSafeguardsManager(() => {}, makeDefaultContext, {
+          disableAutoStartupProbes: true,
+        });
+        try {
+          const cfOnly = await (
+            sg3 as unknown as {
+              measureIpv4HttpsDateFallback: (excludeUrl?: string) => Promise<ClockProbeMeasurement | null>;
+            }
+          ).measureIpv4HttpsDateFallback('https://www.google.com/generate_204');
+          assert.ok(cfOnly !== null);
+          assert.deepEqual(requestedOnGoogleExclude, ['https://1.1.1.1/cdn-cgi/trace']);
+          assert.equal(cfOnly.sourceLabel, 'Cloudflare IPv4 HTTPS Date Fallback (1s resolution)');
+
+          // Reverse direction: excluding 8.8.8.8 must skip www.google.com inside measureHttpsDateFallback
+          const requestedOn8888Exclude: string[] = [];
+          globalThis.fetch = (async (input: RequestInfo | URL) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+            requestedOn8888Exclude.push(url);
+            return new Response(null, { status: 503, headers: { date: freshUtc } });
+          }) as typeof fetch;
+          const reverseRes = await (
+            sg3 as unknown as {
+              measureHttpsDateFallback: (excludeUrl?: string) => Promise<ClockProbeMeasurement | null>;
+            }
+          ).measureHttpsDateFallback('https://8.8.8.8/generate_204');
+          assert.equal(reverseRes, null);
+          assert.deepEqual(
+            requestedOn8888Exclude,
+            ['https://api-server.mintlayer.org/api/v2/chain/tip'],
+            'measureHttpsDateFallback must NOT query www.google.com when 8.8.8.8 is excluded'
+          );
+        } finally {
+          sg3.dispose();
+        }
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    }
+
+    // 9g. SystemSettings.tsx & TopSummaryRibbon.tsx SSR verification across all clockDrift states
+    {
+      const makeUiState = (clockOverride: Partial<ClockDriftGuardState>): OrchestratorState => {
+        const nowIso = new Date().toISOString();
+        const baseClock: ClockDriftGuardState = {
+          autoSyncEnabled: true,
+          driftMs: -7,
+          absDriftMs: 7,
+          maxAllowedDriftMs: 1500,
+          amberWarningThresholdMs: 500,
+          status: 'healthy',
+          alertActive: false,
+          timeSourceLabel: 'RFC 4330 SNTP UDP/123 (3/3 pools)',
+          lastCheckedAt: nowIso,
+          nextScheduledCheckAt: nowIso,
+          lastSyncedAt: null,
+          plainEnglishSummary: 'System clock is accurate (-7 ms via sntp).',
+          windowsSyncCommand: 'w32tm /resync /force',
+          measurementMethod: 'sntp',
+          w32TimeServiceStatus: 'running',
+          lastResyncError: null,
+          requiresElevationForResync: false,
+          measuredSampleCount: 3,
+          lastSyncSucceeded: null,
+          remediationCommand: null,
+          ...clockOverride,
+        };
+        return {
+          mode: 'mainnet',
+          pools: [],
+          globalConfig: { referenceMlUsdPrice: 0.1 },
+          rewardStrategy: {
+            mode: 'hold_and_accumulate',
+            maxPoolCap: 10,
+            nextPoolProgressPct: 0,
+            nextPoolReserveMl: 0,
+            totalSweptToMainWalletMl: 0,
+            sweepThresholdMl: 100,
+            autoFillTargetSaturationPct: 100,
+            autoFillTargetCapMl: 599_990,
+          },
+          watchdogConfig: {
+            autoResumeAfterReboot: true,
+            keepPcAwakeWhileStaking: true,
+            minimizeToTrayOnClose: true,
+          },
+          daemonManager: {
+            status: 'running',
+            installed: true,
+            installedVersion: 'v1.5.2',
+            nodeRunning: true,
+            walletRunning: true,
+            headline: 'Running',
+            downloadProgressPct: 100,
+            downloadedBytes: 0,
+            totalBytes: 0,
+          },
+          dashboardTelemetry: {
+            nodeHealth: {
+              nodeDaemonReachable: true,
+              walletDaemonReachable: true,
+              isInitialBlockDownload: false,
+            },
+          },
+          sharedNodeDaemon: {
+            chainHeight: 761_845,
+            syncProgressPct: 100,
+            rpcBindAddress: '127.0.0.1:3030',
+            walletRpcBindAddress: '127.0.0.1:3034',
+          },
+          liveDaemonWallet: {
+            daemonReachable: true,
+            walletOpen: true,
+            walletLocked: false,
+            stakingStatus: 'staking',
+          },
+          startupController: {
+            walletPhase: { authMode: 'cookie_file' },
+          },
+          benchmark: { liveChainHeight: 761_845 },
+          configSync: {
+            nodeRpc: { url: 'http://127.0.0.1:3030', authSource: 'cookie_file', cookieFileName: '.cookie', cookieFingerprint: 'abc', plainEnglishNote: 'ok' },
+            walletRpc: { url: 'http://127.0.0.1:3034', authSource: 'cookie_file', cookieFileName: '.cookie', cookieFingerprint: 'def', plainEnglishNote: 'ok' },
+            indexer: { activeUrl: 'https://api-server.mintlayer.org/api/v2', liveChainHeight: 761_845 },
+            coreUpdater: {
+              status: 'up_to_date',
+              installedVersion: 'v1.5.2',
+              latestVersion: 'v1.5.2',
+              supportedCoreRangeLabel: 'v1.5.0-v1.5.2',
+              releaseMonitorEnabled: true,
+              daemonVersionSkewCritical: false,
+            },
+            appUpdater: {
+              installedVersion: 'v1.7.11',
+              latestVersion: 'v1.7.11',
+              updateAvailable: false,
+              releaseUrl: 'https://github.com/Mintlayer/ml-poolops/releases',
+              source: 'github_live',
+            },
+          },
+          resourceGuard: {
+            config: {
+              scalingTier: 'balanced',
+              lowDiskBrakeEnabled: true,
+              autoQuiesceOnCriticalDisk: true,
+              belowNormalDuringSync: true,
+            },
+            metrics: {
+              ramUsedGb: 8,
+              ramTotalGb: 32,
+              ramUsedPct: 25,
+              cpuLoadPct: 12,
+              cpuCores: 16,
+              cpuStatus: 'green',
+              ssdFreeGb: 250,
+            },
+            hardwareLimit: { maxSafePools: 50, meetsMinimumRam: true },
+            lowDiskBrake: { warningActive: false, emergencyBrakeActive: false },
+          },
+          upsPower: { powerSource: 'ac', criticalPowerThresholdPct: 15, quiesceTriggered: false },
+          hostExposureAudit: {
+            exposedRpcSockets: [],
+            activeNetworkProfile: 'Private',
+            activeNetworkAdapterName: 'Wi-Fi',
+            lastCheckedAt: nowIso,
+            probeError: null,
+          },
+          safeguards: {
+            peerFirewall: {
+              activePeerCount: 12,
+              minHealthyPeers: 4,
+              peerHealth: 'healthy',
+              peerWarningActive: false,
+              warningMessage: null,
+              p2pListenPort: 3031,
+              firewallRuleName: 'ML-PoolOps - Mintlayer node-daemon (P2P In)',
+              firewallRuleStatus: 'verified',
+              installerFirewallIncluded: true,
+              lastCheckedAt: nowIso,
+            },
+            clockDrift: baseClock,
+            hostExposure: {
+              exposedRpcSockets: [],
+              activeNetworkProfile: 'Private',
+              activeNetworkAdapterName: 'Wi-Fi',
+              lastCheckedAt: nowIso,
+              probeError: null,
+            },
+            taxLedgerSummary: {
+              totalEvents: 0,
+              harvestCount: 0,
+              sweepCount: 0,
+              poolCreationCount: 0,
+              decommissionCount: 0,
+              totalTaxableRewardsMl: 0,
+              totalTaxableRewardsUsd: 0,
+              lastEventAt: null,
+            },
+          },
+        } as unknown as OrchestratorState;
+      };
+
+      const renderSettings = (clockOverride: Partial<ClockDriftGuardState>) =>
+        renderToStaticMarkup(
+          React.createElement(SystemSettings, {
+            state: makeUiState(clockOverride),
+            advancedMode: true,
+            onStateChange: () => {},
+            onUpdateWatchdog: async () => {},
+            onRedetectConfigSync: async () => {},
+            onSetAuthMode: async () => {},
+            onUpdateResourceGuard: async () => {},
+            onInstallCore: async () => {},
+            onStartCore: async () => {},
+            onStopCore: async () => {},
+            onRestartCore: async () => {},
+          })
+        );
+
+      const assertNoConflictingButtonFontWeights = (html: string, label: string) => {
+        const buttonTags = html.match(/<button\b[^>]*>/g) ?? [];
+        for (const tag of buttonTags) {
+          const hasMedium = /\bfont-medium\b/.test(tag);
+          const hasSemibold = /\bfont-semibold\b/.test(tag);
+          assert.equal(
+            hasMedium && hasSemibold,
+            false,
+            `${label}: button has conflicting Tailwind font-medium and font-semibold classes: ${tag}`
+          );
+        }
+      };
+
+      // Healthy state: Check Clock highlighted emerald, Sync Clock (Admin) muted with healthy guidance & tooltip
+      const healthyHtml = renderSettings({ status: 'healthy', driftMs: -7, absDriftMs: 7, alertActive: false });
+      assertNoConflictingButtonFontWeights(healthyHtml, 'healthy');
+      assert.ok(healthyHtml.includes('Sync Clock (Admin)'), 'Must render "Sync Clock (Admin)" button');
+      assert.ok(
+        healthyHtml.includes('Clock drift is already healthy — Windows Time sync is not needed. Sync Clock (Admin) requires Administrator elevation.'),
+        'Healthy state must clarify sync is not needed and requires Admin elevation'
+      );
+      assert.ok(
+        healthyHtml.includes('flex flex-wrap gap-2') && healthyHtml.includes('whitespace-nowrap'),
+        'Clock Drift action row must use flex-wrap + whitespace-nowrap so buttons never split mid-label on narrow viewports'
+      );
+      assert.match(
+        healthyHtml,
+        /<button[^>]*border-emerald-500\/40[^>]*>Check Clock<\/button>/,
+        'Check Clock must be the emerald primary action when clock is healthy'
+      );
+      assert.match(
+        healthyHtml,
+        /<button[^>]*border-slate-700[^>]*>Sync Clock \(Admin\)<\/button>/,
+        'Sync Clock (Admin) must be secondary/muted when clock is healthy'
+      );
+
+      // Unknown state: Check Clock highlighted emerald, guidance explains no Admin required to check
+      const unknownHtml = renderSettings({ status: 'unknown', driftMs: 0, absDriftMs: 0, alertActive: false });
+      assertNoConflictingButtonFontWeights(unknownHtml, 'unknown');
+      assert.ok(unknownHtml.includes('Not Checked Yet'));
+      assert.ok(
+        unknownHtml.includes('Use Check Clock to re-verify drift (no Admin required). Sync Clock (Admin) requires Administrator elevation and is only needed if drift exceeds tolerance.')
+      );
+
+      // Amber / Critical states: Sync Clock (Admin) highlighted amber with ZERO font-weight class conflict
+      const criticalHtml = renderSettings({
+        status: 'warning_drift_exceeded',
+        driftMs: 2100,
+        absDriftMs: 2100,
+        alertActive: true,
+      });
+      assertNoConflictingButtonFontWeights(criticalHtml, 'critical');
+      assert.match(
+        criticalHtml,
+        /<button[^>]*border-amber-500\/50[^>]*font-semibold[^>]*>Sync Clock \(Admin\)<\/button>/,
+        'Sync Clock (Admin) must be highlighted amber when drift exceeds tolerance'
+      );
+
+      // Syncing state: honest status label in both SystemSettings & TopSummaryRibbon (never falsely green)
+      const syncingHtml = renderSettings({ status: 'syncing', driftMs: 0, absDriftMs: 0, alertActive: false });
+      assertNoConflictingButtonFontWeights(syncingHtml, 'syncing');
+      assert.ok(syncingHtml.includes('Syncing…'), 'SystemSettings must render Syncing… label');
+      assert.ok(syncingHtml.includes('Running Windows Time resync and post-sync clock verification…'));
+
+      const ribbonSyncingHtml = renderToStaticMarkup(
+        React.createElement(TopSummaryRibbon, {
+          state: makeUiState({ status: 'syncing', driftMs: 0, absDriftMs: 0, alertActive: false }),
+          onNavigateTab: () => {},
+        })
+      );
+      assert.ok(
+        ribbonSyncingHtml.includes('Syncing Clock · 12 Peers'),
+        'TopSummaryRibbon must display Syncing Clock (amber) instead of falsely showing Healthy while syncing'
+      );
+      assert.equal(
+        ribbonSyncingHtml.includes('Healthy: Node Synced'),
+        false,
+        'TopSummaryRibbon must not flash Healthy: Node Synced during clock syncing'
+      );
+    }
+
+    passed += 1;
+  }
+
+  // 10. LF / UTF-8 without BOM hygiene across all modified files
   {
     const touchedFiles = [
       'src/server/stakingSafeguards.ts',
+      'src/components/SystemSettings.tsx',
+      'src/components/TopSummaryRibbon.tsx',
       'scripts/verify-clock-drift-guard.ts',
       'scripts/verify-audit-fixes.ts',
       '.github/workflows/ci.yml',
