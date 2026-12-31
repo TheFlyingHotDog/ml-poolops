@@ -129,8 +129,12 @@ async function run(): Promise<void> {
   const prevNodeUrl = process.env.MINTLAYER_NODE_RPC_URL;
   const prevWalletUrl = process.env.MINTLAYER_WALLET_RPC_URL;
   const prevIndexerUrl = process.env.MINTLAYER_INDEXER_URL;
+  const prevOfflineTestMode = process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
 
   try {
+    // Prevent background live api-server.mintlayer.org tip polls from overriding
+    // deterministic mock chainstate_info heights (loopback mock indexers stay allowed).
+    process.env.ML_POOLOPS_OFFLINE_TEST_MODE = '1';
     // -------------------------------------------------------------------------
     // SUITE 1: Zero IEEE-754 micro-ML drift in mlToAtomsFloor & parseDecimalToAtoms
     // -------------------------------------------------------------------------
@@ -2819,6 +2823,8 @@ async function run(): Promise<void> {
     else process.env.MINTLAYER_WALLET_RPC_URL = prevWalletUrl;
     if (prevIndexerUrl === undefined) delete process.env.MINTLAYER_INDEXER_URL;
     else process.env.MINTLAYER_INDEXER_URL = prevIndexerUrl;
+    if (prevOfflineTestMode === undefined) delete process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
+    else process.env.ML_POOLOPS_OFFLINE_TEST_MODE = prevOfflineTestMode;
     try {
       fs.rmSync(tempRoot, { recursive: true, force: true });
     } catch {
