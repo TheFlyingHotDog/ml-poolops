@@ -851,7 +851,6 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
     Date.now()
   );
   const [registryCountdownNowMs, setRegistryCountdownNowMs] = useState<number>(() => Date.now());
-  const [showAllVaultUnbondingLocks, setShowAllVaultUnbondingLocks] = useState(false);
 
   useEffect(() => {
     const now = Date.now();
@@ -1973,7 +1972,12 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
                     : `Show All ${state.liveDaemonWallet.accountAddresses?.length ?? 0} Account 0 Addresses`}
                 </button>
                 {showAllDaemonAddresses && (
-                  <div className="max-h-36 space-y-1.5 overflow-y-auto pr-1">
+                  <div
+                    tabIndex={0}
+                    role="region"
+                    aria-label="Account 0 Receive Addresses"
+                    className="ml-scroll-window max-h-36 space-y-1.5 overflow-y-auto pr-1 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400"
+                  >
                     {(state.liveDaemonWallet.accountAddresses || []).map((addr, idx) => (
                       <div
                         key={addr}
@@ -2795,19 +2799,28 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
           ))}
         </div>
 
-        <div className="overflow-x-auto rounded-lg border border-slate-800 bg-[#0b1120]">
-          <table className="w-full min-w-[780px] text-left text-xs">
-            <thead>
-              <tr className="border-b border-slate-800 bg-slate-900/70 text-[11px] uppercase tracking-wide text-slate-400">
-                <th className="px-3.5 py-2.5 font-medium">Pool &amp; Address</th>
-                <th className="px-3.5 py-2.5 font-medium">Status</th>
-                <th className="px-3.5 py-2.5 text-right font-medium">Pledge</th>
-                <th className="px-3.5 py-2.5 text-right font-medium">Self-Delegation</th>
-                <th className="px-3.5 py-2.5 text-right font-medium">External Delegated</th>
-                <th className="px-3.5 py-2.5 font-medium">Cold Decommission Address</th>
+        <div
+          id="custody-registry-pools-window"
+          tabIndex={0}
+          role="region"
+          aria-label="Pool Custody Registry"
+          className="ml-scroll-window max-h-80 overflow-auto rounded-lg border border-slate-800 bg-[#0b1120] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400"
+        >
+          <table className="w-full min-w-[780px] border-separate border-spacing-0 text-left text-xs">
+            <caption className="sr-only">
+              Pool and Wallet Custody Registry with masked private keys
+            </caption>
+            <thead className="sticky top-0 z-10 bg-[#111827] text-slate-400">
+              <tr className="text-[11px] uppercase tracking-wide">
+                <th scope="col" className="border-b border-slate-800 px-3.5 py-2.5 font-medium">Pool &amp; Address</th>
+                <th scope="col" className="border-b border-slate-800 px-3.5 py-2.5 font-medium">Status</th>
+                <th scope="col" className="border-b border-slate-800 px-3.5 py-2.5 text-right font-medium">Pledge</th>
+                <th scope="col" className="border-b border-slate-800 px-3.5 py-2.5 text-right font-medium">Self-Delegation</th>
+                <th scope="col" className="border-b border-slate-800 px-3.5 py-2.5 text-right font-medium">External Delegated</th>
+                <th scope="col" className="border-b border-slate-800 px-3.5 py-2.5 font-medium">Cold Decommission Address</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-800/80">
+            <tbody className="[&>tr:not(:last-child)>td]:border-b [&>tr:not(:last-child)>td]:border-slate-800/80">
               {state.poolWalletRegistry.pools.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="px-4 py-6 text-center text-xs text-slate-400">
@@ -2908,9 +2921,6 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
             (sum, lk) => sum + (Number.isFinite(lk.amountMl) ? lk.amountMl : 0),
             0
           );
-          const visibleLocks = showAllVaultUnbondingLocks
-            ? activeVaultUnbondingLocks
-            : activeVaultUnbondingLocks.slice(0, 6);
           return (
             <div className="space-y-2.5 rounded-lg border border-amber-500/30 bg-[#0b1120] p-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2926,81 +2936,71 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
                   {formatMl(Number(totalLockedMl.toFixed(2)), state.mode, 2)} Locked
                 </span>
               </div>
-              <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-                {visibleLocks.map((lk) => {
-                  const cd = formatUnbondingCountdown({
-                    blocksRemaining: lk.blocksRemaining,
-                    totalBlocks: lk.totalBlocks,
-                    startHeight: lk.startHeight,
-                    unlockHeight: lk.unlockHeight,
-                    currentHeight: registryChainHeight,
-                    blockTimeSeconds: registryObservedBlockTimeSec,
-                    elapsedSinceAnchorSec: lk.pendingMempool ? 0 : registryElapsedSinceAnchorSec,
-                    anchorMs: registryUnbondingAnchorMs,
-                    nowMs: registryCountdownNowMs,
-                    pendingMempool: lk.pendingMempool === true,
-                  });
-                  return (
-                    <div
-                      key={`vault-unbond-${lk.id}`}
-                      className="rounded-md border border-slate-800 bg-[#111827] px-3 py-2 text-[11px]"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-1.5">
-                        <span className="font-mono font-semibold text-white tabular-nums">
-                          {formatMl(lk.amountMl, state.mode, 2)}{' '}
-                          <span className="font-normal text-slate-400">
-                            · {lk.kind === 'delegation_unstake'
-                              ? 'Unstake'
-                              : lk.kind === 'pool_decommission'
-                                ? 'Pool Decomm'
-                                : 'Harvest'}
+              <div
+                id="vault-unbonding-locks-window"
+                tabIndex={0}
+                role="region"
+                aria-label="Active Delegation Unstaking and Harvest Locks"
+                className="ml-scroll-window ml-scroll-window--hints max-h-60 overflow-y-auto rounded-md border border-slate-800/80 bg-[#090d16]/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+              >
+                <div className="grid grid-cols-1 gap-2 p-2 md:grid-cols-2">
+                  {activeVaultUnbondingLocks.map((lk) => {
+                    const cd = formatUnbondingCountdown({
+                      blocksRemaining: lk.blocksRemaining,
+                      totalBlocks: lk.totalBlocks,
+                      startHeight: lk.startHeight,
+                      unlockHeight: lk.unlockHeight,
+                      currentHeight: registryChainHeight,
+                      blockTimeSeconds: registryObservedBlockTimeSec,
+                      elapsedSinceAnchorSec: lk.pendingMempool ? 0 : registryElapsedSinceAnchorSec,
+                      anchorMs: registryUnbondingAnchorMs,
+                      nowMs: registryCountdownNowMs,
+                      pendingMempool: lk.pendingMempool === true,
+                    });
+                    return (
+                      <div
+                        key={`vault-unbond-${lk.id}`}
+                        className="rounded-md border border-slate-800 bg-[#111827] px-3 py-2 text-[11px]"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="font-mono font-semibold text-white tabular-nums">
+                            {formatMl(lk.amountMl, state.mode, 2)}{' '}
+                            <span className="font-normal text-slate-400">
+                              · {lk.kind === 'delegation_unstake'
+                                ? 'Unstake'
+                                : lk.kind === 'pool_decommission'
+                                  ? 'Pool Decomm'
+                                  : 'Harvest'}
+                            </span>
                           </span>
-                        </span>
-                        <span className="font-mono font-semibold text-amber-300 tabular-nums">
-                          {lk.pendingMempool
-                            ? `Mempool · ~${cd.etaShort}`
-                            : cd.isMatured
-                              ? 'Matured'
-                              : `${cd.etaShort} · ${cd.remainingBlocks.toLocaleString()} ${cd.remainingBlocks === 1 ? 'blk' : 'blks'}`}
-                        </span>
+                          <span className="font-mono font-semibold text-amber-300 tabular-nums">
+                            {lk.pendingMempool
+                              ? `Mempool · ~${cd.etaShort}`
+                              : cd.isMatured
+                                ? 'Matured'
+                                : `${cd.etaShort} · ${cd.remainingBlocks.toLocaleString()} ${cd.remainingBlocks === 1 ? 'blk' : 'blks'}`}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center justify-between gap-1 font-mono text-[10px] text-slate-400 tabular-nums">
+                          <span className="truncate">
+                            {lk.poolLabel}
+                            {lk.destinationAddress
+                              ? ` -> ${formatAddressPreviewEnds(lk.destinationAddress)}`
+                              : ''}
+                          </span>
+                          <span>
+                            {lk.pendingMempool
+                              ? 'Awaiting confirmation'
+                              : cd.unlockHeight !== null
+                                ? `Unlock #${cd.unlockHeight.toLocaleString()}`
+                                : '7,200-block lock'}
+                          </span>
+                        </div>
                       </div>
-                      <div className="mt-1 flex flex-wrap items-center justify-between gap-1 font-mono text-[10px] text-slate-400 tabular-nums">
-                        <span className="truncate">
-                          {lk.poolLabel}
-                          {lk.destinationAddress
-                            ? ` -> ${formatAddressPreviewEnds(lk.destinationAddress)}`
-                            : ''}
-                        </span>
-                        <span>
-                          {lk.pendingMempool
-                            ? 'Awaiting confirmation'
-                            : cd.unlockHeight !== null
-                              ? `Unlock #${cd.unlockHeight.toLocaleString()}`
-                              : '7,200-block lock'}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-              {activeVaultUnbondingLocks.length > 6 && (
-                <div className="flex items-center justify-between pt-0.5 text-[11px] text-amber-200/90">
-                  <span className="font-mono">
-                    {showAllVaultUnbondingLocks
-                      ? `Showing all ${activeVaultUnbondingLocks.length} active locks`
-                      : `+${activeVaultUnbondingLocks.length - 6} more active locks`}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setShowAllVaultUnbondingLocks((prev) => !prev)}
-                    className="font-semibold text-amber-300 underline decoration-amber-400/60 underline-offset-2 hover:text-amber-200"
-                  >
-                    {showAllVaultUnbondingLocks
-                      ? 'Show fewer'
-                      : `Show all ${activeVaultUnbondingLocks.length}`}
-                  </button>
+                    );
+                  })}
                 </div>
-              )}
+              </div>
             </div>
           );
         })()}
@@ -3043,7 +3043,12 @@ export function WalletsVault({ state, onStateChange }: WalletsVaultProps) {
                 <div className="text-[11px] font-semibold text-amber-200">
                   {pendingDecommList.length} Pending Cold Decommission Requests:
                 </div>
-                <div className="flex flex-wrap gap-1.5">
+                <div
+                  tabIndex={0}
+                  role="region"
+                  aria-label="Pending Cold Decommission Requests"
+                  className="ml-scroll-window flex max-h-28 flex-wrap gap-1.5 overflow-y-auto pr-1 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+                >
                   {pendingDecommList.map((req) => (
                     <button
                       key={req.poolId}

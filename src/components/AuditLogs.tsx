@@ -270,19 +270,28 @@ export function AuditLogs({ state }: AuditLogsProps) {
           </div>
         </div>
 
-        <div className="mt-3 max-h-60 overflow-auto rounded-lg border border-slate-800 bg-[#0b1120]">
-          <table className="w-full border-collapse text-left text-[11px]">
-            <thead className="sticky top-0 bg-[#111827] text-slate-400">
-              <tr className="border-b border-slate-800">
-                <th className="px-3 py-2 font-medium">Timestamp (UTC)</th>
-                <th className="px-3 py-2 font-medium">Event</th>
-                <th className="px-3 py-2 font-medium">Pool / Source</th>
-                <th className="px-3 py-2 font-medium text-right">Amount</th>
-                <th className="px-3 py-2 font-medium text-right">Hist. USD</th>
-                <th className="px-3 py-2 font-medium">Tx Hash</th>
+        <div
+          id="tax-accounting-ledger-window"
+          tabIndex={0}
+          role="region"
+          aria-label="Tax and Accounting Event Ledger"
+          className="ml-scroll-window mt-3 max-h-60 overflow-auto rounded-lg border border-slate-800 bg-[#0b1120] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400"
+        >
+          <table className="w-full border-separate border-spacing-0 text-left text-[11px]">
+            <caption className="sr-only">
+              Tax and Accounting Event Ledger with historical USD values and transaction hashes
+            </caption>
+            <thead className="sticky top-0 z-10 bg-[#111827] text-slate-400">
+              <tr>
+                <th scope="col" className="border-b border-slate-800 px-3 py-2 font-medium">Timestamp (UTC)</th>
+                <th scope="col" className="border-b border-slate-800 px-3 py-2 font-medium">Event</th>
+                <th scope="col" className="border-b border-slate-800 px-3 py-2 font-medium">Pool / Source</th>
+                <th scope="col" className="border-b border-slate-800 px-3 py-2 font-medium text-right">Amount</th>
+                <th scope="col" className="border-b border-slate-800 px-3 py-2 font-medium text-right">Hist. USD</th>
+                <th scope="col" className="border-b border-slate-800 px-3 py-2 font-medium">Tx Hash</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-800/70 font-mono">
+            <tbody className="font-mono [&>tr:not(:last-child)>td]:border-b [&>tr:not(:last-child)>td]:border-slate-800/70">
               {state.taxLedger.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="px-4 py-6 text-center font-sans text-xs text-slate-400">
@@ -290,7 +299,7 @@ export function AuditLogs({ state }: AuditLogsProps) {
                   </td>
                 </tr>
               ) : (
-                state.taxLedger.slice(0, 15).map((ev) => {
+                state.taxLedger.map((ev) => {
                   const safeMlAmount =
                     typeof ev.mlAmount === 'number' && Number.isFinite(ev.mlAmount)
                       ? ev.mlAmount
@@ -363,190 +372,198 @@ export function AuditLogs({ state }: AuditLogsProps) {
           </span>
         </div>
 
-        {totalTrackedUnbonding === 0 ? (
-          <div className="py-6 text-center text-xs text-slate-400">
-            No pools or delegations are currently in the 7,200-block unbonding lock.
-          </div>
-        ) : (
-          <div className="mt-4 space-y-3">
-            {unbondingPools.map((pool) => {
-              const isSwept = pool.state === 'SWEPT_COMPLETE';
-              const cd = formatUnbondingCountdown({
-                blocksRemaining: pool.unbondingBlocksRemaining,
-                totalBlocks: pool.unbondingTotalBlocks,
-                startHeight: pool.unbondingStartHeight,
-                currentHeight: activeBlockHeight,
-                blockTimeSeconds: observedBlockTimeSec,
-                elapsedSinceAnchorSec,
-                anchorMs: countdownAnchorMs,
-                nowMs: countdownNowMs,
-                isMaturedOverride: isSwept,
-              });
-              return (
-                <div
-                  key={pool.id}
-                  className="rounded-lg border border-slate-800 bg-[#0b1120] p-4 text-xs"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
+        <div
+          id="unbonding-maturity-queue-window"
+          tabIndex={0}
+          role="region"
+          aria-label="Unbonding and Unstaking Maturity Queue"
+          className="ml-scroll-window ml-scroll-window--hints mt-3 max-h-80 overflow-y-auto rounded-lg border border-slate-800 bg-[#0b1120] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400"
+        >
+          {totalTrackedUnbonding === 0 ? (
+            <div className="px-4 py-6 text-center text-xs text-slate-400">
+              No pools or delegations are currently in the 7,200-block unbonding lock.
+            </div>
+          ) : (
+            <div className="space-y-2.5 p-3">
+              {unbondingPools.map((pool) => {
+                const isSwept = pool.state === 'SWEPT_COMPLETE';
+                const cd = formatUnbondingCountdown({
+                  blocksRemaining: pool.unbondingBlocksRemaining,
+                  totalBlocks: pool.unbondingTotalBlocks,
+                  startHeight: pool.unbondingStartHeight,
+                  currentHeight: activeBlockHeight,
+                  blockTimeSeconds: observedBlockTimeSec,
+                  elapsedSinceAnchorSec,
+                  anchorMs: countdownAnchorMs,
+                  nowMs: countdownNowMs,
+                  isMaturedOverride: isSwept,
+                });
+                return (
+                  <div
+                    key={pool.id}
+                    className="rounded-lg border border-slate-800/90 bg-[#111827] p-3.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                            isSwept
+                              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                              : 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                          }`}
+                        >
+                          POOL UNBONDING
+                        </span>
+                        <span className="font-semibold text-white">{pool.label}</span>
+                        <span className="text-slate-600" aria-hidden="true">·</span>
+                        <span className="font-mono text-slate-300 tabular-nums">
+                          {formatMl(pool.pledgeMl + pool.compoundedPledgeRewardsMl, state.mode, 2)}
+                        </span>
+                        <span className="text-slate-600" aria-hidden="true">·</span>
+                        <span className="font-mono text-amber-300">
+                          Destination: {pool.coldDecommissionAddress}
+                        </span>
+                      </div>
                       <span
-                        className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                          isSwept
-                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                            : 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                        className={`font-mono font-semibold tabular-nums ${
+                          isSwept ? 'text-emerald-400' : 'text-rose-300'
                         }`}
                       >
-                        POOL UNBONDING
-                      </span>
-                      <span className="font-semibold text-white">{pool.label}</span>
-                      <span className="text-slate-600" aria-hidden="true">·</span>
-                      <span className="font-mono text-slate-300 tabular-nums">
-                        {formatMl(pool.pledgeMl + pool.compoundedPledgeRewardsMl, state.mode, 2)}
-                      </span>
-                      <span className="text-slate-600" aria-hidden="true">·</span>
-                      <span className="font-mono text-amber-300">
-                        Destination: {pool.coldDecommissionAddress}
+                        {isSwept
+                          ? 'Unlocked & Swept to Cold'
+                          : cd.isMatured
+                            ? 'Matured · Ready to Spend (0 blocks)'
+                            : `${cd.etaShort} left · ${cd.remainingBlocks.toLocaleString()} of ${cd.totalBlocks.toLocaleString()} blocks left`}
                       </span>
                     </div>
-                    <span
-                      className={`font-mono font-semibold tabular-nums ${
-                        isSwept ? 'text-emerald-400' : 'text-rose-300'
-                      }`}
-                    >
-                      {isSwept
-                        ? 'Unlocked & Swept to Cold'
-                        : cd.isMatured
-                          ? 'Matured · Ready to Spend (0 blocks)'
-                          : `${cd.etaShort} left · ${cd.remainingBlocks.toLocaleString()} of ${cd.totalBlocks.toLocaleString()} blocks left`}
-                    </span>
-                  </div>
-                  <div
-                    className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800"
-                    role="progressbar"
-                    aria-label={`${pool.label} unbonding progress`}
-                    aria-valuenow={Math.round(cd.progressPct)}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                  >
                     <div
-                      className={`h-full transition-all ${
-                        isSwept ? 'bg-emerald-500' : 'bg-rose-500'
-                      }`}
-                      style={{ width: `${cd.progressPct}%` }}
-                    />
-                  </div>
-                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-400 tabular-nums">
-                    <span>
-                      Pool: {pool.poolAddress.slice(0, 12)}…{pool.poolAddress.slice(-6)} · {cd.progressPct.toFixed(1)}% matured
-                    </span>
-                    <span>
-                      {isSwept
-                        ? 'Spendable in Cold Vault'
-                        : `${cd.unlockHeight !== null ? `Unlock Block #${cd.unlockHeight.toLocaleString()}` : '7,200-block lock'}${cd.unlockDateLabel ? ` · Est. ${cd.unlockDateLabel}` : ''}`}
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
-
-            {unbondingDelegations.map((lk) => {
-              const isMatured = lk.status === 'MATURED';
-              const cd = formatUnbondingCountdown({
-                blocksRemaining: lk.blocksRemaining,
-                totalBlocks: lk.totalBlocks,
-                startHeight: lk.startHeight,
-                unlockHeight: lk.unlockHeight,
-                currentHeight: activeBlockHeight,
-                blockTimeSeconds: observedBlockTimeSec,
-                elapsedSinceAnchorSec: lk.pendingMempool ? 0 : elapsedSinceAnchorSec,
-                anchorMs: countdownAnchorMs,
-                nowMs: countdownNowMs,
-                isMaturedOverride: isMatured,
-                pendingMempool: lk.pendingMempool === true,
-              });
-              const kindBadgeLabel =
-                lk.kind === 'delegation_unstake'
-                  ? 'DELEGATION UNSTAKING'
-                  : lk.kind === 'pool_decommission'
-                    ? 'POOL UNBONDING'
-                    : 'DELEGATION HARVEST LOCK';
-              return (
-                <div
-                  key={lk.id}
-                  className="rounded-lg border border-slate-800 bg-[#0b1120] p-4 text-xs"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span
-                        className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                          isMatured
-                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                            : 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                      className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800"
+                      role="progressbar"
+                      aria-label={`${pool.label} unbonding progress`}
+                      aria-valuenow={Math.round(cd.progressPct)}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div
+                        className={`h-full transition-all ${
+                          isSwept ? 'bg-emerald-500' : 'bg-rose-500'
                         }`}
-                      >
-                        {kindBadgeLabel}
-                      </span>
-                      <span className="font-semibold text-white">{lk.poolLabel}</span>
-                      <span className="text-slate-600" aria-hidden="true">·</span>
-                      <span className="font-mono text-slate-300 tabular-nums">
-                        {formatMl(lk.amountMl, state.mode, 2)}
-                      </span>
-                      {lk.destinationAddress && (
-                        <>
-                          <span className="text-slate-600" aria-hidden="true">·</span>
-                          <span className="font-mono text-sky-300">
-                            Dest: {lk.destinationAddress.slice(0, 10)}…{lk.destinationAddress.slice(-6)}
-                          </span>
-                        </>
-                      )}
+                        style={{ width: `${cd.progressPct}%` }}
+                      />
                     </div>
-                    <span
-                      className={`font-mono font-semibold tabular-nums ${
-                        isMatured ? 'text-emerald-400' : 'text-amber-300'
-                      }`}
-                    >
-                      {isMatured || cd.isMatured
-                        ? 'Matured · Spendable'
-                        : lk.pendingMempool
-                          ? `Mempool · ~${cd.etaShort} (${cd.totalBlocks.toLocaleString()} blocks)`
-                          : `${cd.etaShort} left · ${cd.remainingBlocks.toLocaleString()} of ${cd.totalBlocks.toLocaleString()} blocks left`}
-                    </span>
-                  </div>
-                  <div
-                    className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800"
-                    role="progressbar"
-                    aria-label={`${lk.poolLabel} delegation unbonding progress`}
-                    aria-valuenow={Math.round(cd.progressPct)}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                  >
-                    <div
-                      className={`h-full transition-all ${
-                        isMatured ? 'bg-emerald-500' : 'bg-amber-400'
-                      }`}
-                      style={{ width: `${cd.progressPct}%` }}
-                    />
-                  </div>
-                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-400 tabular-nums">
-                    <span>
-                      {lk.delegationId
-                        ? `Delegation: ${lk.delegationId.slice(0, 12)}…${lk.delegationId.slice(-6)}`
-                        : `Pool: ${lk.poolId.slice(0, 12)}…`}
-                      {lk.pendingMempool ? ' · Awaiting block confirmation' : ` · ${cd.progressPct.toFixed(1)}% matured`}
-                    </span>
-                    <span>
-                      {isMatured
-                        ? 'Unlocked at destination wallet'
-                        : lk.pendingMempool
-                          ? '7,200-block lock begins once confirmed'
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-400 tabular-nums">
+                      <span>
+                        Pool: {pool.poolAddress.slice(0, 12)}…{pool.poolAddress.slice(-6)} · {cd.progressPct.toFixed(1)}% matured
+                      </span>
+                      <span>
+                        {isSwept
+                          ? 'Spendable in Cold Vault'
                           : `${cd.unlockHeight !== null ? `Unlock Block #${cd.unlockHeight.toLocaleString()}` : '7,200-block lock'}${cd.unlockDateLabel ? ` · Est. ${cd.unlockDateLabel}` : ''}`}
-                    </span>
+                      </span>
+                    </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
+                );
+              })}
+
+              {unbondingDelegations.map((lk) => {
+                const isMatured = lk.status === 'MATURED';
+                const cd = formatUnbondingCountdown({
+                  blocksRemaining: lk.blocksRemaining,
+                  totalBlocks: lk.totalBlocks,
+                  startHeight: lk.startHeight,
+                  unlockHeight: lk.unlockHeight,
+                  currentHeight: activeBlockHeight,
+                  blockTimeSeconds: observedBlockTimeSec,
+                  elapsedSinceAnchorSec: lk.pendingMempool ? 0 : elapsedSinceAnchorSec,
+                  anchorMs: countdownAnchorMs,
+                  nowMs: countdownNowMs,
+                  isMaturedOverride: isMatured,
+                  pendingMempool: lk.pendingMempool === true,
+                });
+                const kindBadgeLabel =
+                  lk.kind === 'delegation_unstake'
+                    ? 'DELEGATION UNSTAKING'
+                    : lk.kind === 'pool_decommission'
+                      ? 'POOL UNBONDING'
+                      : 'DELEGATION HARVEST LOCK';
+                return (
+                  <div
+                    key={lk.id}
+                    className="rounded-lg border border-slate-800/90 bg-[#111827] p-3.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                            isMatured
+                              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                              : 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                          }`}
+                        >
+                          {kindBadgeLabel}
+                        </span>
+                        <span className="font-semibold text-white">{lk.poolLabel}</span>
+                        <span className="text-slate-600" aria-hidden="true">·</span>
+                        <span className="font-mono text-slate-300 tabular-nums">
+                          {formatMl(lk.amountMl, state.mode, 2)}
+                        </span>
+                        {lk.destinationAddress && (
+                          <>
+                            <span className="text-slate-600" aria-hidden="true">·</span>
+                            <span className="font-mono text-sky-300">
+                              Dest: {lk.destinationAddress.slice(0, 10)}…{lk.destinationAddress.slice(-6)}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      <span
+                        className={`font-mono font-semibold tabular-nums ${
+                          isMatured ? 'text-emerald-400' : 'text-amber-300'
+                        }`}
+                      >
+                        {isMatured || cd.isMatured
+                          ? 'Matured · Spendable'
+                          : lk.pendingMempool
+                            ? `Mempool · ~${cd.etaShort} (${cd.totalBlocks.toLocaleString()} blocks)`
+                            : `${cd.etaShort} left · ${cd.remainingBlocks.toLocaleString()} of ${cd.totalBlocks.toLocaleString()} blocks left`}
+                      </span>
+                    </div>
+                    <div
+                      className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800"
+                      role="progressbar"
+                      aria-label={`${lk.poolLabel} delegation unbonding progress`}
+                      aria-valuenow={Math.round(cd.progressPct)}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div
+                        className={`h-full transition-all ${
+                          isMatured ? 'bg-emerald-500' : 'bg-amber-400'
+                        }`}
+                        style={{ width: `${cd.progressPct}%` }}
+                      />
+                    </div>
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-400 tabular-nums">
+                      <span>
+                        {lk.delegationId
+                          ? `Delegation: ${lk.delegationId.slice(0, 12)}…${lk.delegationId.slice(-6)}`
+                          : `Pool: ${lk.poolId.slice(0, 12)}…`}
+                        {lk.pendingMempool ? ' · Awaiting block confirmation' : ` · ${cd.progressPct.toFixed(1)}% matured`}
+                      </span>
+                      <span>
+                        {isMatured
+                          ? 'Unlocked at destination wallet'
+                          : lk.pendingMempool
+                            ? '7,200-block lock begins once confirmed'
+                            : `${cd.unlockHeight !== null ? `Unlock Block #${cd.unlockHeight.toLocaleString()}` : '7,200-block lock'}${cd.unlockDateLabel ? ` · Est. ${cd.unlockDateLabel}` : ''}`}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </section>
 
       {exportError && (
@@ -600,48 +617,56 @@ export function AuditLogs({ state }: AuditLogsProps) {
           </div>
         </div>
 
-        <div className="max-h-[460px] divide-y divide-slate-800/70 overflow-y-auto">
+        <div
+          id="audit-rpc-log-window"
+          tabIndex={0}
+          role="region"
+          aria-label="Autonomous RPC and Security Audit Log"
+          className="ml-scroll-window ml-scroll-window--hints max-h-[460px] overflow-y-auto rounded-b-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400"
+        >
           {filteredLogs.length === 0 ? (
             <div className="p-8 text-center text-xs text-slate-400">
               No audit events match the selected filter.
             </div>
           ) : (
-            filteredLogs.map((log) => (
-              <div key={log.id} className="px-5 py-3.5 text-xs hover:bg-slate-800/30">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span
-                      className={`font-semibold ${
-                        log.severity === 'success'
-                          ? 'text-emerald-400'
-                          : log.severity === 'warning'
-                            ? 'text-amber-400'
-                            : log.severity === 'critical'
-                              ? 'text-rose-400'
-                              : 'text-sky-300'
-                      }`}
-                    >
-                      {log.summary}
-                    </span>
-                    {log.rpcMethod && (
-                      <>
-                        <span className="text-slate-600" aria-hidden="true">·</span>
-                        <span className="font-mono text-[11px] text-slate-300">
-                          {log.rpcMethod}
-                        </span>
-                      </>
-                    )}
+            <div className="divide-y divide-slate-800/70">
+              {filteredLogs.map((log) => (
+                <div key={log.id} className="px-5 py-3.5 text-xs hover:bg-slate-800/30">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`font-semibold ${
+                          log.severity === 'success'
+                            ? 'text-emerald-400'
+                            : log.severity === 'warning'
+                              ? 'text-amber-400'
+                              : log.severity === 'critical'
+                                ? 'text-rose-400'
+                                : 'text-sky-300'
+                        }`}
+                      >
+                        {log.summary}
+                      </span>
+                      {log.rpcMethod && (
+                        <>
+                          <span className="text-slate-600" aria-hidden="true">·</span>
+                          <span className="font-mono text-[11px] text-slate-300">
+                            {log.rpcMethod}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <div className="font-mono text-[11px] text-slate-500">
+                      Block #{log.blockHeight.toLocaleString()} ·{' '}
+                      {new Date(log.timestamp).toLocaleTimeString()}
+                    </div>
                   </div>
-                  <div className="font-mono text-[11px] text-slate-500">
-                    Block #{log.blockHeight.toLocaleString()} ·{' '}
-                    {new Date(log.timestamp).toLocaleTimeString()}
-                  </div>
+                  <p className="mt-1 break-all font-mono text-[11px] leading-relaxed text-slate-400">
+                    {log.detail}
+                  </p>
                 </div>
-                <p className="mt-1 break-all font-mono text-[11px] leading-relaxed text-slate-400">
-                  {log.detail}
-                </p>
-              </div>
-            ))
+              ))}
+            </div>
           )}
         </div>
       </section>

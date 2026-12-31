@@ -6,7 +6,6 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
-  ChevronUp,
   Clock,
   Download,
   Info,
@@ -41,19 +40,13 @@ import { getAverageBlockRewardOverSpan } from '../shared/blockReward';
 import { validateMintlayerAddress } from '../shared/bech32';
 import { formatAddressPreviewEnds } from '../shared/clipboardSecurity';
 import {
-  ACTIVE_POOLS_COLLAPSE_STORAGE_KEY,
   formatDilutionPct,
   formatSaturationPct,
   getEffectiveLockBlocksRemaining,
   hasImminentOverviewUnbonding,
   orderOverviewPools,
-  OVERSAT_RULES_COLLAPSE_STORAGE_KEY,
   partitionOverviewUnbondingLocks,
-  readCollapsibleSectionOpen,
-  summarizeActivePoolsCollapsed,
-  summarizeOversatRulesCollapsed,
   summarizePoolMaturityPopover,
-  writeCollapsibleSectionOpen,
 } from '../shared/collapsibleSections';
 import {
   buildLaunchReadyBreakdown,
@@ -202,8 +195,6 @@ interface CommandCenterProps {
   onRestartCore: () => Promise<void>;
   onNavigateTab: (tab: HudTabId) => void;
   onOpenGuide?: (topic?: OperatorGuideTopic) => void;
-  initialActivePoolsOpen?: boolean;
-  initialOversatRulesOpen?: boolean;
   initialAutoFillFlowOpen?: boolean;
 }
 
@@ -326,17 +317,37 @@ function PoolMaturityPopover({
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const restoreFocusOnCloseRef = useRef(false);
 
-  // Dismiss cleanly if the user scrolls the trigger button behind the sticky top header or out of view.
+  // Dismiss cleanly if the user scrolls the trigger button behind the sticky top header,
+  // out of view, or past the clip bounds of an enclosing scrollable window (without dismissing
+  // when scrolling inside the popover itself or inside an unrelated scroll container).
   useEffect(() => {
     if (!isOpen || typeof window === 'undefined') return;
-    const handleScroll = () => {
+    const handleScroll = (event: Event) => {
       const trigger = triggerRef.current;
       const popover = popoverRef.current;
       if (!trigger || !popover) return;
+      const target = event.target;
+      if (target === popover || (target instanceof Node && popover.contains(target))) {
+        return;
+      }
+      if (
+        target !== document &&
+        target !== document.documentElement &&
+        target !== document.body &&
+        !(target instanceof Node && target.contains(trigger))
+      ) {
+        return;
+      }
       const rect = trigger.getBoundingClientRect();
       const stickyHeader = document.querySelector('header.sticky');
       const stickyBottom = stickyHeader ? Math.max(0, stickyHeader.getBoundingClientRect().bottom) : 0;
-      if (rect.bottom < stickyBottom || rect.top > window.innerHeight) {
+      const scrollWindow = trigger.closest('[data-scroll-window]');
+      const containerRect = scrollWindow?.getBoundingClientRect();
+      const visibleTop = containerRect ? Math.max(stickyBottom, containerRect.top) : stickyBottom;
+      const visibleBottom = containerRect
+        ? Math.min(window.innerHeight, containerRect.bottom)
+        : window.innerHeight;
+      if (rect.bottom <= visibleTop + 2 || rect.top >= visibleBottom - 2) {
         try {
           popover.hidePopover?.();
         } catch {
@@ -344,9 +355,9 @@ function PoolMaturityPopover({
         }
       }
     };
-    window.addEventListener('scroll', handleScroll, { passive: true });
+    document.addEventListener('scroll', handleScroll, { passive: true, capture: true });
     return () => {
-      window.removeEventListener('scroll', handleScroll);
+      document.removeEventListener('scroll', handleScroll, { capture: true });
     };
   }, [isOpen]);
 
@@ -2579,8 +2590,6 @@ export function CommandCenter({
   onRestartCore,
   onNavigateTab,
   onOpenGuide,
-  initialActivePoolsOpen,
-  initialOversatRulesOpen,
   initialAutoFillFlowOpen,
 }: CommandCenterProps) {
   const rs = state.rewardStrategy;
@@ -2724,31 +2733,10 @@ export function CommandCenter({
   const [strategyBusy, setStrategyBusy] = useState(false);
   const [launchingPool, setLaunchingPool] = useState(false);
   const [busyPoolIds, setBusyPoolIds] = useState<Record<string, boolean>>({});
-  const [feedOpen, setFeedOpen] = useState(true);
   const [autoFillFlowOpen, setAutoFillFlowOpen] = useState<boolean>(
     () => initialAutoFillFlowOpen ?? false
   );
   const [expandedLogIds, setExpandedLogIds] = useState<Record<string, boolean>>({});
-  const [activePoolsOpen, setActivePoolsOpen] = useState<boolean>(
-    () =>
-      initialActivePoolsOpen ??
-      readCollapsibleSectionOpen(ACTIVE_POOLS_COLLAPSE_STORAGE_KEY, true)
-  );
-  const [oversatRulesOpen, setOversatRulesOpen] = useState<boolean>(
-    () =>
-      initialOversatRulesOpen ??
-      readCollapsibleSectionOpen(OVERSAT_RULES_COLLAPSE_STORAGE_KEY, true)
-  );
-  const toggleActivePoolsOpen = (next?: boolean) => {
-    const resolved = typeof next === 'boolean' ? next : !activePoolsOpen;
-    setActivePoolsOpen(resolved);
-    writeCollapsibleSectionOpen(ACTIVE_POOLS_COLLAPSE_STORAGE_KEY, resolved);
-  };
-  const toggleOversatRulesOpen = (next?: boolean) => {
-    const resolved = typeof next === 'boolean' ? next : !oversatRulesOpen;
-    setOversatRulesOpen(resolved);
-    writeCollapsibleSectionOpen(OVERSAT_RULES_COLLAPSE_STORAGE_KEY, resolved);
-  };
 
   // Advanced Reward Strategy drafts & validation / saved feedback
   const focusedFieldRef = useRef<string | null>(null);
@@ -4655,22 +4643,27 @@ export function CommandCenter({
 
                     {/* Per-Pool Outflow vs Inflow Table */}
                     {autoFillFlow.perPool.length > 0 && (
-                      <div className="max-h-48 overflow-auto rounded-lg border border-slate-800 bg-[#090d16]/85">
-                        <table className="w-full border-collapse text-left text-[11px]">
+                      <div
+                        tabIndex={0}
+                        role="region"
+                        aria-label="Per-pool Auto-Fill redistribution flow"
+                        className="ml-scroll-window max-h-48 overflow-auto rounded-lg border border-slate-800 bg-[#090d16]/85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400"
+                      >
+                        <table className="w-full border-separate border-spacing-0 text-left text-[11px]">
                           <caption className="sr-only">
                             Per-pool reward harvest outflows and Auto-Fill staking inflows
                           </caption>
-                          <thead className="sticky top-0 bg-[#111827] text-slate-400">
-                            <tr className="border-b border-slate-800">
-                              <th scope="col" className="px-2.5 py-1.5 font-medium">Pool</th>
-                              <th scope="col" className="px-2.5 py-1.5 text-right font-medium">Sat.</th>
-                              <th scope="col" className="px-2.5 py-1.5 text-right font-medium">Harvested Out</th>
-                              <th scope="col" className="px-2.5 py-1.5 text-right font-medium">Maturing</th>
-                              <th scope="col" className="px-2.5 py-1.5 text-right font-medium">Auto-Filled In</th>
-                              <th scope="col" className="px-2.5 py-1.5 text-right font-medium">Last Flow</th>
+                          <thead className="sticky top-0 z-10 bg-[#111827] text-slate-400">
+                            <tr>
+                              <th scope="col" className="border-b border-slate-800 px-2.5 py-1.5 font-medium">Pool</th>
+                              <th scope="col" className="border-b border-slate-800 px-2.5 py-1.5 text-right font-medium">Sat.</th>
+                              <th scope="col" className="border-b border-slate-800 px-2.5 py-1.5 text-right font-medium">Harvested Out</th>
+                              <th scope="col" className="border-b border-slate-800 px-2.5 py-1.5 text-right font-medium">Maturing</th>
+                              <th scope="col" className="border-b border-slate-800 px-2.5 py-1.5 text-right font-medium">Auto-Filled In</th>
+                              <th scope="col" className="border-b border-slate-800 px-2.5 py-1.5 text-right font-medium">Last Flow</th>
                             </tr>
                           </thead>
-                          <tbody className="divide-y divide-slate-800/70 font-mono tabular-nums">
+                          <tbody className="font-mono tabular-nums [&>tr:not(:last-child)>td]:border-b [&>tr:not(:last-child)>td]:border-slate-800/70">
                             {autoFillFlow.perPool.map((pf) => {
                               const inMs = pf.lastAutoFillInAt ? Date.parse(pf.lastAutoFillInAt) : NaN;
                               const outMs = pf.lastHarvestOutAt ? Date.parse(pf.lastHarvestOutAt) : NaN;
@@ -4750,52 +4743,59 @@ export function CommandCenter({
                           No reward harvests to Staging or Auto-Fill re-stakes recorded yet.
                         </div>
                       ) : (
-                        <div className="max-h-36 divide-y divide-slate-800/60 overflow-auto rounded-lg border border-slate-800 bg-[#090d16]/85 font-mono text-[10.5px] tabular-nums">
-                          {autoFillFlow.recentTransfers.slice(0, 10).map((tx) => {
-                            const isIn = tx.direction === 'auto_fill_in';
-                            return (
-                              <div
-                                key={tx.id}
-                                className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5"
-                              >
-                                <div className="flex items-center gap-2">
-                                  <span
-                                    className={`rounded border px-1.5 py-0.5 text-[9.5px] font-semibold ${
-                                      isIn
-                                        ? 'border-violet-500/45 bg-violet-500/15 text-violet-200'
-                                        : 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200'
-                                    }`}
-                                  >
-                                    {isIn ? 'AUTO-FILL IN' : 'HARVEST OUT'}
-                                  </span>
-                                  <span className="font-sans font-medium text-slate-200">
-                                    {tx.poolLabel}
-                                  </span>
-                                  <span className="text-slate-500">
-                                    {formatFlowUtcStamp(tx.timestamp)}
-                                  </span>
-                                </div>
-                                <div className="flex items-center gap-2">
-                                  <span
-                                    className={`font-semibold ${
-                                      isIn ? 'text-violet-300' : 'text-emerald-300'
-                                    }`}
-                                  >
-                                    {isIn ? '+' : '-'}
-                                    {tx.mlAmount.toLocaleString(undefined, {
-                                      maximumFractionDigits: 2,
-                                    })}{' '}
-                                    {unit}
-                                  </span>
-                                  {tx.txHash && (
-                                    <span className="text-slate-500" title={tx.txHash}>
-                                      {tx.txHash.slice(0, 10)}…
+                        <div
+                          tabIndex={0}
+                          role="region"
+                          aria-label="Recent Auto-Fill redistribution transfers"
+                          className="ml-scroll-window ml-scroll-window--hints max-h-36 overflow-y-auto rounded-lg border border-slate-800 bg-[#090d16]/85 font-mono text-[10.5px] tabular-nums focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400"
+                        >
+                          <div className="divide-y divide-slate-800/60">
+                            {autoFillFlow.recentTransfers.slice(0, 10).map((tx) => {
+                              const isIn = tx.direction === 'auto_fill_in';
+                              return (
+                                <div
+                                  key={tx.id}
+                                  className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5"
+                                >
+                                  <div className="flex items-center gap-2">
+                                    <span
+                                      className={`rounded border px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                                        isIn
+                                          ? 'border-violet-500/45 bg-violet-500/15 text-violet-200'
+                                          : 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200'
+                                      }`}
+                                    >
+                                      {isIn ? 'AUTO-FILL IN' : 'HARVEST OUT'}
                                     </span>
-                                  )}
+                                    <span className="font-sans font-medium text-slate-200">
+                                      {tx.poolLabel}
+                                    </span>
+                                    <span className="text-slate-500">
+                                      {formatFlowUtcStamp(tx.timestamp)}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-2">
+                                    <span
+                                      className={`font-semibold ${
+                                        isIn ? 'text-violet-300' : 'text-emerald-300'
+                                      }`}
+                                    >
+                                      {isIn ? '+' : '-'}
+                                      {tx.mlAmount.toLocaleString(undefined, {
+                                        maximumFractionDigits: 2,
+                                      })}{' '}
+                                      {unit}
+                                    </span>
+                                    {tx.txHash && (
+                                      <span className="text-slate-500" title={tx.txHash}>
+                                        {tx.txHash.slice(0, 10)}…
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
-                              </div>
-                            );
-                          })}
+                              );
+                            })}
+                          </div>
                         </div>
                       )}
                     </div>
@@ -4875,41 +4875,19 @@ export function CommandCenter({
           <div className="min-w-0 flex-1 basis-[260px]">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="font-display text-base font-semibold text-white">
-                <button
-                  type="button"
-                  aria-expanded={activePoolsOpen}
-                  aria-controls="active-staking-pools-panel"
-                  onClick={() => toggleActivePoolsOpen()}
-                  className="group inline-flex min-h-[28px] items-center gap-2 rounded-md text-left hover:text-emerald-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
-                >
-                  <ChevronDown
-                    className={`h-4 w-4 shrink-0 text-slate-400 group-hover:text-emerald-300 motion-safe:transition-transform duration-150 ${
-                      activePoolsOpen ? 'rotate-0' : '-rotate-90'
-                    }`}
-                    aria-hidden="true"
-                  />
-                  <span>
-                    Active Staking Pools ({activePools.length} of {rs.maxPoolCap} Cap)
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className="rounded border border-slate-700 bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-300 group-hover:border-emerald-500/40 group-hover:text-emerald-200"
-                  >
-                    {activePoolsOpen ? 'Hide' : 'Show'}
-                  </span>
-                </button>
+                Active Staking Pools ({activePools.length} of {rs.maxPoolCap} Cap)
               </h2>
-              {activePoolsOpen && orderedPoolData.decommissioningCount > 0 && (
+              {orderedPoolData.decommissioningCount > 0 && (
                 <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200">
                   {orderedPoolData.decommissioningCount} awaiting cold sign
                 </span>
               )}
-              {activePoolsOpen && orderedPoolData.unbondingCount > 0 && (
+              {orderedPoolData.unbondingCount > 0 && (
                 <span className="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-rose-300">
                   {orderedPoolData.unbondingCount} unbonding
                 </span>
               )}
-              {activePoolsOpen && orderedPoolData.sweptCount > 0 && (
+              {orderedPoolData.sweptCount > 0 && (
                 <span className="rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-300">
                   {orderedPoolData.sweptCount} swept
                 </span>
@@ -5047,117 +5025,7 @@ export function CommandCenter({
           </div>
         )}
 
-        {!activePoolsOpen && (() => {
-          const matchedPoolLocks = Object.values(locksByPoolId).flat();
-          const fleetSummary = summarizeActivePoolsCollapsed(
-            state.pools,
-            matchedPoolLocks
-          );
-          const totalStakedMl = Math.round(fleetSummary.totalStakeMl);
-          const satTone =
-            fleetSummary.maxSaturationPct >= 100
-              ? 'text-rose-400'
-              : fleetSummary.maxSaturationPct >= 85
-                ? 'text-amber-300'
-                : 'text-emerald-400';
-          return (
-            <button
-              type="button"
-              onClick={() => toggleActivePoolsOpen(true)}
-              className="flex w-full flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-xl border border-slate-800 bg-[#111827] px-4 py-2.5 text-left text-xs transition-colors hover:border-slate-700 hover:bg-[#151e31] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
-            >
-              {fleetSummary.totalPools === 0 ? (
-                <span className="text-slate-400">
-                  No staking pools deployed yet — click to expand or deploy above.
-                </span>
-              ) : (
-                <>
-                  <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-                    <span
-                      className={`rounded border px-2 py-0.5 font-semibold ${
-                        fleetSummary.stakingCount > 0
-                          ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
-                          : 'border-slate-700 bg-slate-800/60 text-slate-400'
-                      }`}
-                    >
-                      {fleetSummary.stakingCount} staking
-                    </span>
-                    {fleetSummary.pausedCount > 0 && (
-                      <span className="rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 font-semibold text-sky-300">
-                        {fleetSummary.pausedCount} paused
-                      </span>
-                    )}
-                    {fleetSummary.creatingCount > 0 && (
-                      <span className="rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 font-semibold text-sky-300">
-                        {fleetSummary.creatingCount} creating
-                      </span>
-                    )}
-                    {fleetSummary.oversaturatedHoldCount > 0 && (
-                      <span className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-300">
-                        {fleetSummary.oversaturatedHoldCount} in hold
-                      </span>
-                    )}
-                    {fleetSummary.awaitingColdSignCount > 0 && (
-                      <span className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-200">
-                        {fleetSummary.awaitingColdSignCount} awaiting cold sign
-                      </span>
-                    )}
-                    {fleetSummary.unbondingCount > 0 && (
-                      <span className="rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-semibold text-rose-300">
-                        {fleetSummary.unbondingCount} unbonding
-                      </span>
-                    )}
-                    {fleetSummary.sweptCount > 0 && (
-                      <span className="rounded border border-slate-700 bg-slate-800/60 px-2 py-0.5 font-semibold text-slate-300">
-                        {fleetSummary.sweptCount} swept
-                      </span>
-                    )}
-                    {fleetSummary.unsweptSelfDelegationCount > 0 && (
-                      <span className="rounded border border-amber-500/50 bg-amber-950/40 px-2 py-0.5 font-semibold text-amber-200">
-                        {fleetSummary.unsweptSelfDelegationCount} unswept self-delg
-                      </span>
-                    )}
-                    {fleetSummary.activeDelegationLockCount > 0 && (
-                      <span className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-200">
-                        {fleetSummary.activeDelegationLockCount}{' '}
-                        {fleetSummary.activeDelegationLockCount === 1
-                          ? 'unstaking lock'
-                          : 'unstaking locks'}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums">
-                    <span className="text-slate-300">
-                      Stake <strong className="text-white">{formatMl(totalStakedMl, state.mode)}</strong>
-                    </span>
-                    <span className="text-slate-300">
-                      Earned{' '}
-                      <strong className="text-emerald-400">
-                        {formatMl(Number(fleetSummary.totalEarnedMl.toFixed(1)), state.mode, 1)}
-                      </strong>{' '}
-                      <span className="text-slate-400">
-                        ({formatUsd(fleetSummary.totalEarnedMl * price)})
-                      </span>
-                    </span>
-                    {fleetSummary.maxSaturationPct > 0 && (
-                      <span className={`font-semibold ${satTone}`}>
-                        Max sat {formatSaturationPct(fleetSummary.maxSaturationPct)}
-                      </span>
-                    )}
-                    <span className="font-sans font-medium text-sky-400">Expand</span>
-                  </div>
-                </>
-              )}
-              {fleetSummary.totalPools === 0 && (
-                <span className="font-medium text-sky-400">Expand</span>
-              )}
-            </button>
-          );
-        })()}
-
-        {activePoolsOpen && (
-          <div id="active-staking-pools-panel" className="space-y-3">
+        <div id="active-staking-pools-panel" className="space-y-3">
             {(rs.mode === 'hold_and_accumulate' ||
               (rs.mode === 'auto_fill_pools' && rs.autoFillPhase === 'accumulating_next_pool')) &&
               !rs.readyToLaunchPool &&
@@ -5588,15 +5456,23 @@ export function CommandCenter({
                 </div>
               ) : (
                 <div
-                  id="staking-pools-grid"
-                  className="grid grid-cols-1 items-stretch gap-3 md:grid-cols-2 xl:grid-cols-3"
+                  id="active-staking-pools-window"
+                  data-scroll-window="active-pools"
+                  tabIndex={0}
+                  role="region"
+                  aria-label="Active Staking Pools"
+                  className="ml-scroll-window ml-scroll-window--hints max-h-[480px] overflow-y-auto rounded-xl border border-slate-800/90 bg-[#0b1120] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
                 >
-                  {orderedPoolData.orderedPools.map((pool) => renderPoolCard(pool))}
+                  <div
+                    id="staking-pools-grid"
+                    className="grid grid-cols-1 items-stretch gap-3 p-3 md:grid-cols-2 xl:grid-cols-3"
+                  >
+                    {orderedPoolData.orderedPools.map((pool) => renderPoolCard(pool))}
+                  </div>
                 </div>
               );
             })()}
           </div>
-        )}
 
         {orphanLocks.length > 0 && (
           <div
@@ -6785,178 +6661,131 @@ export function CommandCenter({
 
           {/* 3C. Global & Per-Pool Oversaturation Hold Rules (migrated cleanly from OversaturationRules) */}
           {(() => {
-            const persistedHoldMode = cfg.defaultHoldPolicy.type;
-            const persistedHoldDays =
-              cfg.defaultHoldPolicy.type === 'days' ? cfg.defaultHoldPolicy.days : 7;
-            const oversatSummary = summarizeOversatRulesCollapsed(
-              state.pools,
-              cfg.defaultOversaturationThresholdPct,
-              persistedHoldMode,
-              persistedHoldDays
-            );
-            const hasUnsavedOversatDraft =
-              globalThreshold !== cfg.defaultOversaturationThresholdPct ||
-              globalHoldMode !== persistedHoldMode ||
-              (globalHoldMode === 'days' && globalHoldDays !== persistedHoldDays);
+            const inHoldCount = state.pools.filter((p) => p.state === 'OVERSATURATED_HOLD').length;
             return (
               <section className="rounded-xl border border-slate-800 bg-[#111827] p-4 sm:p-5">
-                <div
-                  className={`flex flex-wrap items-center justify-between gap-3 ${
-                    oversatRulesOpen ? 'border-b border-slate-800 pb-3' : ''
-                  }`}
-                >
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
                   <div className="min-w-0">
-                    <h2 className="font-display text-base font-semibold text-white">
-                      <button
-                        type="button"
-                        aria-expanded={oversatRulesOpen}
-                        aria-controls="oversaturation-hold-rules-panel"
-                        onClick={() => toggleOversatRulesOpen()}
-                        className="group inline-flex min-h-[28px] items-center gap-2 rounded-md text-left hover:text-amber-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
-                      >
-                        <ChevronDown
-                          className={`h-4 w-4 shrink-0 text-slate-400 group-hover:text-amber-300 motion-safe:transition-transform duration-150 ${
-                            oversatRulesOpen ? 'rotate-0' : '-rotate-90'
-                          }`}
-                          aria-hidden="true"
-                        />
-                        <Activity className="h-4 w-4 shrink-0 text-amber-400" aria-hidden="true" />
-                        <span>Global &amp; Per-Pool Oversaturation Hold Rules</span>
-                        <span
-                          aria-hidden="true"
-                          className="rounded border border-slate-700 bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-300 group-hover:border-amber-500/40 group-hover:text-amber-200"
-                        >
-                          {oversatRulesOpen ? 'Hide' : 'Show'}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Activity className="h-4 w-4 shrink-0 text-amber-400" aria-hidden="true" />
+                      <h2 className="font-display text-base font-semibold text-white">
+                        Global &amp; Per-Pool Oversaturation Hold Rules
+                      </h2>
+                      {inHoldCount > 0 && (
+                        <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                          {inHoldCount} in hold
                         </span>
-                      </button>
-                    </h2>
+                      )}
+                    </div>
                     <p className="mt-0.5 text-xs text-slate-400">
                       Set saturation trigger % (relative to 600,000 ML) and grace hold duration before automated decommission.
                     </p>
                   </div>
 
-                  {oversatRulesOpen ? (
-                    <button
-                      type="button"
-                      disabled={applyingOversatAll}
-                      onClick={() => void applyGlobalOversatToAll()}
-                      className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
-                    >
-                      {applyingOversatAll ? 'Applying…' : 'Apply Policy to All Pools'}
-                    </button>
-                  ) : (
-                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-                      <span className="rounded-md border border-slate-700 bg-[#0b1120] px-2.5 py-1 text-slate-200">
-                        Global:{' '}
-                        <span className="font-semibold text-amber-300">
-                          {oversatSummary.globalPolicyLabel}
-                        </span>
-                        {' · '}
-                        {oversatSummary.poolCount}{' '}
-                        {oversatSummary.poolCount === 1 ? 'pool' : 'pools'}
-                      </span>
-                      {oversatSummary.inHoldCount > 0 && (
-                        <span className="rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-1 font-semibold text-amber-300">
-                          {oversatSummary.inHoldCount} in hold
-                        </span>
-                      )}
-                      {hasUnsavedOversatDraft && (
-                        <span className="rounded-md border border-amber-500/40 bg-amber-950/40 px-2 py-1 text-amber-200">
-                          Unsaved draft
-                        </span>
-                      )}
-                    </div>
-                  )}
+                  <button
+                    type="button"
+                    disabled={applyingOversatAll}
+                    onClick={() => void applyGlobalOversatToAll()}
+                    className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                  >
+                    {applyingOversatAll ? 'Applying…' : 'Apply Policy to All Pools'}
+                  </button>
                 </div>
 
-                {oversatRulesOpen && (
-                  <div id="oversaturation-hold-rules-panel" className="mt-4 space-y-4">
-                    {oversatBanner && (
-                      <div
-                        className={`rounded-lg border px-3.5 py-2 text-xs ${
-                          oversatBanner.type === 'ok'
-                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                            : 'border-rose-500/40 bg-rose-500/10 text-rose-200'
-                        }`}
-                      >
-                        {oversatBanner.text}
-                      </div>
-                    )}
+                <div id="oversaturation-hold-rules-panel" className="mt-4 space-y-4">
+                  {oversatBanner && (
+                    <div
+                      className={`rounded-lg border px-3.5 py-2 text-xs ${
+                        oversatBanner.type === 'ok'
+                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                          : 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+                      }`}
+                    >
+                      {oversatBanner.text}
+                    </div>
+                  )}
 
-                    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 text-xs">
-                      <div className="space-y-2 rounded-lg border border-slate-800 bg-[#0b1120] p-3.5">
-                        <div className="flex justify-between">
-                          <span className="font-medium text-slate-200">Trigger Threshold</span>
-                          <span className="font-mono font-semibold text-amber-300">{globalThreshold}%</span>
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {PRESET_THRESHOLDS.map((pct) => (
-                            <button
-                              key={pct}
-                              type="button"
-                              onClick={() => {
-                                oversatDirtyRef.current = true;
-                                setGlobalThreshold(pct);
-                              }}
-                              className={`rounded border px-2.5 py-1 font-mono text-xs ${
-                                globalThreshold === pct
-                                  ? 'border-amber-500 bg-amber-500/20 text-amber-200'
-                                  : 'border-slate-700 bg-[#111827] text-slate-300'
-                              }`}
-                            >
-                              {pct}%
-                            </button>
-                          ))}
-                        </div>
+                  <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 text-xs">
+                    <div className="space-y-2 rounded-lg border border-slate-800 bg-[#0b1120] p-3.5">
+                      <div className="flex justify-between">
+                        <span className="font-medium text-slate-200">Trigger Threshold</span>
+                        <span className="font-mono font-semibold text-amber-300">{globalThreshold}%</span>
                       </div>
-
-                      <div className="space-y-2 rounded-lg border border-slate-800 bg-[#0b1120] p-3.5">
-                        <div className="flex justify-between">
-                          <span className="font-medium text-slate-200">Grace Hold Period</span>
-                          <span className="font-mono font-semibold text-sky-300">
-                            {globalHoldMode === 'indefinite' ? 'Indefinite' : `${globalHoldDays} Days`}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {PRESET_HOLD_DAYS.map((days) => (
-                            <button
-                              key={days}
-                              type="button"
-                              onClick={() => {
-                                oversatDirtyRef.current = true;
-                                setGlobalHoldMode('days');
-                                setGlobalHoldDays(days);
-                              }}
-                              className={`rounded border px-2.5 py-1 font-mono text-xs ${
-                                globalHoldMode === 'days' && globalHoldDays === days
-                                  ? 'border-sky-500 bg-sky-500/20 text-sky-200'
-                                  : 'border-slate-700 bg-[#111827] text-slate-300'
-                              }`}
-                            >
-                              {days}d
-                            </button>
-                          ))}
+                      <div className="flex flex-wrap gap-1.5">
+                        {PRESET_THRESHOLDS.map((pct) => (
                           <button
+                            key={pct}
                             type="button"
                             onClick={() => {
                               oversatDirtyRef.current = true;
-                              setGlobalHoldMode('indefinite');
+                              setGlobalThreshold(pct);
                             }}
-                            className={`inline-flex items-center gap-1 rounded border px-2.5 py-1 text-xs ${
-                              globalHoldMode === 'indefinite'
+                            className={`rounded border px-2.5 py-1 font-mono text-xs ${
+                              globalThreshold === pct
+                                ? 'border-amber-500 bg-amber-500/20 text-amber-200'
+                                : 'border-slate-700 bg-[#111827] text-slate-300'
+                            }`}
+                          >
+                            {pct}%
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-2 rounded-lg border border-slate-800 bg-[#0b1120] p-3.5">
+                      <div className="flex justify-between">
+                        <span className="font-medium text-slate-200">Grace Hold Period</span>
+                        <span className="font-mono font-semibold text-sky-300">
+                          {globalHoldMode === 'indefinite' ? 'Indefinite' : `${globalHoldDays} Days`}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {PRESET_HOLD_DAYS.map((days) => (
+                          <button
+                            key={days}
+                            type="button"
+                            onClick={() => {
+                              oversatDirtyRef.current = true;
+                              setGlobalHoldMode('days');
+                              setGlobalHoldDays(days);
+                            }}
+                            className={`rounded border px-2.5 py-1 font-mono text-xs ${
+                              globalHoldMode === 'days' && globalHoldDays === days
                                 ? 'border-sky-500 bg-sky-500/20 text-sky-200'
                                 : 'border-slate-700 bg-[#111827] text-slate-300'
                             }`}
                           >
-                            <InfinityIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>Indefinite</span>
+                            {days}d
                           </button>
-                        </div>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            oversatDirtyRef.current = true;
+                            setGlobalHoldMode('indefinite');
+                          }}
+                          className={`inline-flex items-center gap-1 rounded border px-2.5 py-1 text-xs ${
+                            globalHoldMode === 'indefinite'
+                              ? 'border-sky-500 bg-sky-500/20 text-sky-200'
+                              : 'border-slate-700 bg-[#111827] text-slate-300'
+                          }`}
+                        >
+                          <InfinityIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Indefinite</span>
+                        </button>
                       </div>
                     </div>
+                  </div>
 
-                    {state.pools.length > 0 && (
-                      <div className="divide-y divide-slate-800 rounded-lg border border-slate-800 bg-[#0b1120]">
+                  {state.pools.length > 0 && (
+                    <div
+                      id="oversaturation-pools-window"
+                      tabIndex={0}
+                      role="region"
+                      aria-label="Per-Pool Oversaturation Hold Rules"
+                      className="ml-scroll-window ml-scroll-window--hints max-h-64 overflow-y-auto rounded-lg border border-slate-800 bg-[#0b1120] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+                    >
+                      <div className="divide-y divide-slate-800">
                         {state.pools.map((pool) => {
                           const poolBusy = Boolean(busyPoolIds[pool.id]);
                           const locked = pool.state === 'UNBONDING_LOCK' || pool.state === 'SWEPT_COMPLETE';
@@ -7048,9 +6877,9 @@ export function CommandCenter({
                           );
                         })}
                       </div>
-                    )}
-                  </div>
-                )}
+                    </div>
+                  )}
+                </div>
               </section>
             );
           })()}
@@ -7087,25 +6916,14 @@ export function CommandCenter({
       {/* 4. Plain-English Activity Feed */}
       <section className="rounded-xl border border-slate-800 bg-[#111827]">
         <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
-          <button
-            type="button"
-            onClick={() => setFeedOpen((v) => !v)}
-            className="flex items-center gap-2.5 text-left"
-          >
-            {feedOpen ? (
-              <ChevronDown className="h-4 w-4 text-slate-400" />
-            ) : (
-              <ChevronUp className="h-4 w-4 text-slate-400" />
-            )}
-            <div>
-              <h2 className="font-display text-sm font-semibold text-white">
-                Recent Activity Feed
-              </h2>
-              <p className="text-[11px] text-slate-400">
-                Chronological summary of rewards, pool lifecycle, and system checks.
-              </p>
-            </div>
-          </button>
+          <div>
+            <h2 className="font-display text-sm font-semibold text-white">
+              Recent Activity Feed
+            </h2>
+            <p className="text-[11px] text-slate-400">
+              Chronological summary of rewards, pool lifecycle, and system checks.
+            </p>
+          </div>
 
           <button
             type="button"
@@ -7117,14 +6935,20 @@ export function CommandCenter({
           </button>
         </div>
 
-        {feedOpen && (
-          <div className="max-h-72 divide-y divide-slate-800/80 overflow-y-auto border-t border-slate-800">
-            {recentLogs.length === 0 ? (
-              <div className="px-5 py-6 text-center text-xs text-slate-400">
-                Waiting for pool or daemon events…
-              </div>
-            ) : (
-              recentLogs.map((entry) => {
+        <div
+          id="recent-activity-feed-window"
+          tabIndex={0}
+          role="region"
+          aria-label="Recent Activity Feed"
+          className="ml-scroll-window ml-scroll-window--hints max-h-72 overflow-y-auto rounded-b-xl border-t border-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400"
+        >
+          {recentLogs.length === 0 ? (
+            <div className="px-5 py-6 text-center text-xs text-slate-400">
+              Waiting for pool or daemon events…
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-800/80">
+              {recentLogs.map((entry) => {
                 const isExpanded = Boolean(expandedLogIds[entry.id]);
                 const toneText =
                   entry.severity === 'critical'
@@ -7182,10 +7006,10 @@ export function CommandCenter({
                     )}
                   </div>
                 );
-              })
-            )}
-          </div>
-        )}
+              })}
+            </div>
+          )}
+        </div>
       </section>
 
       {/* Modals */}

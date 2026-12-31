@@ -2508,8 +2508,8 @@ async function main() {
               daemonVersionSkewCritical: false,
             },
             appUpdater: {
-              installedVersion: 'v1.7.13',
-              latestVersion: 'v1.7.13',
+              installedVersion: 'v1.7.14',
+              latestVersion: 'v1.7.14',
               updateAvailable: false,
               releaseUrl: 'https://github.com/Mintlayer/ml-poolops/releases',
               source: 'github_live',

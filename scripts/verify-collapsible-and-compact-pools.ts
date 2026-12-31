@@ -5,7 +5,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { AuditLogs } from '../src/components/AuditLogs.tsx';
 import { CommandCenter } from '../src/components/CommandCenter.tsx';
+import { WalletsVault } from '../src/components/WalletsVault.tsx';
 import { PoolOpsCompanionService } from '../src/server/companionInterop.ts';
 import { OrchestratorEngine } from '../src/server/orchestratorEngine.ts';
 import {
@@ -89,8 +91,6 @@ function renderCommandCenter(
   state: OrchestratorState,
   opts: {
     advancedMode?: boolean;
-    initialActivePoolsOpen?: boolean;
-    initialOversatRulesOpen?: boolean;
     initialAutoFillFlowOpen?: boolean;
   } = {}
 ): string {
@@ -99,8 +99,6 @@ function renderCommandCenter(
     React.createElement(CommandCenter, {
       state,
       advancedMode: opts.advancedMode ?? false,
-      initialActivePoolsOpen: opts.initialActivePoolsOpen,
-      initialOversatRulesOpen: opts.initialOversatRulesOpen,
       initialAutoFillFlowOpen: opts.initialAutoFillFlowOpen,
       onUpdateRewardStrategy: noopAsync,
       onLaunchReadyPool: noopAsync,
@@ -350,7 +348,7 @@ function run(): void {
     assert.equal(indefPolicy.globalPolicyLabel, '110% · Indefinite');
 
     // -------------------------------------------------------------------------
-    // 3. CommandCenter SSR verification: expanded default + compact 3-col cards
+    // 3. CommandCenter SSR verification: confined scrollable windows (non-collapsible)
     // -------------------------------------------------------------------------
     const engine = new OrchestratorEngine();
     let baseState: OrchestratorState;
@@ -370,22 +368,41 @@ function run(): void {
     ];
 
     const expandedHtml = renderCommandCenter(baseState, { advancedMode: true });
-    assert.ok(
-      expandedHtml.includes('aria-expanded="true"') &&
-        expandedHtml.includes('aria-controls="active-staking-pools-panel"'),
-      'Active Staking Pools disclosure button must default expanded with aria-controls'
+    assert.equal(
+      expandedHtml.includes('aria-controls="active-staking-pools-panel"'),
+      false,
+      'Active Staking Pools must NOT render a collapsible disclosure toggle button'
     );
-    assert.ok(
+    assert.equal(
       expandedHtml.includes('aria-controls="oversaturation-hold-rules-panel"'),
-      'Oversaturation Hold Rules disclosure button must include aria-controls'
+      false,
+      'Oversaturation Hold Rules must NOT render a collapsible disclosure toggle button'
     );
     assert.ok(
-      /<h2[^>]*>\s*<button[^>]*aria-controls="active-staking-pools-panel"/.test(expandedHtml),
-      'Heading <h2> must wrap the Active Staking Pools disclosure <button>'
+      expandedHtml.includes('id="active-staking-pools-window"') &&
+        expandedHtml.includes('data-scroll-window="active-pools"') &&
+        expandedHtml.includes('ml-scroll-window ml-scroll-window--hints max-h-[480px] overflow-y-auto') &&
+        expandedHtml.includes('role="region"') &&
+        expandedHtml.includes('aria-label="Active Staking Pools"') &&
+        expandedHtml.includes('tabIndex="0"'.toLowerCase()),
+      'Active Staking Pools must render inside a keyboard-focusable bounded scrollable window'
     );
     assert.ok(
-      /<h2[^>]*>\s*<button[^>]*aria-controls="oversaturation-hold-rules-panel"/.test(expandedHtml),
-      'Heading <h2> must wrap the Oversaturation Hold Rules disclosure <button>'
+      expandedHtml.includes('id="oversaturation-pools-window"') &&
+        expandedHtml.includes('aria-label="Per-Pool Oversaturation Hold Rules"') &&
+        expandedHtml.includes('max-h-64 overflow-y-auto'),
+      'Oversaturation Hold Rules per-pool list must render inside a bounded scrollable window'
+    );
+    assert.ok(
+      expandedHtml.includes('id="recent-activity-feed-window"') &&
+        expandedHtml.includes('aria-label="Recent Activity Feed"') &&
+        expandedHtml.includes('max-h-72 overflow-y-auto'),
+      'Recent Activity Feed must render always-visible inside a bounded scrollable window'
+    );
+    assert.equal(
+      /<button[^>]*>(?:(?!<\/button>)[\s\S])*Recent Activity Feed/.test(expandedHtml),
+      false,
+      'Recent Activity Feed heading must NOT be wrapped in a collapsible toggle button'
     );
     assert.ok(
       expandedHtml.includes('md:grid-cols-2 xl:grid-cols-3'),
@@ -445,44 +462,14 @@ function run(): void {
       'Individual pool cards must not show ambiguous bare Pause/Resume labels'
     );
     assert.ok(
-      expandedHtml.includes('Apply Policy to All Pools'),
-      'Expanded Hold Rules must display Apply Policy to All Pools button'
+      expandedHtml.includes('Apply Policy to All Pools') &&
+        expandedHtml.includes('1 in hold'),
+      'Oversaturation Hold Rules must always render Apply Policy to All Pools button and hold count pill in Advanced view'
     );
 
     // -------------------------------------------------------------------------
-    // 4. CommandCenter SSR: Collapsed Active Staking Pools (populated & empty)
+    // 4. CommandCenter SSR: Fleet states (retiring pills, empty, paused, retiring-only)
     // -------------------------------------------------------------------------
-    const collapsedPoolsHtml = renderCommandCenter(baseState, {
-      advancedMode: false,
-      initialActivePoolsOpen: false,
-    });
-    assert.ok(
-      /aria-expanded="false"[^>]*aria-controls="active-staking-pools-panel"|aria-controls="active-staking-pools-panel"[^>]*aria-expanded="false"/.test(
-        collapsedPoolsHtml
-      ),
-      'Collapsed Active Staking Pools button must expose aria-expanded="false"'
-    );
-    assert.ok(
-      collapsedPoolsHtml.includes('Deploy Mainnet Pool'),
-      'Deploy Mainnet Pool must remain accessible in header when pools are collapsed'
-    );
-    assert.ok(
-      collapsedPoolsHtml.includes('>Pause Fleet<'),
-      'Fleet-level Pause Fleet button must remain accessible in header when pools are collapsed'
-    );
-    assert.equal(
-      collapsedPoolsHtml.includes('id="active-staking-pools-panel"'),
-      false,
-      'Pool cards panel must not render while collapsed'
-    );
-    assert.ok(
-      collapsedPoolsHtml.includes('1 staking') &&
-        collapsedPoolsHtml.includes('1 in hold') &&
-        collapsedPoolsHtml.includes('1 unbonding') &&
-        collapsedPoolsHtml.includes('1 swept') &&
-        collapsedPoolsHtml.includes('1 unswept self-delg'),
-      'Collapsed summary bar must surface staking, swept, and urgent hold/unbonding/unswept counts'
-    );
     const ribbonHtml = renderToStaticMarkup(
       React.createElement(TopSummaryRibbon, {
         state: baseState,
@@ -490,119 +477,50 @@ function run(): void {
       })
     );
     assert.ok(
-      collapsedPoolsHtml.includes('623,975 ML') && ribbonHtml.includes('623,975 ML'),
-      'Collapsed summary bar Stake must match TopSummaryRibbon Total Staked (including compounded, pending, and external stake while excluding SWEPT_COMPLETE)'
-    );
-    assert.ok(
-      collapsedPoolsHtml.includes('Max sat 112.3%'),
-      'Collapsed summary bar must surface max active saturation'
+      ribbonHtml.includes('623,975 ML') &&
+        Math.round(summarizeActivePoolsCollapsed(baseState.pools).totalStakeMl) === 623_975,
+      'Active fleet stake summary helper must match TopSummaryRibbon Total Staked (excluding SWEPT_COMPLETE)'
     );
     assert.equal(
-      (collapsedPoolsHtml.match(/1 unbonding/g) ?? []).length,
+      (expandedHtml.match(/>1 unbonding</g) ?? []).length,
       1,
-      'Collapsed Pools view must display "1 unbonding" pill once (in summary bar only, not duplicated in header)'
+      'Pools header must display "1 unbonding" pill once'
     );
     assert.equal(
-      (collapsedPoolsHtml.match(/1 swept/g) ?? []).length,
+      (expandedHtml.match(/>1 swept</g) ?? []).length,
       1,
-      'Collapsed Pools view must display "1 swept" pill once (in summary bar only, not duplicated in header)'
+      'Pools header must display "1 swept" pill once'
     );
     assert.equal(
-      collapsedPoolsHtml.includes('Unbonding &amp; Unstaking Countdowns'),
+      expandedHtml.includes('Unbonding &amp; Unstaking Countdowns'),
       false,
       'Duplicate bottom Unbonding & Unstaking Countdowns section must NOT render on Overview when 0 orphan locks exist'
     );
     assert.equal(
-      collapsedPoolsHtml.includes('id="orphan-unbonding-locks-strip"'),
+      expandedHtml.includes('id="orphan-unbonding-locks-strip"'),
       false,
       'Orphan unbonding fallback strip must NOT render when 0 orphan locks exist'
     );
 
-    const collapsedWithLocksAndOrphanState = structuredClone(baseState);
-    collapsedWithLocksAndOrphanState.unbondingLocks = [
-      {
-        id: 'lk-coll-matched',
-        kind: 'delegation_unstake',
-        status: 'UNBONDING_LOCK',
-        poolId: mixedPools[0].poolAddress,
-        poolLabel: 'Pool #1',
-        delegationId: mixedPools[0].selfDelegation.delegationId,
-        amountMl: 120,
-        destinationAddress: makeMainnetAddr('mtc', 0xbb),
-        txHash: '11'.repeat(32),
-        startHeight: 800_000,
-        totalBlocks: 7200,
-        blocksRemaining: 2000,
-        unlockHeight: 807_200,
-        startedAt: '2026-12-28T00:00:00.000Z',
-        maturedAt: null,
-        pendingMempool: false,
-      },
-      {
-        id: 'lk-coll-orphan',
-        kind: 'pool_decommission',
-        status: 'UNBONDING_LOCK',
-        poolId: makeMainnetAddr('mpool', 0xf9),
-        poolLabel: 'External Pool #99',
-        delegationId: null,
-        amountMl: 40_000,
-        destinationAddress: makeMainnetAddr('mtc', 0xcc),
-        txHash: '22'.repeat(32),
-        startHeight: 800_000,
-        totalBlocks: 7200,
-        blocksRemaining: 1800,
-        unlockHeight: 807_200,
-        startedAt: '2026-12-28T00:00:00.000Z',
-        maturedAt: null,
-        pendingMempool: false,
-      },
-    ];
-    const collapsedWithOrphanHtml = renderCommandCenter(collapsedWithLocksAndOrphanState, {
-      advancedMode: false,
-      initialActivePoolsOpen: false,
-    });
-    assert.ok(
-      collapsedWithOrphanHtml.includes('1 unstaking lock') &&
-        !collapsedWithOrphanHtml.includes('2 unstaking locks') &&
-        collapsedWithOrphanHtml.includes('id="orphan-unbonding-locks-strip"') &&
-        collapsedWithOrphanHtml.includes('External unbonding · 40,000 ML unbonding'),
-      'Collapsed summary bar must count only pool-matched locks (excluding orphanLocks already shown in orphan strip)'
-    );
-
-    const collapsedOrphanOnlyState = structuredClone(collapsedWithLocksAndOrphanState);
-    collapsedOrphanOnlyState.unbondingLocks = [collapsedWithLocksAndOrphanState.unbondingLocks[1]];
-    const collapsedOrphanOnlyHtml = renderCommandCenter(collapsedOrphanOnlyState, {
-      advancedMode: false,
-      initialActivePoolsOpen: false,
-    });
-    assert.ok(
-      !collapsedOrphanOnlyHtml.includes('unstaking lock') &&
-        collapsedOrphanOnlyHtml.includes('id="orphan-unbonding-locks-strip"'),
-      'Collapsed summary bar must NOT advertise unstaking locks when only orphan external locks exist'
-    );
-
     const emptyState = structuredClone(baseState);
     emptyState.pools = [];
-    const emptyCollapsedHtml = renderCommandCenter(emptyState, {
-      advancedMode: false,
-      initialActivePoolsOpen: false,
-    });
+    const emptyHtml = renderCommandCenter(emptyState, { advancedMode: false });
     assert.ok(
-      emptyCollapsedHtml.includes('No staking pools deployed yet'),
-      'Collapsed empty fleet must show clear empty message'
+      emptyHtml.includes('No Live Mainnet staking pools deployed yet.'),
+      'Empty fleet must show clear deployment placeholder'
     );
     assert.equal(
-      emptyCollapsedHtml.includes('Max sat'),
+      emptyHtml.includes('id="active-staking-pools-window"'),
       false,
-      'Collapsed empty fleet must not display bogus Max sat 0.0%'
+      'Empty fleet must not render an empty scrollable pools window'
     );
     assert.equal(
-      emptyCollapsedHtml.includes('>Pause Fleet<') || emptyCollapsedHtml.includes('>Resume Fleet<'),
+      emptyHtml.includes('>Pause Fleet<') || emptyHtml.includes('>Resume Fleet<'),
       false,
       'Empty fleet must hide fleet Pause/Resume control'
     );
 
-    // Fleet-paused state: header switches to Resume Fleet, status banner is visible even when collapsed,
+    // Fleet-paused state: header switches to Resume Fleet, status banner is pinned above scroll window,
     // and paused pool cards explicitly state "Fleet Paused (No Lockup)".
     const pausedFleetState = structuredClone(baseState);
     pausedFleetState.liveDaemonWallet.stakingStatus = 'paused';
@@ -610,10 +528,7 @@ function run(): void {
       makePool({ id: 'p-paused-1', label: 'Pool #1', state: 'PAUSED_MAINTENANCE' }),
       makePool({ id: 'p-paused-2', label: 'Pool #2', state: 'PAUSED_MAINTENANCE' }),
     ];
-    const pausedExpandedHtml = renderCommandCenter(pausedFleetState, {
-      advancedMode: false,
-      initialActivePoolsOpen: true,
-    });
+    const pausedExpandedHtml = renderCommandCenter(pausedFleetState, { advancedMode: false });
     assert.equal(
       (pausedExpandedHtml.match(/aria-describedby="fleet-staking-btn-desc"/g) ?? []).length,
       1,
@@ -636,23 +551,11 @@ function run(): void {
       false,
       'Paused pool cards must not render per-pool Resume buttons'
     );
-    const pausedCollapsedHtml = renderCommandCenter(pausedFleetState, {
-      advancedMode: false,
-      initialActivePoolsOpen: false,
-    });
-    assert.ok(
-      pausedCollapsedHtml.includes('>Resume Fleet<') &&
-        pausedCollapsedHtml.includes('Fleet Staking Paused (Account 0 · 2 pools · Zero Lockup):'),
-      'Paused fleet banner and Resume Fleet button must remain visible when pools list is collapsed'
-    );
 
     // Unbonding/swept-only fleet hides fleet Pause/Resume control and renders retiring-only status cleanly
     const unbondingOnlyState = structuredClone(baseState);
     unbondingOnlyState.pools = [mixedPools[4], mixedPools[5]];
-    const unbondingOnlyHtml = renderCommandCenter(unbondingOnlyState, {
-      advancedMode: false,
-      initialActivePoolsOpen: true,
-    });
+    const unbondingOnlyHtml = renderCommandCenter(unbondingOnlyState, { advancedMode: false });
     assert.equal(
       unbondingOnlyHtml.includes('>Pause Fleet<') || unbondingOnlyHtml.includes('>Resume Fleet<'),
       false,
@@ -664,13 +567,14 @@ function run(): void {
       'Retiring-only fleet must NOT show the empty-fleet deployment placeholder'
     );
     assert.ok(
-      unbondingOnlyHtml.includes('id="staking-pools-grid"') &&
+      unbondingOnlyHtml.includes('id="active-staking-pools-window"') &&
+        unbondingOnlyHtml.includes('id="staking-pools-grid"') &&
         unbondingOnlyHtml.includes('>Pool #5<') &&
         unbondingOnlyHtml.includes('>Pool #6 (Swept)<') &&
         unbondingOnlyHtml.includes('1 unbonding') &&
         unbondingOnlyHtml.includes('1 swept') &&
         !unbondingOnlyHtml.includes('id="retiring-staking-pools-section"'),
-      'Retiring-only fleet must render directly inside the unified staking-pools-grid with header status pills and no separate retiring section'
+      'Retiring-only fleet must render directly inside the bounded scrollable unified staking-pools-grid with header status pills'
     );
 
     // -------------------------------------------------------------------------
@@ -1151,10 +1055,7 @@ function run(): void {
       mixedPools[1], // HOLD (#2)
       mixedPools[2], // PAUSED (#3)
     ];
-    const fullOrderHtml = renderCommandCenter(fullOrderState, {
-      advancedMode: false,
-      initialActivePoolsOpen: true,
-    });
+    const fullOrderHtml = renderCommandCenter(fullOrderState, { advancedMode: false });
     const fullGridIdx = fullOrderHtml.indexOf('id="staking-pools-grid"');
     const o1 = fullOrderHtml.indexOf('>Pool #1<', fullGridIdx);
     const o2 = fullOrderHtml.indexOf('>Pool #2<', fullGridIdx);
@@ -1178,10 +1079,7 @@ function run(): void {
     // All-operating fleet hides retiring status pills and orphan strip completely
     const operatingOnlyState = structuredClone(baseState);
     operatingOnlyState.pools = [mixedPools[0], mixedPools[1]];
-    const operatingOnlyHtml = renderCommandCenter(operatingOnlyState, {
-      advancedMode: false,
-      initialActivePoolsOpen: true,
-    });
+    const operatingOnlyHtml = renderCommandCenter(operatingOnlyState, { advancedMode: false });
     assert.ok(operatingOnlyHtml.includes('id="staking-pools-grid"'));
     assert.equal(
       operatingOnlyHtml.includes('id="retiring-staking-pools-section"'),
@@ -1197,10 +1095,7 @@ function run(): void {
     // Swept-only fleet renders directly inside unified grid with swept header pill
     const sweptOnlyState = structuredClone(baseState);
     sweptOnlyState.pools = [mixedPools[5]];
-    const sweptOnlyHtml = renderCommandCenter(sweptOnlyState, {
-      advancedMode: false,
-      initialActivePoolsOpen: true,
-    });
+    const sweptOnlyHtml = renderCommandCenter(sweptOnlyState, { advancedMode: false });
     assert.ok(
       sweptOnlyHtml.includes('id="staking-pools-grid"') &&
         sweptOnlyHtml.includes('>Pool #6 (Swept)<') &&
@@ -1238,10 +1133,7 @@ function run(): void {
         })
       ),
     ];
-    const popoverHtml = renderCommandCenter(popoverTestState, {
-      advancedMode: false,
-      initialActivePoolsOpen: true,
-    });
+    const popoverHtml = renderCommandCenter(popoverTestState, { advancedMode: false });
     assert.equal(
       (popoverHtml.match(/popover="auto"/g) ?? []).length,
       2,
@@ -1295,10 +1187,7 @@ function run(): void {
         unlockHeight: 805_973,
       }),
     ];
-    const orphanHtml = renderCommandCenter(orphanOnlyState, {
-      advancedMode: false,
-      initialActivePoolsOpen: true,
-    });
+    const orphanHtml = renderCommandCenter(orphanOnlyState, { advancedMode: false });
     assert.ok(
       orphanHtml.includes('id="orphan-unbonding-locks-strip"') &&
         orphanHtml.includes('External unbonding · 40,000 ML unbonding') &&
@@ -1354,10 +1243,7 @@ function run(): void {
         blocksRemaining: 4000,
       }),
     ];
-    const reconciledSsrHtml = renderCommandCenter(reconciledSsrState, {
-      advancedMode: false,
-      initialActivePoolsOpen: true,
-    });
+    const reconciledSsrHtml = renderCommandCenter(reconciledSsrState, { advancedMode: false });
     assert.ok(
       reconciledSsrHtml.includes('Next 16h 40m') &&
         !reconciledSsrHtml.includes('Next 2d 18h 40m'),
@@ -1397,35 +1283,116 @@ function run(): void {
       'Rose .pool-delg-popover--rose[popover] CSS variant must exist and must NOT set display'
     );
 
-    // -------------------------------------------------------------------------
-    // 5. CommandCenter SSR: Collapsed Oversaturation Hold Rules
-    // -------------------------------------------------------------------------
-    const collapsedRulesHtml = renderCommandCenter(baseState, {
-      advancedMode: true,
-      initialOversatRulesOpen: false,
-    });
+    // CSS scroll-window + WCAG contrast + scroll-state affordances + WebKit fallback invariants
+    const popoverBaseIdx = indexCss.indexOf('.pool-delg-popover[popover] {');
+    const scrollbarFallbackIdx = indexCss.indexOf('@supports not (scrollbar-color: auto)');
     assert.ok(
-      /aria-expanded="false"[^>]*aria-controls="oversaturation-hold-rules-panel"|aria-controls="oversaturation-hold-rules-panel"[^>]*aria-expanded="false"/.test(
-        collapsedRulesHtml
-      ),
-      'Collapsed Hold Rules button must expose aria-expanded="false"'
-    );
-    assert.ok(
-      collapsedRulesHtml.includes('105% · 7d') && collapsedRulesHtml.includes('1 in hold'),
-      'Collapsed Hold Rules header must display active global policy and hold count'
-    );
-    assert.equal(
-      collapsedRulesHtml.includes('Apply Policy to All Pools'),
-      false,
-      'Apply Policy to All Pools must be hidden while Hold Rules section is collapsed'
-    );
-    assert.equal(
-      collapsedRulesHtml.includes('id="oversaturation-hold-rules-panel"'),
-      false,
-      'Hold Rules body must not render while collapsed'
+      indexCss.includes('.ml-scroll-window {') &&
+        indexCss.includes('scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);') &&
+        indexCss.includes('scrollbar-width: thin;') &&
+        indexCss.includes('overscroll-behavior: contain;') &&
+        indexCss.includes('@media (prefers-contrast: more)') &&
+        scrollbarFallbackIdx > popoverBaseIdx &&
+        indexCss.includes('scrollbar-width: auto;') &&
+        indexCss.includes('.ml-scroll-window::-webkit-scrollbar-thumb:hover') &&
+        indexCss.includes('.ml-scroll-window--hints {') &&
+        indexCss.includes('container-type: scroll-state;') &&
+        indexCss.includes('@container scroll-state(scrollable: block-start)') &&
+        indexCss.includes('@container scroll-state(scrollable: block-end)') &&
+        indexCss.includes('@supports (animation-timeline: scroll()) and (not (container-type: scroll-state))'),
+      'src/index.css must define .ml-scroll-window with standard scrollbar-color/width, prefers-contrast override, post-popover WebKit fallback with hover contrast, and guarded scroll-driven animation fallback'
     );
 
-    // Source security & concurrency invariants for fleet staking route/UI
+    // -------------------------------------------------------------------------
+    // 5. AuditLogs & WalletsVault SSR: Confined Scrollable Windows & Full List Reachability
+    // -------------------------------------------------------------------------
+    const scrollViewsState = structuredClone(baseState);
+    scrollViewsState.taxLedger = Array.from({ length: 20 }, (_, idx) => ({
+      id: `tx-scroll-${idx + 1}`,
+      timestamp: `2026-12-${String((idx % 28) + 1).padStart(2, '0')}T12:00:00.000Z`,
+      eventType: 'reward_harvest' as const,
+      poolLabel: `Pool #${idx + 1}`,
+      mlAmount: 100 + idx,
+      unit: 'ML' as const,
+      usdPriceAtEvent: 0.05,
+      usdValueAtEvent: (100 + idx) * 0.05,
+      feeMl: 0.01,
+      txHash: `${String(idx + 10).padStart(2, '0')}`.repeat(32),
+      blockHeight: 850_000 + idx,
+      destinationAddress: makeMainnetAddr('mtc', 0xbb),
+      notes: 'Scroll test harvest row',
+    }));
+    scrollViewsState.unbondingLocks = Array.from({ length: 8 }, (_, idx) =>
+      makeLock({
+        id: `lk-vault-scroll-${idx + 1}`,
+        poolLabel: `Pool #${idx + 1}`,
+        amountMl: 50 + idx * 10,
+        blocksRemaining: 1000 + idx * 100,
+      })
+    );
+    scrollViewsState.poolWalletRegistry = {
+      ...scrollViewsState.poolWalletRegistry,
+      pools: Array.from({ length: 8 }, (_, idx) => ({
+        poolId: `reg-pool-${idx + 1}`,
+        label: `Registry Pool #${idx + 1}`,
+        poolAddress: makeMainnetAddr('mpool', 0xa0 + idx),
+        status: 'STAKING_ACTIVE' as const,
+        pledgeMl: 40_000,
+        selfDelegationMl: 100_000,
+        externalDelegatedMl: 0,
+        totalStakeMl: 140_000,
+        coldDecommissionAddress: makeMainnetAddr('mtc', 0xaa),
+        delegationId: makeMainnetAddr('mdelg', 0xb0 + idx),
+        maskedSigningKeyRef: 'wallet-rpc-daemon:account-0 [MASKED]',
+        operationSource: 'live_wallet_rpc' as const,
+        lastUpdatedAt: '2026-12-31T00:00:00.000Z',
+      })),
+    };
+
+    const auditScrollHtml = renderToStaticMarkup(
+      React.createElement(AuditLogs, { state: scrollViewsState })
+    );
+    assert.ok(
+      auditScrollHtml.includes('id="tax-accounting-ledger-window"') &&
+        auditScrollHtml.includes('ml-scroll-window mt-3 max-h-60 overflow-auto') &&
+        auditScrollHtml.includes('border-separate border-spacing-0') &&
+        auditScrollHtml.includes('sticky top-0 z-10 bg-[#111827]') &&
+        auditScrollHtml.includes('>Pool #20<'),
+      'AuditLogs Tax & Accounting Event Ledger must render all 20 rows inside its bounded sticky-header border-separate scrollable window (not truncated at 15)'
+    );
+    assert.ok(
+      auditScrollHtml.includes('id="unbonding-maturity-queue-window"') &&
+        auditScrollHtml.includes('ml-scroll-window ml-scroll-window--hints mt-3 max-h-80 overflow-y-auto') &&
+        auditScrollHtml.includes('role="region"') &&
+        auditScrollHtml.includes('aria-label="Unbonding and Unstaking Maturity Queue"'),
+      'AuditLogs Unbonding & Unstaking Maturity Queue must render inside a bounded keyboard-focusable scrollable window'
+    );
+    assert.ok(
+      auditScrollHtml.includes('id="audit-rpc-log-window"') &&
+        auditScrollHtml.includes('max-h-[460px] overflow-y-auto'),
+      'AuditLogs RPC & Security Audit Log must render with shared .ml-scroll-window region semantics'
+    );
+
+    const vaultScrollHtml = renderToStaticMarkup(
+      React.createElement(WalletsVault, { state: scrollViewsState, onStateChange: () => {} })
+    );
+    assert.ok(
+      vaultScrollHtml.includes('id="custody-registry-pools-window"') &&
+        vaultScrollHtml.includes('ml-scroll-window max-h-80 overflow-auto') &&
+        vaultScrollHtml.includes('border-separate border-spacing-0') &&
+        vaultScrollHtml.includes('sticky top-0 z-10 bg-[#111827]') &&
+        vaultScrollHtml.includes('>Registry Pool #8<'),
+      'WalletsVault Pool & Wallet Custody Registry table must render inside a bounded sticky-header border-separate scrollable window'
+    );
+    assert.ok(
+      vaultScrollHtml.includes('id="vault-unbonding-locks-window"') &&
+        vaultScrollHtml.includes('ml-scroll-window ml-scroll-window--hints max-h-60 overflow-y-auto') &&
+        vaultScrollHtml.includes('Pool #8') &&
+        !vaultScrollHtml.includes('Show all 8'),
+      'WalletsVault Active Delegation Unstaking & Harvest Locks must show all active locks inside a bounded scrollable window without Show all expansion'
+    );
+
+    // Source security & concurrency invariants for fleet staking route/UI + inner-scroll popover dismissal
     const serverSrc = fs.readFileSync(path.join(repoRoot, 'server.ts'), 'utf8');
     assert.ok(
       serverSrc.includes("'/api/fleet/staking'") &&
@@ -1442,6 +1409,13 @@ function run(): void {
     assert.ok(
       ccSrc.includes('liveActionSubmittingRef') && ccSrc.includes('liveActionStaleNotice'),
       'CommandCenter.tsx must enforce synchronous double-click ref lock and stale-state modal guard'
+    );
+    assert.ok(
+      ccSrc.includes("document.addEventListener('scroll', handleScroll, { passive: true, capture: true })") &&
+        ccSrc.includes("trigger.closest('[data-scroll-window]')") &&
+        ccSrc.includes('popover.contains(target)') &&
+        ccSrc.includes('target.contains(trigger)'),
+      'PoolMaturityPopover must capture inner scroll-window scroll events to dismiss scrolled-out triggers while ignoring scrolls inside the popover or unrelated scroll containers'
     );
 
     // -------------------------------------------------------------------------
@@ -1777,7 +1751,7 @@ function run(): void {
       // Desktop CommandCenter SSR: exact 100.0% saturation (>= 100) uses rose styling (not amber)
       const exact100State = structuredClone(flowEngine.getState());
       exact100State.pools = [satBoundaryPools[2]];
-      const exact100ExpandedHtml = renderCommandCenter(exact100State, { initialActivePoolsOpen: true });
+      const exact100ExpandedHtml = renderCommandCenter(exact100State);
       assert.ok(
         exact100ExpandedHtml.includes('bg-rose-500') && exact100ExpandedHtml.includes('text-rose-400'),
         'Pool at exact 100.0% (>= 100) must render rose saturation styling on desktop'
@@ -1847,7 +1821,9 @@ function run(): void {
       'src/shared/autoFillFlow.ts',
       'src/shared/types.ts',
       'src/index.css',
+      'src/components/AuditLogs.tsx',
       'src/components/CommandCenter.tsx',
+      'src/components/WalletsVault.tsx',
       'src/components/OperatorGuideModal.tsx',
       'src/App.tsx',
       'src/lib/api.ts',
@@ -1855,6 +1831,7 @@ function run(): void {
       'src/server/companionInterop.ts',
       'server.ts',
       'scripts/verify-collapsible-and-compact-pools.ts',
+      'scripts/verify-rewards-blocks-accuracy.ts',
     ]) {
       const buf = fs.readFileSync(path.join(repoRoot, rel));
       assert.ok(

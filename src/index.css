@@ -51,23 +51,111 @@
   }
 }
 
-/* Subtle dark scrollbar for desktop HUD density */
+/* Subtle dark scrollbar for desktop HUD density (WCAG 1.4.11 >= 3:1 contrast) */
+:root {
+  --ml-scrollbar-thumb: #64748b;
+  --ml-scrollbar-thumb-hover: #94a3b8;
+  --ml-scrollbar-track: #0b1120;
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --ml-scrollbar-thumb: #e2e8f0;
+    --ml-scrollbar-thumb-hover: #ffffff;
+    --ml-scrollbar-track: #020617;
+  }
+}
+
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #0b1120;
+  background: var(--ml-scrollbar-track);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #273449;
-  border-radius: 3px;
+  background: var(--ml-scrollbar-thumb);
+  border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #3b4f6e;
+  background: var(--ml-scrollbar-thumb-hover);
+}
+
+/* Confined scrollable list & table windows (Modern Web Guidance) */
+.ml-scroll-window {
+  --scrollbar-thumb: var(--ml-scrollbar-thumb);
+  --scrollbar-track: var(--ml-scrollbar-track);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+
+/* Vertical scrollability affordance shadows for block-layout scroll windows */
+.ml-scroll-window--hints {
+  container-type: scroll-state;
+}
+
+.ml-scroll-window--hints::before,
+.ml-scroll-window--hints::after {
+  content: "";
+  display: block;
+  position: sticky;
+  inset-inline-start: 0;
+  block-size: 0.75rem;
+  z-index: 2;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+
+.ml-scroll-window--hints::before {
+  inset-block-start: 0;
+  margin-block-end: -0.75rem;
+  background: radial-gradient(farthest-side at 50% 0, rgb(2 6 23 / 0.65), transparent);
+}
+
+.ml-scroll-window--hints::after {
+  inset-block-end: 0;
+  margin-block-start: -0.75rem;
+  background: radial-gradient(farthest-side at 50% 100%, rgb(2 6 23 / 0.65), transparent);
+}
+
+@container scroll-state(scrollable: block-start) {
+  .ml-scroll-window--hints::before {
+    opacity: 1;
+  }
+}
+
+@container scroll-state(scrollable: block-end) {
+  .ml-scroll-window--hints::after {
+    opacity: 1;
+  }
+}
+
+@supports (animation-timeline: scroll()) and (not (container-type: scroll-state)) {
+  .ml-scroll-window--hints::before,
+  .ml-scroll-window--hints::after {
+    animation: ml-scroll-hint-shadow linear both;
+    animation-timeline: scroll();
+  }
+
+  .ml-scroll-window--hints::before {
+    animation-range: 0 2rem;
+  }
+
+  .ml-scroll-window--hints::after {
+    animation-direction: reverse;
+    animation-range: calc(100% - 2rem) 100%;
+  }
+}
+
+@keyframes ml-scroll-hint-shadow {
+  to {
+    opacity: 1;
+  }
 }
 
 /* Custom range slider styling */
@@ -104,6 +192,8 @@ input:user-invalid {
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
+  scrollbar-color: var(--ml-scrollbar-thumb) var(--ml-scrollbar-track);
+  scrollbar-width: thin;
 }
 
 .pool-delg-popover--rose[popover] {
@@ -135,5 +225,36 @@ input:user-invalid {
 
   .pool-delg-popover[popover]::backdrop {
     background: rgb(0 0 0 / 0.45);
+  }
+}
+
+/* Placed after .pool-delg-popover[popover] so scrollbar-width: auto wins the cascade
+   on engines supporting scrollbar-width without scrollbar-color (e.g. Safari 18.2+). */
+@supports not (scrollbar-color: auto) {
+  .ml-scroll-window,
+  .pool-delg-popover[popover] {
+    scrollbar-width: auto;
+  }
+
+  .ml-scroll-window::-webkit-scrollbar,
+  .pool-delg-popover[popover]::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .ml-scroll-window::-webkit-scrollbar-track,
+  .pool-delg-popover[popover]::-webkit-scrollbar-track {
+    background: var(--ml-scrollbar-track);
+  }
+
+  .ml-scroll-window::-webkit-scrollbar-thumb,
+  .pool-delg-popover[popover]::-webkit-scrollbar-thumb {
+    background: var(--ml-scrollbar-thumb);
+    border-radius: 4px;
+  }
+
+  .ml-scroll-window::-webkit-scrollbar-thumb:hover,
+  .pool-delg-popover[popover]::-webkit-scrollbar-thumb:hover {
+    background: var(--ml-scrollbar-thumb-hover);
   }
 }

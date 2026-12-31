@@ -92,7 +92,6 @@ function startMockRpcServer(
 
 function renderCommandCenter(
   state: OrchestratorState,
-  initialActivePoolsOpen = true,
   advancedMode = false
 ): string {
   const noopAsync = async () => {};
@@ -100,7 +99,6 @@ function renderCommandCenter(
     React.createElement(CommandCenter, {
       state,
       advancedMode,
-      initialActivePoolsOpen,
       onUpdateRewardStrategy: noopAsync,
       onLaunchReadyPool: noopAsync,
       onCreateMainnetPoolConfirmed: noopAsync,
@@ -924,7 +922,7 @@ async function run(): Promise<void> {
         },
       ];
 
-      const expandedHtml = renderCommandCenter(st, true);
+      const expandedHtml = renderCommandCenter(st, false);
       assert.ok(expandedHtml.includes('Blocks signed'), 'Active Staking Pool cards must display Blocks signed');
       assert.ok(expandedHtml.includes('0 blocks'), 'Pool #05 must display 0 blocks');
       assert.ok(expandedHtml.includes('1 block'), 'Pool #06 must display singular 1 block');
@@ -935,7 +933,6 @@ async function run(): Promise<void> {
       assert.equal(expandedHtml.includes('-0.0% dilution'), false, 'Must never render -0.0% dilution');
       assert.equal(formatSaturationPct(100.05), '100.05%');
 
-      const collapsedHtml = renderCommandCenter(st, false);
       const ribbonHtml = renderToStaticMarkup(
         React.createElement(TopSummaryRibbon, { state: st, onNavigateTab: () => {} })
       );
@@ -943,15 +940,15 @@ async function run(): Promise<void> {
       const expectedTotalRounded = Math.round(599_990 + 600_102.99 + 602_168.46); // 1,802,261
       assert.equal(Math.round(summary.totalStakeMl), expectedTotalRounded);
       assert.ok(
-        collapsedHtml.includes('1,802,261 ML') && ribbonHtml.includes('1,802,261 ML'),
-        'Collapsed Active Pools summary bar Stake must equal TopSummaryRibbon Total Staked'
+        ribbonHtml.includes('1,802,261 ML'),
+        'summarizeActivePoolsCollapsed Stake must equal TopSummaryRibbon Total Staked'
       );
 
       // Verify Yield & Fee Calculator renders 99.99% sat. (never 100% sat.) at 599,990 ML modeled stake
       const calcState = structuredClone(st);
       calcState.globalConfig.defaultPledgeMl = 40_000;
       calcState.globalConfig.defaultSelfDelegationMl = 169_990; // + 390,000 default external = 599,990 ML (99.9983% of 600k)
-      const advancedHtml = renderCommandCenter(calcState, true, true);
+      const advancedHtml = renderCommandCenter(calcState, true);
       assert.ok(
         advancedHtml.includes('99.99% sat.'),
         'Yield & Fee Calculator must render 99.99% sat. at 599,990 ML (never 100% sat.)'
