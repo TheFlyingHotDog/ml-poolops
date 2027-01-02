@@ -72,7 +72,7 @@ npm install
 npm run lint
 
 # Run the full automated verification suite:
-# tsc --noEmit + build:electron + all 16 verification scripts (including verify-app-update-notice.ts, verify-clock-drift-guard.ts, verify-passphrase-security.ts, verify-unbonding-countdown.ts & verify-daemon-isolation-and-indexer.ts)
+# tsc --noEmit + build:electron + all 23 verification scripts (including verify-app-update-notice.ts, verify-clock-drift-guard.ts, verify-passphrase-security.ts, verify-unbonding-countdown.ts, verify-daemon-isolation-and-indexer.ts & verify-auto-trim-excess.ts)
 npm test
 
 # Run locally in browser development mode or Electron dev shell
@@ -86,7 +86,7 @@ npm run build:desktop
 npm run dist:win
 
 # Full release preparation pipeline:
-# typecheck -> desktop bundles -> all 16 verification scripts -> NSIS installer -> release\SHA256SUMS.txt
+# typecheck -> desktop bundles -> all 23 verification scripts -> NSIS installer -> release\SHA256SUMS.txt
 npm run release:prep
 ```
 

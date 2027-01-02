@@ -81,7 +81,7 @@ This document describes ML-PoolOps's **v1.7.14** security architecture, threat m
 
 ## 4. Automated Security & Regression Verification Suite
 
-Run the complete verification pipeline locally via `npm test` (which executes `tsc --noEmit`, `npm run build:electron`, and all 22 isolated verification scripts with zero mutations to host Windows settings):
+Run the complete verification pipeline locally via `npm test` (which executes `tsc --noEmit`, `npm run build:electron`, and all 23 isolated verification scripts with zero mutations to host Windows settings):
 
 | Script | Coverage |
 |---|---|
@@ -107,6 +107,7 @@ Run the complete verification pipeline locally via `npm test` (which executes `t
 | `scripts/verify-auto-launch.ts` | Explicit Mainnet `confirmAutoLaunch: true` opt-in contract, legacy M11 upgrade coercion, Cold-edit/Sweep/Auto-Fill-OFF revocation, autonomous `staking_create_pool` + Auto-Fill multi-pool serialization, 10-minute ambiguous timeout hold-off (auto & manual, socket drops, HTTP `408`/`499`), and merged 2-card UI + `AutoLaunchConfirmModal` SSR & LF/no-BOM hygiene |
 | `scripts/verify-collapsible-and-compact-pools.ts` | SSR- and error-safe collapsible section `localStorage` persistence, collapsed fleet & hold-policy summary rollups (excluding swept historical pledge while surfacing urgent states), accessible `<h2><button aria-expanded>` disclosure semantics, compact 3-column `Active Staking Pools` card completeness, single fleet-level Account 0 `Pause Fleet`/`Resume Fleet` header control & route/concurrency invariants, ARIA progressbar clamping, and LF/no-BOM hygiene |
 | `scripts/verify-rewards-blocks-accuracy.ts` | Zero IEEE-754 micro-ML drift in `mlToAtomsFloor` / `parseDecimalToAtoms`, Core v1.5.2 compounded `p.pledge` & strict no-upward-overwrite pledge invariants, safe `unit === 'ML'` ledger repair (`simML`-immune, fail-closed, idempotent), on-chain 24h/7d/30d per-pool block window backfill, continuous oversaturation dilution & non-colliding `99.99%`/`100.01%` saturation formatting, and Companion per-pool block/decommission payload parity |
+| `scripts/verify-auto-trim-excess.ts` | Opt-in Auto-Trim Excess Self-Delegation Above Cap: exact BigInt zero-oscillation cap math, atomic strategy validation & fail-closed sweep guard, PC Staging Wallet routing & rewards-first tax split, multi-slot cascade & stale indexer defense, expired `OVERSATURATED_HOLD` rescue vs. fail-closed transient deferral/timeout/in-flight protection & non-rescuable Cold Decommission fallthrough, HTTP `/api/reward-strategy` & Companion telemetry, React SSR, and LF/no-BOM hygiene |
 
 ---
 

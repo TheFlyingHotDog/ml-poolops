@@ -14,7 +14,7 @@ import {
   type StakingPool,
   type TaxEventType,
 } from '../shared/types.ts';
-import type { MintlayerRpcMethod } from './mintlayerRpc.ts';
+import { parseDecimalToAtoms, type MintlayerRpcMethod } from './mintlayerRpc.ts';
 import {
   AMBIGUOUS_POOL_CREATE_TIMEOUT_COOLDOWN_MS,
   AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS,
@@ -23,9 +23,15 @@ import {
   atomsToMlNumberFloor,
   AUTOPILOT_HARVEST_PACING_MS,
   AUTOPILOT_MAX_HARVESTS_PER_TICK,
+  AUTOPILOT_MAX_TRIMS_PER_TICK,
   AUTOPILOT_POOL_CREATE_TRANSIENT_BACKOFF_MS,
+  AUTOPILOT_TRIM_PACING_MS,
+  AUTO_TRIM_MIN_GAS_UTXO_ML,
+  AUTO_TRIM_MIN_THRESHOLD_ML,
   computeAutoFillCapMlForPool,
+  computeAutoTrimPlanAtoms,
   computePoolFillHeadroomAtoms,
+  computePoolSaturationPercent,
   ESTIMATED_NETWORK_FEE_ML,
   FEE_BUFFER_PER_POOL_ML,
   MIN_PLEDGE_ML,
@@ -107,6 +113,7 @@ export interface MainnetAutopilotHost {
     stakingEnabled?: boolean;
     syncedPools?: number;
     syncedDelegations?: number;
+    delegationsRpcOk?: boolean;
     message?: string;
     error?: string;
     state?: OrchestratorState;
@@ -190,6 +197,8 @@ export class MainnetAutopilotService {
   private manualHoldNotifiedAtReserve = false;
   private lastHarvestBatchDispatched = 0;
   private lastHarvestBatchRunAt: string | null = null;
+  private lastAutoTrimLowGasLogAtMs = 0;
+  private readonly lastHoldDecommDeferLogAtByPool = new Map<string, number>();
 
   constructor(host: MainnetAutopilotHost) {
     this.host = host;
@@ -757,6 +766,7 @@ export class MainnetAutopilotService {
       mlToAtomsFloor(pool.compoundedPledgeRewardsMl) +
       mlToAtomsFloor(pool.selfDelegation.stakedMl) +
       pendingAtoms +
+      mlToAtomsFloor(Math.max(0, pool.secondarySelfDelegationMl || 0)) +
       mlToAtomsFloor(pool.externalDelegatedMl);
     const totalStakeAtoms =
       componentTotalAtoms > reportedTotalAtoms &&
@@ -2795,6 +2805,654 @@ export class MainnetAutopilotService {
     return { ok: true, stakedMl: stakeMl, poolId: chosenPool.id, txId: stakeTxId };
   }
 
+  /**
+   * Autonomous "Auto-Trim Excess Self-Delegation Above Cap" execution step (called inside
+   * stepMainnetAutopilot's mainnetTxLock when Autopilot is ON, wallet is unlocked, strategy is
+   * Compound & Grow Fleet, and autoTrimExcessSelfDelegationEnabled is explicitly opted in).
+   *
+   * Detects active pools (`STAKING_ACTIVE` or `OVERSATURATED_HOLD`) whose confirmed `totalStakeMl`
+   * exceeds their target saturation cap (`computeAutoFillCapMlForPool`) by at least
+   * `autoTrimThresholdMl`, verifies authoritative on-chain self-delegation balance via
+   * `delegation_list_ids`, and runs `delegation_withdraw` (or `staking_sweep_delegation` when
+   * draining the final remainder <= excess) strictly to the local PC Staging Wallet.
+   */
+  public async autoTrimExcessSelfDelegationUnlocked(opts?: {
+    rescuePoolIds?: ReadonlySet<string>;
+  }): Promise<{
+    ok: boolean;
+    trimmedCount: number;
+    totalTrimmedMl: number;
+    trimmedPools: Array<{
+      poolId: string;
+      poolLabel: string;
+      amountMl: number;
+      rpcMethod: 'delegation_withdraw' | 'staking_sweep_delegation';
+      txId: string | null;
+    }>;
+    deferredDueToTickCapPoolIds: string[];
+    confirmedUnrescuableRescuePoolIds: string[];
+    skippedReason?: string;
+    error?: string;
+  }> {
+    const emptyRes = (skippedReason?: string, error?: string) => ({
+      ok: !error,
+      trimmedCount: 0,
+      totalTrimmedMl: 0,
+      trimmedPools: [] as Array<{
+        poolId: string;
+        poolLabel: string;
+        amountMl: number;
+        rpcMethod: 'delegation_withdraw' | 'staking_sweep_delegation';
+        txId: string | null;
+      }>,
+      deferredDueToTickCapPoolIds: [] as string[],
+      confirmedUnrescuableRescuePoolIds: [] as string[],
+      ...(skippedReason ? { skippedReason } : {}),
+      ...(error ? { error } : {}),
+    });
+
+    const state = this.host.getState();
+    if (state.mode !== 'mainnet' || !state.autopilotEnabled) {
+      return emptyRes('autopilot_inactive');
+    }
+    const rs = state.rewardStrategy;
+    if (!rs.autoTrimExcessSelfDelegationEnabled) {
+      return emptyRes('auto_trim_disabled');
+    }
+    if (rs.mode === 'sweep_to_wallet') {
+      return emptyRes('mode_is_sweep');
+    }
+
+    const epoch = this.host.getModeEpoch();
+    const tickNowMs = Date.now();
+    const lw = state.liveDaemonWallet;
+    if (!lw.walletOpen || this.host.getWalletLockState() !== 'unlocked' || lw.walletLocked) {
+      return emptyRes('wallet_locked_or_closed');
+    }
+
+    if (state.pools.some((p) => p.state === 'CREATING_POOL')) {
+      return emptyRes('pool_creation_in_flight');
+    }
+
+    const isPoolEligible = (pool: StakingPool, nowMs: number): boolean => {
+      if (pool.state !== 'STAKING_ACTIVE' && pool.state !== 'OVERSATURATED_HOLD') return false;
+      if (!validateMintlayerAddress(pool.poolAddress, ['mpool']).valid) return false;
+      if (
+        pool.lastSaturationConfirmedAtMs == null ||
+        nowMs - pool.lastSaturationConfirmedAtMs > 300_000
+      ) {
+        return false;
+      }
+      if (pool.selfDelegation.pendingHarvestTxId) return false;
+      if (pool.selfDelegation.pendingUnstakeTxId) return false;
+      if ((pool.pendingSelfDelegationTargetMl ?? 0) > 0) return false;
+      const pendingStake = this.pendingSelfDelegationTxByPool.get(pool.poolAddress);
+      if (
+        pendingStake &&
+        (!pendingStake.ambiguousTimeout ||
+          nowMs - pendingStake.dispatchedAtMs < AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS)
+      ) {
+        return false;
+      }
+      if (this.hasPendingDelegationCreateTimeout(pool.poolAddress, nowMs)) return false;
+      return true;
+    };
+
+    const rescuePoolIds = opts?.rescuePoolIds;
+    const thresholdAtoms = mlToAtomsFloor(Math.max(1, rs.autoTrimThresholdMl));
+    const candidates: Array<{ pool: StakingPool; preExcessAtoms: bigint; isRescue: boolean }> = [];
+    for (const pool of state.pools) {
+      if (!isPoolEligible(pool, tickNowMs)) continue;
+      const isRescue = Boolean(rescuePoolIds?.has(pool.id));
+      const cachedDelgAtoms =
+        mlToAtomsFloor(pool.selfDelegation.stakedMl) +
+        mlToAtomsFloor(Math.max(0, pool.selfDelegation.pendingRewardsMl || 0)) +
+        mlToAtomsFloor(Math.max(0, pool.secondarySelfDelegationMl || 0));
+      if (
+        !isRescue &&
+        cachedDelgAtoms <= 0n &&
+        !pool.selfDelegation.delegationId &&
+        !(pool.allDelegationIds?.length)
+      ) {
+        continue;
+      }
+      const capMl = computeAutoFillCapMlForPool(
+        rs.autoFillTargetSaturationPct,
+        pool.oversaturationThresholdPct
+      );
+      const capAtoms = mlToAtomsFloor(capMl);
+      const totalAtoms = mlToAtomsFloor(pool.totalStakeMl);
+      const preExcessAtoms = totalAtoms > capAtoms ? totalAtoms - capAtoms : 0n;
+      if (!isRescue && preExcessAtoms < thresholdAtoms) continue;
+      candidates.push({ pool, preExcessAtoms, isRescue });
+    }
+
+    if (candidates.length === 0) {
+      return emptyRes('no_eligible_pool');
+    }
+
+    // Prioritize expiring OVERSATURATED_HOLD rescue pools FIRST so routine trims never consume
+    // the per-tick trim cap ahead of a pool about to be cold-decommissioned.
+    candidates.sort((a, b) => {
+      if (a.isRescue !== b.isRescue) return a.isRescue ? -1 : 1;
+      if (b.preExcessAtoms > a.preExcessAtoms) return 1;
+      if (b.preExcessAtoms < a.preExcessAtoms) return -1;
+      return (
+        a.pool.createdAt.localeCompare(b.pool.createdAt) || a.pool.id.localeCompare(b.pool.id)
+      );
+    });
+
+    const isStillArmed = (): boolean =>
+      state.mode === 'mainnet' &&
+      this.host.getModeEpoch() === epoch &&
+      state.autopilotEnabled &&
+      state.rewardStrategy.autoTrimExcessSelfDelegationEnabled &&
+      state.rewardStrategy.mode !== 'sweep_to_wallet';
+
+    // Strictly resolve local PC Staging Wallet destination (NEVER fall back to Main Wallet).
+    let destAddress = (lw.primaryDepositAddress || '').trim();
+    if (!destAddress) {
+      const ownerRes = await this.host.ensureDaemonDelegationOwnerAddress();
+      if (!isStillArmed()) return emptyRes('state_changed');
+      destAddress = (ownerRes.address || '').trim();
+    }
+    if (!destAddress || !validateMintlayerAddress(destAddress, ['mtc']).valid) {
+      return emptyRes('missing_staging_address');
+    }
+
+    await this.host.probeLiveDaemonWallet();
+    if (!isStillArmed()) return emptyRes('state_changed');
+    if (!lw.walletOpen || this.host.getWalletLockState() !== 'unlocked' || lw.walletLocked) {
+      return emptyRes('wallet_locked_or_closed');
+    }
+
+    const [liveDelgsRpc, livePoolsRpc] = await Promise.all([
+      this.host.callLocalMintlayerRpc('wallet', 'delegation_list_ids', {
+        account: 0,
+      }),
+      this.host.callLocalMintlayerRpc('wallet', 'staking_list_pools', {
+        account: 0,
+      }),
+    ]);
+    if (!isStillArmed()) return emptyRes('state_changed');
+    if (!liveDelgsRpc.ok || !Array.isArray(liveDelgsRpc.result)) {
+      const errText = liveDelgsRpc.error || 'Local wallet-rpc-daemon rejected delegation_list_ids.';
+      this.host.appendLog(
+        'rpc',
+        'Auto-Trim deferred — unable to query live delegation_list_ids',
+        errText,
+        'warning',
+        'delegation_list_ids'
+      );
+      return emptyRes(undefined, errText);
+    }
+
+    const delgsByPool = new Map<string, Array<{ delegationId: string; balanceAtoms: bigint }>>();
+    for (const item of liveDelgsRpc.result) {
+      if (!item || typeof item !== 'object') continue;
+      const d = item as Record<string, unknown>;
+      const dPool = String(d.pool_id || d.poolId || '').trim();
+      const dId = String(d.delegation_id || d.delegationId || '').trim();
+      if (
+        !validateMintlayerAddress(dPool, ['mpool']).valid ||
+        !validateMintlayerAddress(dId, ['mdelg']).valid
+      ) {
+        continue;
+      }
+      const balObj = d.balance as { decimal?: string } | undefined;
+      const rawBal =
+        balObj?.decimal ??
+        (typeof d.balance === 'string' || typeof d.balance === 'number' ? d.balance : 0);
+      const list = delgsByPool.get(dPool) ?? [];
+      list.push({ delegationId: dId, balanceAtoms: mlToAtomsFloor(rawBal) });
+      delgsByPool.set(dPool, list);
+    }
+
+    // Authoritative local node pool balances from staking_list_pools prevent stale external-indexer
+    // caches from triggering double-trims immediately after a prior withdrawal confirms on-chain.
+    const livePoolInfoByPool = new Map<
+      string,
+      { stakerAtoms: bigint; totalBalanceAtoms: bigint }
+    >();
+    if (livePoolsRpc.ok && Array.isArray(livePoolsRpc.result)) {
+      for (const item of livePoolsRpc.result) {
+        if (!item || typeof item !== 'object') continue;
+        const p = item as Record<string, unknown>;
+        const pId = String(p.pool_id || p.poolId || '').trim();
+        if (!validateMintlayerAddress(pId, ['mpool']).valid) continue;
+        const stakerAtoms =
+          parseDecimalToAtoms(p.staker_balance) ?? parseDecimalToAtoms(p.pledge);
+        const totalBalanceAtoms = parseDecimalToAtoms(p.balance);
+        if (
+          stakerAtoms !== null &&
+          totalBalanceAtoms !== null &&
+          totalBalanceAtoms > 0n
+        ) {
+          livePoolInfoByPool.set(pId, { stakerAtoms, totalBalanceAtoms });
+        }
+      }
+    }
+
+    const trimmedPools: Array<{
+      poolId: string;
+      poolLabel: string;
+      amountMl: number;
+      rpcMethod: 'delegation_withdraw' | 'staking_sweep_delegation';
+      txId: string | null;
+    }> = [];
+    const deferredDueToTickCapPoolIds: string[] = [];
+    const confirmedUnrescuableRescuePoolIds: string[] = [];
+    let totalTrimmedAtoms = 0n;
+    const minGasUtxoAtoms = mlToAtomsFloor(AUTO_TRIM_MIN_GAS_UTXO_ML);
+
+    for (let idx = 0; idx < candidates.length; idx += 1) {
+      const { pool, isRescue } = candidates[idx];
+      if (trimmedPools.length >= AUTOPILOT_MAX_TRIMS_PER_TICK) {
+        for (let rem = idx; rem < candidates.length; rem += 1) {
+          if (candidates[rem].isRescue) {
+            deferredDueToTickCapPoolIds.push(candidates[rem].pool.id);
+          }
+        }
+        break;
+      }
+      if (!isStillArmed()) break;
+      const loopNowMs = Date.now();
+      if (!state.pools.includes(pool) || !isPoolEligible(pool, loopNowMs)) continue;
+
+      const matchingDelgs = delgsByPool.get(pool.poolAddress) ?? [];
+      const totalLiveOwnAtoms = matchingDelgs.reduce((sum, d) => sum + d.balanceAtoms, 0n);
+      const livePoolInfo = livePoolInfoByPool.get(pool.poolAddress);
+      const livePoolTotalStakeAtoms =
+        livePoolInfo &&
+        livePoolInfo.totalBalanceAtoms > livePoolInfo.stakerAtoms &&
+        livePoolInfo.totalBalanceAtoms >= livePoolInfo.stakerAtoms + totalLiveOwnAtoms
+          ? livePoolInfo.totalBalanceAtoms
+          : null;
+      const livePoolConfirmedBelowOversat =
+        livePoolTotalStakeAtoms !== null &&
+        computePoolSaturationPercent(atomsToMlNumberFloor(livePoolTotalStakeAtoms, 6)) <
+          pool.oversaturationThresholdPct;
+
+      const preferredId = pool.selfDelegation.delegationId;
+      const chosenDelg =
+        matchingDelgs.find((d) => d.delegationId === preferredId && d.balanceAtoms >= ATOMS_PER_ML) ??
+        matchingDelgs
+          .filter((d) => d.balanceAtoms >= ATOMS_PER_ML)
+          .sort((a, b) =>
+            b.balanceAtoms > a.balanceAtoms ? 1 : b.balanceAtoms < a.balanceAtoms ? -1 : 0
+          )[0] ??
+        matchingDelgs.find((d) => d.delegationId === preferredId && d.balanceAtoms > 0n) ??
+        matchingDelgs.find((d) => d.balanceAtoms > 0n);
+      if (!chosenDelg || chosenDelg.balanceAtoms < ATOMS_PER_ML) {
+        if (isRescue && !livePoolConfirmedBelowOversat) {
+          confirmedUnrescuableRescuePoolIds.push(pool.id);
+        }
+        continue;
+      }
+
+      const cachedPrimaryAtoms =
+        mlToAtomsFloor(pool.selfDelegation.stakedMl) +
+        mlToAtomsFloor(Math.max(0, pool.selfDelegation.pendingRewardsMl || 0));
+      const cachedSecondaryAtoms = mlToAtomsFloor(Math.max(0, pool.secondarySelfDelegationMl || 0));
+      const cachedDelgAtoms =
+        chosenDelg.delegationId === preferredId || cachedSecondaryAtoms > 0n
+          ? cachedPrimaryAtoms + cachedSecondaryAtoms
+          : undefined;
+
+      const plan = computeAutoTrimPlanAtoms({
+        poolTotalStakeMl: pool.totalStakeMl,
+        livePoolTotalStakeAtoms,
+        liveDelegationAtoms: chosenDelg.balanceAtoms,
+        totalLiveOwnDelegationAtoms: totalLiveOwnAtoms,
+        cachedDelegationAtoms: cachedDelgAtoms,
+        targetSaturationPct: rs.autoFillTargetSaturationPct,
+        oversaturationThresholdPct: pool.oversaturationThresholdPct,
+        autoTrimThresholdMl: isRescue ? AUTO_TRIM_MIN_THRESHOLD_ML : rs.autoTrimThresholdMl,
+        allowMinUnitRescue: isRescue,
+      });
+      if (!plan.shouldTrim) {
+        if (
+          isRescue &&
+          !livePoolConfirmedBelowOversat &&
+          (plan.skipReason === 'no_self_delegation' || plan.skipReason === 'below_min_unit')
+        ) {
+          confirmedUnrescuableRescuePoolIds.push(pool.id);
+        }
+        continue;
+      }
+
+      if (trimmedPools.length > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, AUTOPILOT_TRIM_PACING_MS));
+        if (!isStillArmed()) break;
+        if (!plan.useFullSweep) {
+          // Re-probe confirmed spendable gas UTXOs before dispatching a subsequent partial trim
+          // in the same tick so a single-UTXO wallet defers cleanly instead of failing RPC.
+          await this.host.probeLiveDaemonWallet();
+          if (!isStillArmed()) break;
+          if (!lw.walletOpen || this.host.getWalletLockState() !== 'unlocked' || lw.walletLocked) {
+            break;
+          }
+        }
+        if (!state.pools.includes(pool) || !isPoolEligible(pool, Date.now())) continue;
+      }
+
+      if (!plan.useFullSweep) {
+        const confirmedAtoms = this.host.getConfirmedSpendableAtoms();
+        const spendableAtoms =
+          confirmedAtoms > 0n ? confirmedAtoms : mlToAtomsFloor(lw.confirmedSpendableMl);
+        if (spendableAtoms < minGasUtxoAtoms) {
+          if (loopNowMs - this.lastAutoTrimLowGasLogAtMs >= 300_000) {
+            this.lastAutoTrimLowGasLogAtMs = loopNowMs;
+            this.host.appendLog(
+              'rpc',
+              `Auto-Trim deferred for ${pool.label} — low PC Staging Wallet gas UTXO`,
+              `Partial delegation_withdraw needs at least ${AUTO_TRIM_MIN_GAS_UTXO_ML} ML confirmed spendable in PC Staging Wallet for tx fees (currently ${atomsToFixedDecimal(spendableAtoms, 6)} ML).`,
+              'warning',
+              'delegation_withdraw',
+              pool.id
+            );
+          }
+          continue;
+        }
+      }
+
+      const delegationId = chosenDelg.delegationId;
+      const liveDelgAtoms = chosenDelg.balanceAtoms;
+      const switchedSlot = Boolean(preferredId) && delegationId !== preferredId;
+      const mergedAllDelegationIds = Array.from(
+        new Set([...(pool.allDelegationIds || []), ...matchingDelgs.map((d) => d.delegationId)])
+      );
+      const secondaryLiveAtoms =
+        totalLiveOwnAtoms > liveDelgAtoms ? totalLiveOwnAtoms - liveDelgAtoms : 0n;
+      const secondaryLiveMl =
+        secondaryLiveAtoms > 0n ? atomsToMlNumberFloor(secondaryLiveAtoms, 6) : 0;
+      const liveExternalAtoms =
+        livePoolTotalStakeAtoms !== null && livePoolInfo
+          ? livePoolTotalStakeAtoms > livePoolInfo.stakerAtoms + totalLiveOwnAtoms
+            ? livePoolTotalStakeAtoms - (livePoolInfo.stakerAtoms + totalLiveOwnAtoms)
+            : 0n
+          : null;
+
+      // Rewards-first accounting: accrued delegation rewards realize first, then self-delegation principal.
+      // When switching to a different delegation slot (mdelg1...), NEVER reuse the old slot's stakedMl
+      // baseline or sibling principal would be misclassified as taxable pendingRewardsMl!
+      const localStakedAtoms = switchedSlot
+        ? liveDelgAtoms
+        : mlToAtomsFloor(pool.selfDelegation.stakedMl);
+      const localRewardsAtoms = switchedSlot
+        ? 0n
+        : mlToAtomsFloor(Math.max(0, pool.selfDelegation.pendingRewardsMl || 0));
+      const preStakedAtoms =
+        localStakedAtoms > 0n && localStakedAtoms <= liveDelgAtoms
+          ? localStakedAtoms
+          : localStakedAtoms === 0n && localRewardsAtoms > 0n
+            ? 0n
+            : liveDelgAtoms;
+      const preRewardsAtoms =
+        liveDelgAtoms > preStakedAtoms ? liveDelgAtoms - preStakedAtoms : 0n;
+      const withdrawnRewardsAtoms =
+        plan.trimAtoms < preRewardsAtoms ? plan.trimAtoms : preRewardsAtoms;
+      const withdrawnPrincipalAtoms = plan.trimAtoms - withdrawnRewardsAtoms;
+      const postStakedAtoms =
+        preStakedAtoms > withdrawnPrincipalAtoms ? preStakedAtoms - withdrawnPrincipalAtoms : 0n;
+      const postRewardsAtoms =
+        preRewardsAtoms > withdrawnRewardsAtoms ? preRewardsAtoms - withdrawnRewardsAtoms : 0n;
+
+      const trimMl = plan.trimMl;
+      const withdrawnRewardsMl = atomsToMlNumberFloor(withdrawnRewardsAtoms, 6);
+      const withdrawnPrincipalMl = atomsToMlNumberFloor(withdrawnPrincipalAtoms, 6);
+      const preBalanceMl = atomsToMlNumberFloor(liveDelgAtoms, 6);
+      const preStakedMl = atomsToMlNumberFloor(preStakedAtoms, 6);
+      const preRewardsMl = atomsToMlNumberFloor(preRewardsAtoms, 6);
+      const trimDecimal = atomsToFixedDecimal(plan.trimAtoms, 6);
+      const rpcMethod: 'delegation_withdraw' | 'staking_sweep_delegation' = plan.useFullSweep
+        ? 'staking_sweep_delegation'
+        : 'delegation_withdraw';
+
+      const rpc =
+        rpcMethod === 'staking_sweep_delegation'
+          ? await this.host.callLocalMintlayerRpc('wallet', 'staking_sweep_delegation', {
+              account: 0,
+              destination_address: destAddress,
+              delegation_id: delegationId,
+              options: {},
+            })
+          : await this.host.callLocalMintlayerRpc('wallet', 'delegation_withdraw', {
+              account: 0,
+              address: destAddress,
+              amount: { decimal: trimDecimal },
+              delegation_id: delegationId,
+              options: {},
+            });
+
+      if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) {
+        return {
+          ok: true,
+          trimmedCount: trimmedPools.length,
+          totalTrimmedMl: atomsToMlNumberFloor(totalTrimmedAtoms, 6),
+          trimmedPools,
+          deferredDueToTickCapPoolIds,
+          confirmedUnrescuableRescuePoolIds: [],
+          skippedReason: 'mode_changed',
+        };
+      }
+
+      if (!rpc.ok) {
+        const errText = rpc.error || `Local wallet-rpc-daemon rejected ${rpcMethod}.`;
+        if (/locked|decrypt|passphrase/i.test(errText)) {
+          this.host.setWalletLockState('locked');
+          lw.encryptionEnabled = true;
+          this.host.appendLog(
+            'rpc',
+            `Auto-Trim paused for ${pool.label} — hot wallet locked`,
+            errText,
+            'warning',
+            rpcMethod,
+            pool.id
+          );
+          break;
+        }
+        if (
+          rpc.ambiguousTransport === true ||
+          /timed out|timeout|abort|socket|econnreset|epipe|und_err_socket/i.test(errText)
+        ) {
+          const timeoutIso = new Date().toISOString();
+          pool.selfDelegation.delegationId = delegationId;
+          pool.allDelegationIds = mergedAllDelegationIds;
+          pool.secondarySelfDelegationMl = secondaryLiveMl;
+          if (liveExternalAtoms !== null) {
+            pool.externalDelegatedMl = atomsToMlNumberFloor(liveExternalAtoms, 2);
+          }
+          if (switchedSlot || !preferredId) {
+            pool.selfDelegation.stakedMl = preStakedMl;
+            pool.selfDelegation.pendingRewardsMl = preRewardsMl;
+            pool.selfDelegation.enabled = liveDelgAtoms > 0n;
+          }
+          pool.selfDelegation.pendingUnstakeTxId = `ambiguous-unstake-${Date.now()}`;
+          pool.selfDelegation.pendingUnstakeKind = 'active_unstake';
+          pool.selfDelegation.pendingUnstakeAmountMl = trimMl;
+          pool.selfDelegation.pendingUnstakePreBalanceMl = preBalanceMl;
+          pool.selfDelegation.pendingUnstakePreStakedMl = preStakedMl;
+          pool.selfDelegation.pendingUnstakePreRewardsMl = preRewardsMl;
+          pool.selfDelegation.pendingUnstakeWithdrawnRewardsMl = 0;
+          pool.selfDelegation.pendingUnstakeCountedAsSwept = false;
+          pool.selfDelegation.pendingUnstakeDestination = destAddress;
+          pool.selfDelegation.pendingUnstakeStartedAt = timeoutIso;
+          pool.selfDelegation.pendingUnstakeDelegationId = delegationId;
+          pool.selfDelegation.pendingUnstakeAmbiguousTimeout = true;
+          pool.selfDelegation.pendingUnstakeIsAutoTrim = true;
+          this.host.recalcPoolMetrics(pool);
+          this.host.persistMainnetPoolsSafe(epoch);
+          this.host.appendLog(
+            'rpc',
+            `Auto-Trim ${rpcMethod} timed out on ${pool.label} — 10m hold-off enabled`,
+            `${errText} Monitoring live delegation balance before allowing another trim to prevent double-unstaking.`,
+            'warning',
+            rpcMethod,
+            pool.id
+          );
+          continue;
+        }
+        this.host.appendLog(
+          'rpc',
+          `Auto-Trim ${rpcMethod} failed for ${pool.label}`,
+          errText,
+          'warning',
+          rpcMethod,
+          pool.id
+        );
+        continue;
+      }
+
+      // Commit pending unstake state & persist synchronously BEFORE async fee lookup so
+      // concurrent readers/ticks immediately see pendingUnstakeTxId with zero race window.
+      const now = new Date().toISOString();
+      const realTxId = String(
+        (rpc.result as Record<string, unknown> | undefined)?.tx_id || ''
+      ).trim();
+      const pendingUnstakeLockId = realTxId || `pending-unstake-${Date.now()}`;
+
+      pool.selfDelegation.delegationId = delegationId;
+      pool.allDelegationIds = mergedAllDelegationIds;
+      pool.secondarySelfDelegationMl = secondaryLiveMl;
+      if (liveExternalAtoms !== null) {
+        pool.externalDelegatedMl = atomsToMlNumberFloor(liveExternalAtoms, 2);
+      }
+      pool.selfDelegation.stakedMl = atomsToMlNumberFloor(postStakedAtoms, 6);
+      pool.selfDelegation.pendingRewardsMl = atomsToMlNumberFloor(postRewardsAtoms, 6);
+      pool.selfDelegation.enabled = postStakedAtoms > 0n || postRewardsAtoms > 0n;
+      if (withdrawnRewardsAtoms > 0n) {
+        pool.selfDelegation.totalHarvestedMl = atomsToMlNumberFloor(
+          mlToAtomsFloor(pool.selfDelegation.totalHarvestedMl) + withdrawnRewardsAtoms,
+          6
+        );
+        pool.selfDelegation.lastHarvestAt = now;
+      }
+      pool.selfDelegation.pendingUnstakeTxId = pendingUnstakeLockId;
+      pool.selfDelegation.pendingUnstakeKind = 'active_unstake';
+      pool.selfDelegation.pendingUnstakeAmountMl = trimMl;
+      pool.selfDelegation.pendingUnstakePreBalanceMl = preBalanceMl;
+      pool.selfDelegation.pendingUnstakePreStakedMl = preStakedMl;
+      pool.selfDelegation.pendingUnstakePreRewardsMl = preRewardsMl;
+      pool.selfDelegation.pendingUnstakeWithdrawnRewardsMl = withdrawnRewardsMl;
+      pool.selfDelegation.pendingUnstakeCountedAsSwept = false;
+      pool.selfDelegation.pendingUnstakeDestination = destAddress;
+      pool.selfDelegation.pendingUnstakeStartedAt = now;
+      pool.selfDelegation.pendingUnstakeDelegationId = delegationId;
+      pool.selfDelegation.pendingUnstakeAmbiguousTimeout = false;
+      pool.selfDelegation.pendingUnstakeIsAutoTrim = true;
+
+      this.host.deleteIndexerCacheEntry(pool.poolAddress);
+      this.host.recalcPoolMetrics(pool);
+
+      if (
+        pool.state === 'OVERSATURATED_HOLD' &&
+        pool.saturationPct < pool.oversaturationThresholdPct
+      ) {
+        pool.state = 'STAKING_ACTIVE';
+        pool.oversaturatedSinceWallMs = null;
+        pool.oversaturationDeadlineMs = null;
+        pool.holdRemainingSeconds = null;
+        this.lastHoldDecommDeferLogAtByPool.delete(pool.id);
+        this.host.appendLog(
+          'oversaturation',
+          `${pool.label} returned below ${pool.oversaturationThresholdPct}% after Auto-Trim — hold timer cleared`,
+          `Post-trim saturation is ${formatSaturationPct(pool.saturationPct)}. Pool remains active and pinned at cap.`,
+          'success',
+          undefined,
+          pool.id
+        );
+      }
+
+      totalTrimmedAtoms += plan.trimAtoms;
+      rs.autoTrimTotalTrimmedMl = atomsToMlNumberFloor(
+        mlToAtomsFloor(rs.autoTrimTotalTrimmedMl) + plan.trimAtoms,
+        6
+      );
+      rs.autoTrimLastTrimmedAt = now;
+      this.host.persistMainnetPoolsSafe(epoch);
+      this.host.persistLocalUserProfile?.();
+
+      this.host.recordDelegationUnbondingLock?.({
+        kind: 'delegation_unstake',
+        poolId: pool.poolAddress || pool.id,
+        poolLabel: pool.label,
+        delegationId,
+        amountMl: trimMl,
+        destinationAddress: destAddress,
+        txHash: realTxId || pendingUnstakeLockId,
+        pendingMempool: true,
+      });
+
+      const actualFeeMl = await this.host.resolveActualMainnetTxFeeMl(rpc.result, realTxId);
+
+      if (withdrawnRewardsMl > 0) {
+        this.host.recordTaxEvent(
+          'reward_harvest',
+          pool.label,
+          withdrawnRewardsMl,
+          actualFeeMl,
+          destAddress,
+          `Live Mainnet Autopilot Auto-Trim accrued rewards above ${rs.autoFillTargetSaturationPct}% cap (~${plan.capMl.toLocaleString()} ML) to PC Staging Wallet (${delegationId})`,
+          realTxId
+        );
+      }
+      if (withdrawnPrincipalMl > 0) {
+        this.host.recordTaxEvent(
+          'delegation_unstake',
+          pool.label,
+          withdrawnPrincipalMl,
+          withdrawnRewardsMl > 0 ? 0 : actualFeeMl,
+          destAddress,
+          `Live Mainnet Autopilot Auto-Trim excess self-delegation above ${rs.autoFillTargetSaturationPct}% cap (~${plan.capMl.toLocaleString()} ML) to PC Staging Wallet (${delegationId})`,
+          realTxId
+        );
+      }
+
+      this.host.appendLog(
+        'harvest',
+        `Auto-Trim unstaked ${trimMl.toLocaleString()} ML excess self-delegation from ${pool.label} (${formatSaturationPct(pool.saturationPct)} sat.)`,
+        `Dispatched ${rpcMethod} (${delegationId}) -> PC Staging Wallet ${destAddress}${realTxId ? ` (tx ${realTxId})` : ''}. Pool remains active at target cap (~${plan.capMl.toLocaleString()} ML); 7,200-block (~10-day) maturity lock queued.`,
+        'success',
+        rpcMethod,
+        pool.id
+      );
+
+      trimmedPools.push({
+        poolId: pool.id,
+        poolLabel: pool.label,
+        amountMl: trimMl,
+        rpcMethod,
+        txId: realTxId || null,
+      });
+
+      if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) {
+        return {
+          ok: true,
+          trimmedCount: trimmedPools.length,
+          totalTrimmedMl: atomsToMlNumberFloor(totalTrimmedAtoms, 6),
+          trimmedPools,
+          deferredDueToTickCapPoolIds,
+          confirmedUnrescuableRescuePoolIds: [],
+          skippedReason: 'mode_changed',
+        };
+      }
+    }
+
+    if (trimmedPools.length > 0 && state.mode === 'mainnet' && this.host.getModeEpoch() === epoch) {
+      await this.host.probeLiveDaemonWallet();
+    }
+
+    return {
+      ok: true,
+      trimmedCount: trimmedPools.length,
+      totalTrimmedMl: atomsToMlNumberFloor(totalTrimmedAtoms, 6),
+      trimmedPools,
+      deferredDueToTickCapPoolIds,
+      confirmedUnrescuableRescuePoolIds,
+    };
+  }
+
   public async stepMainnetAutopilot(): Promise<void> {
     const state = this.host.getState();
     if (state.mode !== 'mainnet' || this.mainnetTickInFlight) return;
@@ -2813,6 +3471,16 @@ export class MainnetAutopilotService {
 
         // 1. Live Mainnet Oversaturation Hold Timer Countdown (computed from persisted wall-clock deadline;
         // requires fresh confirmed saturation data before auto-decommissioning)
+        const autoTrimArmed =
+          state.autopilotEnabled &&
+          state.rewardStrategy.autoTrimExcessSelfDelegationEnabled &&
+          state.rewardStrategy.mode !== 'sweep_to_wallet';
+        const walletUnlocked =
+          state.liveDaemonWallet.walletOpen &&
+          this.host.getWalletLockState() === 'unlocked' &&
+          !state.liveDaemonWallet.walletLocked;
+        const delegationsVerifiedThisTick = syncRes.delegationsRpcOk !== false;
+        const deferredAutoTrimRescueDecommPools: StakingPool[] = [];
         for (const pool of state.pools) {
           if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) return;
           if (pool.state !== 'STAKING_ACTIVE' && pool.state !== 'OVERSATURATED_HOLD') continue;
@@ -2855,6 +3523,28 @@ export class MainnetAutopilotService {
               pool.oversaturationDeadlineMs = deadlineMs;
               pool.holdRemainingSeconds = Math.max(0, Math.round((deadlineMs - tickNowMs) / 1000));
               if (pool.holdRemainingSeconds <= 0 && state.autopilotEnabled) {
+                const hasInFlightUnstake = Boolean(
+                  pool.selfDelegation.pendingUnstakeTxId &&
+                    pool.selfDelegation.pendingUnstakeKind !== 'post_decommission_sweep'
+                );
+                const hasInFlightHarvest = Boolean(pool.selfDelegation.pendingHarvestTxId);
+                const pendingStakeRec = this.pendingSelfDelegationTxByPool.get(pool.poolAddress);
+                const hasInFlightSelfStake =
+                  (pool.pendingSelfDelegationTargetMl ?? 0) > 0 ||
+                  Boolean(
+                    pendingStakeRec &&
+                      (!pendingStakeRec.ambiguousTimeout ||
+                        tickNowMs - pendingStakeRec.dispatchedAtMs <
+                          AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS)
+                  ) ||
+                  this.hasPendingDelegationCreateTimeout(pool.poolAddress, tickNowMs);
+                const hasPotentialSelfDelegation =
+                  pool.selfDelegation.stakedMl > 0 ||
+                  pool.selfDelegation.pendingRewardsMl > 0 ||
+                  (pool.secondarySelfDelegationMl ?? 0) > 0 ||
+                  Boolean(pool.selfDelegation.delegationId) ||
+                  (pool.allDelegationIds?.length ?? 0) > 0;
+
                 if (!hasFreshSaturation) {
                   this.host.appendLog(
                     'oversaturation',
@@ -2864,6 +3554,45 @@ export class MainnetAutopilotService {
                     undefined,
                     pool.id
                   );
+                } else if (hasInFlightUnstake || hasInFlightHarvest) {
+                  const lastLogMs = this.lastHoldDecommDeferLogAtByPool.get(pool.id) ?? 0;
+                  if (tickNowMs - lastLogMs >= 300_000) {
+                    this.lastHoldDecommDeferLogAtByPool.set(pool.id, tickNowMs);
+                    this.host.appendLog(
+                      'oversaturation',
+                      `Deferred auto-decommission on ${pool.label} — self-delegation withdrawal confirming`,
+                      'Waiting for the in-flight self-delegation unstake/harvest transaction to confirm or reconcile before evaluating Cold Decommission.',
+                      'info',
+                      undefined,
+                      pool.id
+                    );
+                  }
+                } else if (autoTrimArmed && walletUnlocked && !hasInFlightSelfStake) {
+                  // Always let Step 2b verify live delegation_list_ids before Cold Decommission
+                  // when Auto-Trim is armed and wallet is unlocked — protects against transient
+                  // sync delegation_list_ids errors or externally created Account 0 delegations
+                  // while still decommissioning genuinely 0-self-delegation pools on the same tick.
+                  deferredAutoTrimRescueDecommPools.push(pool);
+                } else if (
+                  autoTrimArmed &&
+                  (hasPotentialSelfDelegation || hasInFlightSelfStake || !delegationsVerifiedThisTick)
+                ) {
+                  const lastLogMs = this.lastHoldDecommDeferLogAtByPool.get(pool.id) ?? 0;
+                  if (tickNowMs - lastLogMs >= 300_000) {
+                    this.lastHoldDecommDeferLogAtByPool.set(pool.id, tickNowMs);
+                    this.host.appendLog(
+                      'oversaturation',
+                      `Deferred auto-decommission on ${pool.label} — awaiting Auto-Trim rescue`,
+                      !walletUnlocked
+                        ? 'Auto-Trim Excess Self-Delegation is armed — unlock the PC hot wallet so Auto-Trim can verify and rescue excess self-delegation before Cold Decommission.'
+                        : hasInFlightSelfStake
+                          ? 'Waiting for in-flight self-delegation activity to settle so Auto-Trim can verify live balances before evaluating Cold Decommission.'
+                          : 'Waiting for live delegation_list_ids verification before evaluating Cold Decommission.',
+                      'info',
+                      undefined,
+                      pool.id
+                    );
+                  }
                 } else {
                   await this.host.initiateDecommissionUnlocked(
                     pool,
@@ -2878,6 +3607,7 @@ export class MainnetAutopilotService {
             pool.oversaturatedSinceWallMs = null;
             pool.oversaturationDeadlineMs = null;
             pool.holdRemainingSeconds = null;
+            this.lastHoldDecommDeferLogAtByPool.delete(pool.id);
             this.host.appendLog(
               'oversaturation',
               `${pool.label} dropped below ${pool.oversaturationThresholdPct}% — hold timer auto-reset`,
@@ -3095,6 +3825,46 @@ export class MainnetAutopilotService {
           this.lastHarvestBatchRunAt = new Date().toISOString();
         }
 
+        // 2b. Autonomous Excess Self-Delegation Auto-Trim (opt-in): withdraw self-delegation
+        //     above target saturation cap -> PC Staging Wallet, keeping pools active and pinned at cap.
+        const rescuePoolIds = new Set(deferredAutoTrimRescueDecommPools.map((p) => p.id));
+        const autoTrimRes = await this.autoTrimExcessSelfDelegationUnlocked({ rescuePoolIds });
+        if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) return;
+
+        // Only fall through to Cold Decommission when Auto-Trim actually verified live balances
+        // cleanly (without transient deferral, wallet lock, RPC failure, low gas, tick cap,
+        // ambiguous timeout, or in-flight/partial multi-slot unstake) and explicitly confirmed
+        // no remaining trimmable self-delegation can rescue the pool.
+        const confirmedUnrescuableSet = new Set(
+          autoTrimRes.confirmedUnrescuableRescuePoolIds || []
+        );
+        for (const pool of deferredAutoTrimRescueDecommPools) {
+          if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) return;
+          if (!state.autopilotEnabled) break;
+          if (!state.pools.includes(pool)) continue;
+          if (!confirmedUnrescuableSet.has(pool.id)) continue;
+          if (
+            (pool.selfDelegation.pendingUnstakeTxId &&
+              pool.selfDelegation.pendingUnstakeKind !== 'post_decommission_sweep') ||
+            pool.selfDelegation.pendingHarvestTxId
+          ) {
+            continue;
+          }
+          this.host.recalcPoolMetrics(pool);
+          if (
+            pool.state === 'OVERSATURATED_HOLD' &&
+            pool.holdPolicy.type === 'days' &&
+            (pool.holdRemainingSeconds ?? 0) <= 0 &&
+            pool.saturationPct >= pool.oversaturationThresholdPct
+          ) {
+            await this.host.initiateDecommissionUnlocked(
+              pool,
+              `Live Mainnet oversaturation hold timer (${pool.holdPolicy.days}d) expired at ${formatSaturationPct(pool.saturationPct)} saturation.`
+            );
+            if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) return;
+          }
+        }
+
         // 3. Sweep Queued Unlocked Staging Reserve when explicitly queued in Sweep Mode
         await this.sweepMainnetStagingReserveUnlocked();
         if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) return;
@@ -3134,7 +3904,9 @@ export class MainnetAutopilotService {
         );
         const hasInFlightSelfDelegationTx = this.pendingSelfDelegationTxByPool.size > 0;
         const txDispatchedThisTick =
-          harvestsDispatchedThisTick > 0 || Boolean(autoFillRes.stakedMl && autoFillRes.stakedMl > 0);
+          harvestsDispatchedThisTick > 0 ||
+          autoTrimRes.trimmedCount > 0 ||
+          Boolean(autoFillRes.stakedMl && autoFillRes.stakedMl > 0);
         if (
           !hasInFlightPoolCreation &&
           !hasQueuedSelfDelegation &&

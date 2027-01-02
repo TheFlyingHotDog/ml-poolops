@@ -86,10 +86,14 @@ import {
   AUTO_FILL_MAX_MIN_BATCH_ML,
   AUTO_FILL_MAX_TARGET_SATURATION_PCT,
   AUTO_FILL_MIN_TARGET_SATURATION_PCT,
+  AUTO_TRIM_DEFAULT_THRESHOLD_ML,
+  AUTO_TRIM_MAX_THRESHOLD_ML,
+  AUTO_TRIM_MIN_THRESHOLD_ML,
   AUTOPILOT_HARVEST_PACING_MS,
   AUTOPILOT_MAX_HARVESTS_PER_TICK,
   BLOCK_TIME_SECONDS,
   computeAutoFillCapMlForPool,
+  computeAutoTrimPlanAtoms,
   computeEffectivePoolBalanceAtoms,
   computeEffectivePoolBalanceMl,
   computeEffectiveYieldEfficiencyRatio,
@@ -121,7 +125,11 @@ export {
   AUTO_FILL_MAX_MIN_BATCH_ML,
   AUTO_FILL_MAX_TARGET_SATURATION_PCT,
   AUTO_FILL_MIN_TARGET_SATURATION_PCT,
+  AUTO_TRIM_DEFAULT_THRESHOLD_ML,
+  AUTO_TRIM_MAX_THRESHOLD_ML,
+  AUTO_TRIM_MIN_THRESHOLD_ML,
   computeAutoFillCapMlForPool,
+  computeAutoTrimPlanAtoms,
   computeEffectivePoolBalanceAtoms,
   computeEffectivePoolBalanceMl,
   computeEffectiveYieldEfficiencyRatio,
@@ -361,6 +369,7 @@ export class OrchestratorEngine {
         ),
       recalcPoolMetrics: (pool) => this.recalcPoolMetrics(pool),
       persistMainnetPoolsSafe: (expectedEpoch) => this.persistMainnetPoolsSafe(expectedEpoch),
+      persistLocalUserProfile: () => this.persistLocalUserProfile(),
       recomputeDerivedState: () => this.recomputeDerivedState(),
       withMainnetTxLock: (fn) => this.withMainnetTxLock(fn),
       recordTaxEvent: (eventType, poolLabel, mlAmount, feeMl, destinationAddress, notes, txHash) =>
@@ -702,6 +711,7 @@ export class OrchestratorEngine {
             mlToAtomsFloor(Math.max(0, pool.compoundedPledgeRewardsMl || 0)) +
             mlToAtomsFloor(pool.selfDelegation?.stakedMl || 0) +
             mlToAtomsFloor(Math.max(0, pool.selfDelegation?.pendingRewardsMl || 0)) +
+            mlToAtomsFloor(Math.max(0, pool.secondarySelfDelegationMl || 0)) +
             mlToAtomsFloor(pool.externalDelegatedMl || 0);
           const totalAtoms =
             componentTotalAtoms > 0n ? componentTotalAtoms : mlToAtomsFloor(pool.totalStakeMl);
@@ -947,6 +957,10 @@ export class OrchestratorEngine {
         autoFillLastStakedAt: null,
         autoFillTotalStakedMl: 0,
         autoFillFlow: createEmptyAutoFillFlow(),
+        autoTrimExcessSelfDelegationEnabled: false,
+        autoTrimThresholdMl: AUTO_TRIM_DEFAULT_THRESHOLD_ML,
+        autoTrimTotalTrimmedMl: 0,
+        autoTrimLastTrimmedAt: null,
       },
       globalConfig: {
         targetPoolCount: Math.max(1, initialActivePoolsCount),
@@ -1241,6 +1255,39 @@ export class OrchestratorEngine {
           savedProfile.autoFillTotalStakedMl.toFixed(6)
         );
       }
+      if (
+        typeof savedProfile.autoTrimThresholdMl === 'number' &&
+        Number.isFinite(savedProfile.autoTrimThresholdMl)
+      ) {
+        this.state.rewardStrategy.autoTrimThresholdMl = Math.max(
+          AUTO_TRIM_MIN_THRESHOLD_ML,
+          Math.min(
+            AUTO_TRIM_MAX_THRESHOLD_ML,
+            this.roundCleanMl(savedProfile.autoTrimThresholdMl, AUTO_TRIM_MIN_THRESHOLD_ML)
+          )
+        );
+      }
+      if (
+        typeof savedProfile.autoTrimTotalTrimmedMl === 'number' &&
+        Number.isFinite(savedProfile.autoTrimTotalTrimmedMl) &&
+        savedProfile.autoTrimTotalTrimmedMl >= 0
+      ) {
+        this.state.rewardStrategy.autoTrimTotalTrimmedMl = Number(
+          savedProfile.autoTrimTotalTrimmedMl.toFixed(6)
+        );
+      }
+      if (
+        typeof savedProfile.autoTrimLastTrimmedAt === 'string' &&
+        savedProfile.autoTrimLastTrimmedAt.trim().length > 0 &&
+        savedProfile.autoTrimLastTrimmedAt.trim().length <= 64 &&
+        !/[\x00-\x1f\x7f]/.test(savedProfile.autoTrimLastTrimmedAt) &&
+        Number.isFinite(Date.parse(savedProfile.autoTrimLastTrimmedAt.trim()))
+      ) {
+        this.state.rewardStrategy.autoTrimLastTrimmedAt = savedProfile.autoTrimLastTrimmedAt.trim();
+      }
+      this.state.rewardStrategy.autoTrimExcessSelfDelegationEnabled =
+        savedProfile.autoTrimExcessSelfDelegationEnabled === true &&
+        this.state.rewardStrategy.mode !== 'sweep_to_wallet';
       if (savedProfile.globalConfigDefaults) {
         const g = savedProfile.globalConfigDefaults;
         if (
@@ -1870,7 +1917,23 @@ export class OrchestratorEngine {
     principalAmountMl: number;
     rewardsAmountMl: number;
     startedAt?: string | null;
+    isAutoTrim?: boolean;
   }): void {
+    if (opts.isAutoTrim && opts.totalAmountMl > 0) {
+      const rs = this.state.rewardStrategy;
+      const rollbackAtoms = mlToAtomsFloor(opts.totalAmountMl);
+      const prevTrimAtoms = mlToAtomsFloor(rs.autoTrimTotalTrimmedMl);
+      rs.autoTrimTotalTrimmedMl = atomsToMlNumberFloor(
+        prevTrimAtoms > rollbackAtoms ? prevTrimAtoms - rollbackAtoms : 0n,
+        6
+      );
+      if (rs.autoTrimTotalTrimmedMl <= 0) {
+        rs.autoTrimLastTrimmedAt = null;
+      }
+      if (!this.isHydratingBootState) {
+        this.persistLocalUserProfile();
+      }
+    }
     const cleanHash = (opts.txHash || '').trim().toLowerCase();
     const hasValidHash = /^[0-9a-f]{64}$/.test(cleanHash);
     const cleanSynthId = (opts.syntheticLockId || '').trim();
@@ -2617,6 +2680,10 @@ export class OrchestratorEngine {
       autoFillTargetPoolId: rs.autoFillTargetPoolId,
       autoFillMinBatchMl: rs.autoFillMinBatchMl,
       autoFillTotalStakedMl: rs.autoFillTotalStakedMl,
+      autoTrimExcessSelfDelegationEnabled: rs.autoTrimExcessSelfDelegationEnabled,
+      autoTrimThresholdMl: rs.autoTrimThresholdMl,
+      autoTrimTotalTrimmedMl: rs.autoTrimTotalTrimmedMl,
+      autoTrimLastTrimmedAt: rs.autoTrimLastTrimmedAt,
       globalConfigDefaults: {
         defaultPledgeMl: cfg.defaultPledgeMl,
         defaultSelfDelegationMl: cfg.defaultSelfDelegationMl,
@@ -2673,6 +2740,7 @@ export class OrchestratorEngine {
     result?: unknown;
     error?: string;
     rpcResponded?: boolean;
+    ambiguousTransport?: boolean;
     rpcErrorCode?: number;
   }> {
     return this.hotWalletRpcService.callLocalMintlayerRpc(target, method, params, timeoutOverrideMs);
@@ -2766,9 +2834,10 @@ export class OrchestratorEngine {
     const compoundedAtoms = mlToAtomsFloor(pool.compoundedPledgeRewardsMl);
     const selfStakedAtoms = mlToAtomsFloor(pool.selfDelegation.stakedMl);
     const selfPendingAtoms = mlToAtomsFloor(Math.max(0, pool.selfDelegation.pendingRewardsMl || 0));
+    const secondarySelfAtoms = mlToAtomsFloor(Math.max(0, pool.secondarySelfDelegationMl || 0));
     const extAtoms = mlToAtomsFloor(pool.externalDelegatedMl);
     const totalAtoms =
-      pledgeAtoms + compoundedAtoms + selfStakedAtoms + selfPendingAtoms + extAtoms;
+      pledgeAtoms + compoundedAtoms + selfStakedAtoms + selfPendingAtoms + secondarySelfAtoms + extAtoms;
     const operatorPledgeAtoms = pledgeAtoms + compoundedAtoms;
 
     pool.totalStakeMl = atomsToMlNumberFloor(totalAtoms, 2);
@@ -3115,6 +3184,7 @@ export class OrchestratorEngine {
       rs.launchBehavior = 'manual_hold';
       rs.autoLaunchConfirmedAt = null;
       rs.autoLaunchPausedReason = null;
+      rs.autoTrimExcessSelfDelegationEnabled = false;
       this.mainnetAutopilotService.resetAutoLaunchRuntimeState();
       rs.readyToLaunchPool = false;
       rs.readyPoolsCount = 0;
@@ -4139,6 +4209,8 @@ export class OrchestratorEngine {
     autoFillPoolSelection?: AutoFillPoolSelection;
     autoFillTargetPoolId?: string | null;
     autoFillMinBatchMl?: number;
+    autoTrimExcessSelfDelegationEnabled?: boolean;
+    autoTrimThresholdMl?: number;
   }): { ok: boolean; error?: string; statusCode?: number } {
     const rs = this.state.rewardStrategy;
     const prevMode = rs.mode;
@@ -4392,6 +4464,41 @@ export class OrchestratorEngine {
       };
     }
 
+    if (
+      partial.autoTrimExcessSelfDelegationEnabled !== undefined &&
+      typeof partial.autoTrimExcessSelfDelegationEnabled !== 'boolean'
+    ) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: 'autoTrimExcessSelfDelegationEnabled must be a boolean.',
+      };
+    }
+
+    if (partial.autoTrimExcessSelfDelegationEnabled === true && effectiveMode === 'sweep_to_wallet') {
+      return {
+        ok: false,
+        statusCode: 400,
+        error:
+          'Auto-Trim Excess Self-Delegation requires Compound & Grow Fleet mode (Hold & Accumulate or Auto-Fill Existing Pools) so trimmed ML routes to your PC Staging Wallet.',
+      };
+    }
+
+    if (partial.autoTrimThresholdMl !== undefined) {
+      const trimThr = parseStrictNumber(partial.autoTrimThresholdMl);
+      if (
+        trimThr === null ||
+        trimThr < AUTO_TRIM_MIN_THRESHOLD_ML ||
+        trimThr > AUTO_TRIM_MAX_THRESHOLD_ML
+      ) {
+        return {
+          ok: false,
+          statusCode: 400,
+          error: `autoTrimThresholdMl must be a finite number between ${AUTO_TRIM_MIN_THRESHOLD_ML} and ${AUTO_TRIM_MAX_THRESHOLD_ML.toLocaleString()} ML.`,
+        };
+      }
+    }
+
     // All validations succeeded — apply mutations atomically.
     rs.minLaunchThresholdMl = minFloor;
 
@@ -4612,6 +4719,24 @@ export class OrchestratorEngine {
       }
     }
 
+    // 7. Auto-Trim Excess Self-Delegation Above Cap Settings
+    if (partial.autoTrimThresholdMl !== undefined) {
+      rs.autoTrimThresholdMl = Math.min(
+        AUTO_TRIM_MAX_THRESHOLD_ML,
+        this.roundCleanMl(partial.autoTrimThresholdMl, AUTO_TRIM_MIN_THRESHOLD_ML)
+      );
+      changedSummaryParts.push(
+        `Auto-Trim excess threshold: ${rs.autoTrimThresholdMl.toLocaleString()} ML`
+      );
+    }
+
+    if (partial.autoTrimExcessSelfDelegationEnabled !== undefined) {
+      rs.autoTrimExcessSelfDelegationEnabled = partial.autoTrimExcessSelfDelegationEnabled;
+      changedSummaryParts.push(
+        `Auto-Trim Excess Self-Delegation: ${rs.autoTrimExcessSelfDelegationEnabled ? `ON (>= ${rs.autoTrimThresholdMl.toLocaleString()} ML above ${rs.autoFillTargetSaturationPct}% cap)` : 'OFF'}`
+      );
+    }
+
     if (partial.mode !== undefined && partial.mode !== prevMode) {
       const activeCount = this.state.pools.filter((p) => p.state !== 'SWEPT_COMPLETE').length;
       if (
@@ -4651,15 +4776,17 @@ export class OrchestratorEngine {
       rs.autoFallbackReason = null;
 
       if (partial.mode === 'sweep_to_wallet') {
+        const disabledAutoTrim = rs.autoTrimExcessSelfDelegationEnabled;
         rs.pendingUnlockedSweepMl = 0;
         rs.launchBehavior = 'manual_hold';
         rs.autoLaunchConfirmedAt = null;
         rs.autoLaunchPausedReason = null;
+        rs.autoTrimExcessSelfDelegationEnabled = false;
         this.mainnetAutopilotService.resetAutoLaunchRuntimeState();
         this.appendLog(
           'lifecycle',
           'Switched to Sweep to Main Wallet ("Take Profit Mode") — existing PC hot wallet balance preserved',
-          `Future withdrawable delegation rewards >= ${rs.sweepThresholdMl} ML will sweep directly to ${this.getEffectiveMainWalletForDisplay()}. Existing hot-wallet ML was NOT auto-swept.`,
+          `Future withdrawable delegation rewards >= ${rs.sweepThresholdMl} ML will sweep directly to ${this.getEffectiveMainWalletForDisplay()}. Existing hot-wallet ML was NOT auto-swept.${disabledAutoTrim ? ' Auto-Trim Excess Self-Delegation was turned OFF.' : ''}`,
           'success'
         );
       } else if (partial.mode === 'auto_fill_pools') {
@@ -5415,13 +5542,22 @@ export class OrchestratorEngine {
 
       const delegationId = chosenDelg.delegationId;
       const liveDelgAtoms = chosenDelg.balanceAtoms;
-      pool.selfDelegation.delegationId = delegationId;
-      pool.allDelegationIds = Array.from(
+      const switchedSlot = Boolean(preferredId) && delegationId !== preferredId;
+      const totalLiveOwnAtoms = matchingDelgs.reduce((sum, d) => sum + d.balanceAtoms, 0n);
+      const secondaryLiveAtoms =
+        totalLiveOwnAtoms > liveDelgAtoms ? totalLiveOwnAtoms - liveDelgAtoms : 0n;
+      const secondaryLiveMl =
+        secondaryLiveAtoms > 0n ? atomsToMlNumberFloor(secondaryLiveAtoms, 6) : 0;
+      const mergedAllDelegationIds = Array.from(
         new Set([...(pool.allDelegationIds || []), ...matchingDelgs.map((d) => d.delegationId)])
       );
 
-      const localStakedAtoms = mlToAtomsFloor(pool.selfDelegation.stakedMl);
-      const localRewardsAtoms = mlToAtomsFloor(Math.max(0, pool.selfDelegation.pendingRewardsMl || 0));
+      const localStakedAtoms = switchedSlot
+        ? liveDelgAtoms
+        : mlToAtomsFloor(pool.selfDelegation.stakedMl);
+      const localRewardsAtoms = switchedSlot
+        ? 0n
+        : mlToAtomsFloor(Math.max(0, pool.selfDelegation.pendingRewardsMl || 0));
       const preStakedAtoms =
         localStakedAtoms > 0n && localStakedAtoms <= liveDelgAtoms
           ? localStakedAtoms
@@ -5488,8 +5624,19 @@ export class OrchestratorEngine {
           this.setWalletLockState('locked');
           lw.encryptionEnabled = true;
         }
-        if (/timed out|timeout|abort|socket|econnreset/i.test(errText)) {
+        if (
+          rpc.ambiguousTransport === true ||
+          /timed out|timeout|abort|socket|econnreset|epipe|und_err_socket/i.test(errText)
+        ) {
           const timeoutIso = new Date().toISOString();
+          pool.selfDelegation.delegationId = delegationId;
+          pool.secondarySelfDelegationMl = secondaryLiveMl;
+          pool.allDelegationIds = mergedAllDelegationIds;
+          if (switchedSlot || !preferredId) {
+            pool.selfDelegation.stakedMl = preStakedMl;
+            pool.selfDelegation.pendingRewardsMl = preRewardsMl;
+            pool.selfDelegation.enabled = liveDelgAtoms > 0n;
+          }
           pool.selfDelegation.pendingUnstakeTxId = `ambiguous-unstake-${Date.now()}`;
           pool.selfDelegation.pendingUnstakeKind = isDecommissionedEligible
             ? 'post_decommission_sweep'
@@ -5504,6 +5651,8 @@ export class OrchestratorEngine {
           pool.selfDelegation.pendingUnstakeStartedAt = timeoutIso;
           pool.selfDelegation.pendingUnstakeDelegationId = delegationId;
           pool.selfDelegation.pendingUnstakeAmbiguousTimeout = true;
+          pool.selfDelegation.pendingUnstakeIsAutoTrim = false;
+          this.recalcPoolMetrics(pool);
           this.persistMainnetPoolsSafe(epoch);
           this.recomputeDerivedState();
           this.appendLog(
@@ -5546,6 +5695,9 @@ export class OrchestratorEngine {
         this.coldDecommissionService.clearDeferredSweepTracking(pool.poolAddress);
       }
 
+      pool.selfDelegation.delegationId = delegationId;
+      pool.secondarySelfDelegationMl = secondaryLiveMl;
+      pool.allDelegationIds = mergedAllDelegationIds;
       pool.selfDelegation.stakedMl = atomsToMlNumberFloor(postStakedAtoms, 6);
       pool.selfDelegation.pendingRewardsMl = atomsToMlNumberFloor(postRewardsAtoms, 6);
       pool.selfDelegation.enabled = postStakedAtoms > 0n || postRewardsAtoms > 0n;
@@ -5577,6 +5729,7 @@ export class OrchestratorEngine {
       pool.selfDelegation.pendingUnstakeStartedAt = now;
       pool.selfDelegation.pendingUnstakeDelegationId = delegationId;
       pool.selfDelegation.pendingUnstakeAmbiguousTimeout = false;
+      pool.selfDelegation.pendingUnstakeIsAutoTrim = false;
 
       this.mainnetSyncService.deleteIndexerCacheEntry(pool.poolAddress);
       this.recalcPoolMetrics(pool);
@@ -6361,6 +6514,7 @@ export class OrchestratorEngine {
     stakingEnabled?: boolean;
     syncedPools?: number;
     syncedDelegations?: number;
+    delegationsRpcOk?: boolean;
     message?: string;
     error?: string;
     state?: OrchestratorState;

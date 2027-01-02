@@ -65,12 +65,14 @@ import {
   MANUAL_UNSTAKE_MIN_ML,
   MAX_AUTO_FILL_BATCH_ML,
   MAX_AUTO_FILL_SATURATION_PCT,
+  MAX_AUTO_TRIM_THRESHOLD_ML,
   MAX_BASE_ML_USD_PRICE,
   MAX_CONFIG_STAKE_ML,
   MAX_HARVEST_THRESHOLD_ML,
   MAX_LAUNCH_THRESHOLD_ML,
   MIN_AUTO_FILL_BATCH_ML,
   MIN_AUTO_FILL_SATURATION_PCT,
+  MIN_AUTO_TRIM_THRESHOLD_ML,
   MIN_BASE_ML_USD_PRICE,
   MIN_HARVEST_THRESHOLD_ML,
   normalizeCalcCostInput,
@@ -81,6 +83,7 @@ import {
   PROTOCOL_MIN_PLEDGE_ML,
   validateAutoFillMinBatchInput,
   validateAutoFillTargetSaturationInput,
+  validateAutoTrimThresholdInput,
   validateBaseMlPriceInput,
   validateHarvestThresholdInput,
   validateLaunchThresholdInput,
@@ -129,6 +132,8 @@ interface CommandCenterProps {
     autoFillPoolSelection?: AutoFillPoolSelection;
     autoFillTargetPoolId?: string | null;
     autoFillMinBatchMl?: number;
+    autoTrimExcessSelfDelegationEnabled?: boolean;
+    autoTrimThresholdMl?: number;
   }) => Promise<boolean | { ok: boolean; error?: string } | void>;
   onLaunchReadyPool: () => Promise<boolean | { ok: boolean; error?: string } | void>;
   onCreateMainnetPoolConfirmed: (opts?: {
@@ -210,7 +215,8 @@ type StrategyFieldKey =
   | 'harvestMl'
   | 'basePrice'
   | 'autoFillSatPct'
-  | 'autoFillMinBatch';
+  | 'autoFillMinBatch'
+  | 'autoTrimThreshold';
 
 interface NativeModalDialogProps {
   open: boolean;
@@ -2488,6 +2494,167 @@ export function AutoLaunchConfirmModal({
   );
 }
 
+export interface AutoTrimConfirmModalProps {
+  open: boolean;
+  targetSaturationPct: number;
+  targetCapMl: number;
+  autoTrimThresholdMl: number;
+  stagingWalletAddress: string;
+  autopilotEnabled: boolean;
+  busy: boolean;
+  errorMessage: string | null;
+  onCancel: () => void;
+  onConfirm: () => void;
+}
+
+export function AutoTrimConfirmModal({
+  open,
+  targetSaturationPct,
+  targetCapMl,
+  autoTrimThresholdMl,
+  stagingWalletAddress,
+  autopilotEnabled,
+  busy,
+  errorMessage,
+  onCancel,
+  onConfirm,
+}: AutoTrimConfirmModalProps) {
+  const safeCapMl = Number.isFinite(targetCapMl) ? Math.max(0, targetCapMl) : 599_990;
+  const safeThreshMl = Number.isFinite(autoTrimThresholdMl)
+    ? Math.max(1, autoTrimThresholdMl)
+    : 1_000;
+  const triggerTotalMl = safeCapMl + safeThreshMl;
+  const stagingTrimmed = (stagingWalletAddress || '').trim();
+
+  return (
+    <NativeModalDialog
+      open={open}
+      labelledBy="auto-trim-modal-title"
+      borderClassName="border-cyan-500/45"
+      busy={busy}
+      onClose={onCancel}
+    >
+      <div className="flex items-start gap-3">
+        <MinusCircle className="mt-0.5 h-5 w-5 shrink-0 text-cyan-400" aria-hidden="true" />
+        <div className="min-w-0 flex-1 space-y-2.5 text-xs text-slate-300">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
+              COMPOUND &amp; GROW · AUTO-TRIM EXCESS SELF-DELEGATION
+            </span>
+          </div>
+          <h1
+            id="auto-trim-modal-title"
+            className="font-display text-lg font-semibold text-white"
+          >
+            Confirm Enable Auto-Trim Excess Self-Delegation
+          </h1>
+          <p className="leading-relaxed">
+            Allows Autopilot to automatically run{' '}
+            <span className="font-mono text-slate-200">delegation_withdraw</span> whenever an
+            active pool&apos;s total stake exceeds your target saturation cap by at least{' '}
+            <span className="font-mono text-cyan-300">{safeThreshMl.toLocaleString()} ML</span>,
+            returning the excess self-delegation to your PC Staging Wallet while leaving the pool
+            active and pinned right at cap.
+          </p>
+
+          <div className="space-y-1.5 rounded-lg border border-slate-800 bg-[#0b1120] p-3.5 font-mono text-[11px]">
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">Target Pool Cap</span>
+              <span className="text-right text-white">
+                {targetSaturationPct}% (~{safeCapMl.toLocaleString()} ML)
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">Excess Trim Trigger</span>
+              <span className="text-right text-cyan-300">
+                &gt;= {safeThreshMl.toLocaleString()} ML above cap (&gt;= {triggerTotalMl.toLocaleString()} ML)
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">Trim Source</span>
+              <span className="text-right text-slate-200">
+                Self-delegation (mdelg1…) on active pools
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">Destination</span>
+              <span className="text-right text-emerald-300">
+                PC Staging Wallet{' '}
+                {stagingTrimmed ? `(${formatAddressPreviewEnds(stagingTrimmed)})` : '(Account 0)'}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2 border-t border-slate-800 pt-1.5">
+              <span className="text-slate-400">Unbonding Lock</span>
+              <span className="text-right text-amber-300">7,200 blocks (~10 days) per trim</span>
+            </div>
+          </div>
+
+          <ul className="list-disc space-y-1 pl-4 text-[11px] leading-relaxed text-slate-300">
+            <li>
+              Ideal for <strong className="text-white">100%-margin pools</strong> where compounded
+              pledge rewards gradually push total stake above cap: Auto-Trim withdraws the matching
+              excess from self-delegation to feed your next pool automatically.
+            </li>
+            <li>
+              Never touches your 40,000 ML operator pledge or third-party delegators, never trims
+              below target cap (zero Auto-Fill oscillation; if an individual pool has a tighter
+              per-pool Oversaturation Threshold, Auto-Trim respects that lower cap), and leaves
+              pools actively staking.
+            </li>
+            <li>
+              Partial <span className="font-mono text-slate-200">delegation_withdraw</span> requires
+              at least <span className="font-mono text-slate-200">0.02 ML</span> spendable gas UTXO
+              in PC Staging Wallet; if remaining self-delegation is less than or equal to the
+              excess, <span className="font-mono text-slate-200">staking_sweep_delegation</span>{' '}
+              sweeps the final remainder cleanly.
+            </li>
+            <li>
+              Turning off Auto-Trim or switching to Sweep stops autonomous trimming immediately.
+            </li>
+          </ul>
+
+          {!autopilotEnabled && (
+            <div className="rounded-lg border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-[11px] text-amber-100">
+              Autopilot is currently OFF — confirming arms Auto-Trim, and no automatic{' '}
+              <span className="font-mono">delegation_withdraw</span> transactions will run until you
+              turn Autopilot ON.
+            </div>
+          )}
+
+          {errorMessage && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-rose-500/50 bg-rose-950/45 px-3 py-2 text-[11px] text-rose-100"
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" aria-hidden="true" />
+              <span className="break-words">{errorMessage}</span>
+            </div>
+          )}
+        </div>
+      </div>
+      <div className="mt-5 flex justify-end gap-2.5">
+        <button
+          type="button"
+          autoFocus
+          disabled={busy}
+          onClick={onCancel}
+          className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={onConfirm}
+          className="rounded-lg bg-cyan-600 px-4 py-2 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-40"
+        >
+          {busy ? 'Enabling…' : 'Confirm Enable Auto-Trim'}
+        </button>
+      </div>
+    </NativeModalDialog>
+  );
+}
+
 function getTrafficLightMeta(
   pool: StakingPool,
   observedBlockTimeSec = 120,
@@ -2716,6 +2883,8 @@ export function CommandCenter({
   const [autoFillModeError, setAutoFillModeError] = useState<string | null>(null);
   const [confirmAutoLaunchModalOpen, setConfirmAutoLaunchModalOpen] = useState(false);
   const [autoLaunchError, setAutoLaunchError] = useState<string | null>(null);
+  const [confirmAutoTrimModalOpen, setConfirmAutoTrimModalOpen] = useState(false);
+  const [autoTrimError, setAutoTrimError] = useState<string | null>(null);
   const [growFleetBlockedNotice, setGrowFleetBlockedNotice] = useState<string | null>(null);
   const [confirmLaunchReadyOpen, setConfirmLaunchReadyOpen] = useState(false);
   const [launchReadyError, setLaunchReadyError] = useState<string | null>(null);
@@ -2756,6 +2925,9 @@ export function CommandCenter({
   );
   const [autoFillMinBatchText, setAutoFillMinBatchText] = useState<string>(
     String(rs.autoFillMinBatchMl)
+  );
+  const [autoTrimThresholdText, setAutoTrimThresholdText] = useState<string>(
+    String(rs.autoTrimThresholdMl)
   );
   const [strategyFieldErrors, setStrategyFieldErrors] = useState<
     Partial<Record<StrategyFieldKey, { message: string; suggestedValue?: number }>>
@@ -2908,6 +3080,14 @@ export function CommandCenter({
       delete lastSubmittedStrategyRef.current.autoFillMinBatch;
     }
   }, [rs.autoFillMinBatchMl]);
+
+  useEffect(() => {
+    if (focusedFieldRef.current !== 'autoTrimThreshold') {
+      setAutoTrimThresholdText(String(rs.autoTrimThresholdMl));
+      clearStrategyFieldError('autoTrimThreshold');
+      delete lastSubmittedStrategyRef.current.autoTrimThreshold;
+    }
+  }, [rs.autoTrimThresholdMl]);
 
   // H18: Depend strictly on primitive config values and respect dirty edits so 2s state polling
   // never wipes unsaved Yield Calculator or Oversaturation Hold rule drafts.
@@ -3077,6 +3257,35 @@ export function CommandCenter({
         return;
       }
       setConfirmAutoLaunchModalOpen(false);
+    } finally {
+      setStrategyBusy(false);
+    }
+  };
+
+  const handleToggleAutoTrimCheckbox = () => {
+    if (strategyBusy) return;
+    if (rs.autoTrimExcessSelfDelegationEnabled) {
+      void runStrategySettingUpdate({ autoTrimExcessSelfDelegationEnabled: false });
+      return;
+    }
+    setAutoTrimError(null);
+    setConfirmAutoTrimModalOpen(true);
+  };
+
+  const confirmMainnetAutoTrim = async () => {
+    if (strategyBusy) return;
+    setStrategyBusy(true);
+    setAutoTrimError(null);
+    try {
+      const outcome = parseActionOutcome(
+        await onUpdateRewardStrategy({ autoTrimExcessSelfDelegationEnabled: true }),
+        'Could not enable Auto-Trim Excess Self-Delegation.'
+      );
+      if (!outcome.ok) {
+        setAutoTrimError(outcome.error || 'Could not enable Auto-Trim Excess Self-Delegation.');
+        return;
+      }
+      setConfirmAutoTrimModalOpen(false);
     } finally {
       setStrategyBusy(false);
     }
@@ -3563,6 +3772,39 @@ export function CommandCenter({
       markStrategyFieldSaved(
         'autoFillMinBatch',
         `Auto-Fill Min Batch saved: ${result.value.toLocaleString()} ML.`
+      );
+    }
+  };
+
+  const commitAutoTrimThresholdMl = async (rawValue: string) => {
+    const result = validateAutoTrimThresholdInput(rawValue, rs.autoTrimThresholdMl);
+    if (!result.ok) {
+      setStrategyFieldError('autoTrimThreshold', result.message, result.suggestedValue);
+      return;
+    }
+    setAutoTrimThresholdText(String(result.value));
+    if (
+      Math.abs(result.value - rs.autoTrimThresholdMl) < 1e-6 ||
+      lastSubmittedStrategyRef.current.autoTrimThreshold === result.value
+    ) {
+      clearStrategyFieldError('autoTrimThreshold');
+      return;
+    }
+    lastSubmittedStrategyRef.current.autoTrimThreshold = result.value;
+    const ok = parseActionOutcome(
+      await onUpdateRewardStrategy({ autoTrimThresholdMl: result.value }),
+      ''
+    ).ok;
+    if (!ok) {
+      delete lastSubmittedStrategyRef.current.autoTrimThreshold;
+      setStrategyFieldError(
+        'autoTrimThreshold',
+        `Not saved — backend rejected ${result.value.toLocaleString()} ML. Kept saved value: ${rs.autoTrimThresholdMl.toLocaleString()} ML.`
+      );
+    } else {
+      markStrategyFieldSaved(
+        'autoTrimThreshold',
+        `Auto-Trim Excess Threshold saved: ${result.value.toLocaleString()} ML.`
       );
     }
   };
@@ -4136,6 +4378,128 @@ export function CommandCenter({
                 </span>
               </button>
             </div>
+
+            {/* Opt-in Auto-Trim Excess Self-Delegation Above Cap */}
+            <label
+              htmlFor="strategy-autotrim-toggle"
+              className={`flex cursor-pointer items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
+                strategyBusy ? 'pointer-events-none opacity-60' : ''
+              } ${
+                rs.autoTrimExcessSelfDelegationEnabled
+                  ? 'border-cyan-500/60 bg-cyan-950/25'
+                  : 'border-slate-800 bg-[#0b1120] hover:border-slate-700'
+              }`}
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-white">
+                  <MinusCircle
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      rs.autoTrimExcessSelfDelegationEnabled ? 'text-cyan-400' : 'text-slate-500'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>Auto-Trim Excess Self-Delegation Above Cap</span>
+                  <span
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                      rs.autoTrimExcessSelfDelegationEnabled
+                        ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200'
+                        : 'border-slate-700 bg-slate-900 text-slate-400'
+                    }`}
+                  >
+                    {rs.autoTrimExcessSelfDelegationEnabled ? 'ON' : 'OFF'}
+                  </span>
+                  {rs.autoTrimTotalTrimmedMl > 0 && (
+                    <span className="font-mono text-[10px] text-cyan-300">
+                      · Trimmed {rs.autoTrimTotalTrimmedMl.toLocaleString(undefined, { maximumFractionDigits: 2 })} {unit}
+                    </span>
+                  )}
+                </div>
+                <p className="mt-0.5 text-[11px] text-slate-400">
+                  When an active pool exceeds {rs.autoFillTargetSaturationPct}% cap (~{computeAutoFillCapMlClient(rs.autoFillTargetSaturationPct).toLocaleString()} {unit}) by &gt;= {rs.autoTrimThresholdMl.toLocaleString()} {unit}, auto-unstake the excess from self-delegation via <span className="font-mono">delegation_withdraw</span> → PC Staging Wallet (pins 100%-margin pools at cap while feeding the next pool)
+                </p>
+              </div>
+              <div className="relative flex shrink-0 items-center">
+                <input
+                  id="strategy-autotrim-toggle"
+                  type="checkbox"
+                  checked={Boolean(rs.autoTrimExcessSelfDelegationEnabled)}
+                  disabled={strategyBusy}
+                  onChange={handleToggleAutoTrimCheckbox}
+                  className="peer sr-only"
+                />
+                <span
+                  aria-hidden="true"
+                  className="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border border-slate-600 bg-slate-800 transition-colors peer-checked:border-cyan-400/70 peer-checked:bg-cyan-600 peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-cyan-400"
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                      rs.autoTrimExcessSelfDelegationEnabled ? 'translate-x-4' : 'translate-x-0.5'
+                    }`}
+                  />
+                </span>
+              </div>
+            </label>
+
+            {rs.autoTrimExcessSelfDelegationEnabled && (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-cyan-500/25 bg-[#0b1120] px-3 py-2 text-[11px]">
+                <span className="text-slate-400">Trim Excess &gt;=:</span>
+                {[500, 1_000, 2_500, 5_000].map((thr) => (
+                  <button
+                    key={thr}
+                    type="button"
+                    disabled={strategyBusy}
+                    onClick={() => void runStrategySettingUpdate({ autoTrimThresholdMl: thr })}
+                    className={`rounded border px-2 py-0.5 font-mono text-[11px] ${
+                      Math.abs(rs.autoTrimThresholdMl - thr) < 0.01
+                        ? 'border-cyan-500/70 bg-cyan-500/20 text-cyan-200'
+                        : 'border-slate-700 bg-slate-900/70 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {thr.toLocaleString()} {unit}
+                  </button>
+                ))}
+                {![500, 1_000, 2_500, 5_000].some(
+                  (thr) => Math.abs(rs.autoTrimThresholdMl - thr) < 0.01
+                ) && (
+                  <span className="rounded border border-cyan-500/50 bg-cyan-500/15 px-2 py-0.5 font-mono text-[11px] text-cyan-200">
+                    Custom: {rs.autoTrimThresholdMl.toLocaleString()} {unit}
+                  </span>
+                )}
+                {rs.mode === 'hold_and_accumulate' && (
+                  <>
+                    <span className="ml-1 text-slate-400">Cap:</span>
+                    {[90, 95, 100].map((pct) => (
+                      <button
+                        key={pct}
+                        type="button"
+                        disabled={strategyBusy}
+                        onClick={() =>
+                          void runStrategySettingUpdate({ autoFillTargetSaturationPct: pct })
+                        }
+                        className={`rounded border px-2 py-0.5 font-mono text-[11px] ${
+                          Math.abs(rs.autoFillTargetSaturationPct - pct) < 0.05
+                            ? 'border-cyan-500/70 bg-cyan-500/20 text-cyan-200'
+                            : 'border-slate-700 bg-slate-900/70 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {pct}%
+                      </button>
+                    ))}
+                  </>
+                )}
+              </div>
+            )}
+
+            {rs.autoTrimExcessSelfDelegationEnabled && !state.autopilotEnabled && (
+              <div className="flex items-center gap-2 rounded-lg border border-cyan-500/35 bg-cyan-950/20 px-3 py-1.5 text-[11px] text-cyan-100">
+                <Info className="h-3.5 w-3.5 shrink-0 text-cyan-400" aria-hidden="true" />
+                <span>
+                  Auto-Trim is armed (&gt;= {rs.autoTrimThresholdMl.toLocaleString()} {unit} above{' '}
+                  {rs.autoFillTargetSaturationPct}% cap), but Autopilot is OFF — turn Autopilot ON to
+                  auto-trim excess self-delegation to PC Staging Wallet.
+                </span>
+              </div>
+            )}
 
             {rs.autoLaunchPausedReason && (
               <div
@@ -5154,8 +5518,8 @@ export function CommandCenter({
                           {formatMl(pool.pledgeMl, state.mode)}{' '}
                           <span className="text-slate-600">+</span>{' '}
                           <span className="text-sky-400">
-                            {pool.selfDelegation.enabled
-                              ? `${pool.selfDelegation.stakedMl.toLocaleString()} ${unit} self`
+                            {pool.selfDelegation.enabled || (pool.secondarySelfDelegationMl ?? 0) > 0
+                              ? `${(pool.selfDelegation.stakedMl + Math.max(0, pool.secondarySelfDelegationMl || 0)).toLocaleString()} ${unit} self`
                               : '0 self'}
                           </span>
                         </div>
@@ -5180,8 +5544,10 @@ export function CommandCenter({
                     {pool.selfDelegation.pendingUnstakeTxId && !isDecommissioningOrDone && (
                       <div className="mt-1.5 font-mono text-[10px] text-amber-300">
                         {pool.selfDelegation.pendingUnstakeAmbiguousTimeout
-                          ? 'Unstake timed out — sync wallet & verify balance before retrying'
-                          : `Pending unstake: -${(pool.selfDelegation.pendingUnstakeAmountMl ?? 0).toLocaleString(undefined, { maximumFractionDigits: 4 })} ${unit} awaiting confirmation`}
+                          ? pool.selfDelegation.pendingUnstakeIsAutoTrim
+                            ? 'Auto-Trim timed out — sync wallet & verify balance before retrying'
+                            : 'Unstake timed out — sync wallet & verify balance before retrying'
+                          : `${pool.selfDelegation.pendingUnstakeIsAutoTrim ? 'Pending Auto-Trim' : 'Pending unstake'}: -${(pool.selfDelegation.pendingUnstakeAmountMl ?? 0).toLocaleString(undefined, { maximumFractionDigits: 4 })} ${unit} awaiting confirmation`}
                       </div>
                     )}
 
@@ -6005,10 +6371,10 @@ export function CommandCenter({
                   </h3>
                 </div>
                 <span className="font-mono text-[11px] text-slate-400">
-                  Cap: {rs.autoFillTargetSaturationPct}% (~{rs.autoFillTargetCapMl.toLocaleString()} {unit}) · Min Batch: {rs.autoFillMinBatchMl.toLocaleString()} {unit}
+                  Cap: {rs.autoFillTargetSaturationPct}% (~{computeAutoFillCapMlClient(rs.autoFillTargetSaturationPct).toLocaleString()} {unit}) · Min Batch: {rs.autoFillMinBatchMl.toLocaleString()} {unit} · Auto-Trim: {rs.autoTrimExcessSelfDelegationEnabled ? `ON (>= ${rs.autoTrimThresholdMl.toLocaleString()} ${unit})` : 'OFF'}
                 </span>
               </div>
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-3 text-xs">
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4 text-xs">
                 {/* Auto-Fill Target Saturation % */}
                 <div className="space-y-1.5 rounded-lg border border-slate-800 bg-[#0b1120] p-3">
                   <div className="flex items-center justify-between gap-2">
@@ -6297,6 +6663,130 @@ export function CommandCenter({
                   <p className="text-[11px] leading-snug text-slate-400">
                     Choose whether to automatically balance across your lowest-saturation pools or fill one specific pool first before accumulating for a new pool.
                   </p>
+                </div>
+
+                {/* Auto-Trim Excess Threshold (ML) */}
+                <div className="space-y-1.5 rounded-lg border border-slate-800 bg-[#0b1120] p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="strategy-autotrim-threshold" className="block font-medium text-slate-200">
+                      Auto-Trim Excess Threshold ({unit})
+                    </label>
+                    {strategyFieldSaved.autoTrimThreshold && (
+                      <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                        <Check className="h-3 w-3" aria-hidden="true" />
+                        <span>Saved</span>
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    id="strategy-autotrim-threshold"
+                    type="number"
+                    min={MIN_AUTO_TRIM_THRESHOLD_ML}
+                    max={MAX_AUTO_TRIM_THRESHOLD_ML}
+                    step="any"
+                    value={autoTrimThresholdText}
+                    aria-invalid={strategyFieldErrors.autoTrimThreshold ? 'true' : 'false'}
+                    aria-describedby={
+                      strategyFieldErrors.autoTrimThreshold
+                        ? 'strategy-autotrim-threshold-help strategy-autotrim-threshold-error'
+                        : 'strategy-autotrim-threshold-help'
+                    }
+                    onFocus={() => {
+                      focusedFieldRef.current = 'autoTrimThreshold';
+                    }}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      delete lastSubmittedStrategyRef.current.autoTrimThreshold;
+                      setAutoTrimThresholdText(val);
+                      setStrategyFieldSaved((prev) =>
+                        prev.autoTrimThreshold ? { ...prev, autoTrimThreshold: false } : prev
+                      );
+                      if (strategyFieldErrors.autoTrimThreshold) {
+                        const check = validateAutoTrimThresholdInput(val, rs.autoTrimThresholdMl);
+                        if (check.ok) clearStrategyFieldError('autoTrimThreshold');
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        void commitAutoTrimThresholdMl(e.currentTarget.value);
+                      }
+                    }}
+                    onBlur={(e) => {
+                      focusedFieldRef.current = null;
+                      void commitAutoTrimThresholdMl(e.target.value);
+                    }}
+                    className={`w-full rounded border bg-[#111827] px-2.5 py-1.5 font-mono text-xs text-white ${
+                      strategyFieldErrors.autoTrimThreshold
+                        ? 'border-rose-500/80 bg-rose-950/20'
+                        : 'border-slate-700'
+                    }`}
+                  />
+                  {(() => {
+                    const check = validateAutoTrimThresholdInput(
+                      autoTrimThresholdText,
+                      rs.autoTrimThresholdMl
+                    );
+                    const threshPreview = check.ok ? check.value : rs.autoTrimThresholdMl;
+                    const capCheck = validateAutoFillTargetSaturationInput(
+                      autoFillSatPctText,
+                      rs.autoFillTargetSaturationPct
+                    );
+                    const capPreview = computeAutoFillCapMlClient(
+                      capCheck.ok ? capCheck.value : rs.autoFillTargetSaturationPct
+                    );
+                    return (
+                      <div className="font-mono text-[10px] text-slate-300">
+                        {!check.ok ? 'Saved: ' : ''}Trims when stake &gt;= {(capPreview + threshPreview).toLocaleString()} {unit} (≈ {formatUsd(threshPreview * price)})
+                      </div>
+                    );
+                  })()}
+                  <p id="strategy-autotrim-threshold-help" className="text-[11px] leading-snug text-slate-400">
+                    Minimum excess above target cap before Auto-Trim withdraws self-delegation to PC Staging Wallet (pairs with 100%-margin pools; 7,200-block maturity lock).
+                  </p>
+                  {strategyFieldErrors.autoTrimThreshold && (
+                    <div
+                      id="strategy-autotrim-threshold-error"
+                      className="space-y-1.5 rounded-md border border-rose-500/45 bg-rose-950/35 px-2.5 py-2 text-[11px] text-rose-200"
+                    >
+                      <div className="flex items-start gap-1.5">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" aria-hidden="true" />
+                        <span>{strategyFieldErrors.autoTrimThreshold.message}</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        {strategyFieldErrors.autoTrimThreshold.suggestedValue !== undefined && (
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => {
+                              const nextVal = strategyFieldErrors.autoTrimThreshold?.suggestedValue;
+                              if (nextVal !== undefined) {
+                                delete lastSubmittedStrategyRef.current.autoTrimThreshold;
+                                setAutoTrimThresholdText(String(nextVal));
+                                void commitAutoTrimThresholdMl(String(nextVal));
+                              }
+                            }}
+                            className="rounded border border-rose-400/50 bg-rose-500/20 px-2 py-0.5 text-[10px] font-semibold text-rose-100 hover:bg-rose-500/30"
+                          >
+                            Use {strategyFieldErrors.autoTrimThreshold.suggestedValue.toLocaleString()} {unit}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            delete lastSubmittedStrategyRef.current.autoTrimThreshold;
+                            setAutoTrimThresholdText(String(rs.autoTrimThresholdMl));
+                            clearStrategyFieldError('autoTrimThreshold');
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-slate-600 bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:bg-slate-700"
+                        >
+                          <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
+                          <span>Reset to {rs.autoTrimThresholdMl.toLocaleString()}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -7359,6 +7849,26 @@ export function CommandCenter({
           setAutoLaunchError(null);
         }}
         onConfirm={() => void confirmMainnetAutoLaunch()}
+      />
+
+      <AutoTrimConfirmModal
+        open={confirmAutoTrimModalOpen}
+        targetSaturationPct={rs.autoFillTargetSaturationPct}
+        targetCapMl={computeAutoFillCapMlClient(rs.autoFillTargetSaturationPct)}
+        autoTrimThresholdMl={rs.autoTrimThresholdMl}
+        stagingWalletAddress={
+          state.liveDaemonWallet.primaryDepositAddress ||
+          state.liveDaemonWallet.delegationOwnerAddress ||
+          ''
+        }
+        autopilotEnabled={state.autopilotEnabled}
+        busy={strategyBusy}
+        errorMessage={autoTrimError}
+        onCancel={() => {
+          setConfirmAutoTrimModalOpen(false);
+          setAutoTrimError(null);
+        }}
+        onConfirm={() => void confirmMainnetAutoTrim()}
       />
 
       {(() => {

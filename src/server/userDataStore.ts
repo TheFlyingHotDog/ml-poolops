@@ -298,6 +298,10 @@ export interface PersistedUserProfile {
   autoFillTargetPoolId?: string | null;
   autoFillMinBatchMl?: number;
   autoFillTotalStakedMl?: number;
+  autoTrimExcessSelfDelegationEnabled?: boolean;
+  autoTrimThresholdMl?: number;
+  autoTrimTotalTrimmedMl?: number;
+  autoTrimLastTrimmedAt?: string | null;
   globalConfigDefaults?: {
     defaultPledgeMl?: number;
     defaultSelfDelegationMl?: number;
@@ -1239,6 +1243,22 @@ export class LocalUserDataStore {
               : undefined,
         autoFillMinBatchMl: finiteNum(parsed.autoFillMinBatchMl),
         autoFillTotalStakedMl: finiteNum(parsed.autoFillTotalStakedMl),
+        autoTrimExcessSelfDelegationEnabled:
+          typeof parsed.autoTrimExcessSelfDelegationEnabled === 'boolean'
+            ? parsed.autoTrimExcessSelfDelegationEnabled
+            : undefined,
+        autoTrimThresholdMl: finiteNum(parsed.autoTrimThresholdMl),
+        autoTrimTotalTrimmedMl: finiteNum(parsed.autoTrimTotalTrimmedMl),
+        autoTrimLastTrimmedAt:
+          parsed.autoTrimLastTrimmedAt === null
+            ? null
+            : typeof parsed.autoTrimLastTrimmedAt === 'string' &&
+                parsed.autoTrimLastTrimmedAt.trim().length > 0 &&
+                parsed.autoTrimLastTrimmedAt.trim().length <= 64 &&
+                !/[\x00-\x1f\x7f]/.test(parsed.autoTrimLastTrimmedAt) &&
+                Number.isFinite(Date.parse(parsed.autoTrimLastTrimmedAt.trim()))
+              ? parsed.autoTrimLastTrimmedAt.trim()
+              : undefined,
         globalConfigDefaults: (() => {
           const rawCfg = parsed.globalConfigDefaults;
           if (!rawCfg || typeof rawCfg !== 'object' || Array.isArray(rawCfg)) return undefined;

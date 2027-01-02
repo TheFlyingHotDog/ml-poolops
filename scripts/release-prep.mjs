@@ -30,6 +30,7 @@ const VERIFICATION_SCRIPTS = [
   'scripts/verify-auto-launch.ts',
   'scripts/verify-collapsible-and-compact-pools.ts',
   'scripts/verify-rewards-blocks-accuracy.ts',
+  'scripts/verify-auto-trim-excess.ts',
 ];
 
 function runStep(label, command, args) {

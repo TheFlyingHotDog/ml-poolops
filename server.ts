@@ -819,6 +819,8 @@ async function startServer() {
       autoFillPoolSelection?: 'lowest_saturation' | 'selected_pool';
       autoFillTargetPoolId?: string | null;
       autoFillMinBatchMl?: number;
+      autoTrimExcessSelfDelegationEnabled?: boolean;
+      autoTrimThresholdMl?: number;
     } = {};
 
     if (body.mode !== undefined) {
@@ -1013,6 +1015,27 @@ async function startServer() {
         return;
       }
       partial.autoFillMinBatchMl = batch;
+    }
+
+    if (body.autoTrimExcessSelfDelegationEnabled !== undefined) {
+      if (typeof body.autoTrimExcessSelfDelegationEnabled !== 'boolean') {
+        res.status(400).json({
+          error: 'autoTrimExcessSelfDelegationEnabled must be a boolean.',
+        });
+        return;
+      }
+      partial.autoTrimExcessSelfDelegationEnabled = body.autoTrimExcessSelfDelegationEnabled;
+    }
+
+    if (body.autoTrimThresholdMl !== undefined) {
+      const trimThr = parseStrictNumeric(body.autoTrimThresholdMl);
+      if (trimThr === null || trimThr < 1 || trimThr > 599_990) {
+        res.status(400).json({
+          error: 'autoTrimThresholdMl must be a finite number between 1 and 599,990 ML.',
+        });
+        return;
+      }
+      partial.autoTrimThresholdMl = trimThr;
     }
 
     const result = engine.updateRewardStrategy(partial);

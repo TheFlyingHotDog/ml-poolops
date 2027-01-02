@@ -21,7 +21,7 @@ import { AppUpdateNoticeBanner } from './components/AppUpdateNoticeBanner';
 import { TopSummaryRibbon } from './components/TopSummaryRibbon';
 import { ApiError, api } from './lib/api';
 import { detectSecretClipboardPayload, formatAddressPreviewEnds } from './shared/clipboardSecurity';
-import type { OperatorGuideTopic } from './shared/overviewClarity';
+import { computeAutoFillCapMlClient, type OperatorGuideTopic } from './shared/overviewClarity';
 import type {
   AutoFillPoolSelection,
   DesktopPowerEventPayload,
@@ -589,6 +589,8 @@ export default function App() {
     autoFillPoolSelection?: AutoFillPoolSelection;
     autoFillTargetPoolId?: string | null;
     autoFillMinBatchMl?: number;
+    autoTrimExcessSelfDelegationEnabled?: boolean;
+    autoTrimThresholdMl?: number;
   }): Promise<{ ok: boolean; error?: string }> => {
     pollEpochRef.current += 1;
     try {
@@ -1640,6 +1642,18 @@ export default function App() {
                         </span>
                         ) once reserve meets{' '}
                         {state.rewardStrategy.customLaunchThresholdMl.toLocaleString()} ML.
+                      </li>
+                    )}
+                  {state.rewardStrategy.autoTrimExcessSelfDelegationEnabled &&
+                    state.rewardStrategy.mode !== 'sweep_to_wallet' && (
+                      <li className="rounded border border-cyan-500/35 bg-cyan-950/30 px-2.5 py-1.5 text-cyan-100">
+                        • <strong className="text-cyan-300">Auto-Trim Excess Self-Delegation:</strong>{' '}
+                        Automatically calls <span className="font-mono">delegation_withdraw</span>{' '}
+                        (or <span className="font-mono">staking_sweep_delegation</span> for a final
+                        remainder; 7,200-block maturity lock) to PC Staging Wallet whenever an
+                        active pool exceeds its {state.rewardStrategy.autoFillTargetSaturationPct}%
+                        cap (~{computeAutoFillCapMlClient(state.rewardStrategy.autoFillTargetSaturationPct).toLocaleString()} ML) by{' '}
+                        &gt;= {state.rewardStrategy.autoTrimThresholdMl.toLocaleString()} ML.
                       </li>
                     )}
                   <li>

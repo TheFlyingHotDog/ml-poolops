@@ -798,6 +798,7 @@ export class ColdDecommissionService {
         pool.selfDelegation.pendingUnstakeStartedAt = timeoutNowIso;
         pool.selfDelegation.pendingUnstakeDelegationId = sweptDelegationId;
         pool.selfDelegation.pendingUnstakeAmbiguousTimeout = true;
+        pool.selfDelegation.pendingUnstakeIsAutoTrim = false;
         this.host.persistMainnetPoolsSafe(epoch);
         this.host.appendLog(
           'rpc',
@@ -895,6 +896,7 @@ export class ColdDecommissionService {
     pool.selfDelegation.pendingUnstakeStartedAt = now;
     pool.selfDelegation.pendingUnstakeDelegationId = sweptDelegationId;
     pool.selfDelegation.pendingUnstakeAmbiguousTimeout = false;
+    pool.selfDelegation.pendingUnstakeIsAutoTrim = false;
     this.clearDeferredSweepTracking(pool.poolAddress);
     this.host.deleteIndexerCacheEntry(pool.poolAddress);
     this.host.recalcPoolMetrics(pool);
@@ -1017,6 +1019,7 @@ export class ColdDecommissionService {
       pool.selfDelegation.pendingUnstakeStartedAt = now;
       pool.selfDelegation.pendingUnstakeDelegationId = sweptDelegationId;
       pool.selfDelegation.pendingUnstakeAmbiguousTimeout = false;
+      pool.selfDelegation.pendingUnstakeIsAutoTrim = false;
       this.host.deleteIndexerCacheEntry(pool.poolAddress);
       this.host.appendLog(
         'rpc',

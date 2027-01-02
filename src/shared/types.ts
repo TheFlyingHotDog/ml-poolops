@@ -130,6 +130,10 @@ export interface RewardStrategyState {
   autoFillLastStakedAt: string | null; // ISO timestamp of last autonomous auto-fill delegation_stake
   autoFillTotalStakedMl: number; // cumulative ML auto-staked via Auto-Fill Existing Pools
   autoFillFlow?: AutoFillRedistributionFlow; // live source -> maturing -> staging -> target redistribution breakdown
+  autoTrimExcessSelfDelegationEnabled: boolean; // opt-in: auto-unstake excess self-delegation above target cap -> PC Staging Wallet
+  autoTrimThresholdMl: number; // minimum excess ML above cap before auto-trimming (1..599,990 ML, default 1,000 ML)
+  autoTrimTotalTrimmedMl: number; // cumulative ML auto-trimmed back to PC Staging Wallet
+  autoTrimLastTrimmedAt: string | null; // ISO timestamp of last autonomous excess self-delegation trim
 }
 
 export type PoolLifecycleState =
@@ -175,6 +179,7 @@ export interface SelfDelegationSlot {
   pendingUnstakeStartedAt?: string | null;
   pendingUnstakeDelegationId?: string | null;
   pendingUnstakeAmbiguousTimeout?: boolean | null;
+  pendingUnstakeIsAutoTrim?: boolean | null;
 }
 
 export type UnbondingLockKind =
@@ -215,8 +220,9 @@ export interface StakingPool {
   pledgeMl: number; // >= 40,000 ML (original operator pledge; never overwritten upward by compounded rewards)
   initialPledgeMl?: number | null; // immutable original operator pledge persisted at creation or repaired from ML ledger
   compoundedPledgeRewardsMl: number; // compounds inside pool until decommission
+  secondarySelfDelegationMl?: number; // balance of additional Account 0 mdelg1... slots beyond primary selfDelegation
   externalDelegatedMl: number; // third-party delegators
-  totalStakeMl: number; // pledge + compounded + selfDelegation + externalDelegated
+  totalStakeMl: number; // pledge + compounded + selfDelegation + secondarySelfDelegation + externalDelegated
   effectiveBalanceMl: number; // capped at 600,000 ML
   saturationPct: number; // (totalStakeMl / 600,000) * 100
   yieldDilutionPct: number; // % of theoretical yield lost when > 600,000 ML

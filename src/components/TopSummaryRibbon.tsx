@@ -24,7 +24,12 @@ export function TopSummaryRibbon({ state, onNavigateTab }: TopSummaryRibbonProps
   // 1. Total Staked
   const totalStakedMl = activePools.reduce((sum, p) => sum + p.totalStakeMl, 0);
   const operatorOwnStakeMl = activePools.reduce(
-    (sum, p) => sum + p.pledgeMl + (p.compoundedPledgeRewardsMl || 0) + p.selfDelegation.stakedMl,
+    (sum, p) =>
+      sum +
+      p.pledgeMl +
+      (p.compoundedPledgeRewardsMl || 0) +
+      p.selfDelegation.stakedMl +
+      Math.max(0, p.secondarySelfDelegationMl || 0),
     0
   );
 

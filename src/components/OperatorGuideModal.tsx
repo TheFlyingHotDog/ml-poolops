@@ -15,6 +15,7 @@ import {
   buildLaunchReadyBreakdown,
   buildManualDeployBreakdown,
   compareLaunchVsManualDeploy,
+  computeAutoFillCapMlClient,
   type OperatorGuideTopic,
 } from '../shared/overviewClarity';
 import type { HudTabId, OrchestratorState } from '../shared/types';
@@ -231,6 +232,15 @@ export function OperatorGuideModal({
                       <span className="font-mono text-white">Max Pool Cap ({rs.maxPoolCap})</span> when Autopilot is ON,
                       then auto-falls back to Sweep once capped.
                     </li>
+                    <li>
+                      <strong className="text-cyan-300">Auto-Trim Excess Self-Delegation Above Cap</strong> (opt-in):{' '}
+                      When enabled, detects any active pool whose total stake exceeds your target saturation cap ({rs.autoFillTargetSaturationPct}% /{' '}
+                      <span className="font-mono text-white">~{computeAutoFillCapMlClient(rs.autoFillTargetSaturationPct).toLocaleString()} ML</span>) by at
+                      least <span className="font-mono text-white">{rs.autoTrimThresholdMl.toLocaleString()} ML</span> and
+                      automatically runs <span className="font-mono text-slate-200">delegation_withdraw</span> from your
+                      self-delegation balance to PC Staging Wallet (7,200-block maturity lock) — keeping the pool active
+                      and pinned right at cap while feeding your next pool automatically.
+                    </li>
                   </ul>
                 </div>
               </div>
@@ -440,7 +450,9 @@ export function OperatorGuideModal({
                   <span className="font-mono text-white">100%</span> (or self-delegation to{' '}
                   <span className="font-mono text-white">0 ML</span>) sends 100% of rewards into compounded pledge, leaving{' '}
                   <span className="font-mono text-white">0 ML</span> in harvestable delegation rewards — so Autopilot&apos;s
-                  Min Harvest Threshold will not trigger on that pool.
+                  Min Harvest Threshold will not trigger on that pool. To keep a 100%-margin self-delegated pool pinned at
+                  cap and funnel excess ML into new pools automatically, opt in to{' '}
+                  <strong className="text-cyan-300">Auto-Trim Excess Self-Delegation Above Cap</strong> under Compound &amp; Grow Fleet.
                 </li>
                 <li>
                   <strong className="text-white">Manual Top Up Self-Delegation:</strong> On any active pool card you can click{' '}

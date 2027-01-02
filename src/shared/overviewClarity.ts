@@ -19,6 +19,9 @@ export const MIN_AUTO_FILL_SATURATION_PCT = 50;
 export const MAX_AUTO_FILL_SATURATION_PCT = 100;
 export const MIN_AUTO_FILL_BATCH_ML = 1;
 export const MAX_AUTO_FILL_BATCH_ML = 599_990;
+export const MIN_AUTO_TRIM_THRESHOLD_ML = 1;
+export const MAX_AUTO_TRIM_THRESHOLD_ML = 599_990;
+export const DEFAULT_AUTO_TRIM_THRESHOLD_ML = 1_000;
 export const MANUAL_TOPUP_MIN_ML = 1;
 export const MANUAL_TOPUP_MAX_ML = 599_990_800;
 export const MANUAL_TOPUP_GAS_RESERVE_ML_UI = 0.5;
@@ -682,6 +685,49 @@ export function validateAutoFillMinBatchInput(
       reason: 'above_max',
       message: `Not saved — maximum auto-fill batch is ${MAX_AUTO_FILL_BATCH_ML.toLocaleString()} ML. Kept saved value: ${savedLabel}.`,
       suggestedValue: MAX_AUTO_FILL_BATCH_ML,
+    };
+  }
+  const normalized = parsed >= 10 ? Math.round(parsed) : Number(parsed.toFixed(2));
+  return { ok: true, value: normalized };
+}
+
+export function validateAutoTrimThresholdInput(
+  rawText: string,
+  savedMl: number
+): NumericValidationResult {
+  const trimmed = rawText.trim();
+  const savedLabel = `${savedMl.toLocaleString()} ML`;
+  if (trimmed === '') {
+    return {
+      ok: false,
+      reason: 'empty',
+      message: `Not saved — enter at least ${MIN_AUTO_TRIM_THRESHOLD_ML} ML. Kept saved value: ${savedLabel}.`,
+      suggestedValue: DEFAULT_AUTO_TRIM_THRESHOLD_ML,
+    };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) {
+    return {
+      ok: false,
+      reason: 'not_finite',
+      message: `Not saved — enter a valid ML amount (${MIN_AUTO_TRIM_THRESHOLD_ML}–${MAX_AUTO_TRIM_THRESHOLD_ML.toLocaleString()} ML). Kept saved value: ${savedLabel}.`,
+      suggestedValue: DEFAULT_AUTO_TRIM_THRESHOLD_ML,
+    };
+  }
+  if (parsed < MIN_AUTO_TRIM_THRESHOLD_ML) {
+    return {
+      ok: false,
+      reason: 'below_min',
+      message: `Not saved — minimum auto-trim excess threshold is ${MIN_AUTO_TRIM_THRESHOLD_ML} ML. Kept saved value: ${savedLabel}.`,
+      suggestedValue: MIN_AUTO_TRIM_THRESHOLD_ML,
+    };
+  }
+  if (parsed > MAX_AUTO_TRIM_THRESHOLD_ML) {
+    return {
+      ok: false,
+      reason: 'above_max',
+      message: `Not saved — maximum auto-trim excess threshold is ${MAX_AUTO_TRIM_THRESHOLD_ML.toLocaleString()} ML. Kept saved value: ${savedLabel}.`,
+      suggestedValue: MAX_AUTO_TRIM_THRESHOLD_ML,
     };
   }
   const normalized = parsed >= 10 ? Math.round(parsed) : Number(parsed.toFixed(2));

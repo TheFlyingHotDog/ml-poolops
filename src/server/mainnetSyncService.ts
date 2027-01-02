@@ -292,6 +292,7 @@ export interface MainnetSyncHost {
     principalAmountMl: number;
     rewardsAmountMl: number;
     startedAt?: string | null;
+    isAutoTrim?: boolean;
   }) => void;
   confirmDelegationUnbondingLock?: (opts: {
     txHash?: string | null;
@@ -378,6 +379,7 @@ export interface MainnetSyncHost {
   ) => bigint | null;
   recalcPoolMetrics: (pool: StakingPool) => void;
   persistMainnetPoolsSafe: (expectedEpoch?: number) => void;
+  persistLocalUserProfile?: () => void;
   recomputeDerivedState: () => void;
   withMainnetTxLock: <T>(fn: () => Promise<T>) => Promise<T>;
   recordTaxEvent: (
@@ -634,7 +636,9 @@ export class MainnetSyncService {
       activePools.reduce((s, p) => s + p.compoundedPledgeRewardsMl, 0).toFixed(2)
     );
     const totalSelfDelegatedMl = Number(
-      activePools.reduce((s, p) => s + p.selfDelegation.stakedMl, 0).toFixed(2)
+      activePools
+        .reduce((s, p) => s + p.selfDelegation.stakedMl + Math.max(0, p.secondarySelfDelegationMl || 0), 0)
+        .toFixed(2)
     );
     const totalExternalDelegatedMl = Number(
       activePools.reduce((s, p) => s + p.externalDelegatedMl, 0).toFixed(2)
@@ -689,7 +693,8 @@ export class MainnetSyncService {
           (pool.pledgeMl +
             pool.compoundedPledgeRewardsMl +
             pool.selfDelegation.stakedMl +
-            Math.max(0, pool.selfDelegation.pendingRewardsMl || 0)) /
+            Math.max(0, pool.selfDelegation.pendingRewardsMl || 0) +
+            Math.max(0, pool.secondarySelfDelegationMl || 0)) /
             pool.totalStakeMl
         )
       );
@@ -1308,6 +1313,7 @@ export class MainnetSyncService {
     slot.pendingUnstakeStartedAt = null;
     slot.pendingUnstakeDelegationId = null;
     slot.pendingUnstakeAmbiguousTimeout = null;
+    slot.pendingUnstakeIsAutoTrim = null;
   }
 
   private async reconcilePendingUnstakeForPool(
@@ -1378,6 +1384,7 @@ export class MainnetSyncService {
         ).trim();
         const targetDelgId = slot.pendingUnstakeDelegationId || slot.delegationId;
         const isPostDecommTimeout = slot.pendingUnstakeKind === 'post_decommission_sweep';
+        const isAutoTrimTimeout = slot.pendingUnstakeIsAutoTrim === true;
 
         if (effectiveDelgAtoms === 0n) {
           slot.stakedMl = 0;
@@ -1421,6 +1428,14 @@ export class MainnetSyncService {
             txHash: '',
             pendingMempool: false,
           });
+          if (isAutoTrimTimeout && droppedAtoms > 0n) {
+            state.rewardStrategy.autoTrimTotalTrimmedMl = atomsToMlNumberFloor(
+              mlToAtomsFloor(state.rewardStrategy.autoTrimTotalTrimmedMl) + droppedAtoms,
+              6
+            );
+            state.rewardStrategy.autoTrimLastTrimmedAt = new Date(syncNowMs).toISOString();
+            this.host.persistLocalUserProfile?.();
+          }
         }
         if (withdrawnRewardsMl > 0) {
           this.host.recordTaxEvent(
@@ -1431,7 +1446,9 @@ export class MainnetSyncService {
             destAddress,
             isPostDecommTimeout
               ? `Reconciled timed-out post-decommission self-delegation reward sweep for ${pool.label}`
-              : `Reconciled timed-out self-delegation reward withdrawal for ${pool.label}`,
+              : isAutoTrimTimeout
+                ? `Reconciled timed-out Auto-Trim accrued reward withdrawal for ${pool.label}`
+                : `Reconciled timed-out self-delegation reward withdrawal for ${pool.label}`,
             ''
           );
         }
@@ -1444,7 +1461,9 @@ export class MainnetSyncService {
             destAddress,
             isPostDecommTimeout
               ? `Reconciled timed-out post-decommission self-delegation principal sweep for ${pool.label}`
-              : `Reconciled timed-out self-delegation principal unstake for ${pool.label}`,
+              : isAutoTrimTimeout
+                ? `Reconciled timed-out Auto-Trim excess self-delegation withdrawal for ${pool.label}`
+                : `Reconciled timed-out self-delegation principal unstake for ${pool.label}`,
             ''
           );
         }
@@ -1545,6 +1564,7 @@ export class MainnetSyncService {
         principalAmountMl: atomsToMlNumberFloor(principalRollbackAtoms, 6),
         rewardsAmountMl: withdrawnRewardsMl,
         startedAt: slot.pendingUnstakeStartedAt,
+        isAutoTrim: slot.pendingUnstakeIsAutoTrim === true,
       });
       this.clearPendingUnstakeFields(slot);
       this.lastObservedDelgAtomsByPool.set(pool.poolAddress, {
@@ -1993,6 +2013,7 @@ export class MainnetSyncService {
     stakingEnabled?: boolean;
     syncedPools?: number;
     syncedDelegations?: number;
+    delegationsRpcOk?: boolean;
     message?: string;
     error?: string;
     state?: OrchestratorState;
@@ -2013,6 +2034,7 @@ export class MainnetSyncService {
     stakingEnabled?: boolean;
     syncedPools?: number;
     syncedDelegations?: number;
+    delegationsRpcOk?: boolean;
     message?: string;
     error?: string;
     state?: OrchestratorState;
@@ -2711,12 +2733,18 @@ export class MainnetSyncService {
       // ALWAYS prefer live local wallet-rpc-daemon delegation_list_ids balance over stale external indexer cache!
       const effectiveDelgAtoms = delg ? delg.balanceAtoms : idxDelgAtoms;
       const effectiveDelgBalMl = atomsToMlNumberFloor(effectiveDelgAtoms, 6);
-      // Prefer live local staking_list_pools `p.balance` when it is fresher/higher than the 120s-stale
-      // indexer cache (or when external indexer is offline/429), while allowing a higher external indexer
-      // total when an older RPC omits delegated balance.
+      // Prefer live local staking_list_pools `p.balance` whenever it is proven to include delegations
+      // (Core v1.5.x full pool balance > pledge and >= pledge + owned delegations), when it is higher
+      // than a 120s-stale indexer cache, or when external indexer is offline/429; only fall back to
+      // external indexer when an older RPC omits delegated balance (`p.balance <= pledge`).
+      const rpcBalanceIncludesDelegations =
+        rpcTotalBalanceAtoms !== null &&
+        rpcTotalBalanceAtoms > effectivePledgeAtoms &&
+        rpcTotalBalanceAtoms >= effectivePledgeAtoms + combinedOwnedDelgAtoms;
       const confirmedTotalStakeAtoms =
         rpcTotalBalanceAtoms !== null &&
         (idxTotalStakeAtoms === null ||
+          rpcBalanceIncludesDelegations ||
           rpcTotalBalanceAtoms > idxTotalStakeAtoms ||
           idxTotalStakeAtoms < effectivePledgeAtoms + effectiveDelgAtoms)
           ? rpcTotalBalanceAtoms
@@ -2875,11 +2903,11 @@ export class MainnetSyncService {
         if (allDelegationIds.length > 0) {
           existing.allDelegationIds = allDelegationIds;
         }
+        let keptPriorPendingSlot = false;
         if (delg) {
+          const prevDelegationId = existing.selfDelegation.delegationId;
           const switchedDelegationSlot =
-            Boolean(existing.selfDelegation.delegationId) &&
-            existing.selfDelegation.delegationId !== delg.delegationId;
-          existing.selfDelegation.delegationId = delg.delegationId;
+            Boolean(prevDelegationId) && prevDelegationId !== delg.delegationId;
           if (
             existing.selfDelegation.pendingUnstakeTxId &&
             existing.selfDelegation.pendingUnstakeKind === 'post_decommission_sweep' &&
@@ -2892,7 +2920,9 @@ export class MainnetSyncService {
           let handledPendingUnstakeThisSync = false;
           if (existing.selfDelegation.pendingUnstakeTxId) {
             const unstakeTargetId =
-              existing.selfDelegation.pendingUnstakeDelegationId || delg.delegationId;
+              existing.selfDelegation.pendingUnstakeDelegationId ||
+              prevDelegationId ||
+              delg.delegationId;
             const unstakeTargetEntry =
               (delgsByPool.get(poolId) ?? []).find((x) => x.delegationId === unstakeTargetId) ??
               (unstakeTargetId === delg.delegationId ? delg : undefined);
@@ -2912,6 +2942,31 @@ export class MainnetSyncService {
               };
             }
             handledPendingUnstakeThisSync = true;
+            if (unstakeOutcome === 'reconciled') {
+              existing.selfDelegation.delegationId = delg.delegationId;
+              if (unstakeTargetId !== delg.delegationId) {
+                // Swept/unstaked prior slot disappeared from delegation_list_ids and reconciled
+                // cleanly; immediately promote the remaining live primary slot so totalStakeMl
+                // and saturationPct never collapse for a tick!
+                existing.selfDelegation.stakedMl = atomsToMlNumberFloor(effectiveDelgAtoms, 6);
+                existing.selfDelegation.pendingRewardsMl = 0;
+                existing.selfDelegation.enabled = effectiveDelgAtoms > 0n;
+                this.lastObservedDelgAtomsByPool.set(poolId, {
+                  atoms: effectiveDelgAtoms,
+                  observedAtMs: syncNowMs,
+                  blockHeight: this.host.getActiveBlockHeight(),
+                });
+                this.host.recalcPoolMetrics(existing);
+              }
+            } else if (unstakeTargetId !== delg.delegationId) {
+              // Still pending on prior slot: keep delegationId anchored to unstakeTargetId so
+              // secondarySelfDelegationMl reflects remaining sibling slots accurately.
+              keptPriorPendingSlot = true;
+            } else {
+              existing.selfDelegation.delegationId = delg.delegationId;
+            }
+          } else {
+            existing.selfDelegation.delegationId = delg.delegationId;
           }
 
           if (!handledPendingUnstakeThisSync) {
@@ -3367,10 +3422,26 @@ export class MainnetSyncService {
             }
           }
         }
+        if (delgsRpc.ok) {
+          const primaryAtomsForSecondary = keptPriorPendingSlot
+            ? ((delgsByPool.get(poolId) ?? []).find(
+                (x) => x.delegationId === existing.selfDelegation.delegationId
+              )?.balanceAtoms ?? 0n)
+            : delg
+              ? effectiveDelgAtoms
+              : 0n;
+          const secondaryOwnedAtoms =
+            combinedOwnedDelgAtoms > primaryAtomsForSecondary
+              ? combinedOwnedDelgAtoms - primaryAtomsForSecondary
+              : 0n;
+          existing.secondarySelfDelegationMl =
+            secondaryOwnedAtoms > 0n ? atomsToMlNumberFloor(secondaryOwnedAtoms, 6) : 0;
+        }
         if (confirmedTotalStakeAtoms !== null) {
           const trackedSelfAtoms =
             mlToAtomsFloor(existing.selfDelegation.stakedMl) +
-            mlToAtomsFloor(existing.selfDelegation.pendingRewardsMl);
+            mlToAtomsFloor(existing.selfDelegation.pendingRewardsMl) +
+            mlToAtomsFloor(Math.max(0, existing.secondarySelfDelegationMl || 0));
           // Exclude unconfirmed mempool optimistic self-delegation credit from confirmed owned stake
           // so confirmed externalDelegatedMl is never falsely reduced while a top-up is in mempool.
           const unconfirmedPendingRec = this.host.getPendingSelfDelegationTx(poolId);
@@ -3596,6 +3667,12 @@ export class MainnetSyncService {
                 : 'PAUSED_MAINTENANCE',
         });
         created.compoundedPledgeRewardsMl = atomsToMlNumberFloor(createdCompoundedAtoms, 6);
+        const createdSecondaryAtoms =
+          delgsRpc.ok && delg && combinedOwnedDelgAtoms > effectiveDelgAtoms
+            ? combinedOwnedDelgAtoms - effectiveDelgAtoms
+            : 0n;
+        created.secondarySelfDelegationMl =
+          createdSecondaryAtoms > 0n ? atomsToMlNumberFloor(createdSecondaryAtoms, 6) : 0;
         created.allDelegationIds = allDelegationIds;
         const perPoolCreatedBlocks = createdBlocksByPool.get(poolId);
         created.blocksSigned = !createdBlocksRpc.ok
@@ -3755,9 +3832,18 @@ export class MainnetSyncService {
               b.balanceAtoms > a.balanceAtoms ? 1 : b.balanceAtoms < a.balanceAtoms ? -1 : 0
             )[0];
         if (liveNonZeroDecommDelg && !pool.selfDelegation.pendingUnstakeTxId) {
+          const sameDecommSlot =
+            liveNonZeroDecommDelg.delegationId === pool.selfDelegation.delegationId;
           pool.selfDelegation.delegationId = liveNonZeroDecommDelg.delegationId;
           pool.allDelegationIds = liveDecommDelgs.map((d) => d.delegationId);
-          const curStakedAtoms = mlToAtomsFloor(pool.selfDelegation.stakedMl);
+          const totalDecommDelgAtoms = liveDecommDelgs.reduce((s, d) => s + d.balanceAtoms, 0n);
+          const secondaryDecommAtoms =
+            totalDecommDelgAtoms > liveNonZeroDecommDelg.balanceAtoms
+              ? totalDecommDelgAtoms - liveNonZeroDecommDelg.balanceAtoms
+              : 0n;
+          pool.secondarySelfDelegationMl =
+            secondaryDecommAtoms > 0n ? atomsToMlNumberFloor(secondaryDecommAtoms, 6) : 0;
+          const curStakedAtoms = sameDecommSlot ? mlToAtomsFloor(pool.selfDelegation.stakedMl) : 0n;
           const boundedStaked =
             curStakedAtoms > 0n && curStakedAtoms <= liveNonZeroDecommDelg.balanceAtoms
               ? curStakedAtoms
@@ -3901,6 +3987,13 @@ export class MainnetSyncService {
             if (nextNonZeroDelg) {
               const sameSlot = nextNonZeroDelg.delegationId === pool.selfDelegation.delegationId;
               pool.selfDelegation.delegationId = nextNonZeroDelg.delegationId;
+              const totalPoolDelgAtoms = poolDelgs.reduce((s, d) => s + d.balanceAtoms, 0n);
+              const secondaryPoolDelgAtoms =
+                totalPoolDelgAtoms > nextNonZeroDelg.balanceAtoms
+                  ? totalPoolDelgAtoms - nextNonZeroDelg.balanceAtoms
+                  : 0n;
+              pool.secondarySelfDelegationMl =
+                secondaryPoolDelgAtoms > 0n ? atomsToMlNumberFloor(secondaryPoolDelgAtoms, 6) : 0;
               const curStakedAtoms = sameSlot ? mlToAtomsFloor(pool.selfDelegation.stakedMl) : 0n;
               const curRewardsAtoms = sameSlot
                 ? mlToAtomsFloor(Math.max(0, pool.selfDelegation.pendingRewardsMl || 0))
@@ -3921,10 +4014,12 @@ export class MainnetSyncService {
             } else if (
               pool.selfDelegation.stakedMl > 0 ||
               pool.selfDelegation.pendingRewardsMl > 0 ||
+              (pool.secondarySelfDelegationMl ?? 0) > 0 ||
               pool.selfDelegation.enabled
             ) {
               pool.selfDelegation.stakedMl = 0;
               pool.selfDelegation.pendingRewardsMl = 0;
+              pool.secondarySelfDelegationMl = 0;
               pool.selfDelegation.enabled = false;
               this.host.recalcPoolMetrics(pool);
               this.host.appendLog(
@@ -4041,6 +4136,7 @@ export class MainnetSyncService {
       stakingEnabled,
       syncedPools,
       syncedDelegations: rawDelgs.length,
+      delegationsRpcOk: delgsRpc.ok,
       message,
       state: this.host.getPublicState(),
     };

@@ -212,6 +212,8 @@ export const api = {
     autoFillPoolSelection?: 'lowest_saturation' | 'selected_pool';
     autoFillTargetPoolId?: string | null;
     autoFillMinBatchMl?: number;
+    autoTrimExcessSelfDelegationEnabled?: boolean;
+    autoTrimThresholdMl?: number;
   }) =>
     requestJson<OrchestratorState>('/api/reward-strategy', {
       method: 'POST',

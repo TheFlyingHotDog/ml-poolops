@@ -155,6 +155,7 @@ export function summarizeActivePoolsCollapsed(
           : safeNonNegative(pool.pledgeMl) +
             safeNonNegative(pool.compoundedPledgeRewardsMl) +
             safeNonNegative(pool.externalDelegatedMl) +
+            safeNonNegative(pool.secondarySelfDelegationMl) +
             (pool.selfDelegation?.enabled
               ? safeNonNegative(pool.selfDelegation.stakedMl) +
                 safeNonNegative(pool.selfDelegation.pendingRewardsMl)
@@ -162,10 +163,16 @@ export function summarizeActivePoolsCollapsed(
     } else if (hasUnsweptSelfDelg) {
       totalStakeMl +=
         safeNonNegative(pool.selfDelegation?.stakedMl) +
-        safeNonNegative(pool.selfDelegation?.pendingRewardsMl);
+        safeNonNegative(pool.selfDelegation?.pendingRewardsMl) +
+        safeNonNegative(pool.secondarySelfDelegationMl);
     }
-    if (pool.selfDelegation?.enabled && (pool.state !== 'SWEPT_COMPLETE' || hasUnsweptSelfDelg)) {
-      totalSelfDelegationMl += safeNonNegative(pool.selfDelegation.stakedMl);
+    if (
+      (pool.selfDelegation?.enabled || safeNonNegative(pool.secondarySelfDelegationMl) > 0) &&
+      (pool.state !== 'SWEPT_COMPLETE' || hasUnsweptSelfDelg)
+    ) {
+      totalSelfDelegationMl +=
+        safeNonNegative(pool.selfDelegation?.stakedMl) +
+        safeNonNegative(pool.secondarySelfDelegationMl);
     }
     totalEarnedMl +=
       safeNonNegative(pool.compoundedPledgeRewardsMl) +

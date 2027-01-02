@@ -20,6 +20,8 @@ export const INDEXER_BATCH_CONCURRENCY = 3;
 export const INDEXER_BATCH_PACING_MS = 150;
 export const AUTOPILOT_MAX_HARVESTS_PER_TICK = 5;
 export const AUTOPILOT_HARVEST_PACING_MS = 250;
+export const AUTOPILOT_MAX_TRIMS_PER_TICK = 3;
+export const AUTOPILOT_TRIM_PACING_MS = 250;
 export const SELF_DELEGATION_MAX_ADVANCES_PER_TICK = 4;
 export const SELF_DELEGATION_PACING_MS = 150;
 export const AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS = 10 * 60_000;
@@ -30,6 +32,10 @@ export const AUTO_FILL_MAX_TARGET_SATURATION_PCT = 100;
 export const AUTO_FILL_DEFAULT_TARGET_SATURATION_PCT = 100;
 export const AUTO_FILL_DEFAULT_MIN_BATCH_ML = 100;
 export const AUTO_FILL_MAX_MIN_BATCH_ML = 599_990;
+export const AUTO_TRIM_DEFAULT_THRESHOLD_ML = 1_000;
+export const AUTO_TRIM_MIN_THRESHOLD_ML = 1;
+export const AUTO_TRIM_MAX_THRESHOLD_ML = 599_990;
+export const AUTO_TRIM_MIN_GAS_UTXO_ML = 0.02;
 export const MANUAL_TOPUP_GAS_RESERVE_ML = 0.5;
 
 /**
@@ -187,6 +193,202 @@ export function computePoolFillHeadroomAtoms(
     capAtoms,
     remainingAtoms,
     remainingMl: atomsToMlNumberFloor(remainingAtoms, 6),
+  };
+}
+
+export interface AutoTrimPlanAtoms {
+  capMl: number;
+  capAtoms: bigint;
+  totalStakeAtoms: bigint;
+  excessAtoms: bigint;
+  thresholdAtoms: bigint;
+  liveDelegationAtoms: bigint;
+  trimAtoms: bigint;
+  trimMl: number;
+  useFullSweep: boolean;
+  shouldTrim: boolean;
+  skipReason: 'none' | 'below_threshold' | 'no_self_delegation' | 'below_min_unit';
+}
+
+/**
+ * Computes the exact BigInt-atom Auto-Trim withdrawal plan for an active pool whose total stake
+ * exceeds its target saturation cap (`computeAutoFillCapMlForPool`).
+ *
+ * Guarantees:
+ * - Never withdraws more than `excessAtoms`, so post-trim `totalStakeAtoms >= capAtoms` strictly,
+ *   preventing any Auto-Fill <-> Auto-Trim oscillation.
+ * - Adjusts `poolTotalStakeMl` conservatively downward if `liveDelegationAtoms < cachedDelegationAtoms`
+ *   so stale cached totals can never over-trim below cap.
+ * - Uses partial `delegation_withdraw` (6-decimal floor) when remaining self-delegation exceeds
+ *   `excessAtoms`, and switches to `staking_sweep_delegation` (`useFullSweep: true`) when
+ *   draining the entire remaining `liveDelegationAtoms <= excessAtoms` (>= 1 ML).
+ */
+export function computeAutoTrimPlanAtoms(opts: {
+  poolTotalStakeMl: number;
+  livePoolTotalStakeAtoms?: bigint | null;
+  liveDelegationAtoms: bigint;
+  totalLiveOwnDelegationAtoms?: bigint;
+  cachedDelegationAtoms?: bigint;
+  targetSaturationPct: number;
+  oversaturationThresholdPct?: number | null;
+  autoTrimThresholdMl: number;
+  allowMinUnitRescue?: boolean;
+  finalSupplyAtoms?: bigint;
+}): AutoTrimPlanAtoms {
+  const finalSupplyAtoms = opts.finalSupplyAtoms ?? MAINNET_FINAL_SUPPLY_ATOMS;
+  const capMl = computeAutoFillCapMlForPool(
+    opts.targetSaturationPct,
+    opts.oversaturationThresholdPct,
+    finalSupplyAtoms
+  );
+  const capAtoms = mlToAtomsFloor(capMl);
+  const liveDelegationAtoms = opts.liveDelegationAtoms > 0n ? opts.liveDelegationAtoms : 0n;
+  const totalLiveOwnAtoms =
+    opts.totalLiveOwnDelegationAtoms !== undefined
+      ? opts.totalLiveOwnDelegationAtoms > 0n
+        ? opts.totalLiveOwnDelegationAtoms
+        : 0n
+      : liveDelegationAtoms;
+  const reportedTotalAtoms = mlToAtomsFloor(opts.poolTotalStakeMl);
+  let totalStakeAtoms =
+    opts.livePoolTotalStakeAtoms !== undefined &&
+    opts.livePoolTotalStakeAtoms !== null &&
+    opts.livePoolTotalStakeAtoms > 0n
+      ? opts.livePoolTotalStakeAtoms
+      : reportedTotalAtoms;
+  if (
+    (opts.livePoolTotalStakeAtoms === undefined ||
+      opts.livePoolTotalStakeAtoms === null ||
+      opts.livePoolTotalStakeAtoms <= 0n) &&
+    opts.cachedDelegationAtoms !== undefined &&
+    opts.cachedDelegationAtoms > totalLiveOwnAtoms
+  ) {
+    const dropAtoms = opts.cachedDelegationAtoms - totalLiveOwnAtoms;
+    totalStakeAtoms = reportedTotalAtoms > dropAtoms ? reportedTotalAtoms - dropAtoms : 0n;
+  }
+  const excessAtoms = totalStakeAtoms > capAtoms ? totalStakeAtoms - capAtoms : 0n;
+  const safeThresholdMl = Number.isFinite(opts.autoTrimThresholdMl)
+    ? Math.max(
+        AUTO_TRIM_MIN_THRESHOLD_ML,
+        Math.min(AUTO_TRIM_MAX_THRESHOLD_ML, opts.autoTrimThresholdMl)
+      )
+    : AUTO_TRIM_DEFAULT_THRESHOLD_ML;
+  const thresholdAtoms = mlToAtomsFloor(safeThresholdMl);
+
+  // When rescuing an expiring OVERSATURATED_HOLD pool whose live total stake is >= oversaturationThresholdPct
+  // yet its excess above integer capMl is strictly in (0, 1) ML (e.g., 599,990.80 ML = 100.00% vs cap 599,990 ML),
+  // rounding the rescue withdrawal up to exact 1 ML (ATOMS_PER_ML) drops the pool below oversaturation while
+  // leaving (1 - excess) < 1 ML below cap, so computePoolFillHeadroomAtoms still returns 0n (zero oscillation).
+  const hasOversatThreshold =
+    typeof opts.oversaturationThresholdPct === 'number' &&
+    Number.isFinite(opts.oversaturationThresholdPct) &&
+    opts.oversaturationThresholdPct > 0;
+  const minUnitRescueActive =
+    opts.allowMinUnitRescue === true &&
+    hasOversatThreshold &&
+    excessAtoms > 0n &&
+    excessAtoms < ATOMS_PER_ML &&
+    computePoolSaturationPercent(
+      atomsToMlNumberFloor(totalStakeAtoms, 6),
+      finalSupplyAtoms
+    ) >= (opts.oversaturationThresholdPct as number);
+
+  if (excessAtoms < thresholdAtoms && !minUnitRescueActive) {
+    return {
+      capMl,
+      capAtoms,
+      totalStakeAtoms,
+      excessAtoms,
+      thresholdAtoms,
+      liveDelegationAtoms,
+      trimAtoms: 0n,
+      trimMl: 0,
+      useFullSweep: false,
+      shouldTrim: false,
+      skipReason: 'below_threshold',
+    };
+  }
+
+  if (liveDelegationAtoms <= 0n) {
+    return {
+      capMl,
+      capAtoms,
+      totalStakeAtoms,
+      excessAtoms,
+      thresholdAtoms,
+      liveDelegationAtoms,
+      trimAtoms: 0n,
+      trimMl: 0,
+      useFullSweep: false,
+      shouldTrim: false,
+      skipReason: 'no_self_delegation',
+    };
+  }
+
+  const effectiveTargetTrimAtoms = minUnitRescueActive ? ATOMS_PER_ML : excessAtoms;
+
+  if (liveDelegationAtoms <= effectiveTargetTrimAtoms) {
+    if (liveDelegationAtoms < ATOMS_PER_ML) {
+      return {
+        capMl,
+        capAtoms,
+        totalStakeAtoms,
+        excessAtoms,
+        thresholdAtoms,
+        liveDelegationAtoms,
+        trimAtoms: 0n,
+        trimMl: 0,
+        useFullSweep: false,
+        shouldTrim: false,
+        skipReason: 'below_min_unit',
+      };
+    }
+    return {
+      capMl,
+      capAtoms,
+      totalStakeAtoms,
+      excessAtoms,
+      thresholdAtoms,
+      liveDelegationAtoms,
+      trimAtoms: liveDelegationAtoms,
+      trimMl: atomsToMlNumberFloor(liveDelegationAtoms, 6),
+      useFullSweep: true,
+      shouldTrim: true,
+      skipReason: 'none',
+    };
+  }
+
+  const trimDecimal = atomsToFixedDecimal(effectiveTargetTrimAtoms, 6);
+  const flooredTrimAtoms = mlToAtomsFloor(trimDecimal);
+  const trimMl = Number(trimDecimal);
+  if (flooredTrimAtoms < ATOMS_PER_ML || !Number.isFinite(trimMl) || trimMl < 1) {
+    return {
+      capMl,
+      capAtoms,
+      totalStakeAtoms,
+      excessAtoms,
+      thresholdAtoms,
+      liveDelegationAtoms,
+      trimAtoms: 0n,
+      trimMl: 0,
+      useFullSweep: false,
+      shouldTrim: false,
+      skipReason: 'below_min_unit',
+    };
+  }
+
+  return {
+    capMl,
+    capAtoms,
+    totalStakeAtoms,
+    excessAtoms,
+    thresholdAtoms,
+    liveDelegationAtoms,
+    trimAtoms: flooredTrimAtoms,
+    trimMl,
+    useFullSweep: false,
+    shouldTrim: true,
+    skipReason: 'none',
   };
 }
 
