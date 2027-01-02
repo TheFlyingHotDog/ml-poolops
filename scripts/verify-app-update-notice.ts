@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,7 +37,20 @@ import {
 } from '../src/shared/appUpdateNotice.ts';
 import type { AppReleaseStatus, AuditLogEntry } from '../src/shared/types.ts';
 
-async function waitForServerReady(port: number, token: string, timeoutMs = 15_000): Promise<void> {
+async function getFreeLoopbackPort(): Promise<number> {
+  const srv = net.createServer();
+  await new Promise<void>((resolve, reject) => {
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => resolve());
+  });
+  const addr = srv.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  await new Promise<void>((resolve) => srv.close(() => resolve()));
+  if (!port) throw new Error('Unable to allocate a free loopback port on 127.0.0.1');
+  return port;
+}
+
+async function waitForServerReady(port: number, token: string, timeoutMs = 30_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
@@ -1301,7 +1315,7 @@ async function runAppUpdateNoticeSuite(): Promise<void> {
       if (prevAppVer === undefined) delete process.env.ML_POOLOPS_APP_VERSION;
       else process.env.ML_POOLOPS_APP_VERSION = prevAppVer;
 
-      const port = 45_000 + crypto.randomInt(0, 12_000);
+      const port = await getFreeLoopbackPort();
       const desktopToken = crypto.randomBytes(32).toString('hex');
       const distDir = path.join(tempRoot, 'mock-dist');
       const liveUserData = path.join(tempRoot, 'live-http-user-data');
