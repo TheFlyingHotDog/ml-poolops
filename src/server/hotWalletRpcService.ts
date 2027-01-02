@@ -65,6 +65,77 @@ export interface HotWalletRpcHost {
 const ALREADY_UNLOCKED_ERR_RE = /\balready\s+unlocked\b/i;
 const ALREADY_LOCKED_ERR_RE = /\balready\s+locked\b/i;
 const WALLET_LOCKED_ERR_RE = /(?:\b(?:is\s+|wallet\s+|keys?\s+)?locked\b|decrypt|passphrase)/i;
+const CORE_V153_SUBMISSION_UNKNOWN_TX_RE =
+  /submission\s+outcome\s+unknown\s+for\s+transaction\s+([0-9a-f]{64})\b/i;
+const UPSTREAM_NODE_RPC_AMBIGUOUS_RE =
+  /(?:submission\s+outcome\s+unknown|restart\s+required|\brestartneeded\b|background\s+task\s+(?:closed|failed)|connection\s+(?:was\s+)?closed|connection\s+reset|broken\s+pipe|request\s+timeout|timed\s+out|\btimeout\b|networking\s+or\s+low-level\s+protocol\s+error|node\s+rpc\s+disconnected|node\s+rpc\s+cookie\s+unavailable|client\s+creation\s+error)/i;
+const DETERMINISTIC_WALLET_OR_MEMPOOL_RE =
+  /(?:mempool\s+error:|orphan\s+transaction\s+error:|insufficient|not\s+enough|script\s*hash|invalid\s+address|method\s+not\s+found|unknown\s+method|no\s+wallet|not\s+loaded)/i;
+const LEGACY_AMBIGUOUS_TRANSPORT_ERR_RE =
+  /timed out|timeout|abort|socket|econnreset|epipe|und_err_socket/i;
+
+/**
+ * Extracts the 64-hex transaction ID from Mintlayer Core v1.5.3's `NodeRpcError::SubmissionOutcomeUnknown`
+ * error message (`"Submission outcome unknown for transaction <tx_id>; check its status before retrying"`).
+ */
+export function extractCoreV153SubmissionUnknownTxId(
+  rawMessage: string | null | undefined
+): string | null {
+  if (!rawMessage) return null;
+  const match = CORE_V153_SUBMISSION_UNKNOWN_TX_RE.exec(rawMessage);
+  return match ? match[1].toLowerCase() : null;
+}
+
+/**
+ * Detects Mintlayer Core v1.5.3+ upstream wallet-to-node RPC disconnect/timeout errors returned
+ * inside a JSON-RPC error payload while `wallet-rpc-daemon` stays alive and auto-reconnects
+ * without replaying interrupted requests (Core PR #2201).
+ */
+export function isUpstreamNodeRpcAmbiguousError(
+  rawMessage: string | null | undefined,
+  rpcErrorCode?: number
+): boolean {
+  if (!rawMessage) return false;
+  if (CORE_V153_SUBMISSION_UNKNOWN_TX_RE.test(rawMessage)) {
+    return true;
+  }
+  if (
+    rpcErrorCode === -32700 ||
+    rpcErrorCode === -32600 ||
+    rpcErrorCode === -32601 ||
+    rpcErrorCode === -32602
+  ) {
+    return false;
+  }
+  if (WALLET_LOCKED_ERR_RE.test(rawMessage) || DETERMINISTIC_WALLET_OR_MEMPOOL_RE.test(rawMessage)) {
+    return false;
+  }
+  return UPSTREAM_NODE_RPC_AMBIGUOUS_RE.test(rawMessage);
+}
+
+/**
+ * Unified non-replay safety classifier covering HTTP/socket transport drops AND Core v1.5.3
+ * `wallet-rpc-daemon` upstream node-RPC disconnect / `SubmissionOutcomeUnknown` JSON-RPC errors.
+ */
+export function isAmbiguousMintlayerRpcResult(
+  rpcRes:
+    | {
+        ok?: boolean;
+        error?: string;
+        rpcResponded?: boolean;
+        rpcErrorCode?: number;
+        ambiguousTransport?: boolean;
+      }
+    | null
+    | undefined
+): boolean {
+  if (!rpcRes || rpcRes.ok === true) return false;
+  if (rpcRes.ambiguousTransport === true) return true;
+  const errText = rpcRes.error || '';
+  if (isUpstreamNodeRpcAmbiguousError(errText, rpcRes.rpcErrorCode)) return true;
+  if (rpcRes.ambiguousTransport === false) return false;
+  return LEGACY_AMBIGUOUS_TRANSPORT_ERR_RE.test(errText);
+}
 const SESSION_PASSWORD_VERIFIER_TTL_MS = 20 * 60 * 1000; // 20 minutes
 const MAX_CONSECUTIVE_PASSWORD_FAILURES = 5;
 const BASE_PASSWORD_COOLDOWN_MS = 60_000;
@@ -303,6 +374,7 @@ export class HotWalletRpcService {
     rpcResponded?: boolean;
     rpcErrorCode?: number;
     ambiguousTransport?: boolean;
+    ambiguousTxId?: string | null;
   }> {
     const state = this.host.getState();
     const bindRaw =
@@ -497,11 +569,17 @@ export class HotWalletRpcService {
           state.liveDaemonWallet.encryptionEnabled = true;
         }
         const lowerErr = rawErr.toLowerCase();
+        const ambiguousTxId =
+          target === 'wallet' ? extractCoreV153SubmissionUnknownTxId(rawErr) : null;
+        const isUpstreamAmbiguous =
+          target === 'wallet' && isUpstreamNodeRpcAmbiguousError(rawErr, rpcErrorCode);
         const plainHint = isLockedErr
           ? ' Your Mintlayer wallet appears locked — unlock it in wallet-rpc-daemon before retrying.'
           : lowerErr.includes('no wallet') || lowerErr.includes('not loaded')
             ? ' No wallet file is currently loaded in wallet-rpc-daemon.'
-            : '';
+            : isUpstreamAmbiguous
+              ? ' Wallet-to-node RPC connection was interrupted while reconnecting (Core v1.5.3); check transaction status before retrying.'
+              : '';
         const errMsg = `Local ${daemonName} rejected ${method}: ${rawErr}.${plainHint}`;
         const isBenignPaginatedCapabilityMiss =
           target === 'wallet' &&
@@ -528,6 +606,8 @@ export class HotWalletRpcService {
           error: errMsg,
           rpcResponded: true,
           rpcErrorCode,
+          ambiguousTransport: isUpstreamAmbiguous,
+          ...(ambiguousTxId ? { ambiguousTxId } : {}),
         };
       }
 

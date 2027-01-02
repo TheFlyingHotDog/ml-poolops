@@ -186,11 +186,12 @@ const OPTIMAL_POOL_SATURATION_CAP_ML = 599_990.8;
 export const MINTLAYER_CORE_V150_VERSION = 'v1.5.0';
 export const MINTLAYER_CORE_V151_VERSION = 'v1.5.1';
 export const MINTLAYER_CORE_V152_VERSION = 'v1.5.2';
-export const RECOMMENDED_CORE_VERSION = MINTLAYER_CORE_V152_VERSION;
+export const MINTLAYER_CORE_V153_VERSION = 'v1.5.3';
+export const RECOMMENDED_CORE_VERSION = MINTLAYER_CORE_V153_VERSION;
 export const MIN_SUPPORTED_CORE_VERSION = 'v1.5.0';
 export const MAX_AUDITED_CORE_VERSION = RECOMMENDED_CORE_VERSION;
-export const MAX_TESTED_CORE_VERSION_EXCLUSIVE = 'v1.5.3';
-export const SUPPORTED_CORE_RANGE_LABEL = 'v1.5.0-v1.5.2 (>=1.5.0 <=1.5.2)';
+export const MAX_TESTED_CORE_VERSION_EXCLUSIVE = 'v1.5.4';
+export const SUPPORTED_CORE_RANGE_LABEL = 'v1.5.0-v1.5.3 (>=1.5.0 <=1.5.3)';
 export const CORE_GITHUB_RELEASES_URL = 'https://github.com/mintlayer/mintlayer-core/releases';
 export const APP_GITHUB_REPO_SLUG = 'TheFlyingHotDog/ml-poolops';
 export const APP_GITHUB_RELEASES_URL = 'https://github.com/TheFlyingHotDog/ml-poolops/releases';
@@ -297,6 +298,11 @@ export function isCoreV152OrNewer(version: string | null | undefined): boolean {
   return compareCoreSemver(version, MINTLAYER_CORE_V152_VERSION) >= 0;
 }
 
+export function isCoreV153OrNewer(version: string | null | undefined): boolean {
+  if (!version || !/\d+\.\d+\.\d+/.test(version)) return false;
+  return compareCoreSemver(version, MINTLAYER_CORE_V153_VERSION) >= 0;
+}
+
 export function isCorePrereleaseVersion(version: string | null | undefined): boolean {
   if (!version) return false;
   const clean = version
@@ -308,8 +314,8 @@ export function isCorePrereleaseVersion(version: string | null | undefined): boo
 
 /**
  * Evaluates whether a Mintlayer Core version lies inside ML-PoolOps's audited compatibility range
- * (>= v1.5.0 and <= RECOMMENDED_CORE_VERSION [v1.5.2], stable releases only). Blocks any unaudited
- * newer Core release (including v1.5.3+, v1.6.0+, v2.0.0+) and pre-releases until a new ML-PoolOps
+ * (>= v1.5.0 and <= RECOMMENDED_CORE_VERSION [v1.5.3], stable releases only). Blocks any unaudited
+ * newer Core release (including v1.5.4+, v1.6.0+, v2.0.0+) and pre-releases until a new ML-PoolOps
  * release audits and approves it.
  */
 export function evaluateCoreVersionCompatibility(
@@ -542,7 +548,7 @@ export function buildPowerShellGetFileHashCommand(
 
 /**
  * Formats the official Windows portable ZIP filename published by `mintlayer/mintlayer-core`
- * GitHub Releases (e.g. `Mintlayer_Node_win_1.5.2.zip`).
+ * GitHub Releases (e.g. `Mintlayer_Node_win_1.5.3.zip`).
  */
 export function formatOfficialWindowsZipAssetName(versionTag: string): string {
   const clean = (versionTag || RECOMMENDED_CORE_VERSION.replace(/^v/i, ''))
@@ -769,10 +775,10 @@ export function evaluateDaemonVersionCompatibility(
 }
 
 /**
- * Evaluates Mintlayer Core v1.5.x (v1.5.2 recommended) & Mainnet Block `806,500` consensus upgrade readiness.
- * Note: `targetVersion` preserves the installed v1.5.x patch floor (`'v1.5.0'` or `'v1.5.1'`) when
- * an already-compatible node is below `'v1.5.2'` so backwards-compatible clients never mislabel an
- * older patch node as `"CORE v1.5.2 READY"`, while `recommendedVersion` always exposes `'v1.5.2'`.
+ * Evaluates Mintlayer Core v1.5.x (v1.5.3 recommended) & Mainnet Block `806,500` consensus upgrade readiness.
+ * Note: `targetVersion` preserves the installed v1.5.x patch floor (`'v1.5.0'`, `'v1.5.1'`, or `'v1.5.2'`) when
+ * an already-compatible node is below `'v1.5.3'` so backwards-compatible clients never mislabel an
+ * older patch node as `"CORE v1.5.3 READY"`, while `recommendedVersion` always exposes `'v1.5.3'`.
  */
 export function evaluateMainnetV150UpgradeReadiness(opts: {
   installedVersion?: string | null;
@@ -786,6 +792,7 @@ export function evaluateMainnetV150UpgradeReadiness(opts: {
   const isV150 = isCoreV150OrNewer(effectiveVersion) && !skew.criticalCrossV150Skew;
   const isV151 = isCoreV151OrNewer(effectiveVersion) && !skew.criticalCrossV150Skew;
   const isV152 = isCoreV152OrNewer(effectiveVersion) && !skew.criticalCrossV150Skew;
+  const isV153 = isCoreV153OrNewer(effectiveVersion) && !skew.criticalCrossV150Skew;
   const height =
     typeof opts.currentBlockHeight === 'number' &&
     Number.isFinite(opts.currentBlockHeight) &&
@@ -798,12 +805,14 @@ export function evaluateMainnetV150UpgradeReadiness(opts: {
     blocksRemaining !== null ? Number((blocksRemaining / BLOCKS_PER_DAY_MAINNET).toFixed(1)) : null;
 
   if (isV150) {
-    const targetVersion = isV152
+    const targetVersion = isV153
       ? RECOMMENDED_CORE_VERSION
-      : isV151
-        ? MINTLAYER_CORE_V151_VERSION
-        : MINTLAYER_CORE_V150_VERSION;
-    const patchNote = isV152
+      : isV152
+        ? MINTLAYER_CORE_V152_VERSION
+        : isV151
+          ? MINTLAYER_CORE_V151_VERSION
+          : MINTLAYER_CORE_V150_VERSION;
+    const patchNote = isV153
       ? ''
       : ` Recommended maintenance release ${RECOMMENDED_CORE_VERSION} is available on GitHub Releases.`;
     return {
@@ -815,7 +824,7 @@ export function evaluateMainnetV150UpgradeReadiness(opts: {
       isCoreV150OrNewer: true,
       upgradeRequired: false,
       severity: 'ok',
-      headline: isV152
+      headline: isV153
         ? `Mintlayer Core ${effectiveVersion} ready for Mainnet Block #${MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()} consensus rules`
         : `Mintlayer Core ${effectiveVersion} ready for Mainnet Block #${MAINNET_V150_UPGRADE_BLOCK_HEIGHT.toLocaleString()} consensus rules (${RECOMMENDED_CORE_VERSION} available)`,
       detail:

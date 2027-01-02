@@ -17,6 +17,7 @@ import {
   buildMintlayerRpcPayload,
   type MintlayerRpcMethod,
 } from './mintlayerRpc.ts';
+import { isAmbiguousMintlayerRpcResult } from './hotWalletRpcService.ts';
 import {
   atomsToMlNumberFloor,
   decodeBech32mPayloadHex,
@@ -64,7 +65,15 @@ export interface ColdDecommissionHost {
     method: MintlayerRpcMethod,
     params: Record<string, unknown> | unknown[],
     timeoutOverrideMs?: number
-  ) => Promise<{ ok: boolean; result?: unknown; error?: string }>;
+  ) => Promise<{
+    ok: boolean;
+    result?: unknown;
+    error?: string;
+    rpcResponded?: boolean;
+    rpcErrorCode?: number;
+    ambiguousTransport?: boolean;
+    ambiguousTxId?: string | null;
+  }>;
   extractAddressList: (raw: unknown) => string[];
   extractPoolIdSet: (raw: unknown) => Set<string>;
   fetchLiveDaemonHotAddresses: () => Promise<Set<string>>;
@@ -99,6 +108,9 @@ export interface ColdDecommissionHost {
     txHash?: string | null;
     pendingMempool?: boolean;
   }) => void;
+  getAmbiguousHarvestHoldoffRemainingSec?: (poolAddress: string) => number | null;
+  getAmbiguousDecommissionHoldoffRemainingSec?: (poolAddress: string) => number | null;
+  recordAmbiguousDecommissionHoldoff?: (poolAddress: string) => void;
   appendLog: (
     category: AuditLogEntry['category'],
     summary: string,
@@ -677,7 +689,12 @@ export class ColdDecommissionService {
     } = {}
   ): Promise<boolean> {
     const state = this.host.getState();
-    if (pool.selfDelegation.pendingUnstakeTxId || pool.selfDelegation.pendingHarvestTxId) {
+    if (
+      pool.selfDelegation.pendingUnstakeTxId ||
+      pool.selfDelegation.pendingHarvestTxId ||
+      (this.host.getAmbiguousHarvestHoldoffRemainingSec?.(pool.poolAddress) ?? null) !== null ||
+      (this.host.getAmbiguousDecommissionHoldoffRemainingSec?.(pool.poolAddress) ?? null) !== null
+    ) {
       return false;
     }
     const localStakedAtoms = mlToAtomsFloor(pool.selfDelegation.stakedMl);
@@ -784,7 +801,7 @@ export class ColdDecommissionService {
         );
         return false;
       }
-      if (/timed out|timeout|abort|socket|econnreset/i.test(errText)) {
+      if (isAmbiguousMintlayerRpcResult(sweepRpc)) {
         const timeoutNowIso = new Date().toISOString();
         pool.selfDelegation.pendingUnstakeTxId = `ambiguous-unstake-${Date.now()}`;
         pool.selfDelegation.pendingUnstakeKind = 'post_decommission_sweep';
@@ -800,10 +817,13 @@ export class ColdDecommissionService {
         pool.selfDelegation.pendingUnstakeAmbiguousTimeout = true;
         pool.selfDelegation.pendingUnstakeIsAutoTrim = false;
         this.host.persistMainnetPoolsSafe(epoch);
+        const sweepTxNote = sweepRpc.ambiguousTxId
+          ? ` Check tx ${sweepRpc.ambiguousTxId} before retrying.`
+          : '';
         this.host.appendLog(
           'rpc',
           `Post-decommission staking_sweep_delegation timed out for ${pool.label} — paused auto-retry`,
-          `${errText} Holding retry until delegation_list_ids reconciles to prevent duplicate sweeps.`,
+          `${errText}${sweepTxNote} Holding retry until delegation_list_ids reconciles to prevent duplicate sweeps.`,
           'warning',
           'staking_sweep_delegation',
           pool.id
@@ -935,6 +955,22 @@ export class ColdDecommissionService {
       return {
         ok: false,
         error: `A reward harvest withdrawal for ${pool.label} is currently confirming in the mempool. Wait for block confirmation (~2 min) before decommissioning the pool.`,
+      };
+    }
+    const ambiguousHarvestHoldoffSec =
+      this.host.getAmbiguousHarvestHoldoffRemainingSec?.(pool.poolAddress) ?? null;
+    if (ambiguousHarvestHoldoffSec !== null) {
+      return {
+        ok: false,
+        error: `Previous delegation_withdraw outcome for ${pool.label} was unknown (Core v1.5.3 non-replay hold-off active: ${ambiguousHarvestHoldoffSec}s remaining). Sync your wallet and verify transaction status before decommissioning the pool.`,
+      };
+    }
+    const ambiguousDecommHoldoffSec =
+      this.host.getAmbiguousDecommissionHoldoffRemainingSec?.(pool.poolAddress) ?? null;
+    if (ambiguousDecommHoldoffSec !== null) {
+      return {
+        ok: false,
+        error: `Previous staking_decommission_pool outcome for ${pool.label} was unknown (Core v1.5.3 non-replay hold-off active: ${ambiguousDecommHoldoffSec}s remaining). Sync your wallet and verify pool status before retrying decommission.`,
       };
     }
     const now = new Date().toISOString();
@@ -1138,14 +1174,47 @@ export class ColdDecommissionService {
         options: {},
       });
       if (!sweepRpc.ok) {
-        this.host.appendLog(
-          'rpc',
-          `Live Mainnet staking_sweep_delegation failed for ${pool.label}`,
-          sweepRpc.error || 'Local daemon unreachable.',
-          'warning',
-          'staking_sweep_delegation',
-          pool.id
-        );
+        const errText = sweepRpc.error || 'Local daemon unreachable.';
+        if (isAmbiguousMintlayerRpcResult(sweepRpc)) {
+          const timeoutNowIso = new Date().toISOString();
+          const preStakedMl = Math.max(0, pool.selfDelegation.stakedMl || 0);
+          const preRewardsMl = Math.max(0, pool.selfDelegation.pendingRewardsMl || 0);
+          const totalSweepMl = Number((preStakedMl + preRewardsMl).toFixed(6));
+          pool.selfDelegation.pendingUnstakeTxId = `ambiguous-unstake-${Date.now()}`;
+          pool.selfDelegation.pendingUnstakeKind = 'active_unstake';
+          pool.selfDelegation.pendingUnstakeAmountMl = totalSweepMl;
+          pool.selfDelegation.pendingUnstakePreBalanceMl = totalSweepMl;
+          pool.selfDelegation.pendingUnstakePreStakedMl = preStakedMl;
+          pool.selfDelegation.pendingUnstakePreRewardsMl = preRewardsMl;
+          pool.selfDelegation.pendingUnstakeWithdrawnRewardsMl = 0;
+          pool.selfDelegation.pendingUnstakeCountedAsSwept = false;
+          pool.selfDelegation.pendingUnstakeDestination = mainDest;
+          pool.selfDelegation.pendingUnstakeStartedAt = timeoutNowIso;
+          pool.selfDelegation.pendingUnstakeDelegationId = pool.selfDelegation.delegationId;
+          pool.selfDelegation.pendingUnstakeAmbiguousTimeout = true;
+          pool.selfDelegation.pendingUnstakeIsAutoTrim = false;
+          this.host.persistMainnetPoolsSafe();
+          const txNote = sweepRpc.ambiguousTxId
+            ? ` Check tx ${sweepRpc.ambiguousTxId} before retrying.`
+            : '';
+          this.host.appendLog(
+            'rpc',
+            `Live Mainnet staking_sweep_delegation outcome unknown for ${pool.label} — hold-off enabled`,
+            `${errText}${txNote} Sync your wallet and verify delegation balance before retrying.`,
+            'warning',
+            'staking_sweep_delegation',
+            pool.id
+          );
+        } else {
+          this.host.appendLog(
+            'rpc',
+            `Live Mainnet staking_sweep_delegation failed for ${pool.label}`,
+            errText,
+            'warning',
+            'staking_sweep_delegation',
+            pool.id
+          );
+        }
         return { ok: false, error: sweepRpc.error };
       }
       const sweepTxId = String(
@@ -1168,14 +1237,30 @@ export class ColdDecommissionService {
         this.host.persistMainnetPoolsSafe();
         this.host.recomputeDerivedState();
       }
-      this.host.appendLog(
-        'rpc',
-        `Live Mainnet staking_decommission_pool failed for ${pool.label}`,
-        decommRpc.error || 'Local daemon unreachable.',
-        'warning',
-        'staking_decommission_pool',
-        pool.id
-      );
+      const errText = decommRpc.error || 'Local daemon unreachable.';
+      if (isAmbiguousMintlayerRpcResult(decommRpc)) {
+        this.host.recordAmbiguousDecommissionHoldoff?.(pool.poolAddress);
+        const txNote = decommRpc.ambiguousTxId
+          ? ` Check tx ${decommRpc.ambiguousTxId} before retrying.`
+          : '';
+        this.host.appendLog(
+          'rpc',
+          `Live Mainnet staking_decommission_pool outcome unknown for ${pool.label} — 10m hold-off enabled`,
+          `${errText}${txNote} Holding retries for 10 minutes to prevent duplicate decommission submissions.`,
+          'warning',
+          'staking_decommission_pool',
+          pool.id
+        );
+      } else {
+        this.host.appendLog(
+          'rpc',
+          `Live Mainnet staking_decommission_pool failed for ${pool.label}`,
+          errText,
+          'warning',
+          'staking_decommission_pool',
+          pool.id
+        );
+      }
       return { ok: false, error: decommRpc.error };
     }
     decommTxId = String(
@@ -1604,13 +1689,29 @@ export class ColdDecommissionService {
         options: {},
       });
       if (!rpc.ok) {
-        this.host.appendLog(
-          'rpc',
-          'Broadcast of signed cold-decommission transaction failed',
-          rpc.error || 'RPC error',
-          'warning',
-          'node_submit_transaction'
-        );
+        const errText = rpc.error || 'RPC error';
+        if (isAmbiguousMintlayerRpcResult(rpc)) {
+          const txNote = rpc.ambiguousTxId
+            ? ` Check tx ${rpc.ambiguousTxId} before retrying.`
+            : '';
+          this.host.appendLog(
+            'rpc',
+            'Signed cold-decommission broadcast outcome unknown (Core v1.5.3 non-replay)',
+            `${errText}${txNote} Pending cold-decommission request preserved — verify transaction status before re-broadcasting.`,
+            'warning',
+            'node_submit_transaction',
+            matchedPending?.poolId
+          );
+        } else {
+          this.host.appendLog(
+            'rpc',
+            'Broadcast of signed cold-decommission transaction failed',
+            errText,
+            'warning',
+            'node_submit_transaction',
+            matchedPending?.poolId
+          );
+        }
         // Never clear pendingColdDecommissionRequests on failed broadcast
         return { ok: false, error: rpc.error };
       }

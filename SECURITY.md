@@ -26,7 +26,7 @@ This document describes ML-PoolOps's **v1.7.14** security architecture, threat m
 ### What ML-PoolOps Actively Defends Against
 - **Remote network & browser attacks:** Loopback-only HUD/RPC binding (`127.0.0.1`), anti-DNS-rebinding, `Host`/`Origin` enforcement, per-boot session tokens, narrow dynamic CSP, and Companion source-IP + TLS 1.3 + hashed Bearer authentication.
 - **Local unprivileged runtime abuse & clipboard leakage:** `@electron/fuses`, `utilityProcess.fork()`, Electron sandbox/contextIsolation, build-time SHA-256 verification of unpacked `dist-server/server.mjs`, packaged-mode `.env` gating, secret-paste blocking, and Windows clipboard anti-fallback + anti-clipper verification (permanent custody secrets hard-blocked from cloud sync).
-- **Supply-chain & daemon lifecycle hazards:** Unsigned app auto-update fail-closed gating, Release Monitor & 1-Click Core Updater pinned to audited Mintlayer Core `>=1.5.0 <=1.5.2` (blocking `v1.5.3+` / pre-releases until audited) with archive SHA-256 verification and Pure-Node Zip-Slip/symlink-hardened extraction (`src/server/safeZip.ts`), atomic binary promotion, and IBD-safe shutdown (`src/server/daemonManager.ts`, refusing to force-kill `node-daemon` during Initial Block Download).
+- **Supply-chain & daemon lifecycle hazards:** Unsigned app auto-update fail-closed gating, Release Monitor & 1-Click Core Updater pinned to audited Mintlayer Core `>=1.5.0 <=1.5.3` (blocking `v1.5.4+` / pre-releases until audited) with archive SHA-256 verification and Pure-Node Zip-Slip/symlink-hardened extraction (`src/server/safeZip.ts`), atomic binary promotion, and IBD-safe shutdown (`src/server/daemonManager.ts`, refusing to force-kill `node-daemon` during Initial Block Download).
 - **VPN-agnostic operation:** ML-PoolOps works transparently with any Windows VPN or no VPN without probing vendor CLIs or conflicting with system routing.
 
 ### Honest Limitations (No Overclaims)
@@ -85,7 +85,7 @@ Run the complete verification pipeline locally via `npm test` (which executes `t
 
 | Script | Coverage |
 |---|---|
-| `scripts/verify-core-v150-compat.ts` | Mintlayer Core `>=1.5.0 <=1.5.2` audited ceiling, CLI flags, archive SHA-256 parsing, PowerShell watchdog/updater AST checks, and release/README contract checks |
+| `scripts/verify-core-v150-compat.ts` | Mintlayer Core `>=1.5.0 <=1.5.3` audited ceiling, CLI flags, archive SHA-256 parsing, Core v1.5.3 `SubmissionOutcomeUnknown` non-replay classification, PowerShell watchdog/updater AST checks, and release/README contract checks |
 | `scripts/verify-wave1-companion-security.ts` | Companion TLS 1.3 listener, `remoteAddress` & `Host` allowlists, hashed Bearer auth, single-use broadcast nonces, UDP discovery subnet scoping & hostname hashing, and SSE sanitization |
 | `scripts/verify-wave1-orchestrator.ts` | Orchestrator state invariants, Mainnet pool lifecycle gating, self-delegation reconciliation, and cold-decommission safety workflows |
 | `scripts/verify-wave2-electron-hardening.ts` | Electron `BrowserWindow` hardening, IPC origin/sender checks, single-instance lock, `build/installer.nsh` hygiene, and Windows icon/AUMID integrity |

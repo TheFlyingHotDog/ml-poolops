@@ -15,6 +15,7 @@ import {
   type TaxEventType,
 } from '../shared/types.ts';
 import { parseDecimalToAtoms, type MintlayerRpcMethod } from './mintlayerRpc.ts';
+import { isAmbiguousMintlayerRpcResult } from './hotWalletRpcService.ts';
 import {
   AMBIGUOUS_POOL_CREATE_TIMEOUT_COOLDOWN_MS,
   AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS,
@@ -82,6 +83,7 @@ export interface MainnetAutopilotHost {
     rpcResponded?: boolean;
     rpcErrorCode?: number;
     ambiguousTransport?: boolean;
+    ambiguousTxId?: string | null;
   }>;
   probeLiveDaemonWallet: () => Promise<{
     ok: boolean;
@@ -199,6 +201,9 @@ export class MainnetAutopilotService {
   private lastHarvestBatchRunAt: string | null = null;
   private lastAutoTrimLowGasLogAtMs = 0;
   private readonly lastHoldDecommDeferLogAtByPool = new Map<string, number>();
+  private readonly ambiguousHarvestHoldoffUntilByPool = new Map<string, number>();
+  private readonly ambiguousDecommissionHoldoffUntilByPool = new Map<string, number>();
+  private ambiguousSweepHoldoffUntilMs: number | null = null;
 
   constructor(host: MainnetAutopilotHost) {
     this.host = host;
@@ -230,6 +235,21 @@ export class MainnetAutopilotService {
       const createTimeouts = Array.from(this.pendingDelegationCreateTimeoutByPool.entries()).map(
         ([poolId, dispatchedAtMs]) => ({ poolId, dispatchedAtMs })
       );
+      const nowMs = Date.now();
+      const ambiguousHarvestHoldoffs = Array.from(this.ambiguousHarvestHoldoffUntilByPool.entries())
+        .filter(([, holdoffUntilMs]) => Number.isFinite(holdoffUntilMs) && holdoffUntilMs > nowMs)
+        .map(([poolId, holdoffUntilMs]) => ({ poolId, holdoffUntilMs }));
+      const ambiguousDecommissionHoldoffs = Array.from(
+        this.ambiguousDecommissionHoldoffUntilByPool.entries()
+      )
+        .filter(([, holdoffUntilMs]) => Number.isFinite(holdoffUntilMs) && holdoffUntilMs > nowMs)
+        .map(([poolId, holdoffUntilMs]) => ({ poolId, holdoffUntilMs }));
+      const activeSweepHoldoffUntilMs =
+        this.ambiguousSweepHoldoffUntilMs !== null &&
+        Number.isFinite(this.ambiguousSweepHoldoffUntilMs) &&
+        this.ambiguousSweepHoldoffUntilMs > nowMs
+          ? this.ambiguousSweepHoldoffUntilMs
+          : null;
       writeJsonAtomically(
         filePath,
         {
@@ -238,6 +258,9 @@ export class MainnetAutopilotService {
           items,
           createTimeouts,
           pendingPoolCreateTimeoutAtMs: this.pendingPoolCreateTimeoutAtMs,
+          ambiguousHarvestHoldoffs,
+          ambiguousDecommissionHoldoffs,
+          ambiguousSweepHoldoffUntilMs: activeSweepHoldoffUntilMs,
         },
         'pending-self-delegations'
       );
@@ -256,6 +279,9 @@ export class MainnetAutopilotService {
         items?: unknown;
         createTimeouts?: unknown;
         pendingPoolCreateTimeoutAtMs?: unknown;
+        ambiguousHarvestHoldoffs?: unknown;
+        ambiguousDecommissionHoldoffs?: unknown;
+        ambiguousSweepHoldoffUntilMs?: unknown;
       };
       if (Array.isArray(parsed?.items)) {
         for (const item of parsed.items) {
@@ -323,6 +349,53 @@ export class MainnetAutopilotService {
           shouldPruneOnDisk = true;
         }
       }
+      const hydrateNowMs = Date.now();
+      if (Array.isArray(parsed?.ambiguousHarvestHoldoffs)) {
+        for (const item of parsed.ambiguousHarvestHoldoffs) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          const poolId = String(rec.poolId || '').trim();
+          const holdoffUntilMs = Number(rec.holdoffUntilMs);
+          if (
+            validateMintlayerAddress(poolId, ['mpool']).valid &&
+            Number.isFinite(holdoffUntilMs) &&
+            holdoffUntilMs > hydrateNowMs
+          ) {
+            this.ambiguousHarvestHoldoffUntilByPool.set(poolId, holdoffUntilMs);
+          } else {
+            shouldPruneOnDisk = true;
+          }
+        }
+      }
+      if (Array.isArray(parsed?.ambiguousDecommissionHoldoffs)) {
+        for (const item of parsed.ambiguousDecommissionHoldoffs) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          const poolId = String(rec.poolId || '').trim();
+          const holdoffUntilMs = Number(rec.holdoffUntilMs);
+          if (
+            validateMintlayerAddress(poolId, ['mpool']).valid &&
+            Number.isFinite(holdoffUntilMs) &&
+            holdoffUntilMs > hydrateNowMs
+          ) {
+            this.ambiguousDecommissionHoldoffUntilByPool.set(poolId, holdoffUntilMs);
+          } else {
+            shouldPruneOnDisk = true;
+          }
+        }
+      }
+      if (
+        typeof parsed?.ambiguousSweepHoldoffUntilMs === 'number' &&
+        Number.isFinite(parsed.ambiguousSweepHoldoffUntilMs) &&
+        parsed.ambiguousSweepHoldoffUntilMs > 0
+      ) {
+        if (parsed.ambiguousSweepHoldoffUntilMs > hydrateNowMs) {
+          this.ambiguousSweepHoldoffUntilMs = parsed.ambiguousSweepHoldoffUntilMs;
+        } else {
+          this.ambiguousSweepHoldoffUntilMs = null;
+          shouldPruneOnDisk = true;
+        }
+      }
     } catch {
       // Corrupt file ignored safely
     }
@@ -374,6 +447,65 @@ export class MainnetAutopilotService {
     if (this.pendingDelegationCreateTimeoutByPool.delete(poolAddress)) {
       this.persistPendingSelfDelegationStore();
     }
+  }
+
+  public getAmbiguousHarvestHoldoffRemainingSec(
+    poolAddress: string,
+    nowMs = Date.now()
+  ): number | null {
+    const until = this.ambiguousHarvestHoldoffUntilByPool.get(poolAddress);
+    if (until === undefined) return null;
+    if (nowMs < until) {
+      return Math.max(1, Math.ceil((until - nowMs) / 1000));
+    }
+    this.ambiguousHarvestHoldoffUntilByPool.delete(poolAddress);
+    this.persistPendingSelfDelegationStore();
+    return null;
+  }
+
+  public recordAmbiguousHarvestHoldoff(poolAddress: string, nowMs = Date.now()): void {
+    this.ambiguousHarvestHoldoffUntilByPool.set(
+      poolAddress,
+      nowMs + AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS
+    );
+    this.persistPendingSelfDelegationStore();
+  }
+
+  public getAmbiguousDecommissionHoldoffRemainingSec(
+    poolAddress: string,
+    nowMs = Date.now()
+  ): number | null {
+    const until = this.ambiguousDecommissionHoldoffUntilByPool.get(poolAddress);
+    if (until === undefined) return null;
+    if (nowMs < until) {
+      return Math.max(1, Math.ceil((until - nowMs) / 1000));
+    }
+    this.ambiguousDecommissionHoldoffUntilByPool.delete(poolAddress);
+    this.persistPendingSelfDelegationStore();
+    return null;
+  }
+
+  public recordAmbiguousDecommissionHoldoff(poolAddress: string, nowMs = Date.now()): void {
+    this.ambiguousDecommissionHoldoffUntilByPool.set(
+      poolAddress,
+      nowMs + AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS
+    );
+    this.persistPendingSelfDelegationStore();
+  }
+
+  public getAmbiguousSweepHoldoffRemainingSec(nowMs = Date.now()): number | null {
+    if (this.ambiguousSweepHoldoffUntilMs === null) return null;
+    if (nowMs < this.ambiguousSweepHoldoffUntilMs) {
+      return Math.max(1, Math.ceil((this.ambiguousSweepHoldoffUntilMs - nowMs) / 1000));
+    }
+    this.ambiguousSweepHoldoffUntilMs = null;
+    this.persistPendingSelfDelegationStore();
+    return null;
+  }
+
+  public recordAmbiguousSweepHoldoff(nowMs = Date.now()): void {
+    this.ambiguousSweepHoldoffUntilMs = nowMs + AMBIGUOUS_STAKE_TIMEOUT_COOLDOWN_MS;
+    this.persistPendingSelfDelegationStore();
   }
 
   public getQueuedSelfDelegationAtomsForPool(pool: StakingPool): bigint {
@@ -862,14 +994,12 @@ export class MainnetAutopilotService {
   private isAmbiguousPoolCreateError(rpcRes: {
     error?: string;
     rpcResponded?: boolean;
+    rpcErrorCode?: number;
     ambiguousTransport?: boolean;
   }): boolean {
+    if (isAmbiguousMintlayerRpcResult(rpcRes)) return true;
     const errText = rpcRes.error || '';
-    if (rpcRes.ambiguousTransport === true) return true;
     if (rpcRes.ambiguousTransport === false) return false;
-    if (/timed out|timeout|abort|socket|econnreset|epipe|und_err_socket/i.test(errText)) {
-      return true;
-    }
     return (
       !rpcRes.rpcResponded &&
       !/connection refused|econnrefused|no rpc cookie|cookie file|returned http (?:401|403|429)\b/i.test(
@@ -1413,9 +1543,12 @@ export class MainnetAutopilotService {
                 errText
               );
             if (isTimeout) {
+              const txNote = createRpc.ambiguousTxId
+                ? ` Check tx ${createRpc.ambiguousTxId} before re-enabling.`
+                : '';
               this.recordPendingPoolCreateTimeout(
                 Date.now(),
-                'Paused Auto-Launch after an ambiguous staking_create_pool RPC timeout to prevent duplicate pool creation. Sync your wallet and inspect Active Staking Pools before re-enabling.'
+                `Paused Auto-Launch after an ambiguous staking_create_pool RPC timeout to prevent duplicate pool creation.${txNote} Sync your wallet and inspect Active Staking Pools before re-enabling.`
               );
             } else if (isLocked) {
               this.host.setWalletLockState('locked');
@@ -1839,18 +1972,29 @@ export class MainnetAutopilotService {
           if (!createRpc.ok) {
             const errText = createRpc.error || 'Local daemon unreachable.';
             if (this.isAmbiguousPoolCreateError(createRpc)) {
+              const txNote = createRpc.ambiguousTxId
+                ? ` Check tx ${createRpc.ambiguousTxId} before re-enabling.`
+                : '';
               this.recordPendingPoolCreateTimeout(
                 Date.now(),
-                'Paused Auto-Launch after a manual staking_create_pool RPC timeout to prevent duplicate pool creation. Sync your wallet and inspect Active Staking Pools before re-enabling.'
+                `Paused Auto-Launch after a manual staking_create_pool RPC timeout to prevent duplicate pool creation.${txNote} Sync your wallet and inspect Active Staking Pools before re-enabling.`
+              );
+              this.host.appendLog(
+                'rpc',
+                'Live Mainnet staking_create_pool outcome unknown — 10m hold-off enabled',
+                `${errText}${txNote}`,
+                'warning',
+                'staking_create_pool'
+              );
+            } else {
+              this.host.appendLog(
+                'rpc',
+                'Live Mainnet staking_create_pool failed',
+                errText,
+                'warning',
+                'staking_create_pool'
               );
             }
-            this.host.appendLog(
-              'rpc',
-              'Live Mainnet staking_create_pool failed',
-              errText,
-              'warning',
-              'staking_create_pool'
-            );
             loopError = errText;
             break;
           }
@@ -2034,7 +2178,7 @@ export class MainnetAutopilotService {
       });
       if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) return false;
       if (!delgCreateRpc.ok) {
-        if (/timed out|timeout|abort|socket|econnreset/i.test(delgCreateRpc.error || '')) {
+        if (isAmbiguousMintlayerRpcResult(delgCreateRpc)) {
           this.pendingDelegationCreateTimeoutByPool.set(pool.poolAddress, Date.now());
           this.persistPendingSelfDelegationStore();
         }
@@ -2201,7 +2345,7 @@ export class MainnetAutopilotService {
     if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) return false;
     const preStakePrincipalAtoms = mlToAtomsFloor(pool.selfDelegation.stakedMl);
     if (!stakeRpc.ok) {
-      if (/timed out|timeout|abort|socket|econnreset/i.test(stakeRpc.error || '')) {
+      if (isAmbiguousMintlayerRpcResult(stakeRpc)) {
         this.setPendingSelfDelegationTx(pool.poolAddress, {
           delegationId: pool.selfDelegation.delegationId,
           txId: null,
@@ -2310,6 +2454,7 @@ export class MainnetAutopilotService {
 
     const mainDest = state.vault.mainWalletDepositAddress.trim();
     if (!validateMintlayerAddress(mainDest, ['mtc']).valid) return;
+    if (this.getAmbiguousSweepHoldoffRemainingSec() !== null) return;
 
     await this.host.probeLiveDaemonWallet();
     if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) return;
@@ -2370,13 +2515,28 @@ export class MainnetAutopilotService {
     if (state.mode !== 'mainnet' || this.host.getModeEpoch() !== epoch) return;
 
     if (!rpcRes.ok) {
-      this.host.appendLog(
-        'rpc',
-        `Live Mainnet Staging Reserve sweep (${methodUsed}) failed`,
-        rpcRes.error || 'Local daemon error.',
-        'warning',
-        methodUsed
-      );
+      const errText = rpcRes.error || 'Local daemon error.';
+      if (isAmbiguousMintlayerRpcResult(rpcRes)) {
+        this.recordAmbiguousSweepHoldoff();
+        const txNote = rpcRes.ambiguousTxId
+          ? ` Check tx ${rpcRes.ambiguousTxId} before retrying.`
+          : '';
+        this.host.appendLog(
+          'rpc',
+          `Live Mainnet Staging Reserve sweep (${methodUsed}) outcome unknown — 10m hold-off enabled`,
+          `${errText}${txNote} Holding automated sweep retries for 10 minutes to prevent duplicate payouts.`,
+          'warning',
+          methodUsed
+        );
+      } else {
+        this.host.appendLog(
+          'rpc',
+          `Live Mainnet Staging Reserve sweep (${methodUsed}) failed`,
+          errText,
+          'warning',
+          methodUsed
+        );
+      }
       return;
     }
 
@@ -2438,6 +2598,11 @@ export class MainnetAutopilotService {
       return { ok: true, skippedReason: 'wallet_locked_or_closed' };
     }
 
+    // Do not auto-fill while an unknown-outcome PC Staging Reserve sweep (Core v1.5.3) is settling
+    if (this.getAmbiguousSweepHoldoffRemainingSec(tickNowMs) !== null) {
+      return { ok: true, skippedReason: 'ambiguous_sweep_holdoff' };
+    }
+
     // Do not auto-fill while a newly created pool is still confirming on-chain
     if (state.pools.some((p) => p.state === 'CREATING_POOL')) {
       return { ok: true, skippedReason: 'pool_creation_in_flight' };
@@ -2484,10 +2649,14 @@ export class MainnetAutopilotService {
         0n
       );
       if (h.remainingAtoms < ATOMS_PER_ML) continue;
-      if (pool.selfDelegation.pendingHarvestTxId) {
-        // Wait ~1 block for the target pool's in-flight delegation_withdraw harvest to confirm
-        // rather than racing delegation_withdraw + delegation_stake on the same slot or jumping
-        // to a higher-saturation pool.
+      if (
+        pool.selfDelegation.pendingHarvestTxId ||
+        this.getAmbiguousHarvestHoldoffRemainingSec(pool.poolAddress, tickNowMs) !== null ||
+        this.getAmbiguousDecommissionHoldoffRemainingSec(pool.poolAddress, tickNowMs) !== null
+      ) {
+        // Wait ~1 block (or until a Core v1.5.3 ambiguous delegation_withdraw / staking_decommission_pool hold-off clears)
+        // for the target pool's in-flight/unknown-outcome mutation to settle rather than racing
+        // delegation_stake on the same slot or jumping to a higher-saturation pool.
         return { ok: true, skippedReason: 'target_harvest_in_flight' };
       }
       if (
@@ -2536,6 +2705,9 @@ export class MainnetAutopilotService {
         !state.pools.includes(chosenPool) ||
         chosenPool.state !== 'STAKING_ACTIVE' ||
         chosenPool.selfDelegation.pendingHarvestTxId ||
+        this.getAmbiguousHarvestHoldoffRemainingSec(chosenPool.poolAddress) !== null ||
+        this.getAmbiguousDecommissionHoldoffRemainingSec(chosenPool.poolAddress) !== null ||
+        this.getAmbiguousSweepHoldoffRemainingSec() !== null ||
         (chosenPool.selfDelegation.pendingUnstakeTxId &&
           chosenPool.selfDelegation.pendingUnstakeKind !== 'post_decommission_sweep') ||
         (chosenPool.pendingSelfDelegationTargetMl ?? 0) > 0 ||
@@ -2670,7 +2842,7 @@ export class MainnetAutopilotService {
         return { ok: true, skippedReason: 'state_changed' };
       }
       if (!delgCreateRpc.ok) {
-        if (/timed out|timeout|abort|socket|econnreset/i.test(delgCreateRpc.error || '')) {
+        if (isAmbiguousMintlayerRpcResult(delgCreateRpc)) {
           this.recordPendingDelegationCreateTimeout(chosenPool.poolAddress);
         }
         this.host.appendLog(
@@ -2729,7 +2901,7 @@ export class MainnetAutopilotService {
     }
     if (!stakeRpc.ok) {
       const errText = stakeRpc.error || 'Local wallet-rpc-daemon rejected delegation_stake.';
-      if (/timed out|timeout|abort|socket|econnreset/i.test(errText)) {
+      if (isAmbiguousMintlayerRpcResult(stakeRpc)) {
         this.setPendingSelfDelegationTx(chosenPool.poolAddress, {
           delegationId,
           txId: null,
@@ -2884,6 +3056,12 @@ export class MainnetAutopilotService {
         return false;
       }
       if (pool.selfDelegation.pendingHarvestTxId) return false;
+      if (this.getAmbiguousHarvestHoldoffRemainingSec(pool.poolAddress, nowMs) !== null) {
+        return false;
+      }
+      if (this.getAmbiguousDecommissionHoldoffRemainingSec(pool.poolAddress, nowMs) !== null) {
+        return false;
+      }
       if (pool.selfDelegation.pendingUnstakeTxId) return false;
       if ((pool.pendingSelfDelegationTargetMl ?? 0) > 0) return false;
       const pendingStake = this.pendingSelfDelegationTxByPool.get(pool.poolAddress);
@@ -3252,10 +3430,7 @@ export class MainnetAutopilotService {
           );
           break;
         }
-        if (
-          rpc.ambiguousTransport === true ||
-          /timed out|timeout|abort|socket|econnreset|epipe|und_err_socket/i.test(errText)
-        ) {
+        if (isAmbiguousMintlayerRpcResult(rpc)) {
           const timeoutIso = new Date().toISOString();
           pool.selfDelegation.delegationId = delegationId;
           pool.allDelegationIds = mergedAllDelegationIds;
@@ -3283,10 +3458,13 @@ export class MainnetAutopilotService {
           pool.selfDelegation.pendingUnstakeIsAutoTrim = true;
           this.host.recalcPoolMetrics(pool);
           this.host.persistMainnetPoolsSafe(epoch);
+          const trimTxNote = rpc.ambiguousTxId
+            ? ` Check tx ${rpc.ambiguousTxId} before retrying.`
+            : '';
           this.host.appendLog(
             'rpc',
             `Auto-Trim ${rpcMethod} timed out on ${pool.label} — 10m hold-off enabled`,
-            `${errText} Monitoring live delegation balance before allowing another trim to prevent double-unstaking.`,
+            `${errText}${trimTxNote} Monitoring live delegation balance before allowing another trim to prevent double-unstaking.`,
             'warning',
             rpcMethod,
             pool.id
@@ -3527,7 +3705,16 @@ export class MainnetAutopilotService {
                   pool.selfDelegation.pendingUnstakeTxId &&
                     pool.selfDelegation.pendingUnstakeKind !== 'post_decommission_sweep'
                 );
-                const hasInFlightHarvest = Boolean(pool.selfDelegation.pendingHarvestTxId);
+                const ambiguousHarvestHoldoffSec = this.getAmbiguousHarvestHoldoffRemainingSec(
+                  pool.poolAddress,
+                  tickNowMs
+                );
+                const ambiguousDecommHoldoffSec =
+                  this.getAmbiguousDecommissionHoldoffRemainingSec(pool.poolAddress, tickNowMs);
+                const hasInFlightHarvest =
+                  Boolean(pool.selfDelegation.pendingHarvestTxId) ||
+                  ambiguousHarvestHoldoffSec !== null ||
+                  ambiguousDecommHoldoffSec !== null;
                 const pendingStakeRec = this.pendingSelfDelegationTxByPool.get(pool.poolAddress);
                 const hasInFlightSelfStake =
                   (pool.pendingSelfDelegationTargetMl ?? 0) > 0 ||
@@ -3558,10 +3745,24 @@ export class MainnetAutopilotService {
                   const lastLogMs = this.lastHoldDecommDeferLogAtByPool.get(pool.id) ?? 0;
                   if (tickNowMs - lastLogMs >= 300_000) {
                     this.lastHoldDecommDeferLogAtByPool.set(pool.id, tickNowMs);
+                    const isAmbiguousDecomm = ambiguousDecommHoldoffSec !== null;
+                    const isAmbiguousHoldoffOnly =
+                      !isAmbiguousDecomm &&
+                      ambiguousHarvestHoldoffSec !== null &&
+                      !hasInFlightUnstake &&
+                      !pool.selfDelegation.pendingHarvestTxId;
                     this.host.appendLog(
                       'oversaturation',
-                      `Deferred auto-decommission on ${pool.label} — self-delegation withdrawal confirming`,
-                      'Waiting for the in-flight self-delegation unstake/harvest transaction to confirm or reconcile before evaluating Cold Decommission.',
+                      isAmbiguousDecomm
+                        ? `Deferred auto-decommission on ${pool.label} — Core v1.5.3 decommission hold-off active`
+                        : isAmbiguousHoldoffOnly
+                          ? `Deferred auto-decommission on ${pool.label} — Core v1.5.3 harvest hold-off active`
+                          : `Deferred auto-decommission on ${pool.label} — self-delegation withdrawal confirming`,
+                      isAmbiguousDecomm
+                        ? `Waiting for the unknown-outcome staking_decommission_pool hold-off (${ambiguousDecommHoldoffSec}s remaining) to settle before retrying decommission.`
+                        : isAmbiguousHoldoffOnly
+                          ? `Waiting for the unknown-outcome delegation_withdraw hold-off (${ambiguousHarvestHoldoffSec}s remaining) to settle before evaluating Cold Decommission.`
+                          : 'Waiting for the in-flight self-delegation unstake/harvest transaction to confirm or reconcile before evaluating Cold Decommission.',
                       'info',
                       undefined,
                       pool.id
@@ -3660,6 +3861,12 @@ export class MainnetAutopilotService {
             pool.selfDelegation.pendingHarvestTxId ||
             (pool.selfDelegation.pendingUnstakeTxId &&
               pool.selfDelegation.pendingUnstakeKind !== 'post_decommission_sweep')
+          ) {
+            continue;
+          }
+          if (
+            this.getAmbiguousHarvestHoldoffRemainingSec(pool.poolAddress, harvestNowMs) !== null ||
+            this.getAmbiguousDecommissionHoldoffRemainingSec(pool.poolAddress, harvestNowMs) !== null
           ) {
             continue;
           }
@@ -3804,14 +4011,29 @@ export class MainnetAutopilotService {
           } else {
             const errText =
               withdrawRpc.error || 'Local wallet-rpc-daemon rejected delegation_withdraw.';
-            this.host.appendLog(
-              'rpc',
-              `Live Mainnet Autopilot harvest failed for ${pool.label}`,
-              errText,
-              'warning',
-              'delegation_withdraw',
-              pool.id
-            );
+            if (isAmbiguousMintlayerRpcResult(withdrawRpc)) {
+              this.recordAmbiguousHarvestHoldoff(pool.poolAddress);
+              const txNote = withdrawRpc.ambiguousTxId
+                ? ` Check tx ${withdrawRpc.ambiguousTxId} before retrying.`
+                : '';
+              this.host.appendLog(
+                'rpc',
+                `Live Mainnet Autopilot harvest outcome unknown for ${pool.label} — 10m hold-off enabled`,
+                `${errText}${txNote} Holding retries for 10 minutes to prevent duplicate reward withdrawals.`,
+                'warning',
+                'delegation_withdraw',
+                pool.id
+              );
+            } else {
+              this.host.appendLog(
+                'rpc',
+                `Live Mainnet Autopilot harvest failed for ${pool.label}`,
+                errText,
+                'warning',
+                'delegation_withdraw',
+                pool.id
+              );
+            }
             if (/locked|decrypt|passphrase/i.test(errText)) {
               this.host.setWalletLockState('locked');
               lw.encryptionEnabled = true;
@@ -3846,7 +4068,9 @@ export class MainnetAutopilotService {
           if (
             (pool.selfDelegation.pendingUnstakeTxId &&
               pool.selfDelegation.pendingUnstakeKind !== 'post_decommission_sweep') ||
-            pool.selfDelegation.pendingHarvestTxId
+            pool.selfDelegation.pendingHarvestTxId ||
+            this.getAmbiguousHarvestHoldoffRemainingSec(pool.poolAddress) !== null ||
+            this.getAmbiguousDecommissionHoldoffRemainingSec(pool.poolAddress) !== null
           ) {
             continue;
           }
@@ -3927,6 +4151,7 @@ export class MainnetAutopilotService {
               if (
                 !this.host.isOperatorPausedMainnetStaking() &&
                 !this.hasActivePoolCreateTimeout() &&
+                this.getAmbiguousSweepHoldoffRemainingSec() === null &&
                 Date.now() >= this.autoLaunchBackoffUntilMs &&
                 spendableAtoms >= thresholdAtoms
               ) {

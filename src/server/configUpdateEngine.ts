@@ -2116,7 +2116,7 @@ export class ConfigUpdateEngine {
 
   /**
    * Applies evaluated GitHub Release metadata for `mintlayer/mintlayer-core` against
-   * ML-PoolOps's audited compatibility range (>=v1.5.0 <=v1.5.2). Exposed for unit verification.
+   * ML-PoolOps's audited compatibility range (>=v1.5.0 <=v1.5.3). Exposed for unit verification.
    */
   public applyEvaluatedCoreRelease(
     release: {

@@ -57,7 +57,10 @@ import {
 import { ColdDecommissionService } from './coldDecommissionService.ts';
 import { ConfigUpdateEngine } from './configUpdateEngine.ts';
 import { DaemonManager } from './daemonManager.ts';
-import { HotWalletRpcService } from './hotWalletRpcService.ts';
+import {
+  HotWalletRpcService,
+  isAmbiguousMintlayerRpcResult,
+} from './hotWalletRpcService.ts';
 import { MainnetAutopilotService } from './mainnetAutopilotService.ts';
 import {
   findInitialPledgeAtomsFromLedger,
@@ -270,6 +273,13 @@ export class OrchestratorEngine {
         this.recordTaxEvent(eventType, poolLabel, mlAmount, feeMl, destinationAddress, notes, txHash),
       recordDelegationUnbondingLock: (opts) => {
         this.recordDelegationUnbondingLock(opts);
+      },
+      getAmbiguousHarvestHoldoffRemainingSec: (poolAddress) =>
+        this.mainnetAutopilotService.getAmbiguousHarvestHoldoffRemainingSec(poolAddress),
+      getAmbiguousDecommissionHoldoffRemainingSec: (poolAddress) =>
+        this.mainnetAutopilotService.getAmbiguousDecommissionHoldoffRemainingSec(poolAddress),
+      recordAmbiguousDecommissionHoldoff: (poolAddress) => {
+        this.mainnetAutopilotService.recordAmbiguousDecommissionHoldoff(poolAddress);
       },
       appendLog: (category, summary, detail, severity, rpcMethod, poolId) =>
         this.appendLog(category, summary, detail, severity, rpcMethod, poolId),
@@ -2742,6 +2752,7 @@ export class OrchestratorEngine {
     rpcResponded?: boolean;
     ambiguousTransport?: boolean;
     rpcErrorCode?: number;
+    ambiguousTxId?: string | null;
   }> {
     return this.hotWalletRpcService.callLocalMintlayerRpc(target, method, params, timeoutOverrideMs);
   }
@@ -4888,6 +4899,22 @@ export class OrchestratorEngine {
         error: `A reward harvest withdrawal for ${pool.label} is currently confirming in the mempool. Wait for block confirmation (~2 min) before topping up self-delegation.`,
       };
     }
+    const ambiguousHarvestHoldoffSec =
+      this.mainnetAutopilotService.getAmbiguousHarvestHoldoffRemainingSec(pool.poolAddress);
+    if (ambiguousHarvestHoldoffSec !== null) {
+      return {
+        ok: false,
+        error: `Previous delegation_withdraw outcome for ${pool.label} was unknown (Core v1.5.3 non-replay hold-off active: ${ambiguousHarvestHoldoffSec}s remaining). Sync your wallet and verify transaction status before topping up self-delegation.`,
+      };
+    }
+    const ambiguousDecommHoldoffSec =
+      this.mainnetAutopilotService.getAmbiguousDecommissionHoldoffRemainingSec(pool.poolAddress);
+    if (ambiguousDecommHoldoffSec !== null) {
+      return {
+        ok: false,
+        error: `Previous staking_decommission_pool outcome for ${pool.label} was unknown (Core v1.5.3 non-replay hold-off active: ${ambiguousDecommHoldoffSec}s remaining). Sync your wallet and verify pool status before topping up self-delegation.`,
+      };
+    }
     if (
       pool.selfDelegation.pendingUnstakeTxId &&
       pool.selfDelegation.pendingUnstakeKind !== 'post_decommission_sweep'
@@ -5082,7 +5109,7 @@ export class OrchestratorEngine {
         return { ok: false, error: 'Operating mode changed during self-delegation top-up.' };
       }
       if (!delgCreateRpc.ok) {
-        if (/timed out|timeout|abort|socket|econnreset/i.test(delgCreateRpc.error || '')) {
+        if (isAmbiguousMintlayerRpcResult(delgCreateRpc)) {
           this.mainnetAutopilotService.recordPendingDelegationCreateTimeout(pool.poolAddress);
         }
         return { ok: false, error: delgCreateRpc.error || 'delegation_create failed.' };
@@ -5118,7 +5145,7 @@ export class OrchestratorEngine {
     }
     if (!stakeRpc.ok) {
       const errText = stakeRpc.error || 'Local wallet-rpc-daemon rejected delegation_stake.';
-      const isTimeout = /timed out|timeout|abort|socket|econnreset/i.test(errText);
+      const isTimeout = isAmbiguousMintlayerRpcResult(stakeRpc);
       if (isTimeout) {
         this.mainnetAutopilotService.setPendingSelfDelegationTx(pool.poolAddress, {
           delegationId,
@@ -5417,6 +5444,22 @@ export class OrchestratorEngine {
           error: `A reward harvest withdrawal for ${pool.label} is currently confirming in the mempool. Wait for block confirmation (~2 min) before unstaking self-delegation.`,
         };
       }
+      const ambiguousHarvestHoldoffSec =
+        this.mainnetAutopilotService.getAmbiguousHarvestHoldoffRemainingSec(pool.poolAddress);
+      if (ambiguousHarvestHoldoffSec !== null) {
+        return {
+          ok: false,
+          error: `Previous delegation_withdraw outcome for ${pool.label} was unknown (Core v1.5.3 non-replay hold-off active: ${ambiguousHarvestHoldoffSec}s remaining). Sync your wallet and verify transaction status before unstaking self-delegation.`,
+        };
+      }
+      const ambiguousDecommHoldoffSec =
+        this.mainnetAutopilotService.getAmbiguousDecommissionHoldoffRemainingSec(pool.poolAddress);
+      if (ambiguousDecommHoldoffSec !== null) {
+        return {
+          ok: false,
+          error: `Previous staking_decommission_pool outcome for ${pool.label} was unknown (Core v1.5.3 non-replay hold-off active: ${ambiguousDecommHoldoffSec}s remaining). Sync your wallet and verify pool status before unstaking self-delegation.`,
+        };
+      }
       if ((pool.pendingSelfDelegationTargetMl ?? 0) > 0) {
         return {
           ok: false,
@@ -5624,10 +5667,7 @@ export class OrchestratorEngine {
           this.setWalletLockState('locked');
           lw.encryptionEnabled = true;
         }
-        if (
-          rpc.ambiguousTransport === true ||
-          /timed out|timeout|abort|socket|econnreset|epipe|und_err_socket/i.test(errText)
-        ) {
+        if (isAmbiguousMintlayerRpcResult(rpc)) {
           const timeoutIso = new Date().toISOString();
           pool.selfDelegation.delegationId = delegationId;
           pool.secondarySelfDelegationMl = secondaryLiveMl;
@@ -5655,17 +5695,22 @@ export class OrchestratorEngine {
           this.recalcPoolMetrics(pool);
           this.persistMainnetPoolsSafe(epoch);
           this.recomputeDerivedState();
+          const unstakeTxNote = rpc.ambiguousTxId
+            ? ` Check tx ${rpc.ambiguousTxId} before retrying.`
+            : '';
           this.appendLog(
             'rpc',
             `Self-delegation ${rpcMethod} timed out on ${pool.label} — hold-off enabled`,
-            `${errText} Sync wallet and inspect delegation balance before retrying to prevent double-unstaking.`,
+            `${errText}${unstakeTxNote} Sync wallet and inspect delegation balance before retrying to prevent double-unstaking.`,
             'warning',
             rpcMethod,
             pool.id
           );
           return {
             ok: false,
-            error: `${rpcMethod} timed out without a tx_id — paused retries until delegation balance reconciles to prevent double-unstaking: ${errText}`,
+            error: rpc.ambiguousTxId
+              ? `${rpcMethod} outcome unknown (Check tx ${rpc.ambiguousTxId} before retrying) — paused retries until delegation balance reconciles to prevent double-unstaking: ${errText}`
+              : `${rpcMethod} timed out without a tx_id — paused retries until delegation balance reconciles to prevent double-unstaking: ${errText}`,
           };
         }
         this.appendLog(
@@ -6116,6 +6161,24 @@ export class OrchestratorEngine {
                   'A self-delegation stake transaction for this pool is currently confirming in the mempool. Wait for confirmation before harvesting rewards.',
               };
             }
+            const ambiguousHoldoffSec =
+              this.mainnetAutopilotService.getAmbiguousHarvestHoldoffRemainingSec(pool.poolAddress);
+            if (ambiguousHoldoffSec !== null) {
+              return {
+                ok: false,
+                error: `Previous delegation_withdraw outcome was unknown (Core v1.5.3 non-replay hold-off active: ${ambiguousHoldoffSec}s remaining). Sync your wallet and verify transaction status before retrying.`,
+              };
+            }
+            const ambiguousDecommHoldoffSec =
+              this.mainnetAutopilotService.getAmbiguousDecommissionHoldoffRemainingSec(
+                pool.poolAddress
+              );
+            if (ambiguousDecommHoldoffSec !== null) {
+              return {
+                ok: false,
+                error: `Previous staking_decommission_pool outcome was unknown (Core v1.5.3 non-replay hold-off active: ${ambiguousDecommHoldoffSec}s remaining). Sync your wallet and verify pool status before harvesting rewards.`,
+              };
+            }
             const lastMs = pool.selfDelegation.lastHarvestAt
               ? Date.parse(pool.selfDelegation.lastHarvestAt)
               : 0;
@@ -6148,14 +6211,30 @@ export class OrchestratorEngine {
               options: {},
             });
             if (!rpc.ok) {
-              this.appendLog(
-                'rpc',
-                `Live Mainnet delegation_withdraw failed for ${pool.label}`,
-                rpc.error || 'Local daemon unreachable.',
-                'warning',
-                'delegation_withdraw',
-                pool.id
-              );
+              const errText = rpc.error || 'Local daemon unreachable.';
+              if (isAmbiguousMintlayerRpcResult(rpc)) {
+                this.mainnetAutopilotService.recordAmbiguousHarvestHoldoff(pool.poolAddress);
+                const txNote = rpc.ambiguousTxId
+                  ? ` Check tx ${rpc.ambiguousTxId} before retrying.`
+                  : '';
+                this.appendLog(
+                  'rpc',
+                  `Live Mainnet delegation_withdraw outcome unknown for ${pool.label} — 10m hold-off enabled`,
+                  `${errText}${txNote} Holding retries for 10 minutes to prevent duplicate reward withdrawals.`,
+                  'warning',
+                  'delegation_withdraw',
+                  pool.id
+                );
+              } else {
+                this.appendLog(
+                  'rpc',
+                  `Live Mainnet delegation_withdraw failed for ${pool.label}`,
+                  errText,
+                  'warning',
+                  'delegation_withdraw',
+                  pool.id
+                );
+              }
               return { ok: false, error: rpc.error };
             }
             const realTxId = String(

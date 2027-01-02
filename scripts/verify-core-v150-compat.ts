@@ -5,13 +5,19 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { generateDeterministicMintlayerAddress } from '../src/shared/bech32.ts';
+import { encodeBech32m, generateDeterministicMintlayerAddress } from '../src/shared/bech32.ts';
 import { PoolOpsCompanionService } from '../src/server/companionInterop.ts';
 import {
   classifyReleaseNotes,
   ConfigUpdateEngine,
   resolveSafeManagedBinaryCandidates,
 } from '../src/server/configUpdateEngine.ts';
+import {
+  extractCoreV153SubmissionUnknownTxId,
+  HotWalletRpcService,
+  isAmbiguousMintlayerRpcResult,
+  isUpstreamNodeRpcAmbiguousError,
+} from '../src/server/hotWalletRpcService.ts';
 import {
   APP_GITHUB_RELEASES_URL,
   BABBAGE_TESTNET_DATADIR_NOTE,
@@ -29,6 +35,7 @@ import {
   isCoreV150OrNewer,
   isCoreV151OrNewer,
   isCoreV152OrNewer,
+  isCoreV153OrNewer,
   MAINNET_V150_UPGRADE_BLOCK_HEIGHT,
   MAX_AUDITED_CORE_VERSION,
   MAX_TESTED_CORE_VERSION_EXCLUSIVE,
@@ -56,6 +63,7 @@ import {
 } from '../src/server/mintlayerRpc.ts';
 import { OrchestratorEngine } from '../src/server/orchestratorEngine.ts';
 import { StartupController } from '../src/server/startupController.ts';
+import type { OrchestratorState, StakingPool } from '../src/shared/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -104,6 +112,23 @@ File Hashes (SHA256):
 \`\`\`
 ${REAL_V152_SHA256}  ${REAL_V152_ZIP_NAME}
 126b951b4dff50f3336b58cbc95615ce023fc1bef72eb2034e10f90abaada5e4  Mintlayer_Node_win_1.5.2_Setup.exe
+\`\`\`
+`;
+
+const REAL_V153_SHA256 = '64d4b02251d7b658cd8eba3298fad450ba581e5f83d03c64cac088d32005679d';
+const REAL_V153_ZIP_NAME = 'Mintlayer_Node_win_1.5.3.zip';
+const REAL_V153_BOILERPLATE_RELEASE_BODY = `Release version 1.5.3
+
+Please download the appropriate package for your system.
+
+Docker Images
+Find docker images in the docker hub:
+https://hub.docker.com/u/mintlayer
+
+File Hashes (SHA256):
+\`\`\`
+${REAL_V153_SHA256}  ${REAL_V153_ZIP_NAME}
+bdad7237cf5f5698218c756d78ae6864915ba2a1412920b5a5efb18afa87defc  Mintlayer_Node_win_1.5.3_Setup.exe
 \`\`\`
 `;
 
@@ -409,7 +434,20 @@ async function runCoreV150CompatAudit(): Promise<void> {
       assert.equal(formatOfficialWindowsZipAssetName('v1.5.0'), REAL_V150_ZIP_NAME);
       assert.equal(formatOfficialWindowsZipAssetName('v1.5.1'), REAL_V151_ZIP_NAME);
       assert.equal(formatOfficialWindowsZipAssetName('v1.5.2'), REAL_V152_ZIP_NAME);
-      assert.equal(formatOfficialWindowsZipAssetName(''), REAL_V152_ZIP_NAME);
+      assert.equal(formatOfficialWindowsZipAssetName('v1.5.3'), REAL_V153_ZIP_NAME);
+      assert.equal(formatOfficialWindowsZipAssetName(''), REAL_V153_ZIP_NAME);
+      assert.equal(
+        parseExpectedSha256FromReleaseText(REAL_V153_BOILERPLATE_RELEASE_BODY, REAL_V153_ZIP_NAME),
+        REAL_V153_SHA256
+      );
+      assert.deepEqual(
+        resolveExpectedAssetSha256({
+          releaseBody: REAL_V153_BOILERPLATE_RELEASE_BODY,
+          assetName: REAL_V153_ZIP_NAME,
+          assetDigest: `sha256:${REAL_V153_SHA256}`,
+        }),
+        { sha256: REAL_V153_SHA256, mismatch: false, source: 'body_and_digest' }
+      );
       assert.equal(
         parseExpectedSha256FromReleaseText(REAL_V152_BOILERPLATE_RELEASE_BODY, REAL_V152_ZIP_NAME),
         REAL_V152_SHA256
@@ -528,8 +566,8 @@ async function runCoreV150CompatAudit(): Promise<void> {
         currentBlockHeight: 742_000,
       });
       assert.equal(warnReadiness.upgradeRequired, true);
-      assert.equal(warnReadiness.targetVersion, 'v1.5.2');
-      assert.equal(warnReadiness.recommendedVersion, 'v1.5.2');
+      assert.equal(warnReadiness.targetVersion, 'v1.5.3');
+      assert.equal(warnReadiness.recommendedVersion, 'v1.5.3');
       assert.equal(warnReadiness.activationBlockHeight, MAINNET_V150_UPGRADE_BLOCK_HEIGHT);
       assert.equal(warnReadiness.blocksRemaining, 64_500);
       assert.equal(warnReadiness.severity, 'warning');
@@ -549,7 +587,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
       assert.equal(okReadiness.upgradeRequired, false);
       assert.equal(okReadiness.isCoreV150OrNewer, true);
       assert.equal(okReadiness.targetVersion, 'v1.5.0');
-      assert.equal(okReadiness.recommendedVersion, 'v1.5.2');
+      assert.equal(okReadiness.recommendedVersion, 'v1.5.3');
       assert.equal(okReadiness.severity, 'ok');
 
       const okReadinessV151 = evaluateMainnetV150UpgradeReadiness({
@@ -559,7 +597,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
       assert.equal(okReadinessV151.upgradeRequired, false);
       assert.equal(okReadinessV151.isCoreV150OrNewer, true);
       assert.equal(okReadinessV151.targetVersion, 'v1.5.1');
-      assert.equal(okReadinessV151.recommendedVersion, 'v1.5.2');
+      assert.equal(okReadinessV151.recommendedVersion, 'v1.5.3');
       assert.equal(okReadinessV151.severity, 'ok');
 
       const okReadinessV152 = evaluateMainnetV150UpgradeReadiness({
@@ -569,9 +607,20 @@ async function runCoreV150CompatAudit(): Promise<void> {
       assert.equal(okReadinessV152.upgradeRequired, false);
       assert.equal(okReadinessV152.isCoreV150OrNewer, true);
       assert.equal(okReadinessV152.targetVersion, 'v1.5.2');
-      assert.equal(okReadinessV152.recommendedVersion, 'v1.5.2');
+      assert.equal(okReadinessV152.recommendedVersion, 'v1.5.3');
       assert.equal(okReadinessV152.severity, 'ok');
-      assert.equal(okReadinessV152.headline.includes('available'), false);
+      assert.equal(okReadinessV152.headline.includes('available'), true);
+
+      const okReadinessV153 = evaluateMainnetV150UpgradeReadiness({
+        installedVersion: 'v1.5.3',
+        currentBlockHeight: 742_000,
+      });
+      assert.equal(okReadinessV153.upgradeRequired, false);
+      assert.equal(okReadinessV153.isCoreV150OrNewer, true);
+      assert.equal(okReadinessV153.targetVersion, 'v1.5.3');
+      assert.equal(okReadinessV153.recommendedVersion, 'v1.5.3');
+      assert.equal(okReadinessV153.severity, 'ok');
+      assert.equal(okReadinessV153.headline.includes('available'), false);
 
       const classified = classifyReleaseNotes(
         'v1.5.0',
@@ -654,8 +703,8 @@ async function runCoreV150CompatAudit(): Promise<void> {
           const healthSkew = companion.buildHealthPayload() as HealthShape;
           assert.equal(typeof healthSkew.sync.is_initial_block_download, 'boolean');
           assert.equal(healthSkew.telemetry.core_upgrade.activation_block_height, 806_500);
-          assert.equal(healthSkew.telemetry.core_upgrade.target_version, 'v1.5.2');
-          assert.equal(healthSkew.telemetry.core_upgrade.recommended_version, 'v1.5.2');
+          assert.equal(healthSkew.telemetry.core_upgrade.target_version, 'v1.5.3');
+          assert.equal(healthSkew.telemetry.core_upgrade.recommended_version, 'v1.5.3');
           assert.ok(healthSkew.telemetry.core_upgrade.status.length > 0);
           assert.ok(healthSkew.telemetry.core_upgrade.detail.length > 0);
           assert.ok(healthSkew.telemetry.core_upgrade.warning.length > 0);
@@ -668,10 +717,10 @@ async function runCoreV150CompatAudit(): Promise<void> {
           const health150 = companion.buildHealthPayload() as HealthShape;
           assert.equal(health150.telemetry.core_upgrade.installed_version, 'v1.5.0');
           assert.equal(health150.telemetry.core_upgrade.target_version, 'v1.5.0');
-          assert.equal(health150.telemetry.core_upgrade.recommended_version, 'v1.5.2');
+          assert.equal(health150.telemetry.core_upgrade.recommended_version, 'v1.5.3');
           assert.equal(
             health150.telemetry.core_upgrade.status,
-            'CORE v1.5.0 COMPATIBLE (v1.5.2 AVAILABLE)'
+            'CORE v1.5.0 COMPATIBLE (v1.5.3 AVAILABLE)'
           );
           assert.equal(health150.telemetry.core_upgrade.upgrade_required, false);
           assert.ok(health150.telemetry.core_upgrade.detail.length > 0);
@@ -681,15 +730,15 @@ async function runCoreV150CompatAudit(): Promise<void> {
           );
           assert.equal(health150.telemetry.core_upgrade.warning, '');
 
-          // Check installed v1.5.1 compatible contract (v1.5.2 available)
+          // Check installed v1.5.1 compatible contract (v1.5.3 available)
           engine.configUpdateEngine.setDetectedDaemonVersions('v1.5.1', 'v1.5.1');
           const health151 = companion.buildHealthPayload() as HealthShape;
           assert.equal(health151.telemetry.core_upgrade.installed_version, 'v1.5.1');
           assert.equal(health151.telemetry.core_upgrade.target_version, 'v1.5.1');
-          assert.equal(health151.telemetry.core_upgrade.recommended_version, 'v1.5.2');
+          assert.equal(health151.telemetry.core_upgrade.recommended_version, 'v1.5.3');
           assert.equal(
             health151.telemetry.core_upgrade.status,
-            'CORE v1.5.1 COMPATIBLE (v1.5.2 AVAILABLE)'
+            'CORE v1.5.1 COMPATIBLE (v1.5.3 AVAILABLE)'
           );
           assert.equal(health151.telemetry.core_upgrade.upgrade_required, false);
           assert.ok(health151.telemetry.core_upgrade.detail.length > 0);
@@ -699,13 +748,16 @@ async function runCoreV150CompatAudit(): Promise<void> {
           );
           assert.equal(health151.telemetry.core_upgrade.warning, '');
 
-          // Check installed v1.5.2 ready contract
+          // Check installed v1.5.2 compatible contract (v1.5.3 available)
           engine.configUpdateEngine.setDetectedDaemonVersions('v1.5.2', 'v1.5.2');
           const health152 = companion.buildHealthPayload() as HealthShape;
           assert.equal(health152.telemetry.core_upgrade.installed_version, 'v1.5.2');
           assert.equal(health152.telemetry.core_upgrade.target_version, 'v1.5.2');
-          assert.equal(health152.telemetry.core_upgrade.recommended_version, 'v1.5.2');
-          assert.equal(health152.telemetry.core_upgrade.status, 'CORE v1.5.2 READY');
+          assert.equal(health152.telemetry.core_upgrade.recommended_version, 'v1.5.3');
+          assert.equal(
+            health152.telemetry.core_upgrade.status,
+            'CORE v1.5.2 COMPATIBLE (v1.5.3 AVAILABLE)'
+          );
           assert.equal(health152.telemetry.core_upgrade.upgrade_required, false);
           assert.ok(health152.telemetry.core_upgrade.detail.length > 0);
           assert.notEqual(
@@ -713,6 +765,21 @@ async function runCoreV150CompatAudit(): Promise<void> {
             health152.telemetry.core_upgrade.headline
           );
           assert.equal(health152.telemetry.core_upgrade.warning, '');
+
+          // Check installed v1.5.3 ready contract
+          engine.configUpdateEngine.setDetectedDaemonVersions('v1.5.3', 'v1.5.3');
+          const health153 = companion.buildHealthPayload() as HealthShape;
+          assert.equal(health153.telemetry.core_upgrade.installed_version, 'v1.5.3');
+          assert.equal(health153.telemetry.core_upgrade.target_version, 'v1.5.3');
+          assert.equal(health153.telemetry.core_upgrade.recommended_version, 'v1.5.3');
+          assert.equal(health153.telemetry.core_upgrade.status, 'CORE v1.5.3 READY');
+          assert.equal(health153.telemetry.core_upgrade.upgrade_required, false);
+          assert.ok(health153.telemetry.core_upgrade.detail.length > 0);
+          assert.notEqual(
+            health153.telemetry.core_upgrade.detail,
+            health153.telemetry.core_upgrade.headline
+          );
+          assert.equal(health153.telemetry.core_upgrade.warning, '');
         } finally {
           companion.dispose();
         }
@@ -1093,13 +1160,15 @@ async function runCoreV150CompatAudit(): Promise<void> {
         '2027-03-02T05:04:03Z',
         'RFC 3339 timestamp must be zero-padded YYYY-MM-DDTHH:MM:SSZ'
       );
-      assert.equal(RECOMMENDED_CORE_VERSION, 'v1.5.2');
+      assert.equal(RECOMMENDED_CORE_VERSION, 'v1.5.3');
       assert.equal(isCoreV150OrNewer('v1.5.0'), true);
       assert.equal(isCoreV150OrNewer('v1.4.5'), false);
       assert.equal(isCoreV151OrNewer('v1.5.1'), true);
       assert.equal(isCoreV151OrNewer('v1.5.0'), false);
       assert.equal(isCoreV152OrNewer('v1.5.2'), true);
       assert.equal(isCoreV152OrNewer('v1.5.1'), false);
+      assert.equal(isCoreV153OrNewer('v1.5.3'), true);
+      assert.equal(isCoreV153OrNewer('v1.5.2'), false);
 
       // Core v1.5.2 [rpc.http_rate_limit] & [rpc.method_rate_limit] config.toml validation
       const badRateLimitOn151 = validateNodeConfigTomlForVersion(
@@ -1332,24 +1401,24 @@ async function runCoreV150CompatAudit(): Promise<void> {
     }
 
     // -------------------------------------------------------------------------
-    // SUITE 7: Audited Core Compatibility Ceiling (>=1.5.0 <=1.5.2) & Escalation
+    // SUITE 7: Audited Core Compatibility Ceiling (>=1.5.0 <=1.5.3) & Escalation
     // -------------------------------------------------------------------------
     {
       assert.equal(MIN_SUPPORTED_CORE_VERSION, 'v1.5.0');
-      assert.equal(MAX_AUDITED_CORE_VERSION, 'v1.5.2');
-      assert.equal(MAX_TESTED_CORE_VERSION_EXCLUSIVE, 'v1.5.3');
-      assert.ok(SUPPORTED_CORE_RANGE_LABEL.includes('>=1.5.0 <=1.5.2'));
+      assert.equal(MAX_AUDITED_CORE_VERSION, 'v1.5.3');
+      assert.equal(MAX_TESTED_CORE_VERSION_EXCLUSIVE, 'v1.5.4');
+      assert.ok(SUPPORTED_CORE_RANGE_LABEL.includes('>=1.5.0 <=1.5.3'));
 
-      // Range verdicts: v1.5.0..v1.5.2 compatible; v1.5.3+ blocked with requiresPoolOpsUpdate
-      for (const okVer of ['v1.5.0', 'v1.5.1', 'v1.5.2']) {
+      // Range verdicts: v1.5.0..v1.5.3 compatible; v1.5.4+ blocked with requiresPoolOpsUpdate
+      for (const okVer of ['v1.5.0', 'v1.5.1', 'v1.5.2', 'v1.5.3']) {
         const v = evaluateCoreVersionCompatibility(okVer);
         assert.equal(v.status, 'compatible', `${okVer} must be compatible`);
         assert.equal(v.requiresPoolOpsUpdate, false);
-        assert.equal(v.maxAuditedVersion, 'v1.5.2');
+        assert.equal(v.maxAuditedVersion, 'v1.5.3');
       }
       assert.equal(evaluateCoreVersionCompatibility('v1.4.5').status, 'upgrade_required_below_min');
 
-      for (const blockedVer of ['v1.5.3', 'v1.5.9', 'v1.6.0', 'v2.0.0']) {
+      for (const blockedVer of ['v1.5.4', 'v1.5.9', 'v1.6.0', 'v2.0.0']) {
         const verdict = evaluateCoreVersionCompatibility(blockedVer);
         assert.equal(
           verdict.status,
@@ -1363,7 +1432,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
           blockedVer,
           `Mintlayer Core ${blockedVer}`,
           'Routine performance improvements (no fork keywords in notes).',
-          'v1.5.2'
+          'v1.5.3'
         );
         assert.equal(
           notesVerdict.classification,
@@ -1384,34 +1453,34 @@ async function runCoreV150CompatAudit(): Promise<void> {
         'unsupported_minor_or_major'
       );
 
-      // End-to-end OrchestratorEngine escalation for unaudited v1.5.3, v1.6.0 & v1.5.1-rc1
+      // End-to-end OrchestratorEngine escalation for unaudited v1.5.4, v1.6.0 & v1.5.1-rc1
       process.env.ML_POOLOPS_DATA_ROOT = path.join(tempRoot, 'orch-compat-root');
       process.env.ML_POOLOPS_USER_DATA_DIR = path.join(tempRoot, 'orch-compat-root', 'user-data');
       const compatEngine = new OrchestratorEngine();
       try {
-        // 0. Test unaudited next-patch release v1.5.3 (blocked until a new ML-PoolOps audits it)
+        // 0. Test unaudited next-patch release v1.5.4 (blocked until a new ML-PoolOps audits it)
         compatEngine.configUpdateEngine.applyEvaluatedCoreRelease({
-          tag_name: 'v1.5.3',
-          name: 'Mintlayer Core v1.5.3',
-          body: `Routine patch release.\n0c47a5d5c1c8b6a8698bb8f9cafb5f35d5fc2b759c6a0c5b322c84f8138ec507  Mintlayer_Node_win_1.5.3.zip`,
-          html_url: 'https://github.com/mintlayer/mintlayer-core/releases/tag/v1.5.3',
-          assets: [{ name: 'Mintlayer_Node_win_1.5.3.zip' }],
+          tag_name: 'v1.5.4',
+          name: 'Mintlayer Core v1.5.4',
+          body: `Routine patch release.\n0c47a5d5c1c8b6a8698bb8f9cafb5f35d5fc2b759c6a0c5b322c84f8138ec507  Mintlayer_Node_win_1.5.4.zip`,
+          html_url: 'https://github.com/mintlayer/mintlayer-core/releases/tag/v1.5.4',
+          assets: [{ name: 'Mintlayer_Node_win_1.5.4.zip' }],
         });
-        const st153 = compatEngine.getState();
-        assert.equal(st153.configSync.coreUpdater.status, 'unsupported_newer_core');
-        assert.equal(st153.configSync.coreUpdater.coreCompatibility.requiresPoolOpsUpdate, true);
+        const st154 = compatEngine.getState();
+        assert.equal(st154.configSync.coreUpdater.status, 'unsupported_newer_core');
+        assert.equal(st154.configSync.coreUpdater.coreCompatibility.requiresPoolOpsUpdate, true);
         assert.equal(
-          st153.preFlightChecks.find((c) => c.id === 'core-compat')?.status,
+          st154.preFlightChecks.find((c) => c.id === 'core-compat')?.status,
           'fail',
-          'Unaudited Core v1.5.3 must fail core-compat pre-flight check'
+          'Unaudited Core v1.5.4 must fail core-compat pre-flight check'
         );
         assert.ok(
-          st153.dashboardTelemetry.anomalies.some((a) => a.id === 'core-compatibility-blocked'),
-          'Unaudited Core v1.5.3 must emit core-compatibility-blocked dashboard anomaly'
+          st154.dashboardTelemetry.anomalies.some((a) => a.id === 'core-compatibility-blocked'),
+          'Unaudited Core v1.5.4 must emit core-compatibility-blocked dashboard anomaly'
         );
-        const companion153 = new PoolOpsCompanionService(compatEngine, 39993);
+        const companion154 = new PoolOpsCompanionService(compatEngine, 39993);
         try {
-          const health153 = companion153.buildHealthPayload() as {
+          const health154 = companion154.buildHealthPayload() as {
             telemetry: {
               core_upgrade: {
                 supported_core_range?: string;
@@ -1420,11 +1489,11 @@ async function runCoreV150CompatAudit(): Promise<void> {
               };
             };
           };
-          assert.equal(health153.telemetry.core_upgrade.supported_core_range, SUPPORTED_CORE_RANGE_LABEL);
-          assert.equal(health153.telemetry.core_upgrade.compatibility_status, 'unsupported_newer_core');
-          assert.equal(health153.telemetry.core_upgrade.requires_poolops_update, true);
+          assert.equal(health154.telemetry.core_upgrade.supported_core_range, SUPPORTED_CORE_RANGE_LABEL);
+          assert.equal(health154.telemetry.core_upgrade.compatibility_status, 'unsupported_newer_core');
+          assert.equal(health154.telemetry.core_upgrade.requires_poolops_update, true);
         } finally {
-          companion153.dispose();
+          companion154.dispose();
         }
 
         // 1. Test unsupported minor release v1.6.0
@@ -1563,9 +1632,9 @@ async function runCoreV150CompatAudit(): Promise<void> {
       }
 
       results.push({
-        suite: 'V150-7 Audited Core Ceiling (>=1.5.0 <=1.5.2), Release Monitor Rename & Escalation',
+        suite: 'V150-7 Audited Core Ceiling (>=1.5.0 <=1.5.3), Release Monitor Rename & Escalation',
         detail:
-          'Verified v1.5.0-v1.5.2 compatibility, v1.5.3/v1.5.9/v1.6.0/v2.0.0/v1.5.1-rc1 blocking as unsupported_newer_core / prerelease_blocked, releaseMonitorEnabled legacy migration, and companion core_upgrade telemetry.',
+          'Verified v1.5.0-v1.5.3 compatibility, v1.5.4/v1.5.9/v1.6.0/v2.0.0/v1.5.1-rc1 blocking as unsupported_newer_core / prerelease_blocked, releaseMonitorEnabled legacy migration, and companion core_upgrade telemetry.',
       });
     }
 
@@ -1711,8 +1780,8 @@ async function runCoreV150CompatAudit(): Promise<void> {
         nodeRpcBind: '127.0.0.1:3030',
         walletRpcBind: '127.0.0.1:3034',
         minSupportedCoreVersion: 'v1.5.0',
-        maxAuditedCoreVersion: 'v1.5.2',
-        maxTestedCoreVersionExclusive: 'v1.5.3',
+        maxAuditedCoreVersion: 'v1.5.3',
+        maxTestedCoreVersionExclusive: 'v1.5.4',
         supportedCoreRangeLabel: SUPPORTED_CORE_RANGE_LABEL,
       });
       const watchdog = artifacts.find((a) => a.filename === 'ml-poolops-watchdog.ps1')?.content || '';
@@ -1767,7 +1836,7 @@ async function runCoreV150CompatAudit(): Promise<void> {
         fs.writeFileSync(
           harnessPath,
           `${rangeFnMatch[0]}
-$cases = @("v1.5.0", "v1.5.1", "v1.5.2", "v1.5.3", "v1.5.99", "v1.4.5", "v1.6.0", "v2.0.0", "v1.5.1-rc1", "1.5.1-beta.1")
+$cases = @("v1.5.0", "v1.5.1", "v1.5.2", "v1.5.3", "v1.5.4", "v1.5.99", "v1.4.5", "v1.6.0", "v2.0.0", "v1.5.1-rc1", "1.5.1-beta.1")
 foreach ($c in $cases) {
   $res = Test-CoreVersionSupportedRange $c
   Write-Output "$c=$res"
@@ -1789,7 +1858,8 @@ foreach ($c in $cases) {
             'v1.5.0=True',
             'v1.5.1=True',
             'v1.5.2=True',
-            'v1.5.3=False',
+            'v1.5.3=True',
+            'v1.5.4=False',
             'v1.5.99=False',
             'v1.4.5=False',
             'v1.6.0=False',
@@ -1822,8 +1892,8 @@ foreach ($c in $cases) {
         'README.md must include Updates & Mintlayer Core Compatibility section'
       );
       assert.ok(
-        readmeSrc.includes('>=1.5.0 <=1.5.2'),
-        'README.md must document audited Core compatibility ceiling (>=1.5.0 <=1.5.2)'
+        readmeSrc.includes('>=1.5.0 <=1.5.3'),
+        'README.md must document audited Core compatibility ceiling (>=1.5.0 <=1.5.3)'
       );
       assert.ok(
         readmeSrc.includes('Release Monitor & 1-Click Core Updater'),
@@ -1979,25 +2049,25 @@ foreach ($c in $cases) {
           'assets[].digest must act as SHA-256 fallback when release body lacks File Hashes'
         );
 
-        clearEngine.configUpdateEngine.setDetectedDaemonVersions('v1.5.0', 'v1.5.0');
+        clearEngine.configUpdateEngine.setDetectedDaemonVersions('v1.5.2', 'v1.5.2');
         clearEngine.configUpdateEngine.applyEvaluatedCoreRelease({
-          tag_name: 'v1.5.2',
-          name: 'Release 1.5.2',
-          body: REAL_V152_BOILERPLATE_RELEASE_BODY,
-          html_url: 'https://github.com/mintlayer/mintlayer-core/releases/tag/v1.5.2',
-          assets: [{ name: REAL_V152_ZIP_NAME, digest: `sha256:${REAL_V152_SHA256}` }],
+          tag_name: 'v1.5.3',
+          name: 'Release 1.5.3',
+          body: REAL_V153_BOILERPLATE_RELEASE_BODY,
+          html_url: 'https://github.com/mintlayer/mintlayer-core/releases/tag/v1.5.3',
+          assets: [{ name: REAL_V153_ZIP_NAME, digest: `sha256:${REAL_V153_SHA256}` }],
         });
         assert.equal(clearEngine.getState().configSync.coreUpdater.status, 'routine_available');
         assert.equal(
           clearEngine.getState().configSync.coreUpdater.expectedSha256FromRelease,
-          REAL_V152_SHA256
+          REAL_V153_SHA256
         );
         assert.equal(
           /Please download|Release version/i.test(
             clearEngine.getState().configSync.coreUpdater.releaseSummary
           ),
           false,
-          'releaseSummary for v1.5.2 must filter GitHub boilerplate'
+          'releaseSummary for v1.5.3 must filter GitHub boilerplate'
         );
       } finally {
         clearEngine.dispose();
@@ -2507,10 +2577,10 @@ foreach ($c in $cases) {
         });
         assert.equal(reconCfg.getState().coreUpdater.status, 'up_to_date');
 
-        // 13d. Downgrade from unsupported v1.5.3 -> compatible v1.5.2 clears unsupported_newer_core
-        reconCfg.setDetectedDaemonVersions('v1.5.3', 'v1.5.3', { verifiedFromDisk: true });
+        // 13d. Downgrade from unsupported v1.5.4 -> compatible v1.5.3 clears unsupported_newer_core
+        reconCfg.setDetectedDaemonVersions('v1.5.4', 'v1.5.4', { verifiedFromDisk: true });
         assert.equal(reconCfg.getState().coreUpdater.status, 'unsupported_newer_core');
-        reconCfg.setDetectedDaemonVersions('v1.5.2', 'v1.5.2', { verifiedFromDisk: true });
+        reconCfg.setDetectedDaemonVersions('v1.5.3', 'v1.5.3', { verifiedFromDisk: true });
         assert.equal(reconCfg.getState().coreUpdater.status, 'up_to_date');
         assert.equal(reconCfg.getState().coreUpdater.coreCompatibility.status, 'compatible');
 
@@ -2559,12 +2629,1615 @@ foreach ($c in $cases) {
       results.push({
         suite: 'V150-13 Post-Upgrade Core Updater Reconciliation & Binary-Probe Non-Fallthrough',
         detail:
-          'Verified v1.5.1->v1.5.2 up_to_date clearing, v1.4.5->v1.5.0->v1.5.2 downgrade/clear, v1.5.3->v1.5.2 recovery, prerelease preservation, GitHub 403 safety, asset-name preservation, and non-fallthrough past active binaries.',
+          'Verified v1.5.1->v1.5.2 up_to_date clearing, v1.4.5->v1.5.0->v1.5.2 downgrade/clear, v1.5.4->v1.5.3 recovery, prerelease preservation, GitHub 403 safety, asset-name preservation, and non-fallthrough past active binaries.',
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // SUITE 14: Core v1.5.3 PR #2201 SubmissionOutcomeUnknown & Reconnect Safety
+    // -------------------------------------------------------------------------
+    {
+      const sampleTxId = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90';
+      const unknownErr = `Node call error: Submission outcome unknown for transaction ${sampleTxId}; check its status before retrying`;
+      assert.equal(
+        extractCoreV153SubmissionUnknownTxId(unknownErr),
+        sampleTxId,
+        'Must extract exact 64-hex tx_id from Core v1.5.3 SubmissionOutcomeUnknown'
+      );
+      assert.equal(
+        isUpstreamNodeRpcAmbiguousError(unknownErr, -32000),
+        true,
+        'Core v1.5.3 SubmissionOutcomeUnknown must classify as ambiguous upstream transport error'
+      );
+      assert.equal(
+        isAmbiguousMintlayerRpcResult({ ok: false, rpcResponded: true, rpcErrorCode: -32000, error: unknownErr }),
+        true,
+        'isAmbiguousMintlayerRpcResult must treat SubmissionOutcomeUnknown as non-replayable'
+      );
+      for (const upstreamDisconnect of [
+        'Response error: Restart required: background task failed: Connection was closed',
+        'Response error: Networking or low-level protocol error: connection reset by peer',
+        'Response error: Request timeout',
+        'Client creation error: Node RPC cookie unavailable',
+      ]) {
+        assert.equal(
+          isUpstreamNodeRpcAmbiguousError(upstreamDisconnect, -32000),
+          true,
+          `Upstream node disconnect error must classify as ambiguous: ${upstreamDisconnect}`
+        );
+      }
+      for (const deterministicReject of [
+        'Mempool error: transaction has no inputs',
+        'The wallet is locked',
+        'Insufficient funds to cover transaction fee',
+        'Method not found: staking_list_created_block_ids_paginated',
+        'Wallet payments to script hash destinations are unsupported',
+      ]) {
+        assert.equal(
+          isUpstreamNodeRpcAmbiguousError(deterministicReject, -32000),
+          false,
+          `Deterministic wallet/mempool rejection must NOT classify as ambiguous: ${deterministicReject}`
+        );
+      }
+      assert.equal(
+        isUpstreamNodeRpcAmbiguousError('Invalid params: cursor restart required', -32602),
+        false,
+        'JSON-RPC -32602 invalid params must never classify as ambiguous transport error'
+      );
+
+      // End-to-end HotWalletRpcService HTTP loopback test with Core v1.5.3 JSON-RPC SubmissionOutcomeUnknown
+      const v153RpcSrv = http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            error: {
+              code: -32000,
+              message: unknownErr,
+            },
+          })
+        );
+      });
+      await new Promise<void>((resolve) => v153RpcSrv.listen(0, '127.0.0.1', resolve));
+      const v153RpcPort = (v153RpcSrv.address() as { port: number }).port;
+      try {
+        const fakeState = {
+          sharedNodeDaemon: {
+            rpcBindAddress: '127.0.0.1:3030',
+            walletRpcBindAddress: `127.0.0.1:${v153RpcPort}`,
+          },
+          liveDaemonWallet: { daemonReachable: true, encryptionEnabled: true },
+          configSync: { dataDirPath: tempRoot },
+        };
+        const rpcSvc = new HotWalletRpcService({
+          getState: () => fakeState as never,
+          getPublicState: () => fakeState as never,
+          getUserDataDir: () => path.join(tempRoot, 'v153-rpc-user'),
+          getRpcDataDir: () => path.join(tempRoot, 'v153-rpc-data'),
+          getModeEpoch: () => 1,
+          getWalletLockState: () => 'unlocked',
+          setWalletLockState: () => {},
+          setNodeDaemonReachable: () => {},
+          setLiveWalletRpcConnected: () => {},
+          setConfirmedSpendableAtoms: () => {},
+          isOperatorPausedMainnetStaking: () => false,
+          ensureMainnetStakingStarted: async () => true,
+          recomputeDerivedState: () => {},
+          withMainnetTxLock: async (fn) => fn(),
+          appendLog: () => {},
+        });
+        const rpcRes = await rpcSvc.callLocalMintlayerRpc('wallet', 'delegation_stake', {
+          account: 0,
+          delegation_id: 'mdelg1test',
+          amount: { decimal: '100' },
+          options: {},
+        });
+        assert.equal(rpcRes.ok, false);
+        assert.equal(rpcRes.rpcResponded, true);
+        assert.equal(
+          rpcRes.ambiguousTransport,
+          true,
+          'HotWalletRpcService must set ambiguousTransport=true on Core v1.5.3 SubmissionOutcomeUnknown'
+        );
+        assert.equal(
+          rpcRes.ambiguousTxId,
+          sampleTxId,
+          'HotWalletRpcService must surface ambiguousTxId from Core v1.5.3 SubmissionOutcomeUnknown'
+        );
+        assert.ok(
+          (rpcRes.error || '').includes('Core v1.5.3'),
+          'Error hint should mention Core v1.5.3 reconnect / check transaction status'
+        );
+      } finally {
+        await new Promise<void>((resolve) => v153RpcSrv.close(() => resolve()));
+      }
+
+      // End-to-end MainnetAutopilotService + OrchestratorEngine test:
+      //  1) Auto-Harvest delegation_withdraw returning Core v1.5.3 SubmissionOutcomeUnknown blocks tick #2,
+      //     leaves totalHarvestedMl & taxLedger uncorrupted, blocks manual harvest_now, AND survives restart!
+      //  2) Sweep Mode address_send returning Core v1.5.3 SubmissionOutcomeUnknown blocks call #2,
+      //     leaves totalSweptToMainWalletMl & taxLedger uncorrupted, AND survives restart!
+      //  3) Manual harvest_now returning Core v1.5.3 SubmissionOutcomeUnknown on Pool B blocks both
+      //     subsequent manual retry and subsequent Auto-Harvest ticks!
+      {
+        const e2eUserDir = path.join(tempRoot, 'v153-autopilot-e2e-user');
+        const e2eDataDir = path.join(tempRoot, 'v153-autopilot-e2e-data');
+        fs.mkdirSync(e2eUserDir, { recursive: true });
+        fs.mkdirSync(e2eDataDir, { recursive: true });
+
+        const makeAddr = (hrp: 'mtc' | 'mpool' | 'mdelg', b: number): string => {
+          if (hrp === 'mtc') {
+            const p = new Uint8Array(21);
+            p[0] = 0x01;
+            p.fill(b, 1);
+            return encodeBech32m('mtc', p);
+          }
+          return encodeBech32m(hrp, new Uint8Array(32).fill(b));
+        };
+        const mainWalletAddr = makeAddr('mtc', 0x31);
+        const coldVaultAddr = makeAddr('mtc', 0x32);
+        const stagingAddr = makeAddr('mtc', 0x33);
+        const poolAddrA = makeAddr('mpool', 0x41);
+        const delgAddrA = makeAddr('mdelg', 0x51);
+        const poolAddrB = makeAddr('mpool', 0x42);
+        const delgAddrB = makeAddr('mdelg', 0x52);
+        const txIdHarvestA = '11'.repeat(32);
+        const txIdSweep = '22'.repeat(32);
+        const txIdHarvestB = '33'.repeat(32);
+
+        let withdrawCallsA = 0;
+        let withdrawCallsB = 0;
+        let addressSendCalls = 0;
+
+        const mockWalletSrv = http.createServer((req, res) => {
+          let raw = '';
+          req.on('data', (c) => {
+            raw += c.toString('utf8');
+          });
+          req.on('end', () => {
+            const parsed = JSON.parse(raw || '{}') as {
+              id?: unknown;
+              method?: string;
+              params?: Record<string, unknown>;
+            };
+            const id = parsed.id ?? 1;
+            const method = parsed.method || '';
+            const params = parsed.params || {};
+            const replyJson = (payload: Record<string, unknown>) => {
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ jsonrpc: '2.0', id, ...payload }));
+            };
+
+            if (method === 'wallet_info') {
+              return replyJson({ result: { wallet_id: 'test-wallet', account_names: ['default'] } });
+            }
+            if (method === 'address_show') {
+              return replyJson({ result: [[0, stagingAddr]] });
+            }
+            if (method === 'account_balance') {
+              return replyJson({
+                result: {
+                  coins: { atoms: '250000000000000', decimal: '2500' },
+                },
+              });
+            }
+            if (method === 'staking_status') {
+              return replyJson({ result: 'Staking' });
+            }
+            if (method === 'delegation_list_ids') {
+              return replyJson({
+                result: [
+                  [delgAddrA, { atoms: '4050000000000000', decimal: '40500' }],
+                  [delgAddrB, { atoms: '4030000000000000', decimal: '40300' }],
+                ],
+              });
+            }
+            if (method === 'staking_list_pools') {
+              return replyJson({
+                result: [
+                  {
+                    pool_id: poolAddrA,
+                    pledge: { atoms: '4000000000000000', decimal: '40000' },
+                    balance: { atoms: '8050000000000000', decimal: '80500' },
+                    height: 820000,
+                    block_timestamp: 1798800000,
+                    vrf_public_key: 'mvrfpk1test',
+                    decommission_key: coldVaultAddr,
+                    staker: stagingAddr,
+                    margin_ratio_per_thousand: '0%',
+                    cost_per_block: { atoms: '0', decimal: '0' },
+                  },
+                  {
+                    pool_id: poolAddrB,
+                    pledge: { atoms: '4000000000000000', decimal: '40000' },
+                    balance: { atoms: '8030000000000000', decimal: '80300' },
+                    height: 820001,
+                    block_timestamp: 1798800120,
+                    vrf_public_key: 'mvrfpk1test2',
+                    decommission_key: coldVaultAddr,
+                    staker: stagingAddr,
+                    margin_ratio_per_thousand: '0%',
+                    cost_per_block: { atoms: '0', decimal: '0' },
+                  },
+                ],
+              });
+            }
+            if (method === 'delegation_withdraw') {
+              const delgId = String(params.delegation_id || '');
+              if (delgId === delgAddrA) {
+                withdrawCallsA += 1;
+                return replyJson({
+                  error: {
+                    code: -1,
+                    message: `RPC error: Submission outcome unknown for transaction ${txIdHarvestA}; check its status before retrying`,
+                  },
+                });
+              }
+              if (delgId === delgAddrB) {
+                withdrawCallsB += 1;
+                return replyJson({
+                  error: {
+                    code: -1,
+                    message: `RPC error: Submission outcome unknown for transaction ${txIdHarvestB}; check its status before retrying`,
+                  },
+                });
+              }
+            }
+            if (method === 'address_send') {
+              addressSendCalls += 1;
+              return replyJson({
+                error: {
+                  code: -1,
+                  message: `RPC error: Submission outcome unknown for transaction ${txIdSweep}; check its status before retrying`,
+                },
+              });
+            }
+            return replyJson({ result: null });
+          });
+        });
+        await new Promise<void>((resolve) => mockWalletSrv.listen(0, '127.0.0.1', resolve));
+        const mockWalletPort = (mockWalletSrv.address() as { port: number }).port;
+
+        const savedOffline = process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
+        const savedUser = process.env.ML_POOLOPS_USER_DATA_DIR;
+        const savedRoot = process.env.ML_POOLOPS_DATA_ROOT;
+        const savedWallet = process.env.MINTLAYER_WALLET_RPC_URL;
+        const savedIndexer = process.env.MINTLAYER_INDEXER_URL;
+        process.env.ML_POOLOPS_OFFLINE_TEST_MODE = '1';
+        process.env.ML_POOLOPS_USER_DATA_DIR = e2eUserDir;
+        process.env.ML_POOLOPS_DATA_ROOT = e2eDataDir;
+        process.env.MINTLAYER_WALLET_RPC_URL = `http://127.0.0.1:${mockWalletPort}`;
+        process.env.MINTLAYER_INDEXER_URL = 'http://127.0.0.1:1';
+
+        const makeActivePool = (
+          id: string,
+          label: string,
+          poolAddress: string,
+          delegationId: string,
+          pendingRewardsMl: number
+        ): StakingPool =>
+          ({
+            id,
+            label,
+            poolAddress,
+            state: 'STAKING_ACTIVE',
+            pledgeMl: 40_000,
+            initialPledgeMl: 40_000,
+            externalDelegatedMl: 0,
+            delegatorCount: 1,
+            costPerBlockMl: 0,
+            marginRatioPct: 0,
+            coldDecommissionAddress: coldVaultAddr,
+            totalStakeMl: 80_000 + pendingRewardsMl,
+            saturationPct: 13.4,
+            saturationCapMl: 599_990.8,
+            blocksSigned: 12,
+            blocksSigned24h: 1,
+            blocksSigned7d: 5,
+            blocksSigned30d: 12,
+            totalRewardsMl: pendingRewardsMl,
+            rewardPerBlockMl: 10,
+            apyPct: 6.5,
+            createdAt: new Date(Date.now() - 86_400_000).toISOString(),
+            holdRemainingSeconds: null,
+            oversaturationDeadlineMs: null,
+            unbondingStartHeight: null,
+            unbondingBlocksRemaining: 0,
+            unbondingTotalBlocks: 7200,
+            selfDelegation: {
+              enabled: true,
+              delegationId,
+              stakedMl: 40_000,
+              pendingRewardsMl,
+              totalHarvestedMl: 0,
+              lastHarvestAt: null,
+            },
+          }) as unknown as StakingPool;
+
+        type AutopilotTestView = {
+          stepMainnetAutopilot: () => Promise<void>;
+          sweepMainnetStagingReserveUnlocked: () => Promise<void>;
+          getAmbiguousHarvestHoldoffRemainingSec: (poolAddress: string) => number | null;
+          getAmbiguousSweepHoldoffRemainingSec: () => number | null;
+        };
+
+        const wireEngineForE2e = (eng: OrchestratorEngine, pools: StakingPool[]) => {
+          const st = (eng as unknown as { state: OrchestratorState }).state;
+          st.mode = 'mainnet';
+          st.autopilotEnabled = true;
+          st.vault.mainWalletDepositAddress = mainWalletAddr;
+          st.vault.coldDecommissionAddress = coldVaultAddr;
+          st.sharedNodeDaemon.walletRpcBindAddress = `127.0.0.1:${mockWalletPort}`;
+          st.sharedNodeDaemon.syncProgressPct = 100;
+          st.liveDaemonWallet.daemonReachable = true;
+          st.liveDaemonWallet.walletOpen = true;
+          st.liveDaemonWallet.walletLocked = false;
+          st.liveDaemonWallet.confirmedSpendableMl = 2500;
+          st.liveDaemonWallet.primaryDepositAddress = stagingAddr;
+          st.rewardStrategy.mode = 'sweep_to_wallet';
+          st.rewardStrategy.harvestThresholdMl = 100;
+          st.rewardStrategy.sweepThresholdMl = 100;
+          st.rewardStrategy.pendingUnlockedSweepMl = 500;
+          st.rewardStrategy.totalSweptToMainWalletMl = 0;
+          st.pools = pools;
+          (eng as unknown as { setWalletLockState: (s: 'unlocked' | 'locked' | 'unknown') => void }).setWalletLockState(
+            'unlocked'
+          );
+          (eng as unknown as { confirmedSpendableAtoms: bigint }).confirmedSpendableAtoms =
+            2_500n * 100_000_000_000n;
+        };
+
+        const eng1 = new OrchestratorEngine();
+        try {
+          const poolA = makeActivePool('pool-a', 'Pool Alpha', poolAddrA, delgAddrA, 500);
+          wireEngineForE2e(eng1, [poolA]);
+          const ap1 = (eng1 as unknown as { mainnetAutopilotService: AutopilotTestView })
+            .mainnetAutopilotService;
+
+          // Tick 1: Auto-Harvest hits SubmissionOutcomeUnknown on Pool A, Sweep hits SubmissionOutcomeUnknown on address_send
+          await ap1.stepMainnetAutopilot();
+          assert.equal(withdrawCallsA, 1, 'Tick 1 must dispatch delegation_withdraw once for Pool A');
+          assert.equal(addressSendCalls, 1, 'Tick 1 must dispatch address_send once for Sweep Mode');
+          assert.equal(poolA.selfDelegation.totalHarvestedMl, 0, 'Ambiguous harvest must NOT corrupt totalHarvestedMl');
+          assert.equal(
+            (eng1 as unknown as { state: OrchestratorState }).state.rewardStrategy.totalSweptToMainWalletMl,
+            0,
+            'Ambiguous sweep must NOT corrupt totalSweptToMainWalletMl'
+          );
+          assert.equal(
+            (eng1 as unknown as { state: OrchestratorState }).state.taxLedger.length,
+            0,
+            'Ambiguous SubmissionOutcomeUnknown must NOT record fake tax ledger rows'
+          );
+          assert.ok(
+            ap1.getAmbiguousHarvestHoldoffRemainingSec(poolAddrA) !== null,
+            'Auto-Harvest hold-off must be active for Pool A'
+          );
+          assert.ok(
+            ap1.getAmbiguousSweepHoldoffRemainingSec() !== null,
+            'Sweep Mode hold-off must be active'
+          );
+          assert.ok(
+            (eng1 as unknown as { state: OrchestratorState }).state.auditLogs.some((l) =>
+              l.detail.includes(txIdHarvestA)
+            ),
+            'Audit log must surface Core v1.5.3 ambiguous harvest tx_id'
+          );
+          assert.ok(
+            (eng1 as unknown as { state: OrchestratorState }).state.auditLogs.some((l) =>
+              l.detail.includes(txIdSweep)
+            ),
+            'Audit log must surface Core v1.5.3 ambiguous sweep tx_id'
+          );
+
+          // Tick 2: Both Auto-Harvest AND Sweep Mode must suppress duplicate replay!
+          await ap1.stepMainnetAutopilot();
+          assert.equal(
+            withdrawCallsA,
+            1,
+            'Tick 2 must suppress duplicate delegation_withdraw during 10m Core v1.5.3 hold-off'
+          );
+          assert.equal(
+            addressSendCalls,
+            1,
+            'Tick 2 must suppress duplicate address_send during 10m Core v1.5.3 hold-off'
+          );
+
+          // Manual harvest_now on Pool A must ALSO respect the shared hold-off
+          const manualBlockedA = await eng1.performPoolAction('pool-a', 'harvest_now');
+          assert.equal(manualBlockedA.ok, false, 'Manual harvest_now must respect active Core v1.5.3 hold-off');
+          assert.ok(
+            (manualBlockedA.error || '').includes('Core v1.5.3 non-replay hold-off'),
+            'Manual harvest_now rejection must explain Core v1.5.3 hold-off'
+          );
+          assert.equal(withdrawCallsA, 1, 'Blocked manual harvest_now must NOT issue another RPC call');
+
+          // Manual harvest_now on Pool B hits SubmissionOutcomeUnknown -> records persisted hold-off for Pool B
+          const poolB = makeActivePool('pool-b', 'Pool Beta', poolAddrB, delgAddrB, 300);
+          (eng1 as unknown as { state: OrchestratorState }).state.pools.push(poolB);
+          const manualB1 = await eng1.performPoolAction('pool-b', 'harvest_now');
+          assert.equal(manualB1.ok, false);
+          assert.equal(withdrawCallsB, 1, 'First manual harvest_now on Pool B dispatches once');
+          assert.ok(
+            ap1.getAmbiguousHarvestHoldoffRemainingSec(poolAddrB) !== null,
+            'Manual harvest_now SubmissionOutcomeUnknown must record shared hold-off for Pool B'
+          );
+          const manualB2 = await eng1.performPoolAction('pool-b', 'harvest_now');
+          assert.equal(manualB2.ok, false);
+          assert.equal(withdrawCallsB, 1, 'Immediate manual retry on Pool B must be suppressed');
+
+          // Restart simulation: brand-new OrchestratorEngine hydrates hold-offs from pending-self-delegations.json
+          eng1.dispose();
+          const eng2 = new OrchestratorEngine();
+          try {
+            const restartedPoolA = makeActivePool('pool-a', 'Pool Alpha', poolAddrA, delgAddrA, 500);
+            const restartedPoolB = makeActivePool('pool-b', 'Pool Beta', poolAddrB, delgAddrB, 300);
+            wireEngineForE2e(eng2, [restartedPoolA, restartedPoolB]);
+            const ap2 = (eng2 as unknown as { mainnetAutopilotService: AutopilotTestView })
+              .mainnetAutopilotService;
+            assert.ok(
+              ap2.getAmbiguousHarvestHoldoffRemainingSec(poolAddrA) !== null,
+              'Pool A harvest hold-off must persist across ML-PoolOps restart'
+            );
+            assert.ok(
+              ap2.getAmbiguousHarvestHoldoffRemainingSec(poolAddrB) !== null,
+              'Pool B manual harvest hold-off must persist across ML-PoolOps restart'
+            );
+            assert.ok(
+              ap2.getAmbiguousSweepHoldoffRemainingSec() !== null,
+              'Sweep Mode hold-off must persist across ML-PoolOps restart'
+            );
+
+            await ap2.stepMainnetAutopilot();
+            assert.equal(withdrawCallsA, 1, 'Post-restart autopilot tick must NOT replay Pool A withdrawal');
+            assert.equal(withdrawCallsB, 1, 'Post-restart autopilot tick must NOT replay Pool B withdrawal');
+            assert.equal(addressSendCalls, 1, 'Post-restart autopilot tick must NOT replay Sweep Mode address_send');
+          } finally {
+            eng2.dispose();
+          }
+        } finally {
+          eng1.dispose();
+          await new Promise<void>((resolve) => mockWalletSrv.close(() => resolve()));
+          if (savedOffline === undefined) delete process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
+          else process.env.ML_POOLOPS_OFFLINE_TEST_MODE = savedOffline;
+          if (savedUser === undefined) delete process.env.ML_POOLOPS_USER_DATA_DIR;
+          else process.env.ML_POOLOPS_USER_DATA_DIR = savedUser;
+          if (savedRoot === undefined) delete process.env.ML_POOLOPS_DATA_ROOT;
+          else process.env.ML_POOLOPS_DATA_ROOT = savedRoot;
+          if (savedWallet === undefined) delete process.env.MINTLAYER_WALLET_RPC_URL;
+          else process.env.MINTLAYER_WALLET_RPC_URL = savedWallet;
+          if (savedIndexer === undefined) delete process.env.MINTLAYER_INDEXER_URL;
+          else process.env.MINTLAYER_INDEXER_URL = savedIndexer;
+        }
+      }
+
+      results.push({
+        suite: 'V150-14 Core v1.5.3 PR #2201 SubmissionOutcomeUnknown & Reconnect Non-Replay Safety',
+        detail:
+          'Verified Core v1.5.3 SubmissionOutcomeUnknown tx_id extraction, upstream WS disconnect classification, deterministic rejection exclusion, HotWalletRpcService ambiguousTransport/ambiguousTxId propagation, and E2E multi-tick + restart-persisted non-replay hold-offs across Auto-Harvest, Sweep Mode address_send, and manual harvest_now.',
+      });
+    }
+
+    // =========================================================================
+    // SUITE 15: Core v1.5.3 Ambiguous Harvest Hold-Off Cross-Step Isolation
+    //           (Auto-Trim Step 2b, OVERSATURATED_HOLD Step 1 & Fallback,
+    //            Auto-Fill Step 3b + revalidateTarget, Manual Unstake/Top-Up/Decomm)
+    // =========================================================================
+    {
+      const isoUserDir = path.join(tempRoot, 'v153-holdoff-cross-step-user');
+      const isoDataDir = path.join(tempRoot, 'v153-holdoff-cross-step-data');
+      fs.mkdirSync(isoUserDir, { recursive: true });
+      fs.mkdirSync(isoDataDir, { recursive: true });
+
+      const makeAddr = (hrp: 'mtc' | 'mpool' | 'mdelg', b: number): string => {
+        if (hrp === 'mtc') {
+          const p = new Uint8Array(21);
+          p[0] = 0x01;
+          p.fill(b, 1);
+          return encodeBech32m('mtc', p);
+        }
+        return encodeBech32m(hrp, new Uint8Array(32).fill(b));
+      };
+      const mainWalletAddr = makeAddr('mtc', 0x61);
+      const coldVaultAddr = makeAddr('mtc', 0x62);
+      const stagingAddr = makeAddr('mtc', 0x63);
+      const poolAddrC = makeAddr('mpool', 0x71);
+      const delgAddrC = makeAddr('mdelg', 0x81);
+      const poolAddrD = makeAddr('mpool', 0x72);
+      const delgAddrD = makeAddr('mdelg', 0x82);
+      const poolAddrE = makeAddr('mpool', 0x73);
+      const delgAddrE = makeAddr('mdelg', 0x83);
+
+      const txIdAmbC = 'aa'.repeat(32);
+      const txIdAmbD = 'bb'.repeat(32);
+      const txIdAmbE = 'cc'.repeat(32);
+      const txIdClearedC = 'dd'.repeat(32);
+
+      let withdrawCallsC = 0;
+      let withdrawCallsD = 0;
+      let withdrawCallsE = 0;
+      let sweepCallsC = 0;
+      let sweepCallsD = 0;
+      let stakeCallsE = 0;
+      let decommRequestCalls = 0;
+      let allowClearWithdrawC = false;
+      let includePoolE = false;
+
+      const mockWalletSrv = http.createServer((req, res) => {
+        let raw = '';
+        req.on('data', (c) => {
+          raw += c.toString('utf8');
+        });
+        req.on('end', () => {
+          const parsed = JSON.parse(raw || '{}') as {
+            id?: unknown;
+            method?: string;
+            params?: Record<string, unknown>;
+          };
+          const id = parsed.id ?? 1;
+          const method = parsed.method || '';
+          const params = parsed.params || {};
+          const replyJson = (payload: Record<string, unknown>) => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ jsonrpc: '2.0', id, ...payload }));
+          };
+
+          if (method === 'wallet_info') {
+            return replyJson({ result: { wallet_id: 'test-wallet-s15', account_names: ['default'] } });
+          }
+          if (method === 'address_show') {
+            return replyJson({ result: [[0, stagingAddr]] });
+          }
+          if (method === 'account_balance') {
+            return replyJson({
+              result: {
+                coins: { atoms: '250000000000000', decimal: '2500' },
+              },
+            });
+          }
+          if (method === 'staking_status') {
+            return replyJson({ result: 'Staking' });
+          }
+          if (method === 'delegation_list_ids') {
+            const delgs = [
+              {
+                pool_id: poolAddrC,
+                delegation_id: delgAddrC,
+                balance: { atoms: '56050000000000000', decimal: '560500' },
+              },
+              {
+                pool_id: poolAddrD,
+                delegation_id: delgAddrD,
+                balance: { atoms: '59050000000000000', decimal: '590500' },
+              },
+            ];
+            if (includePoolE) {
+              delgs.push({
+                pool_id: poolAddrE,
+                delegation_id: delgAddrE,
+                balance: { atoms: '4050000000000000', decimal: '40500' },
+              });
+            }
+            return replyJson({ result: delgs });
+          }
+          if (method === 'staking_list_pools') {
+            const pools = [
+              {
+                pool_id: poolAddrC,
+                pledge: { atoms: '4000000000000000', decimal: '40000' },
+                staker_balance: { atoms: '4000000000000000', decimal: '40000' },
+                balance: { atoms: '60050000000000000', decimal: '600500' },
+                height: 820100,
+                block_timestamp: 1798801000,
+                vrf_public_key: 'mvrfpk1testc',
+                decommission_key: coldVaultAddr,
+                staker: stagingAddr,
+                margin_ratio_per_thousand: '0%',
+                cost_per_block: { atoms: '0', decimal: '0' },
+              },
+              {
+                pool_id: poolAddrD,
+                pledge: { atoms: '4000000000000000', decimal: '40000' },
+                staker_balance: { atoms: '4000000000000000', decimal: '40000' },
+                balance: { atoms: '63050000000000000', decimal: '630500' },
+                height: 820101,
+                block_timestamp: 1798801120,
+                vrf_public_key: 'mvrfpk1testd',
+                decommission_key: coldVaultAddr,
+                staker: stagingAddr,
+                margin_ratio_per_thousand: '0%',
+                cost_per_block: { atoms: '0', decimal: '0' },
+              },
+            ];
+            if (includePoolE) {
+              pools.push({
+                pool_id: poolAddrE,
+                pledge: { atoms: '4000000000000000', decimal: '40000' },
+                staker_balance: { atoms: '4000000000000000', decimal: '40000' },
+                balance: { atoms: '8050000000000000', decimal: '80500' },
+                height: 820102,
+                block_timestamp: 1798801240,
+                vrf_public_key: 'mvrfpk1teste',
+                decommission_key: coldVaultAddr,
+                staker: stagingAddr,
+                margin_ratio_per_thousand: '0%',
+                cost_per_block: { atoms: '0', decimal: '0' },
+              });
+            }
+            return replyJson({ result: pools });
+          }
+          if (method === 'delegation_withdraw') {
+            const delgId = String(params.delegation_id || '');
+            if (delgId === delgAddrC) {
+              withdrawCallsC += 1;
+              if (allowClearWithdrawC) {
+                return replyJson({ result: { tx_id: txIdClearedC } });
+              }
+              return replyJson({
+                error: {
+                  code: -1,
+                  message: `RPC error: Submission outcome unknown for transaction ${txIdAmbC}; check its status before retrying`,
+                },
+              });
+            }
+            if (delgId === delgAddrD) {
+              withdrawCallsD += 1;
+              return replyJson({
+                error: {
+                  code: -1,
+                  message: `RPC error: Submission outcome unknown for transaction ${txIdAmbD}; check its status before retrying`,
+                },
+              });
+            }
+            if (delgId === delgAddrE) {
+              withdrawCallsE += 1;
+              return replyJson({
+                error: {
+                  code: -1,
+                  message: `RPC error: Submission outcome unknown for transaction ${txIdAmbE}; check its status before retrying`,
+                },
+              });
+            }
+          }
+          if (method === 'staking_sweep_delegation') {
+            const delgId = String(params.delegation_id || '');
+            if (delgId === delgAddrC) sweepCallsC += 1;
+            if (delgId === delgAddrD) sweepCallsD += 1;
+            return replyJson({ result: { tx_id: 'ee'.repeat(32) } });
+          }
+          if (method === 'delegation_stake') {
+            const delgId = String(params.delegation_id || '');
+            if (delgId === delgAddrE) stakeCallsE += 1;
+            return replyJson({ result: { tx_id: 'ff'.repeat(32) } });
+          }
+          if (method === 'staking_decommission_pool_request' || method === 'staking_decommission_pool') {
+            decommRequestCalls += 1;
+            return replyJson({ result: { tx_id: '99'.repeat(32) } });
+          }
+          return replyJson({ result: null });
+        });
+      });
+      await new Promise<void>((resolve) => mockWalletSrv.listen(0, '127.0.0.1', resolve));
+      const mockWalletPort = (mockWalletSrv.address() as { port: number }).port;
+
+      const savedOffline = process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
+      const savedUser = process.env.ML_POOLOPS_USER_DATA_DIR;
+      const savedRoot = process.env.ML_POOLOPS_DATA_ROOT;
+      const savedWallet = process.env.MINTLAYER_WALLET_RPC_URL;
+      const savedIndexer = process.env.MINTLAYER_INDEXER_URL;
+      process.env.ML_POOLOPS_OFFLINE_TEST_MODE = '1';
+      process.env.ML_POOLOPS_USER_DATA_DIR = isoUserDir;
+      process.env.ML_POOLOPS_DATA_ROOT = isoDataDir;
+      process.env.MINTLAYER_WALLET_RPC_URL = `http://127.0.0.1:${mockWalletPort}`;
+      process.env.MINTLAYER_INDEXER_URL = 'http://127.0.0.1:1';
+
+      const nowIso = new Date().toISOString();
+      const makePool = (opts: {
+        id: string;
+        label: string;
+        poolAddress: string;
+        delegationId: string;
+        state: 'STAKING_ACTIVE' | 'OVERSATURATED_HOLD';
+        stakedMl: number;
+        pendingRewardsMl: number;
+        totalStakeMl: number;
+        saturationPct: number;
+        oversaturationThresholdPct: number;
+        expiredHold?: boolean;
+      }): StakingPool =>
+        ({
+          id: opts.id,
+          label: opts.label,
+          poolAddress: opts.poolAddress,
+          state: opts.state,
+          pledgeMl: 40_000,
+          initialPledgeMl: 40_000,
+          externalDelegatedMl: 0,
+          delegatorCount: 1,
+          costPerBlockMl: 0,
+          marginRatioPct: 0,
+          coldDecommissionAddress: coldVaultAddr,
+          totalStakeMl: opts.totalStakeMl,
+          saturationPct: opts.saturationPct,
+          saturationCapMl: 599_990.8,
+          oversaturationThresholdPct: opts.oversaturationThresholdPct,
+          lastSaturationConfirmedAtMs: Date.now(),
+          blocksSigned: 25,
+          blocksSigned24h: 2,
+          blocksSigned7d: 10,
+          blocksSigned30d: 25,
+          totalRewardsMl: opts.pendingRewardsMl,
+          rewardPerBlockMl: 10,
+          apyPct: 6.5,
+          createdAt: nowIso,
+          holdPolicy: { type: 'days', days: 1 },
+          oversaturatedSinceWallMs: opts.expiredHold ? Date.now() - 2 * 86_400_000 : null,
+          oversaturationDeadlineMs: opts.expiredHold ? Date.now() - 60_000 : null,
+          holdRemainingSeconds: opts.expiredHold ? 0 : null,
+          unbondingStartHeight: null,
+          unbondingBlocksRemaining: 0,
+          unbondingTotalBlocks: 7200,
+          selfDelegation: {
+            enabled: true,
+            delegationId: opts.delegationId,
+            stakedMl: opts.stakedMl,
+            pendingRewardsMl: opts.pendingRewardsMl,
+            totalHarvestedMl: 0,
+            lastHarvestAt: null,
+          },
+        }) as unknown as StakingPool;
+
+      type CrossStepAutopilotView = {
+        stepMainnetAutopilot: () => Promise<void>;
+        autoTrimExcessSelfDelegationUnlocked: (opts?: {
+          rescuePoolIds?: ReadonlySet<string>;
+        }) => Promise<{
+          ok: boolean;
+          trimmedCount: number;
+          confirmedUnrescuableRescuePoolIds: string[];
+          skippedReason?: string;
+        }>;
+        autoFillExistingPoolsUnlocked: () => Promise<{
+          ok: boolean;
+          stakedMl?: number;
+          skippedReason?: string;
+        }>;
+        getAmbiguousHarvestHoldoffRemainingSec: (poolAddress: string, nowMs?: number) => number | null;
+        recordAmbiguousHarvestHoldoff: (poolAddress: string, nowMs?: number) => void;
+        ambiguousHarvestHoldoffUntilByPool: Map<string, number>;
+      };
+
+      const eng = new OrchestratorEngine();
+      try {
+        // Pool C: STAKING_ACTIVE, above 95% Auto-Trim cap (~570k ML) with 500 ML pending rewards
+        const poolC = makePool({
+          id: 'pool-c',
+          label: 'Pool Charlie (Auto-Trim Above Cap)',
+          poolAddress: poolAddrC,
+          delegationId: delgAddrC,
+          state: 'STAKING_ACTIVE',
+          stakedMl: 560_000,
+          pendingRewardsMl: 500,
+          totalStakeMl: 600_500,
+          saturationPct: 100.08,
+          oversaturationThresholdPct: 105,
+        });
+        // Pool D: Expiring OVERSATURATED_HOLD with Auto-Trim rescue enabled and 500 ML pending rewards
+        const poolD = makePool({
+          id: 'pool-d',
+          label: 'Pool Delta (Expiring Oversat Hold)',
+          poolAddress: poolAddrD,
+          delegationId: delgAddrD,
+          state: 'OVERSATURATED_HOLD',
+          stakedMl: 590_000,
+          pendingRewardsMl: 500,
+          totalStakeMl: 630_500,
+          saturationPct: 105.08,
+          oversaturationThresholdPct: 100,
+          expiredHold: true,
+        });
+        // Pool E: STAKING_ACTIVE under cap (Auto-Fill target)
+        const poolE = makePool({
+          id: 'pool-e',
+          label: 'Pool Echo (Auto-Fill Target)',
+          poolAddress: poolAddrE,
+          delegationId: delgAddrE,
+          state: 'STAKING_ACTIVE',
+          stakedMl: 40_000,
+          pendingRewardsMl: 500,
+          totalStakeMl: 80_500,
+          saturationPct: 13.4,
+          oversaturationThresholdPct: 100,
+        });
+
+        const st = (eng as unknown as { state: OrchestratorState }).state;
+        st.mode = 'mainnet';
+        st.autopilotEnabled = true;
+        st.vault.mainWalletDepositAddress = mainWalletAddr;
+        st.vault.coldDecommissionAddress = coldVaultAddr;
+        st.sharedNodeDaemon.walletRpcBindAddress = `127.0.0.1:${mockWalletPort}`;
+        st.sharedNodeDaemon.syncProgressPct = 100;
+        st.liveDaemonWallet.daemonReachable = true;
+        st.liveDaemonWallet.walletOpen = true;
+        st.liveDaemonWallet.walletLocked = false;
+        st.liveDaemonWallet.confirmedSpendableMl = 2500;
+        st.liveDaemonWallet.primaryDepositAddress = stagingAddr;
+        st.rewardStrategy.mode = 'auto_fill_pools';
+        st.rewardStrategy.autoFillPoolSelection = 'selected_pool';
+        st.rewardStrategy.autoFillTargetPoolId = poolE.id;
+        st.rewardStrategy.autoFillTargetSaturationPct = 95;
+        st.rewardStrategy.autoTrimExcessSelfDelegationEnabled = true;
+        st.rewardStrategy.autoTrimThresholdMl = 1_000;
+        st.rewardStrategy.autoAdjustWithPrice = false;
+        st.rewardStrategy.harvestThresholdMl = 100;
+        st.rewardStrategy.sweepThresholdMl = 100;
+        st.pools = [poolC, poolD];
+        (eng as unknown as { setWalletLockState: (s: 'unlocked' | 'locked' | 'unknown') => void }).setWalletLockState(
+          'unlocked'
+        );
+        (eng as unknown as { confirmedSpendableAtoms: bigint }).confirmedSpendableAtoms =
+          2_500n * 100_000_000_000n;
+
+        const ap = (eng as unknown as { mainnetAutopilotService: CrossStepAutopilotView })
+          .mainnetAutopilotService;
+
+        // 1) Tick 1: Step 1 queues expiring Pool D for Auto-Trim rescue; Step 2 Auto-Harvest hits
+        //    Core v1.5.3 SubmissionOutcomeUnknown on BOTH Pool C and Pool D; Step 2b MUST NOT replay
+        //    delegation_withdraw/staking_sweep_delegation AND MUST NOT cold-decommission Pool D!
+        await ap.stepMainnetAutopilot();
+
+        assert.equal(
+          withdrawCallsC,
+          1,
+          'Step 2b Auto-Trim must NOT replay delegation_withdraw on the same tick after Step 2 SubmissionOutcomeUnknown (Pool C)'
+        );
+        assert.equal(
+          withdrawCallsD,
+          1,
+          'Step 2b Auto-Trim rescue must NOT replay delegation_withdraw on the same tick after Step 2 SubmissionOutcomeUnknown (Pool D)'
+        );
+        assert.equal(sweepCallsC, 0, 'Step 2b must NOT dispatch staking_sweep_delegation on Pool C');
+        assert.equal(sweepCallsD, 0, 'Step 2b must NOT dispatch staking_sweep_delegation on Pool D');
+        assert.equal(
+          decommRequestCalls,
+          0,
+          'Step 2b fallback must NOT cold-decommission expiring Pool D while ambiguous harvest hold-off is active'
+        );
+        assert.equal(
+          poolD.state,
+          'OVERSATURATED_HOLD',
+          'Expiring Pool D must remain in OVERSATURATED_HOLD instead of transitioning to DECOMMISSIONING'
+        );
+        assert.equal(
+          st.pendingColdDecommissionRequest,
+          null,
+          'No cold decommission request may be queued for Pool D during ambiguous harvest hold-off'
+        );
+        assert.equal(
+          Object.keys(st.pendingColdDecommissionRequests || {}).length,
+          0,
+          'No cold decommission requests map entry may be queued for Pool D during ambiguous harvest hold-off'
+        );
+        assert.ok(
+          !poolC.selfDelegation.pendingHarvestTxId && !poolD.selfDelegation.pendingHarvestTxId,
+          'Ambiguous hold-off must protect Step 2b even without pendingHarvestTxId set'
+        );
+        assert.ok(
+          !poolC.selfDelegation.pendingUnstakeTxId && !poolD.selfDelegation.pendingUnstakeTxId,
+          'Step 2b Auto-Trim must NOT have fired or set pendingUnstakeTxId on Pool C or Pool D'
+        );
+        assert.ok(
+          ap.getAmbiguousHarvestHoldoffRemainingSec(poolAddrC) !== null &&
+            ap.getAmbiguousHarvestHoldoffRemainingSec(poolAddrD) !== null,
+          'Ambiguous harvest hold-off must remain active for both Pool C and Pool D'
+        );
+
+        // 2) Direct Auto-Trim rescue check: must NEVER mark Pool D as confirmedUnrescuableRescuePoolIds
+        const directTrimRes = await ap.autoTrimExcessSelfDelegationUnlocked({
+          rescuePoolIds: new Set([poolD.id]),
+        });
+        assert.equal(directTrimRes.trimmedCount, 0, 'Direct Auto-Trim must trim 0 pools under hold-off');
+        assert.deepEqual(
+          directTrimRes.confirmedUnrescuableRescuePoolIds,
+          [],
+          'Auto-Trim must NEVER mark a pool with an active ambiguous harvest hold-off as confirmedUnrescuableRescuePoolIds'
+        );
+
+        // 3) Tick 2 (hold-off ALREADY active at Step 1): Step 1 hasInFlightHarvest must defer fail-closed
+        await ap.stepMainnetAutopilot();
+        assert.equal(withdrawCallsC, 1, 'Tick 2 must NOT replay Pool C withdrawal');
+        assert.equal(withdrawCallsD, 1, 'Tick 2 must NOT replay Pool D withdrawal');
+        assert.equal(decommRequestCalls, 0, 'Tick 2 Step 1 must defer expiring Pool D without cold-decommissioning');
+        assert.equal(poolD.state, 'OVERSATURATED_HOLD');
+        assert.ok(
+          st.auditLogs.some((l) => l.summary.includes('Core v1.5.3 harvest hold-off active')),
+          'Tick 2 Step 1 deferral log must reflect Core v1.5.3 harvest hold-off'
+        );
+
+        // 4) Step 3b Auto-Fill must NOT race delegation_stake onto Pool E while ambiguous harvest hold-off is active
+        includePoolE = true;
+        st.pools = [poolC, poolD, poolE];
+        const manualHarvestE = await eng.performPoolAction(poolE.id, 'harvest_now');
+        assert.equal(manualHarvestE.ok, false, 'Manual harvest_now on Pool E triggers SubmissionOutcomeUnknown');
+        assert.equal(withdrawCallsE, 1);
+        assert.ok(
+          ap.getAmbiguousHarvestHoldoffRemainingSec(poolAddrE) !== null,
+          'Pool E must now have an active ambiguous harvest hold-off'
+        );
+
+        await ap.stepMainnetAutopilot();
+        assert.equal(
+          stakeCallsE,
+          0,
+          'Step 3b Auto-Fill must NOT dispatch delegation_stake onto Pool E while ambiguous harvest hold-off is active'
+        );
+        const directFillRes = await ap.autoFillExistingPoolsUnlocked();
+        assert.equal(
+          directFillRes.skippedReason,
+          'target_harvest_in_flight',
+          'Direct Auto-Fill must skip with target_harvest_in_flight while ambiguous harvest hold-off is active'
+        );
+        assert.equal(stakeCallsE, 0);
+
+        // 4b) Verify revalidateTarget inside autoFillExistingPoolsUnlocked also aborts if hold-off appears mid-call
+        ap.ambiguousHarvestHoldoffUntilByPool.delete(poolAddrE);
+        const origProbe = (eng as unknown as { probeLiveDaemonWallet: () => Promise<void> })
+          .probeLiveDaemonWallet;
+        (eng as unknown as { probeLiveDaemonWallet: () => Promise<void> }).probeLiveDaemonWallet = async () => {
+          await origProbe.call(eng);
+          ap.recordAmbiguousHarvestHoldoff(poolAddrE);
+        };
+        try {
+          const midFlightFillRes = await ap.autoFillExistingPoolsUnlocked();
+          assert.equal(
+            midFlightFillRes.skippedReason,
+            'state_changed',
+            'Auto-Fill revalidateTarget must abort if ambiguous harvest hold-off activates mid-call'
+          );
+          assert.equal(stakeCallsE, 0, 'Mid-call hold-off must prevent delegation_stake');
+        } finally {
+          (eng as unknown as { probeLiveDaemonWallet: () => Promise<void> }).probeLiveDaemonWallet = origProbe;
+        }
+
+        // 5) Manual unstakePoolSelfDelegation (partial & full), manual topUpPoolSelfDelegation, and
+        //    manual Cold Decommission must ALL reject while hold-off is active
+        const manualUnstakePartialBlocked = await eng.unstakePoolSelfDelegation(poolC.id, {
+          mode: 'partial',
+          amountMl: 500,
+          destination: 'staging_wallet',
+        });
+        assert.equal(
+          manualUnstakePartialBlocked.ok,
+          false,
+          'Manual partial unstakePoolSelfDelegation must be blocked while ambiguous harvest hold-off is active'
+        );
+        assert.ok(
+          (manualUnstakePartialBlocked.error || '').includes('Core v1.5.3 non-replay hold-off'),
+          'Manual partial unstake rejection must explain Core v1.5.3 non-replay hold-off'
+        );
+        assert.equal(withdrawCallsC, 1, 'Blocked manual partial unstake must NOT call delegation_withdraw');
+
+        const manualUnstakeFullBlocked = await eng.unstakePoolSelfDelegation(poolC.id, {
+          mode: 'full',
+          destination: 'staging_wallet',
+        });
+        assert.equal(
+          manualUnstakeFullBlocked.ok,
+          false,
+          'Manual full unstakePoolSelfDelegation must be blocked while ambiguous harvest hold-off is active'
+        );
+        assert.ok(
+          (manualUnstakeFullBlocked.error || '').includes('Core v1.5.3 non-replay hold-off'),
+          'Manual full unstake rejection must explain Core v1.5.3 non-replay hold-off'
+        );
+        assert.equal(sweepCallsC, 0, 'Blocked manual full unstake must NOT call staking_sweep_delegation');
+
+        const manualTopUpBlocked = await eng.topUpPoolSelfDelegation(poolE.id, 100);
+        assert.equal(
+          manualTopUpBlocked.ok,
+          false,
+          'Manual topUpPoolSelfDelegation must be blocked while ambiguous harvest hold-off is active'
+        );
+        assert.ok(
+          (manualTopUpBlocked.error || '').includes('Core v1.5.3 non-replay hold-off'),
+          'Manual top-up rejection must explain Core v1.5.3 non-replay hold-off'
+        );
+        assert.equal(stakeCallsE, 0);
+
+        const manualDecommBlocked = await eng.performPoolAction(poolD.id, 'decommission_permanent');
+        assert.equal(
+          manualDecommBlocked.ok,
+          false,
+          'Manual decommission must be blocked while ambiguous harvest hold-off is active'
+        );
+        assert.ok(
+          (manualDecommBlocked.error || '').includes('Core v1.5.3 non-replay hold-off'),
+          'Manual decommission rejection must explain Core v1.5.3 non-replay hold-off'
+        );
+        assert.equal(decommRequestCalls, 0);
+
+        // 6) Once the 10-minute hold-off expires, manual unstakePoolSelfDelegation proceeds cleanly!
+        ap.ambiguousHarvestHoldoffUntilByPool.set(poolAddrC, Date.now() - 1_000);
+        allowClearWithdrawC = true;
+        assert.equal(
+          ap.getAmbiguousHarvestHoldoffRemainingSec(poolAddrC),
+          null,
+          'Expired hold-off must clear cleanly'
+        );
+        const manualUnstakeAfterClear = await eng.unstakePoolSelfDelegation(poolC.id, {
+          mode: 'partial',
+          amountMl: 500,
+          destination: 'staging_wallet',
+        });
+        assert.equal(
+          manualUnstakeAfterClear.ok,
+          true,
+          `Manual unstakePoolSelfDelegation must succeed after hold-off expires: ${manualUnstakeAfterClear.error || ''}`
+        );
+        assert.equal(withdrawCallsC, 2, 'Manual unstake after hold-off clears must dispatch delegation_withdraw');
+      } finally {
+        eng.dispose();
+        await new Promise<void>((resolve) => mockWalletSrv.close(() => resolve()));
+        if (savedOffline === undefined) delete process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
+        else process.env.ML_POOLOPS_OFFLINE_TEST_MODE = savedOffline;
+        if (savedUser === undefined) delete process.env.ML_POOLOPS_USER_DATA_DIR;
+        else process.env.ML_POOLOPS_USER_DATA_DIR = savedUser;
+        if (savedRoot === undefined) delete process.env.ML_POOLOPS_DATA_ROOT;
+        else process.env.ML_POOLOPS_DATA_ROOT = savedRoot;
+        if (savedWallet === undefined) delete process.env.MINTLAYER_WALLET_RPC_URL;
+        else process.env.MINTLAYER_WALLET_RPC_URL = savedWallet;
+        if (savedIndexer === undefined) delete process.env.MINTLAYER_INDEXER_URL;
+        else process.env.MINTLAYER_INDEXER_URL = savedIndexer;
+      }
+
+      results.push({
+        suite: 'V150-15 Core v1.5.3 Ambiguous Harvest Hold-Off Cross-Step Isolation',
+        detail:
+          'Verified same-tick Step 2 -> Step 2b Auto-Trim non-replay on above-cap active and expiring OVERSATURATED_HOLD pools, Step 1 & Step 2b Cold-Decommission fail-closed deferral (zero confirmedUnrescuableRescuePoolIds leakage), Step 3b Auto-Fill + revalidateTarget non-race, and manual unstakePoolSelfDelegation / topUpPoolSelfDelegation / decommission gating + post-expiry recovery.',
+      });
+    }
+
+    // =========================================================================
+    // SUITE 16: Core v1.5.3 Ambiguous Decommission Hold-Off, Deferred Sweep
+    //           Guard, Sweep-to-AutoFill Isolation & Post-Restart Hold Boot
+    // =========================================================================
+    {
+      const s16UserDir = path.join(tempRoot, 'v153-s16-user');
+      const s16DataDir = path.join(tempRoot, 'v153-s16-data');
+      fs.mkdirSync(s16UserDir, { recursive: true });
+      fs.mkdirSync(s16DataDir, { recursive: true });
+
+      const makeAddr = (hrp: 'mtc' | 'mpool' | 'mdelg', b: number): string => {
+        if (hrp === 'mtc') {
+          const p = new Uint8Array(21);
+          p[0] = 0x01;
+          p.fill(b, 1);
+          return encodeBech32m('mtc', p);
+        }
+        return encodeBech32m(hrp, new Uint8Array(32).fill(b));
+      };
+      const mainWalletAddr = makeAddr('mtc', 0x91);
+      const hotDecommAddr = makeAddr('mtc', 0x92);
+      const coldVaultAddr = makeAddr('mtc', 0x93);
+      const poolHotAddr = makeAddr('mpool', 0xa1);
+      const delgHotAddr = makeAddr('mdelg', 0xb1);
+      const poolHoldRestartAddr = makeAddr('mpool', 0xa2);
+      const delgHoldRestartAddr = makeAddr('mdelg', 0xb2);
+      const poolFillTargetAddr = makeAddr('mpool', 0xa3);
+      const delgFillTargetAddr = makeAddr('mdelg', 0xb3);
+
+      const txIdAmbDecomm = '12'.repeat(32);
+      const txIdClearedDecomm = '34'.repeat(32);
+      const txIdSweepOk = '56'.repeat(32);
+
+      let decommHotCalls = 0;
+      let allowClearDecommHot = false;
+      let includeHotDelg = false;
+      let withdrawCallsS16 = 0;
+      let sweepCallsS16 = 0;
+      let stakeCallsS16 = 0;
+      let decommColdReqCallsS16 = 0;
+
+      const mockWalletSrv = http.createServer((req, res) => {
+        let raw = '';
+        req.on('data', (c) => {
+          raw += c.toString('utf8');
+        });
+        req.on('end', () => {
+          const parsed = JSON.parse(raw || '{}') as {
+            id?: unknown;
+            method?: string;
+            params?: Record<string, unknown>;
+          };
+          const id = parsed.id ?? 1;
+          const method = parsed.method || '';
+          const params = parsed.params || {};
+          const replyJson = (payload: Record<string, unknown>) => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ jsonrpc: '2.0', id, ...payload }));
+          };
+
+          if (method === 'wallet_info') {
+            return replyJson({ result: { wallet_id: 'test-wallet-s16', account_names: ['default'] } });
+          }
+          if (method === 'address_show') {
+            return replyJson({ result: [{ index: 0, address: hotDecommAddr }] });
+          }
+          if (method === 'account_balance') {
+            return replyJson({
+              result: { coins: { atoms: '250000000000000', decimal: '2500' } },
+            });
+          }
+          if (method === 'staking_status') {
+            return replyJson({ result: 'Staking' });
+          }
+          if (method === 'delegation_list_ids') {
+            const delgs = [
+              {
+                pool_id: poolHoldRestartAddr,
+                delegation_id: delgHoldRestartAddr,
+                balance: { atoms: '59050000000000000', decimal: '590500' },
+              },
+              {
+                pool_id: poolFillTargetAddr,
+                delegation_id: delgFillTargetAddr,
+                balance: { atoms: '4000000000000000', decimal: '40000' },
+              },
+            ];
+            if (includeHotDelg) {
+              delgs.unshift({
+                pool_id: poolHotAddr,
+                delegation_id: delgHotAddr,
+                balance: { atoms: '50000000000000', decimal: '500' },
+              });
+            }
+            return replyJson({ result: delgs });
+          }
+          if (method === 'staking_list_pools') {
+            return replyJson({
+              result: [
+                {
+                  pool_id: poolHotAddr,
+                  pledge: { atoms: '4000000000000000', decimal: '40000' },
+                  staker_balance: { atoms: '4000000000000000', decimal: '40000' },
+                  balance: { atoms: '63000000000000000', decimal: '630000' },
+                  height: 820200,
+                  block_timestamp: 1798802000,
+                  vrf_public_key: 'mvrfpk1s16hot',
+                  decommission_key: hotDecommAddr,
+                  staker: hotDecommAddr,
+                  margin_ratio_per_thousand: '0%',
+                  cost_per_block: { atoms: '0', decimal: '0' },
+                },
+                {
+                  pool_id: poolHoldRestartAddr,
+                  pledge: { atoms: '4000000000000000', decimal: '40000' },
+                  staker_balance: { atoms: '4000000000000000', decimal: '40000' },
+                  balance: { atoms: '63050000000000000', decimal: '630500' },
+                  height: 820201,
+                  block_timestamp: 1798802120,
+                  vrf_public_key: 'mvrfpk1s16hold',
+                  decommission_key: coldVaultAddr,
+                  staker: hotDecommAddr,
+                  margin_ratio_per_thousand: '0%',
+                  cost_per_block: { atoms: '0', decimal: '0' },
+                },
+                {
+                  pool_id: poolFillTargetAddr,
+                  pledge: { atoms: '4000000000000000', decimal: '40000' },
+                  staker_balance: { atoms: '4000000000000000', decimal: '40000' },
+                  balance: { atoms: '8000000000000000', decimal: '80000' },
+                  height: 820202,
+                  block_timestamp: 1798802240,
+                  vrf_public_key: 'mvrfpk1s16fill',
+                  decommission_key: coldVaultAddr,
+                  staker: hotDecommAddr,
+                  margin_ratio_per_thousand: '0%',
+                  cost_per_block: { atoms: '0', decimal: '0' },
+                },
+              ],
+            });
+          }
+          if (method === 'staking_decommission_pool') {
+            decommHotCalls += 1;
+            if (allowClearDecommHot) {
+              return replyJson({ result: { tx_id: txIdClearedDecomm } });
+            }
+            return replyJson({
+              error: {
+                code: -1,
+                message: `RPC error: Submission outcome unknown for transaction ${txIdAmbDecomm}; check its status before retrying`,
+              },
+            });
+          }
+          if (method === 'staking_decommission_pool_request') {
+            decommColdReqCallsS16 += 1;
+            return replyJson({ result: { transaction: '00' } });
+          }
+          if (method === 'delegation_withdraw') {
+            withdrawCallsS16 += 1;
+            return replyJson({ result: { tx_id: '78'.repeat(32) } });
+          }
+          if (method === 'staking_sweep_delegation') {
+            sweepCallsS16 += 1;
+            return replyJson({ result: { tx_id: txIdSweepOk } });
+          }
+          if (method === 'delegation_stake') {
+            stakeCallsS16 += 1;
+            return replyJson({ result: { tx_id: '9a'.repeat(32) } });
+          }
+          return replyJson({ result: null });
+        });
+      });
+      await new Promise<void>((resolve) => mockWalletSrv.listen(0, '127.0.0.1', resolve));
+      const mockWalletPort = (mockWalletSrv.address() as { port: number }).port;
+
+      const savedOffline = process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
+      const savedUser = process.env.ML_POOLOPS_USER_DATA_DIR;
+      const savedRoot = process.env.ML_POOLOPS_DATA_ROOT;
+      const savedWallet = process.env.MINTLAYER_WALLET_RPC_URL;
+      const savedIndexer = process.env.MINTLAYER_INDEXER_URL;
+      process.env.ML_POOLOPS_OFFLINE_TEST_MODE = '1';
+      process.env.ML_POOLOPS_USER_DATA_DIR = s16UserDir;
+      process.env.ML_POOLOPS_DATA_ROOT = s16DataDir;
+      process.env.MINTLAYER_WALLET_RPC_URL = `http://127.0.0.1:${mockWalletPort}`;
+      process.env.MINTLAYER_INDEXER_URL = 'http://127.0.0.1:1';
+
+      const nowIso = new Date().toISOString();
+      const makeS16Pool = (opts: {
+        id: string;
+        label: string;
+        poolAddress: string;
+        delegationId: string;
+        coldDecommissionAddress: string;
+        state: 'STAKING_ACTIVE' | 'OVERSATURATED_HOLD' | 'UNBONDING_LOCK';
+        selfEnabled: boolean;
+        stakedMl: number;
+        pendingRewardsMl: number;
+        totalStakeMl: number;
+        saturationPct: number;
+        expiredHold?: boolean;
+      }): StakingPool =>
+        ({
+          id: opts.id,
+          label: opts.label,
+          poolAddress: opts.poolAddress,
+          state: opts.state,
+          pledgeMl: 40_000,
+          initialPledgeMl: 40_000,
+          externalDelegatedMl: Math.max(0, opts.totalStakeMl - 40_000 - opts.stakedMl - opts.pendingRewardsMl),
+          delegatorCount: 2,
+          costPerBlockMl: 0,
+          marginRatioPct: 0,
+          coldDecommissionAddress: opts.coldDecommissionAddress,
+          totalStakeMl: opts.totalStakeMl,
+          saturationPct: opts.saturationPct,
+          saturationCapMl: 599_990.8,
+          oversaturationThresholdPct: 100,
+          lastSaturationConfirmedAtMs: Date.now(),
+          blocksSigned: 15,
+          blocksSigned24h: 1,
+          blocksSigned7d: 5,
+          blocksSigned30d: 15,
+          totalRewardsMl: opts.pendingRewardsMl,
+          rewardPerBlockMl: 10,
+          apyPct: 6.5,
+          createdAt: nowIso,
+          holdPolicy: { type: 'days', days: 1 },
+          oversaturatedSinceWallMs: opts.expiredHold ? Date.now() - 2 * 86_400_000 : null,
+          oversaturationDeadlineMs: opts.expiredHold ? Date.now() - 60_000 : null,
+          holdRemainingSeconds: opts.expiredHold ? 0 : null,
+          unbondingStartHeight: opts.state === 'UNBONDING_LOCK' ? 820200 : null,
+          unbondingBlocksRemaining: opts.state === 'UNBONDING_LOCK' ? 7200 : 0,
+          unbondingTotalBlocks: 7200,
+          selfDelegation: {
+            enabled: opts.selfEnabled,
+            delegationId: opts.delegationId,
+            stakedMl: opts.stakedMl,
+            pendingRewardsMl: opts.pendingRewardsMl,
+            totalHarvestedMl: 0,
+            lastHarvestAt: null,
+          },
+        }) as unknown as StakingPool;
+
+      type S16AutopilotView = {
+        stepMainnetAutopilot: () => Promise<void>;
+        autoFillExistingPoolsUnlocked: () => Promise<{
+          ok: boolean;
+          stakedMl?: number;
+          skippedReason?: string;
+        }>;
+        getAmbiguousHarvestHoldoffRemainingSec: (poolAddress: string, nowMs?: number) => number | null;
+        recordAmbiguousHarvestHoldoff: (poolAddress: string, nowMs?: number) => void;
+        getAmbiguousDecommissionHoldoffRemainingSec: (poolAddress: string, nowMs?: number) => number | null;
+        recordAmbiguousDecommissionHoldoff: (poolAddress: string, nowMs?: number) => void;
+        getAmbiguousSweepHoldoffRemainingSec: (nowMs?: number) => number | null;
+        recordAmbiguousSweepHoldoff: (nowMs?: number) => void;
+        ambiguousHarvestHoldoffUntilByPool: Map<string, number>;
+        ambiguousDecommissionHoldoffUntilByPool: Map<string, number>;
+        ambiguousSweepHoldoffUntilMs: number | null;
+      };
+      type S16ColdDecommView = {
+        executeDeferredSelfDelegationSweepForPool: (
+          pool: StakingPool,
+          reasonPrefix?: string,
+          opts?: { skipProbe?: boolean }
+        ) => Promise<boolean>;
+      };
+
+      const wireS16 = (eng: OrchestratorEngine, pools: StakingPool[], autoTrimEnabled: boolean) => {
+        const st = (eng as unknown as { state: OrchestratorState }).state;
+        st.mode = 'mainnet';
+        st.autopilotEnabled = true;
+        st.vault.mainWalletDepositAddress = mainWalletAddr;
+        st.vault.coldDecommissionAddress = coldVaultAddr;
+        st.sharedNodeDaemon.walletRpcBindAddress = `127.0.0.1:${mockWalletPort}`;
+        st.sharedNodeDaemon.syncProgressPct = 100;
+        st.liveDaemonWallet.daemonReachable = true;
+        st.liveDaemonWallet.walletOpen = true;
+        st.liveDaemonWallet.walletLocked = false;
+        st.liveDaemonWallet.confirmedSpendableMl = 2500;
+        st.liveDaemonWallet.primaryDepositAddress = hotDecommAddr;
+        st.rewardStrategy.mode = 'auto_fill_pools';
+        st.rewardStrategy.autoFillPoolSelection = 'selected_pool';
+        st.rewardStrategy.autoFillTargetPoolId = 'pool-fill-s16';
+        st.rewardStrategy.autoFillTargetSaturationPct = 95;
+        st.rewardStrategy.autoTrimExcessSelfDelegationEnabled = autoTrimEnabled;
+        st.rewardStrategy.autoTrimThresholdMl = 1_000;
+        st.rewardStrategy.autoAdjustWithPrice = false;
+        st.rewardStrategy.harvestThresholdMl = 100;
+        st.rewardStrategy.sweepThresholdMl = 100;
+        st.pools = pools;
+        (eng as unknown as { setWalletLockState: (s: 'unlocked' | 'locked' | 'unknown') => void }).setWalletLockState(
+          'unlocked'
+        );
+        (eng as unknown as { confirmedSpendableAtoms: bigint }).confirmedSpendableAtoms =
+          2_500n * 100_000_000_000n;
+      };
+
+      const eng1 = new OrchestratorEngine();
+      try {
+        // 16a) Expiring hot-decomm pool hits SubmissionOutcomeUnknown on staking_decommission_pool
+        const poolHot = makeS16Pool({
+          id: 'pool-hot-s16',
+          label: 'Pool Hotel (Hot Decomm)',
+          poolAddress: poolHotAddr,
+          delegationId: delgHotAddr,
+          coldDecommissionAddress: hotDecommAddr,
+          state: 'OVERSATURATED_HOLD',
+          selfEnabled: false,
+          stakedMl: 0,
+          pendingRewardsMl: 0,
+          totalStakeMl: 630_000,
+          saturationPct: 105.0,
+          expiredHold: true,
+        });
+        wireS16(eng1, [poolHot], false);
+        const ap1 = (eng1 as unknown as { mainnetAutopilotService: S16AutopilotView })
+          .mainnetAutopilotService;
+        const cd1 = (eng1 as unknown as { coldDecommissionService: S16ColdDecommView })
+          .coldDecommissionService;
+
+        await ap1.stepMainnetAutopilot();
+        assert.equal(decommHotCalls, 1, 'Tick 1 must invoke staking_decommission_pool once');
+        assert.equal(poolHot.state, 'OVERSATURATED_HOLD', 'Pool must stay in OVERSATURATED_HOLD on unknown outcome');
+        assert.ok(
+          ap1.getAmbiguousDecommissionHoldoffRemainingSec(poolHotAddr) !== null,
+          'Ambiguous decommission hold-off must be active after Core v1.5.3 SubmissionOutcomeUnknown'
+        );
+        assert.ok(
+          (eng1 as unknown as { state: OrchestratorState }).state.auditLogs.some((l) =>
+            l.detail.includes(txIdAmbDecomm)
+          ),
+          'Audit log must surface Core v1.5.3 ambiguous staking_decommission_pool tx_id'
+        );
+
+        // Tick 2 MUST NOT replay staking_decommission_pool!
+        await ap1.stepMainnetAutopilot();
+        assert.equal(
+          decommHotCalls,
+          1,
+          'Tick 2 must NOT replay staking_decommission_pool while Core v1.5.3 decommission hold-off is active'
+        );
+        assert.ok(
+          (eng1 as unknown as { state: OrchestratorState }).state.auditLogs.some((l) =>
+            l.summary.includes('Core v1.5.3 decommission hold-off active')
+          ),
+          'Tick 2 deferral log must explain Core v1.5.3 decommission hold-off'
+        );
+
+        // Manual decommission, harvest, unstake, top-up, and deferred sweep must ALL reject/defer during decomm hold-off
+        includeHotDelg = true;
+        poolHot.selfDelegation.enabled = true;
+        poolHot.selfDelegation.stakedMl = 400;
+        poolHot.selfDelegation.pendingRewardsMl = 100;
+        const decommRetryBlocked = await eng1.performPoolAction(poolHot.id, 'decommission_permanent');
+        assert.equal(decommRetryBlocked.ok, false);
+        assert.ok((decommRetryBlocked.error || '').includes('Core v1.5.3 non-replay hold-off'));
+        assert.equal(decommHotCalls, 1);
+
+        const harvestBlockedByDecomm = await eng1.performPoolAction(poolHot.id, 'harvest_now');
+        assert.equal(harvestBlockedByDecomm.ok, false);
+        assert.ok((harvestBlockedByDecomm.error || '').includes('Core v1.5.3 non-replay hold-off'));
+        assert.equal(withdrawCallsS16, 0);
+
+        const unstakeBlockedByDecomm = await eng1.unstakePoolSelfDelegation(poolHot.id, {
+          mode: 'partial',
+          amountMl: 100,
+          destination: 'staging_wallet',
+        });
+        assert.equal(unstakeBlockedByDecomm.ok, false);
+        assert.ok((unstakeBlockedByDecomm.error || '').includes('Core v1.5.3 non-replay hold-off'));
+
+        const topUpBlockedByDecomm = await eng1.topUpPoolSelfDelegation(poolHot.id, 100);
+        assert.equal(topUpBlockedByDecomm.ok, false);
+        assert.ok((topUpBlockedByDecomm.error || '').includes('Core v1.5.3 non-replay hold-off'));
+        assert.equal(stakeCallsS16, 0);
+
+        // 16b) Direct test of ColdDecommissionService.executeDeferredSelfDelegationSweepForPool
+        //      under active ambiguous decommission AND harvest hold-offs, then clean recovery once cleared
+        const deferredDuringDecomm = await cd1.executeDeferredSelfDelegationSweepForPool(
+          poolHot,
+          'Post-decommission',
+          { skipProbe: true }
+        );
+        assert.equal(
+          deferredDuringDecomm,
+          false,
+          'executeDeferredSelfDelegationSweepForPool must return false during ambiguous decommission hold-off'
+        );
+        assert.equal(sweepCallsS16, 0);
+
+        ap1.ambiguousDecommissionHoldoffUntilByPool.delete(poolHotAddr);
+        ap1.recordAmbiguousHarvestHoldoff(poolHotAddr);
+        const deferredDuringHarvest = await cd1.executeDeferredSelfDelegationSweepForPool(
+          poolHot,
+          'Post-decommission',
+          { skipProbe: true }
+        );
+        assert.equal(
+          deferredDuringHarvest,
+          false,
+          'executeDeferredSelfDelegationSweepForPool must return false during ambiguous harvest hold-off'
+        );
+        assert.equal(sweepCallsS16, 0);
+
+        ap1.ambiguousHarvestHoldoffUntilByPool.delete(poolHotAddr);
+        const executedAfterClear = await cd1.executeDeferredSelfDelegationSweepForPool(
+          poolHot,
+          'Post-decommission',
+          { skipProbe: true }
+        );
+        assert.equal(
+          executedAfterClear,
+          true,
+          'executeDeferredSelfDelegationSweepForPool must execute once hold-offs clear'
+        );
+        assert.equal(sweepCallsS16, 1);
+
+        // 16c) Sweep hold-off must block Step 3b Auto-Fill when user switches to auto_fill_pools
+        const poolFill = makeS16Pool({
+          id: 'pool-fill-s16',
+          label: 'Pool Foxtrot (Fill Target)',
+          poolAddress: poolFillTargetAddr,
+          delegationId: delgFillTargetAddr,
+          coldDecommissionAddress: coldVaultAddr,
+          state: 'STAKING_ACTIVE',
+          selfEnabled: true,
+          stakedMl: 40_000,
+          pendingRewardsMl: 0,
+          totalStakeMl: 80_000,
+          saturationPct: 13.33,
+        });
+        (eng1 as unknown as { state: OrchestratorState }).state.pools = [poolFill];
+        ap1.recordAmbiguousSweepHoldoff();
+        const fillBlockedBySweep = await ap1.autoFillExistingPoolsUnlocked();
+        assert.equal(
+          fillBlockedBySweep.skippedReason,
+          'ambiguous_sweep_holdoff',
+          'Step 3b Auto-Fill must defer while an ambiguous Staging Reserve sweep hold-off is active'
+        );
+        assert.equal(stakeCallsS16, 0);
+        ap1.ambiguousSweepHoldoffUntilMs = null;
+
+        // 16d) Persist BOTH ambiguousDecommissionHoldoff (poolHotAddr) AND ambiguousHarvestHoldoff
+        //      (poolHoldRestartAddr) across restart and verify immediate post-boot stepMainnetAutopilot()
+        //      defers BOTH expiring OVERSATURATED_HOLD pools fail-closed with 0 RPC replays!
+        includeHotDelg = false;
+        ap1.recordAmbiguousDecommissionHoldoff(poolHotAddr);
+        ap1.recordAmbiguousHarvestHoldoff(poolHoldRestartAddr);
+        eng1.dispose();
+
+        const eng2 = new OrchestratorEngine();
+        try {
+          const restartedHot = makeS16Pool({
+            id: 'pool-hot-s16',
+            label: 'Pool Hotel (Hot Decomm)',
+            poolAddress: poolHotAddr,
+            delegationId: delgHotAddr,
+            coldDecommissionAddress: hotDecommAddr,
+            state: 'OVERSATURATED_HOLD',
+            selfEnabled: false,
+            stakedMl: 0,
+            pendingRewardsMl: 0,
+            totalStakeMl: 630_000,
+            saturationPct: 105.0,
+            expiredHold: true,
+          });
+          const restartedHold = makeS16Pool({
+            id: 'pool-hold-s16',
+            label: 'Pool Golf (Restart Hold)',
+            poolAddress: poolHoldRestartAddr,
+            delegationId: delgHoldRestartAddr,
+            coldDecommissionAddress: coldVaultAddr,
+            state: 'OVERSATURATED_HOLD',
+            selfEnabled: true,
+            stakedMl: 590_000,
+            pendingRewardsMl: 500,
+            totalStakeMl: 630_500,
+            saturationPct: 105.08,
+            expiredHold: true,
+          });
+          wireS16(eng2, [restartedHot, restartedHold], true);
+          const ap2 = (eng2 as unknown as { mainnetAutopilotService: S16AutopilotView })
+            .mainnetAutopilotService;
+
+          assert.ok(
+            ap2.getAmbiguousDecommissionHoldoffRemainingSec(poolHotAddr) !== null,
+            'ambiguousDecommissionHoldoff must hydrate across process restart'
+          );
+          assert.ok(
+            ap2.getAmbiguousHarvestHoldoffRemainingSec(poolHoldRestartAddr) !== null,
+            'ambiguousHarvestHoldoff must hydrate across process restart'
+          );
+
+          await ap2.stepMainnetAutopilot();
+          assert.equal(decommHotCalls, 1, 'Post-restart boot tick must NOT replay staking_decommission_pool');
+          assert.equal(withdrawCallsS16, 0, 'Post-restart boot tick must NOT replay delegation_withdraw');
+          assert.equal(decommColdReqCallsS16, 0, 'Post-restart boot tick must NOT cold-decommission pool under harvest hold-off');
+          assert.equal(restartedHot.state, 'OVERSATURATED_HOLD');
+          assert.equal(restartedHold.state, 'OVERSATURATED_HOLD');
+
+          // Once decommission hold-off expires, hot decommission proceeds cleanly!
+          ap2.ambiguousDecommissionHoldoffUntilByPool.set(poolHotAddr, Date.now() - 1_000);
+          allowClearDecommHot = true;
+          assert.equal(ap2.getAmbiguousDecommissionHoldoffRemainingSec(poolHotAddr), null);
+          const decommAfterClear = await eng2.performPoolAction(restartedHot.id, 'decommission_permanent');
+          assert.equal(
+            decommAfterClear.ok,
+            true,
+            `Hot decommission must succeed after hold-off expires: ${decommAfterClear.error || ''}`
+          );
+          assert.equal(decommHotCalls, 2);
+          assert.equal(restartedHot.state, 'UNBONDING_LOCK');
+        } finally {
+          eng2.dispose();
+        }
+      } finally {
+        eng1.dispose();
+        await new Promise<void>((resolve) => mockWalletSrv.close(() => resolve()));
+        if (savedOffline === undefined) delete process.env.ML_POOLOPS_OFFLINE_TEST_MODE;
+        else process.env.ML_POOLOPS_OFFLINE_TEST_MODE = savedOffline;
+        if (savedUser === undefined) delete process.env.ML_POOLOPS_USER_DATA_DIR;
+        else process.env.ML_POOLOPS_USER_DATA_DIR = savedUser;
+        if (savedRoot === undefined) delete process.env.ML_POOLOPS_DATA_ROOT;
+        else process.env.ML_POOLOPS_DATA_ROOT = savedRoot;
+        if (savedWallet === undefined) delete process.env.MINTLAYER_WALLET_RPC_URL;
+        else process.env.MINTLAYER_WALLET_RPC_URL = savedWallet;
+        if (savedIndexer === undefined) delete process.env.MINTLAYER_INDEXER_URL;
+        else process.env.MINTLAYER_INDEXER_URL = savedIndexer;
+      }
+
+      results.push({
+        suite: 'V150-16 Core v1.5.3 Ambiguous Decommission Hold-Off, Deferred Sweep Guard, Sweep-to-AutoFill & Restart Boot',
+        detail:
+          'Verified persisted ambiguousDecommissionHoldoff non-replay on staking_decommission_pool (Step 1/2/2b/3b + manual actions + restart persistence + post-expiry recovery), direct executeDeferredSelfDelegationSweepForPool hold-off gating, Sweep->AutoFill isolation, and post-restart expiring OVERSATURATED_HOLD harvest hold-off boot deferral.',
       });
     }
 
     console.log('\n==================================================================');
-    console.log('  ML-PoolOps Mintlayer Core v1.5.x (v1.5.2) Compat Suite: ALL PASSED');
+    console.log('  ML-PoolOps Mintlayer Core v1.5.x (v1.5.3) Compat Suite: ALL PASSED');
     console.log('==================================================================');
     for (const r of results) {
       console.log(`  [PASS] ${r.suite}`);

@@ -13,8 +13,10 @@ import { BLOCKS_PER_EMISSION_YEAR, getBlockRewardMl } from '../shared/blockRewar
 import {
   isCoreV151OrNewer,
   isCoreV152OrNewer,
+  isCoreV153OrNewer,
   MINTLAYER_CORE_V150_VERSION,
   MINTLAYER_CORE_V151_VERSION,
+  MINTLAYER_CORE_V152_VERSION,
   readPoolOpsPackageVersion,
   RECOMMENDED_CORE_VERSION,
   SUPPORTED_CORE_RANGE_LABEL,
@@ -3609,18 +3611,21 @@ export class PoolOpsCompanionService {
           const isV150Compat = readiness?.isCoreV150OrNewer ?? true;
           const isV151OrNewer = isCoreV151OrNewer(installedVer) && !cu?.daemonVersionSkewCritical;
           const isV152OrNewer = isCoreV152OrNewer(installedVer) && !cu?.daemonVersionSkewCritical;
+          const isV153OrNewer = isCoreV153OrNewer(installedVer) && !cu?.daemonVersionSkewCritical;
           const skewDetected = cu?.daemonVersionSkewDetected ?? false;
           const skewCritical = cu?.daemonVersionSkewCritical ?? false;
           const recommendedVer = readiness?.recommendedVersion ?? RECOMMENDED_CORE_VERSION;
           // Backwards-compatible target_version for shipped Mintlayer AIO builds:
-          // preserve the installed compatible patch floor ('v1.5.0' or 'v1.5.1') when below
-          // 'v1.5.2' so older AIO clients never mislabel an older patch node as "CORE v1.5.2 READY".
+          // preserve the installed compatible patch floor ('v1.5.0', 'v1.5.1', or 'v1.5.2') when below
+          // 'v1.5.3' so older AIO clients never mislabel an older patch node as "CORE v1.5.3 READY".
           const targetVer =
             readiness?.targetVersion ??
-            (!upgradeRequired && isV150Compat && !isV152OrNewer
-              ? isV151OrNewer
-                ? MINTLAYER_CORE_V151_VERSION
-                : MINTLAYER_CORE_V150_VERSION
+            (!upgradeRequired && isV150Compat && !isV153OrNewer
+              ? isV152OrNewer
+                ? MINTLAYER_CORE_V152_VERSION
+                : isV151OrNewer
+                  ? MINTLAYER_CORE_V151_VERSION
+                  : MINTLAYER_CORE_V150_VERSION
               : recommendedVer);
           const headline = readiness?.headline ?? '';
           const detail = readiness?.detail ?? '';
@@ -3636,7 +3641,7 @@ export class PoolOpsCompanionService {
                 ? 'ACTION NEEDED — UPDATE ML-POOLOPS FIRST'
                 : upgradeRequired
                   ? `UPGRADE REQUIRED (${recommendedVer})`
-                  : isV152OrNewer
+                  : isV153OrNewer
                     ? `CORE ${installedVer} READY`
                     : `CORE ${installedVer} COMPATIBLE (${recommendedVer} AVAILABLE)`;
           return {

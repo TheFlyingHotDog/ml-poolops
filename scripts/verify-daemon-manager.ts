@@ -487,25 +487,25 @@ async function run(): Promise<void> {
         'https://github.com/mintlayer/mintlayer-core/releases/download/v1.5.1/Mintlayer_Node_win_1.5.1.zip';
       const cdnUrl = 'https://objects.githubusercontent.com/github-production-release-asset/12345';
 
-      // 2a. Valid install with v1.5.3 / v1.6.0 /latest fallback to audited /releases v1.5.1 + allowed redirect
+      // 2a. Valid install with v1.5.4 / v1.6.0 /latest fallback to audited /releases v1.5.1 + allowed redirect
       const h1 = createTestHarness(tmpRoot, {
         fetchFn: async (input) => {
           const url = String(input);
           if (url.endsWith('/releases/latest')) {
-            return jsonResponse({ tag_name: 'v1.5.3', prerelease: false, assets: [] });
+            return jsonResponse({ tag_name: 'v1.5.4', prerelease: false, assets: [] });
           }
           if (url.includes('/releases?')) {
             return jsonResponse([
               { tag_name: 'v1.6.0', prerelease: false, assets: [] },
               {
-                tag_name: 'v1.5.3',
+                tag_name: 'v1.5.4',
                 prerelease: false,
-                body: `${sha256}  Mintlayer_Node_win_1.5.3.zip`,
+                body: `${sha256}  Mintlayer_Node_win_1.5.4.zip`,
                 assets: [
                   {
-                    name: 'Mintlayer_Node_win_1.5.3.zip',
+                    name: 'Mintlayer_Node_win_1.5.4.zip',
                     browser_download_url:
-                      'https://github.com/mintlayer/mintlayer-core/releases/download/v1.5.3/Mintlayer_Node_win_1.5.3.zip',
+                      'https://github.com/mintlayer/mintlayer-core/releases/download/v1.5.4/Mintlayer_Node_win_1.5.4.zip',
                     digest: `sha256:${sha256}`,
                   },
                 ],
@@ -683,97 +683,97 @@ async function run(): Promise<void> {
       assert.match(blockedInstall.error || '', /external|watchdog/i);
       dm6.dispose();
 
-      // 2g. Audited ceiling (<= v1.5.2): already on v1.5.2 with v1.5.3 on GitHub blocks upgrade cleanly;
-      //     extracted binaries claiming v1.5.3 are rejected; telemetry never marks v1.5.3 updateAvailable
-      const { zip: zip152, sha256: sha152 } = createFakeZipArchive('1.5.2');
-      const assetUrl152 =
-        'https://github.com/mintlayer/mintlayer-core/releases/download/v1.5.2/Mintlayer_Node_win_1.5.2.zip';
-      const h7 = createTestHarness(path.join(tmpRoot, 'ceiling152'), {
-        execVersionFn: async () => 'v1.5.2',
+      // 2g. Audited ceiling (<= v1.5.3): already on v1.5.3 with v1.5.4 on GitHub blocks upgrade cleanly;
+      //     extracted binaries claiming v1.5.4 are rejected; telemetry never marks v1.5.4 updateAvailable
+      const { zip: zip153, sha256: sha153 } = createFakeZipArchive('1.5.3');
+      const assetUrl153 =
+        'https://github.com/mintlayer/mintlayer-core/releases/download/v1.5.3/Mintlayer_Node_win_1.5.3.zip';
+      const h7 = createTestHarness(path.join(tmpRoot, 'ceiling153'), {
+        execVersionFn: async () => 'v1.5.3',
         fetchFn: async (input) => {
           const url = String(input);
           if (url.endsWith('/releases/latest')) {
-            return jsonResponse({ tag_name: 'v1.5.3', prerelease: false, assets: [] });
+            return jsonResponse({ tag_name: 'v1.5.4', prerelease: false, assets: [] });
           }
           if (url.includes('/releases?')) {
             return jsonResponse([
-              { tag_name: 'v1.5.3', prerelease: false, assets: [] },
+              { tag_name: 'v1.5.4', prerelease: false, assets: [] },
               {
-                tag_name: 'v1.5.2',
+                tag_name: 'v1.5.3',
                 prerelease: false,
-                body: `${sha152}  Mintlayer_Node_win_1.5.2.zip`,
+                body: `${sha153}  Mintlayer_Node_win_1.5.3.zip`,
                 assets: [
                   {
-                    name: 'Mintlayer_Node_win_1.5.2.zip',
-                    browser_download_url: assetUrl152,
-                    digest: `sha256:${sha152}`,
+                    name: 'Mintlayer_Node_win_1.5.3.zip',
+                    browser_download_url: assetUrl153,
+                    digest: `sha256:${sha153}`,
                   },
                 ],
               },
             ]);
           }
-          if (url === assetUrl152) return bytesResponse(zip152);
+          if (url === assetUrl153) return bytesResponse(zip153);
           return new Response('not found', { status: 404 });
         },
       });
       const binRoot7 = path.join(h7.managedRootDir, 'bin');
       fs.mkdirSync(binRoot7, { recursive: true });
-      fs.writeFileSync(path.join(binRoot7, 'node-daemon.exe'), 'MZ-node-daemon-1.5.2');
-      fs.writeFileSync(path.join(binRoot7, 'wallet-rpc-daemon.exe'), 'MZ-wallet-rpc-daemon-1.5.2');
+      fs.writeFileSync(path.join(binRoot7, 'node-daemon.exe'), 'MZ-node-daemon-1.5.3');
+      fs.writeFileSync(path.join(binRoot7, 'wallet-rpc-daemon.exe'), 'MZ-wallet-rpc-daemon-1.5.3');
       const dm7 = new DaemonManager(h7.deps);
       await dm7.initialize();
-      assert.equal(dm7.getState().installedVersion, 'v1.5.2');
+      assert.equal(dm7.getState().installedVersion, 'v1.5.3');
       dm7.syncFromRuntimeTelemetry({
         nodeReachable: false,
         walletReachable: false,
         isInitialBlockDownload: null,
         syncProgressPct: 0,
-        availableVersion: 'v1.5.3',
+        availableVersion: 'v1.5.4',
       });
       assert.equal(
         dm7.getState().updateAvailable,
         false,
-        'Unaudited v1.5.3 must NEVER set updateAvailable=true on v1.5.2'
+        'Unaudited v1.5.4 must NEVER set updateAvailable=true on v1.5.3'
       );
       const blockedCeilingRes = await dm7.installCore({ autoStart: false });
-      assert.equal(blockedCeilingRes.ok, false, 'Upgrade from v1.5.2 to unaudited v1.5.3 must be blocked');
-      assert.match(blockedCeilingRes.error || '', /audited ceiling|v1\.5\.2|update ml-poolops/i);
+      assert.equal(blockedCeilingRes.ok, false, 'Upgrade from v1.5.3 to unaudited v1.5.4 must be blocked');
+      assert.match(blockedCeilingRes.error || '', /audited ceiling|v1\.5\.3|update ml-poolops/i);
       dm7.dispose();
 
-      // Extracted binary reporting v1.5.3 inside a v1.5.2-tagged archive must be rejected before promotion
-      const h8 = createTestHarness(path.join(tmpRoot, 'spoof153'), {
-        execVersionFn: async () => 'v1.5.3',
+      // Extracted binary reporting v1.5.4 inside a v1.5.3-tagged archive must be rejected before promotion
+      const h8 = createTestHarness(path.join(tmpRoot, 'spoof154'), {
+        execVersionFn: async () => 'v1.5.4',
         fetchFn: async (input) => {
           const url = String(input);
           if (url.endsWith('/releases/latest')) {
             return jsonResponse({
-              tag_name: 'v1.5.2',
+              tag_name: 'v1.5.3',
               prerelease: false,
-              body: `${sha152}  Mintlayer_Node_win_1.5.2.zip`,
+              body: `${sha153}  Mintlayer_Node_win_1.5.3.zip`,
               assets: [
                 {
-                  name: 'Mintlayer_Node_win_1.5.2.zip',
-                  browser_download_url: assetUrl152,
-                  digest: `sha256:${sha152}`,
+                  name: 'Mintlayer_Node_win_1.5.3.zip',
+                  browser_download_url: assetUrl153,
+                  digest: `sha256:${sha153}`,
                 },
               ],
             });
           }
-          if (url === assetUrl152) return bytesResponse(zip152);
+          if (url === assetUrl153) return bytesResponse(zip153);
           return new Response('not found', { status: 404 });
         },
       });
       const dm8 = new DaemonManager(h8.deps);
       const spoofRes = await dm8.installCore({ autoStart: false });
-      assert.equal(spoofRes.ok, false, 'Extracted v1.5.3 binary must be rejected by audited ceiling');
+      assert.equal(spoofRes.ok, false, 'Extracted v1.5.4 binary must be rejected by audited ceiling');
       assert.match(spoofRes.error || '', /incompatible/i);
       dm8.dispose();
 
       results.push({
-        suite: 'DM-2 Install, Audited Ceiling (<=v1.5.2), Redirect Allowlist, SHA-256 & Binary Promotion',
+        suite: 'DM-2 Install, Audited Ceiling (<=v1.5.3), Redirect Allowlist, SHA-256 & Binary Promotion',
         passed: true,
         detail:
-          'Verified v1.5.3/v1.6.0 fallback & ceiling block, extracted v1.5.3 rejection, CDN redirect allowlist, SHA-256 mismatch deletion, missing digest fail-closed, version straddle guard, and external-lock block.',
+          'Verified v1.5.4/v1.6.0 fallback & ceiling block, extracted v1.5.4 rejection, CDN redirect allowlist, SHA-256 mismatch deletion, missing digest fail-closed, version straddle guard, and external-lock block.',
       });
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -1363,21 +1363,21 @@ async function run(): Promise<void> {
     const s8Root = fs.mkdtempSync(path.join(os.tmpdir(), 'ml-poolops-dm-s8-'));
     try {
       let zipDownloadCount = 0;
-      const zip152AssetUrl =
-        'https://github.com/mintlayer/mintlayer-core/releases/download/v1.5.2/Mintlayer_Node_win_1.5.2.zip';
+      const zip153AssetUrl =
+        'https://github.com/mintlayer/mintlayer-core/releases/download/v1.5.3/Mintlayer_Node_win_1.5.3.zip';
       const h8 = createTestHarness(path.join(s8Root, 'reconcile'), {
-        execVersionFn: async () => 'v1.5.2',
+        execVersionFn: async () => 'v1.5.3',
         fetchFn: async (input) => {
           const url = String(input);
           if (url.endsWith('/releases/latest')) {
             return jsonResponse({
-              tag_name: 'v1.5.2',
+              tag_name: 'v1.5.3',
               prerelease: false,
-              body: `${'b'.repeat(64)}  Mintlayer_Node_win_1.5.2.zip`,
-              assets: [{ name: 'Mintlayer_Node_win_1.5.2.zip', browser_download_url: zip152AssetUrl }],
+              body: `${'b'.repeat(64)}  Mintlayer_Node_win_1.5.3.zip`,
+              assets: [{ name: 'Mintlayer_Node_win_1.5.3.zip', browser_download_url: zip153AssetUrl }],
             });
           }
-          if (url === zip152AssetUrl) {
+          if (url === zip153AssetUrl) {
             zipDownloadCount += 1;
             return new Response('unexpected download', { status: 500 });
           }
@@ -1386,28 +1386,13 @@ async function run(): Promise<void> {
       });
       const binRoot8 = path.join(h8.managedRootDir, 'bin');
       fs.mkdirSync(binRoot8, { recursive: true });
-      fs.writeFileSync(path.join(binRoot8, 'node-daemon.exe'), 'MZ-node-1.5.2');
-      fs.writeFileSync(path.join(binRoot8, 'wallet-rpc-daemon.exe'), 'MZ-wallet-1.5.2');
+      fs.writeFileSync(path.join(binRoot8, 'node-daemon.exe'), 'MZ-node-1.5.3');
+      fs.writeFileSync(path.join(binRoot8, 'wallet-rpc-daemon.exe'), 'MZ-wallet-1.5.3');
       const dm8 = new DaemonManager(h8.deps);
       await dm8.initialize();
-      assert.equal(dm8.getState().installedVersion, 'v1.5.2');
+      assert.equal(dm8.getState().installedVersion, 'v1.5.3');
 
       // Passing updateAvailable: true when availableVersion === installedVersion MUST stay false
-      dm8.syncFromRuntimeTelemetry({
-        nodeReachable: false,
-        walletReachable: false,
-        isInitialBlockDownload: null,
-        syncProgressPct: 0,
-        availableVersion: 'v1.5.2',
-        updateAvailable: true,
-      });
-      assert.equal(
-        dm8.getState().updateAvailable,
-        false,
-        'syncFromRuntimeTelemetry must NEVER set updateAvailable=true when availableVersion === installedVersion'
-      );
-
-      // Passing updateAvailable: true for unaudited v1.5.3 MUST stay false
       dm8.syncFromRuntimeTelemetry({
         nodeReachable: false,
         walletReachable: false,
@@ -1419,7 +1404,22 @@ async function run(): Promise<void> {
       assert.equal(
         dm8.getState().updateAvailable,
         false,
-        'syncFromRuntimeTelemetry must NEVER set updateAvailable=true for unaudited Core > v1.5.2'
+        'syncFromRuntimeTelemetry must NEVER set updateAvailable=true when availableVersion === installedVersion'
+      );
+
+      // Passing updateAvailable: true for unaudited v1.5.4 MUST stay false
+      dm8.syncFromRuntimeTelemetry({
+        nodeReachable: false,
+        walletReachable: false,
+        isInitialBlockDownload: null,
+        syncProgressPct: 0,
+        availableVersion: 'v1.5.4',
+        updateAvailable: true,
+      });
+      assert.equal(
+        dm8.getState().updateAvailable,
+        false,
+        'syncFromRuntimeTelemetry must NEVER set updateAvailable=true for unaudited Core > v1.5.3'
       );
 
       // Same-version installCore() without forceReinstall must short-circuit cleanly with 0 ZIP downloads
@@ -1429,14 +1429,14 @@ async function run(): Promise<void> {
       assert.equal(dm8.getState().updateAvailable, false);
       dm8.dispose();
 
-      // When installedVersion is v1.5.1 and availableVersion is compatible v1.5.2, updateAvailable MUST become true
+      // When installedVersion is v1.5.2 and availableVersion is compatible v1.5.3, updateAvailable MUST become true
       const h8Old = createTestHarness(path.join(s8Root, 'upgradeable'), {
-        execVersionFn: async () => 'v1.5.1',
+        execVersionFn: async () => 'v1.5.2',
       });
       const binRootOld = path.join(h8Old.managedRootDir, 'bin');
       fs.mkdirSync(binRootOld, { recursive: true });
-      fs.writeFileSync(path.join(binRootOld, 'node-daemon.exe'), 'MZ-node-1.5.1');
-      fs.writeFileSync(path.join(binRootOld, 'wallet-rpc-daemon.exe'), 'MZ-wallet-1.5.1');
+      fs.writeFileSync(path.join(binRootOld, 'node-daemon.exe'), 'MZ-node-1.5.2');
+      fs.writeFileSync(path.join(binRootOld, 'wallet-rpc-daemon.exe'), 'MZ-wallet-1.5.2');
       const dm8Old = new DaemonManager(h8Old.deps);
       await dm8Old.initialize();
       dm8Old.syncFromRuntimeTelemetry({
@@ -1444,13 +1444,13 @@ async function run(): Promise<void> {
         walletReachable: false,
         isInitialBlockDownload: null,
         syncProgressPct: 0,
-        availableVersion: 'v1.5.2',
+        availableVersion: 'v1.5.3',
         updateAvailable: true,
       });
       assert.equal(
         dm8Old.getState().updateAvailable,
         true,
-        'Compatible newer v1.5.2 on installed v1.5.1 must set updateAvailable=true'
+        'Compatible newer v1.5.3 on installed v1.5.2 must set updateAvailable=true'
       );
       dm8Old.dispose();
 

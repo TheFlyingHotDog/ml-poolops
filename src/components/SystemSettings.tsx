@@ -970,7 +970,7 @@ export function SystemSettings({
                     <span>Release Monitor &amp; 1-Click Core Updater</span>
                   </span>
                   <span className="font-mono text-[11px] text-emerald-300">
-                    {configSync.coreUpdater.supportedCoreRangeLabel || 'v1.5.0-v1.5.2'}
+                    {configSync.coreUpdater.supportedCoreRangeLabel || 'v1.5.0-v1.5.3'}
                   </span>
                 </div>
                 <div className="mt-1 font-mono text-slate-200">
